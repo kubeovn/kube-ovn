@@ -1,5 +1,5 @@
 {{- $centralImage := include "kubeovn.imageSpec" (dict "root" . "image" .Values.central.image) | fromYaml -}}
-kind: {{ ternary "StatefulSet" "Deployment" .Values.central.hcp.enabled }}
+kind: {{ ternary "StatefulSet" "Deployment" (or .Values.central.hcp.enabled .Values.central.dynamicPeers.enabled) }}
 apiVersion: apps/v1
 metadata:
   name: ovn-central
@@ -20,8 +20,15 @@ spec:
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Delete
     whenScaled: Delete
+  {{- else if .Values.central.dynamicPeers.enabled }}
+  serviceName: ovn-central
+  podManagementPolicy: Parallel
+  updateStrategy:
+    rollingUpdate:
+      maxUnavailable: 1
+    type: RollingUpdate
   {{- end }}
-  {{- if not .Values.central.hcp.enabled }}
+  {{- if not (or .Values.central.hcp.enabled .Values.central.dynamicPeers.enabled) }}
   strategy:
     rollingUpdate:
       maxSurge: 0
@@ -52,7 +59,8 @@ spec:
       tolerations:
         {{- toYaml .Values.central.tolerations | nindent 8 }}
       affinity:
-        {{- include "kube-ovn.affinities.nodeAffinity" (dict "hardcodedRequired" (ternary (list) (include "kubeovn.masterNodeRequired" . | fromYamlArray) .Values.central.hcp.enabled) "userPreferred" .Values.central.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution "userRequired" .Values.central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) | nindent 8 }}
+        {{- $clusterIDPreferred := list (dict "matchExpressions" (list (dict "key" "kube-ovn.io/ovn-nb-cluster-id" "operator" "Exists")) "weight" 100) -}}
+        {{- include "kube-ovn.affinities.nodeAffinity" (dict "hardcodedPreferred" (ternary $clusterIDPreferred (list) .Values.central.dynamicPeers.enabled) "hardcodedRequired" (ternary (list) (include "kubeovn.masterNodeRequired" . | fromYamlArray) .Values.central.hcp.enabled) "userPreferred" .Values.central.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution "userRequired" .Values.central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) | nindent 8 }}
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
@@ -96,13 +104,14 @@ spec:
               name: {{ ternary "log-ovn" "host-log-ovn" .Values.central.hcp.enabled }}
       shareProcessNamespace: true
       containers:
-        {{- range $component := list "manager" "nb" "sb" "northd" }}
-        - name: {{ if eq $component "manager" }}ovn-central{{ else }}ovn-{{ $component }}{{ end }}
+        {{- /* dynamicPeers: single all-in-one container, ovn-central-controller is exec'ed by start-db.sh */}}
+        {{- range $component := ternary (list "central") (list "manager" "nb" "sb" "northd") $.Values.central.dynamicPeers.enabled }}
+        - name: {{ if or (eq $component "manager") (eq $component "central") }}ovn-central{{ else }}ovn-{{ $component }}{{ end }}
           image: {{ $centralImage.prefix }}{{ $centralImage.repository }}:{{ $centralImage.tag }}
           imagePullPolicy: {{ $centralImage.pullPolicy }}
           command:
             - bash
-            - /kube-ovn/start-ovn-component.sh
+            - /kube-ovn/{{ ternary "start-db.sh" "start-ovn-component.sh" (eq $component "central") }}
           securityContext:
             runAsUser: {{ include "kubeovn.runAsUser" $ }}
             privileged: false
@@ -112,8 +121,39 @@ spec:
                 - SYS_NICE
           env:
 {{- include "kubeovn.ovnCentralTLSEnv" $ | nindent 12 }}
+            {{- if eq $component "central" }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: DYNAMIC_PEERS
+              value: "{{ $.Values.central.dynamicPeers.enabled | default false }}"
+            - name: DYNAMIC_JOIN_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.joinTimeout | default 30 }}"
+            - name: DEAD_MEMBER_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.deadMemberTimeout | default 120 }}"
+            - name: NO_LEADER_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.noLeaderTimeout | default 30 }}"
+            - name: STALE_STUB_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.staleStubTimeout | default 120 }}"
+            - name: BACKUP_INTERVAL
+              value: "{{ $.Values.central.dynamicPeers.backupInterval | default 60 }}"
+            - name: COMPACT_INTERVAL
+              value: "{{ $.Values.central.dynamicPeers.compactInterval | default 300 }}"
+            - name: OVSDB_CRASH_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.ovsdbCrashTimeout | default 30 }}"
+            - name: OVSDB_STUCK_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.ovsdbStuckTimeout | default 180 }}"
+            - name: BOOTSTRAP_LEASE_DURATION
+              value: "{{ $.Values.central.dynamicPeers.bootstrapLeaseDuration | default 600 }}"
+            - name: BOOTSTRAP_RENEW_DEADLINE
+              value: "{{ $.Values.central.dynamicPeers.bootstrapRenewDeadline | default 300 }}"
+            - name: RECONVERT_TIMEOUT
+              value: "{{ $.Values.central.dynamicPeers.reconvertTimeout | default 300 }}"
+            {{- else }}
             - name: OVN_CENTRAL_COMPONENT
               value: "{{ $component }}"
+            {{- end }}
             {{- if $.Values.central.hcp.enabled }}
             - name: POD_NAME
               valueFrom:
@@ -168,7 +208,7 @@ spec:
               {{- toYaml . | nindent 12 }}
             {{- end }}
           resources:
-            {{- toYaml (index $.Values.central.componentResources $component) | trim | nindent 12 }}
+            {{- toYaml (ternary $.Values.central.resources (index $.Values.central.componentResources $component) (eq $component "central")) | trim | nindent 12 }}
           volumeMounts:
             - mountPath: /var/run/ovn
               name: {{ ternary "run-ovn" "host-run-ovn" $.Values.central.hcp.enabled }}
@@ -183,7 +223,25 @@ spec:
             {{- end }}
             - mountPath: /var/run/tls
               name: kube-ovn-tls
-          {{- if ne $component "manager" }}
+          {{- if eq $component "central" }}
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-central-controller-readiness.sh
+            periodSeconds: {{ $.Values.central.dynamicPeers.readinessProbe.periodSeconds | default 5 }}
+            timeoutSeconds: {{ $.Values.central.dynamicPeers.readinessProbe.timeoutSeconds | default 10 }}
+            failureThreshold: {{ $.Values.central.dynamicPeers.readinessProbe.failureThreshold | default 3 }}
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-central-controller-liveness.sh
+            initialDelaySeconds: {{ $.Values.central.dynamicPeers.livenessProbe.initialDelaySeconds | default 120 }}
+            periodSeconds: {{ $.Values.central.dynamicPeers.livenessProbe.periodSeconds | default 30 }}
+            timeoutSeconds: {{ $.Values.central.dynamicPeers.livenessProbe.timeoutSeconds | default 5 }}
+            failureThreshold: {{ $.Values.central.dynamicPeers.livenessProbe.failureThreshold | default 5 }}
+          {{- else if ne $component "manager" }}
           startupProbe:
             exec:
               command:
