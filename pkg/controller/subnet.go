@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/controller/distributed"
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -976,10 +977,17 @@ func (c *Controller) prepareOvnSubnet(ctx context.Context, subnet *kubeovnv1.Sub
 			klog.Errorf("failed to check subnet %s, %v", subnet.Name, err)
 			return err
 		}
-		// create or update logical switch
-		if err := c.OVNNbClient.CreateLogicalSwitch(subnet.Name, vpc.Status.Router, subnet.Spec.CIDRBlock, gateway, gatewayMAC, needRouter, randomAllocateGW); err != nil {
-			klog.Errorf("create logical switch %s: %v", subnet.Name, err)
-			return err
+		if c.config.EnableDistributedSharedSubnet {
+			if err := c.prepareDistributedSubnet(subnet, vpc, gateway, gatewayMAC, needRouter); err != nil {
+				klog.Errorf("prepare distributed subnet %s: %v", subnet.Name, err)
+				return err
+			}
+		} else {
+			// create or update logical switch
+			if err := c.OVNNbClient.CreateLogicalSwitch(subnet.Name, vpc.Status.Router, subnet.Spec.CIDRBlock, gateway, gatewayMAC, needRouter, randomAllocateGW); err != nil {
+				klog.Errorf("create logical switch %s: %v", subnet.Name, err)
+				return err
+			}
 		}
 		return nil
 	}(); err != nil {
@@ -1009,6 +1017,107 @@ func (c *Controller) prepareOvnSubnet(ctx context.Context, subnet *kubeovnv1.Sub
 		return nil, err
 	}
 	return vpc, nil
+}
+
+func (c *Controller) prepareDistributedSubnet(subnet *kubeovnv1.Subnet, vpc *kubeovnv1.Vpc, gateway, gatewayMAC string, needRouter bool) error {
+	plan, err := c.distributedPlan(subnet, vpc)
+	if err != nil {
+		return err
+	}
+	if c.config.DistributedZone == "" {
+		return errors.New("distributed zone is empty")
+	}
+	if c.distributedICClient == nil {
+		return errors.New("distributed interconnect client is not initialized")
+	}
+	for _, subnetPlan := range plan.Subnets {
+		if err := c.distributedICClient.EnsureTransitSwitch(subnetPlan.TransitSwitchName, subnetPlan.CIDR); err != nil {
+			return err
+		}
+	}
+
+	isGatewayOwner := c.config.DistributedZone == c.config.DistributedGatewayOwner
+	if isGatewayOwner {
+		if err := c.OVNNbClient.CreateLogicalSwitch(subnet.Name, vpc.Status.Router, subnet.Spec.CIDRBlock, gateway, gatewayMAC, needRouter, false); err != nil {
+			return err
+		}
+	} else if err := c.OVNNbClient.CreateBareLogicalSwitch(subnet.Name); err != nil {
+		return err
+	}
+	for _, subnetPlan := range plan.Subnets {
+		for _, zonePlan := range subnetPlan.Zones {
+			if zonePlan.ZoneUID != c.config.DistributedZone {
+				continue
+			}
+			if err := c.OVNNbClient.CreateBareLogicalSwitch(zonePlan.LeafSwitchName); err != nil {
+				return fmt.Errorf("create distributed leaf switch %s: %w", zonePlan.LeafSwitchName, err)
+			}
+		}
+	}
+
+	if err := distributed.RenderZone(c.OVNNbClient, plan, c.config.DistributedZone); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Controller) distributedPlan(subnet *kubeovnv1.Subnet, vpc *kubeovnv1.Vpc) (distributed.Plan, error) {
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		return distributed.Plan{}, fmt.Errorf("list subnets for distributed VPC %s: %w", vpc.Name, err)
+	}
+	vpcUID := string(vpc.UID)
+	if vpcUID == "" {
+		vpcUID = vpc.Name
+	}
+	request := distributed.Request{
+		VPCUID:       vpcUID,
+		RouterName:   vpc.Status.Router,
+		GatewayOwner: c.config.DistributedGatewayOwner,
+		Zones:        []string{c.config.DistributedZone},
+	}
+	for _, item := range subnets {
+		if item.Spec.Vpc != subnet.Spec.Vpc || item.Spec.Vlan != "" || !isOvnSubnet(item) || item.Spec.CIDRBlock == "" {
+			continue
+		}
+		cidr, gateway, err := distributedAddress(item.Spec.CIDRBlock, item.Spec.Gateway)
+		if err != nil {
+			return distributed.Plan{}, fmt.Errorf("subnet %s is not supported by distributed mode: %w", item.Name, err)
+		}
+		itemUID := string(item.UID)
+		if itemUID == "" {
+			itemUID = item.Name
+		}
+		request.Subnets = append(request.Subnets, distributed.Subnet{
+			Name:       item.Name,
+			VPCUID:     vpcUID,
+			SubnetUID:  itemUID,
+			CIDR:       cidr,
+			GatewayIP:  gateway,
+			GatewayMAC: gatewayMACForSubnet(item),
+		})
+	}
+	plan, err := distributed.BuildPlan(request)
+	if err != nil {
+		return distributed.Plan{}, err
+	}
+	return plan, nil
+}
+
+func distributedAddress(cidrBlock, gateway string) (string, string, error) {
+	cidrs := strings.Split(cidrBlock, ",")
+	gateways := strings.Split(gateway, ",")
+	if len(cidrs) != len(gateways) || len(cidrs) == 0 {
+		return "", "", errors.New("distributed subnet requires one gateway per CIDR")
+	}
+	return strings.Join(cidrs, ","), strings.Join(gateways, ","), nil
+}
+
+func gatewayMACForSubnet(subnet *kubeovnv1.Subnet) string {
+	if subnet.Status.U2OInterconnectionMAC != "" {
+		return subnet.Status.U2OInterconnectionMAC
+	}
+	return ""
 }
 
 func (c *Controller) updateSubnetLoadBalancers(subnet *kubeovnv1.Subnet, vpc *kubeovnv1.Vpc) error {

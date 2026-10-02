@@ -83,16 +83,21 @@ func (config LeaderElectionConfiguration) validate() error {
 
 // Configuration is the controller config
 type Configuration struct {
-	OvnNbAddr              string
-	OvnSbAddr              string
-	OvnTimeout             int
-	OvsDbConnectTimeout    int
-	OvsDbConnectMaxRetry   int
-	OvsDbInactivityTimeout int
-	CustCrdRetryMaxDelay   int
-	CustCrdRetryMinDelay   int
-	KubeConfigFile         string
-	KubeRestConfig         *rest.Config
+	OvnNbAddr                     string
+	OvnSbAddr                     string
+	OvnICNbAddr                   string
+	EnableDistributedSharedSubnet bool
+	DistributedZone               string
+	DistributedGatewayOwner       string
+	LeaderElectionResourceName    string
+	OvnTimeout                    int
+	OvsDbConnectTimeout           int
+	OvsDbConnectMaxRetry          int
+	OvsDbInactivityTimeout        int
+	CustCrdRetryMaxDelay          int
+	CustCrdRetryMinDelay          int
+	KubeConfigFile                string
+	KubeRestConfig                *rest.Config
 
 	KubeClient        kubernetes.Interface
 	KubeOvnClient     clientset.Interface
@@ -219,15 +224,20 @@ func ParseFlags() (*Configuration, error) {
 	leaderElectionConfig.addFlags(pflag.CommandLine)
 
 	var (
-		argOvnNbAddr              = pflag.String("ovn-nb-addr", "", "ovn-nb address")
-		argOvnSbAddr              = pflag.String("ovn-sb-addr", "", "ovn-sb address")
-		argOvnTimeout             = pflag.Int("ovn-timeout", 60, "The seconds to wait ovn command timeout")
-		argOvsDbConTimeout        = pflag.Int("ovsdb-con-timeout", 3, "The seconds to wait ovsdb connect timeout")
-		argOvsDbConnectMaxRetry   = pflag.Int("ovsdb-con-maxretry", 60, "The maximum number of retries for connecting to ovsdb")
-		argOvsDbInactivityTimeout = pflag.Int("ovsdb-inactivity-timeout", 10, "The seconds to wait ovsdb inactivity check timeout")
-		argCustCrdRetryMinDelay   = pflag.Int("cust-crd-retry-min-delay", 1, "The min delay seconds between custom crd two retries")
-		argCustCrdRetryMaxDelay   = pflag.Int("cust-crd-retry-max-delay", 20, "The max delay seconds between custom crd two retries")
-		argKubeConfigFile         = pflag.String("kubeconfig", "", "Path to kubeconfig file with authorization and master location information. If not set use the inCluster token.")
+		argOvnNbAddr               = pflag.String("ovn-nb-addr", "", "ovn-nb address")
+		argOvnSbAddr               = pflag.String("ovn-sb-addr", "", "ovn-sb address")
+		argOvnICNbAddr             = pflag.String("ovn-ic-nb-addr", "", "ovn-ic-nb address for distributed transit switches")
+		argLeaderElectionResource  = pflag.String("leader-elect-resource-name", "kube-ovn-controller", "Kubernetes Lease name used for leader election")
+		argDistributedSharedSubnet = pflag.Bool("distributed-shared-subnet", false, "Enable experimental shared-CIDR distributed subnet rendering")
+		argDistributedZone         = pflag.String("distributed-zone", os.Getenv(util.EnvNodeName), "Availability-zone identity for distributed subnet rendering")
+		argDistributedGatewayOwner = pflag.String("distributed-gateway-owner", "", "Zone that owns distributed VPC gateway ports")
+		argOvnTimeout              = pflag.Int("ovn-timeout", 60, "The seconds to wait ovn command timeout")
+		argOvsDbConTimeout         = pflag.Int("ovsdb-con-timeout", 3, "The seconds to wait ovsdb connect timeout")
+		argOvsDbConnectMaxRetry    = pflag.Int("ovsdb-con-maxretry", 60, "The maximum number of retries for connecting to ovsdb")
+		argOvsDbInactivityTimeout  = pflag.Int("ovsdb-inactivity-timeout", 10, "The seconds to wait ovsdb inactivity check timeout")
+		argCustCrdRetryMinDelay    = pflag.Int("cust-crd-retry-min-delay", 1, "The min delay seconds between custom crd two retries")
+		argCustCrdRetryMaxDelay    = pflag.Int("cust-crd-retry-max-delay", 20, "The max delay seconds between custom crd two retries")
+		argKubeConfigFile          = pflag.String("kubeconfig", "", "Path to kubeconfig file with authorization and master location information. If not set use the inCluster token.")
 
 		argDefaultLogicalSwitch  = pflag.String("default-ls", util.DefaultSubnet, "The default logical switch name")
 		argDefaultCIDR           = pflag.String("default-cidr", "10.16.0.0/16", "Default CIDR for namespace with no logical switch annotation")
@@ -344,6 +354,11 @@ func ParseFlags() (*Configuration, error) {
 	config := &Configuration{
 		OvnNbAddr:                      *argOvnNbAddr,
 		OvnSbAddr:                      *argOvnSbAddr,
+		OvnICNbAddr:                    *argOvnICNbAddr,
+		EnableDistributedSharedSubnet:  *argDistributedSharedSubnet,
+		DistributedZone:                *argDistributedZone,
+		DistributedGatewayOwner:        *argDistributedGatewayOwner,
+		LeaderElectionResourceName:     *argLeaderElectionResource,
 		OvnTimeout:                     *argOvnTimeout,
 		OvsDbConnectTimeout:            *argOvsDbConTimeout,
 		OvsDbConnectMaxRetry:           *argOvsDbConnectMaxRetry,
@@ -439,6 +454,20 @@ func ParseFlags() (*Configuration, error) {
 	}
 	if err := config.LeaderElection.validate(); err != nil {
 		return nil, err
+	}
+	if config.EnableDistributedSharedSubnet {
+		if config.DistributedZone == "" {
+			return nil, errors.New("--distributed-zone is required with --distributed-shared-subnet")
+		}
+		if config.DistributedGatewayOwner == "" {
+			return nil, errors.New("--distributed-gateway-owner is required with --distributed-shared-subnet")
+		}
+		if config.OvnICNbAddr == "" {
+			return nil, errors.New("--ovn-ic-nb-addr is required with --distributed-shared-subnet")
+		}
+		if *argLeaderElectionResource == "kube-ovn-controller" {
+			config.LeaderElectionResourceName += "-" + config.DistributedZone
+		}
 	}
 	if config.OvsDbInactivityTimeout > 0 && config.OvsDbConnectTimeout >= config.OvsDbInactivityTimeout {
 		return nil, errors.New("OVS DB inactivity timeout value should be greater than reconnect timeout value")
