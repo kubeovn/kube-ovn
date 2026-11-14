@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 
 	"golang.org/x/exp/collection/set"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -205,7 +206,7 @@ func (r *SubnetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 				hasMore := len(r.deletes[req.Name]) > 0
 				r.deleteMu.Unlock()
 				if hasMore {
-					result.Requeue = true
+					result.RequeueAfter = time.Nanosecond
 				}
 				return nil
 			}
