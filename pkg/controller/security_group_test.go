@@ -289,7 +289,7 @@ func sgSyncStatusTestCases() []sgSyncStatusTestCase {
 		},
 		{
 			name: "invalid local address clears ingress status", ingressRules: invalidLocal, egressRules: synced,
-			lastSyncedIngress: synced, lastSyncedEgress: synced, expectedError: "localAddress must contain a single IP address or CIDR",
+			lastSyncedIngress: synced, lastSyncedEgress: synced, expectedError: "invalid IP or CIDR",
 			egressSynced: true,
 		},
 		{
@@ -332,7 +332,7 @@ func assertSgSyncStatus(t *testing.T, tc sgSyncStatusTestCase) {
 
 	err = ctrl.handleAddOrUpdateSg(sg.Name, false)
 	if tc.expectedError == "" {
-		require.ErrorContains(t, err, "remoteAddress must contain a single IP address or CIDR")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	} else {
 		require.ErrorContains(t, err, tc.expectedError)
 	}
@@ -401,7 +401,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "invalid CIDR")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("invalid local address IP", func(t *testing.T) {
@@ -417,7 +417,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "invalid ip address")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("invalid comma separated remote address", func(t *testing.T) {
@@ -432,7 +432,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "remoteAddress must contain a single IP address or CIDR")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("invalid comma separated local address", func(t *testing.T) {
@@ -448,7 +448,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "localAddress must contain a single IP address or CIDR")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("valid local port range with TCP and local address", func(t *testing.T) {

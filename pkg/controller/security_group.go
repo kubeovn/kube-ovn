@@ -290,14 +290,8 @@ func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeov
 
 		switch rule.RemoteType {
 		case kubeovnv1.SgRemoteTypeAddress:
-			if strings.Contains(rule.RemoteAddress, ",") {
-				return errors.New("remoteAddress must contain a single IP address or CIDR")
-			}
 			if util.IPToString(rule.RemoteAddress) == "" {
-				if strings.Contains(rule.RemoteAddress, "/") {
-					return fmt.Errorf("invalid CIDR '%s'", rule.RemoteAddress)
-				}
-				return fmt.Errorf("invalid ip address '%s'", rule.RemoteAddress)
+				return fmt.Errorf("invalid IP or CIDR '%s'", rule.RemoteAddress)
 			}
 		case kubeovnv1.SgRemoteTypeSg:
 			_, err := c.sgsLister.Get(rule.RemoteSecurityGroup)
@@ -309,14 +303,8 @@ func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeov
 		}
 
 		if rule.LocalAddress != "" {
-			if strings.Contains(rule.LocalAddress, ",") {
-				return errors.New("localAddress must contain a single IP address or CIDR")
-			}
 			if util.IPToString(rule.LocalAddress) == "" {
-				if strings.Contains(rule.LocalAddress, "/") {
-					return fmt.Errorf("invalid CIDR '%s'", rule.LocalAddress)
-				}
-				return fmt.Errorf("invalid ip address '%s'", rule.LocalAddress)
+				return fmt.Errorf("invalid IP or CIDR '%s'", rule.LocalAddress)
 			}
 		}
 
