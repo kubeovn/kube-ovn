@@ -290,8 +290,15 @@ func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeov
 
 		switch rule.RemoteType {
 		case kubeovnv1.SgRemoteTypeAddress:
-			if err := validateSgAddress(rule.RemoteAddress, "remoteAddress"); err != nil {
-				return err
+			switch {
+			case strings.Contains(rule.RemoteAddress, ","):
+				return errors.New("remoteAddress must contain a single IP address or CIDR")
+			case strings.Contains(rule.RemoteAddress, "/"):
+				if err := util.CheckCidrs(rule.RemoteAddress); err != nil {
+					return fmt.Errorf("invalid CIDR '%s'", rule.RemoteAddress)
+				}
+			case !util.IsValidIP(rule.RemoteAddress):
+				return fmt.Errorf("invalid ip address '%s'", rule.RemoteAddress)
 			}
 		case kubeovnv1.SgRemoteTypeSg:
 			_, err := c.sgsLister.Get(rule.RemoteSecurityGroup)
@@ -303,8 +310,15 @@ func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeov
 		}
 
 		if rule.LocalAddress != "" {
-			if err := validateSgAddress(rule.LocalAddress, "localAddress"); err != nil {
-				return err
+			switch {
+			case strings.Contains(rule.LocalAddress, ","):
+				return errors.New("localAddress must contain a single IP address or CIDR")
+			case strings.Contains(rule.LocalAddress, "/"):
+				if err := util.CheckCidrs(rule.LocalAddress); err != nil {
+					return fmt.Errorf("invalid CIDR '%s'", rule.LocalAddress)
+				}
+			case !util.IsValidIP(rule.LocalAddress):
+				return fmt.Errorf("invalid ip address '%s'", rule.LocalAddress)
 			}
 		}
 
@@ -328,22 +342,6 @@ func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeov
 				}
 			}
 		}
-	}
-	return nil
-}
-
-func validateSgAddress(address, fieldName string) error {
-	if strings.Contains(address, ",") {
-		return fmt.Errorf("%s must contain a single IP address or CIDR", fieldName)
-	}
-	if strings.Contains(address, "/") {
-		if err := util.CheckCidrs(address); err != nil {
-			return fmt.Errorf("invalid CIDR '%s'", address)
-		}
-		return nil
-	}
-	if !util.IsValidIP(address) {
-		return fmt.Errorf("invalid ip address '%s'", address)
 	}
 	return nil
 }
