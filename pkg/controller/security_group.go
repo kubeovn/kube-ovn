@@ -110,8 +110,13 @@ func (c *Controller) syncSecurityGroup() error {
 
 // updateDenyAllSgPorts set lsp to deny which security_groups is not empty
 func (c *Controller) updateDenyAllSgPorts() error {
-	// list all lsp which security_groups is not empty
-	lsps, err := c.listNormalLogicalSwitchPorts(true, map[string]string{sgsKey: ""})
+	// list all lsp which security_groups is not empty.
+	// With external VPC support enabled, ports that kube-ovn did not create (no vendor=kube-ovn,
+	// e.g. VM NICs another system attaches to a kube-ovn subnet) are kept by GC; when such a port
+	// joins a security group (security_groups set), syncSgLogicalPort already adds it to the
+	// group's port group, so it must also get the deny-all fallback, or only the group's allow
+	// ACLs would apply and all other traffic would pass.
+	lsps, err := c.listNormalLogicalSwitchPorts(!c.config.EnableExternalVpc, map[string]string{sgsKey: ""})
 	if err != nil {
 		klog.Errorf("list logical switch ports with security_groups is not empty: %v", err)
 		return err
