@@ -246,6 +246,7 @@ type sgSyncStatusTestCase struct {
 	tier                                int
 	ingressRules, egressRules           []kubeovnv1.SecurityGroupRule
 	lastSyncedIngress, lastSyncedEgress []kubeovnv1.SecurityGroupRule
+	allowSameGroupTraffic               bool
 	ingressSynced, egressSynced         bool
 	expectedError                       string
 }
@@ -288,6 +289,11 @@ func sgSyncStatusTestCases() []sgSyncStatusTestCase {
 			lastSyncedIngress: synced, lastSyncedEgress: synced,
 		},
 		{
+			name:         "invalid ingress and changed allow same group traffic clears both statuses",
+			ingressRules: invalid, egressRules: synced, lastSyncedIngress: synced, lastSyncedEgress: synced,
+			allowSameGroupTraffic: true,
+		},
+		{
 			name: "invalid local address clears ingress status", ingressRules: invalidLocal, egressRules: synced,
 			lastSyncedIngress: synced, lastSyncedEgress: synced, expectedError: "invalid IP or CIDR",
 			egressSynced: true,
@@ -317,6 +323,7 @@ func assertSgSyncStatus(t *testing.T, tc sgSyncStatusTestCase) {
 		Name: "test-sg",
 		Spec: kubeovnv1.SecurityGroupSpec{
 			Tier: tc.tier, IngressRules: tc.ingressRules, EgressRules: tc.egressRules,
+			AllowSameGroupTraffic: tc.allowSameGroupTraffic,
 		},
 		Status: kubeovnv1.SecurityGroupStatus{
 			IngressMd5:             hex.EncodeToString(structhash.Md5(tc.lastSyncedIngress, 1)),

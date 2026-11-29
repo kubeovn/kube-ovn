@@ -161,10 +161,10 @@ func (c *Controller) handleAddOrUpdateSg(key string, force bool) error {
 		tierErr := util.ValidateSecurityGroupTier(sg.Spec.Tier)
 		ingressErr := c.validateSgRules(sg, sg.Spec.IngressRules)
 		egressErr := c.validateSgRules(sg, sg.Spec.EgressRules)
-		if tierErr != nil || ingressErr != nil || newIngressMd5 != sg.Status.IngressMd5 {
+		if tierErr != nil || ingressErr != nil || newIngressMd5 != sg.Status.IngressMd5 || sg.Status.AllowSameGroupTraffic != sg.Spec.AllowSameGroupTraffic {
 			sg.Status.IngressLastSyncSuccess = false
 		}
-		if tierErr != nil || egressErr != nil || newEgressMd5 != sg.Status.EgressMd5 {
+		if tierErr != nil || egressErr != nil || newEgressMd5 != sg.Status.EgressMd5 || sg.Status.AllowSameGroupTraffic != sg.Spec.AllowSameGroupTraffic {
 			sg.Status.EgressLastSyncSuccess = false
 		}
 		c.patchSgStatus(sg)
