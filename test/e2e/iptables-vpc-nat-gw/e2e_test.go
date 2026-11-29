@@ -874,7 +874,6 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		cm.Data["image"] = "docker.io/kubeovn/vpc-nat-gateway:v1.14.25"
 		cm, err = f.ClientSet.CoreV1().ConfigMaps(framework.KubeOvnNamespace).Update(context.Background(), cm, metav1.UpdateOptions{})
 		framework.ExpectNoError(err)
-		time.Sleep(3 * time.Second)
 
 		// Recover the image via DeferCleanup so a failure later in this spec still
 		// restores the shared ConfigMap instead of leaking v1.14.25 into subsequent specs.
@@ -927,12 +926,16 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		ginkgo.By("Verifying NAT gateway pod is in namespace " + expectedPodNs)
 		labels := util.GenNatGwLabels(vpcNatGwName)
 		selector := metav1.FormatLabelSelector(&metav1.LabelSelector{MatchLabels: labels})
-		pods, err := f.ClientSet.CoreV1().Pods(expectedPodNs).List(context.Background(), metav1.ListOptions{LabelSelector: selector})
-		framework.ExpectNoError(err)
-		framework.ExpectTrue(len(pods.Items) > 0, "no NAT gateway pods found")
-		pod := pods.Items[0]
+		var pod corev1.Pod
+		gomega.Eventually(func(g gomega.Gomega) {
+			pods, err := f.ClientSet.CoreV1().Pods(expectedPodNs).List(context.Background(), metav1.ListOptions{LabelSelector: selector})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(pods.Items).NotTo(gomega.BeEmpty(), "no NAT gateway pods found")
+			pod = pods.Items[0]
+			g.Expect(pod.Spec.Containers).NotTo(gomega.BeEmpty())
+			g.Expect(pod.Spec.Containers[0].Image).To(gomega.Equal(cm.Data["image"]))
+		}, 2*time.Minute, time.Second).Should(gomega.Succeed(), "the gateway Pod should use the configured image")
 		framework.ExpectEqual(pod.Namespace, expectedPodNs)
-		framework.ExpectEqual(pod.Spec.Containers[0].Image, cm.Data["image"])
 
 		// Verify custom annotations are present on the pod
 		ginkgo.By("Verifying custom annotations on NAT gateway pod")
@@ -3494,15 +3497,15 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 				"the only acceptable rejection is admission protecting the eip in use")
 		}
 
-		ginkgo.By("7. Wait and verify EIP still exists with finalizer (blocked by FIP)")
-		time.Sleep(5 * time.Second)
-		eipCR = iptablesEIPClient.Get(eipName)
-		framework.ExpectNotNil(eipCR, "IptablesEIP should still exist")
-		if eipDeleteErr == nil {
-			framework.ExpectNotNil(eipCR.DeletionTimestamp, "IptablesEIP should have DeletionTimestamp")
-		}
-		framework.ExpectContainElement(eipCR.Finalizers, util.KubeOVNControllerFinalizer,
-			"IptablesEIP should still have finalizer because it's being used by FIP")
+		ginkgo.By("7. Verify EIP deletion remains blocked while the FIP exists")
+		gomega.Consistently(func(g gomega.Gomega) {
+			eip, err := iptablesEIPClient.IptablesEIPInterface.Get(context.Background(), eipName, metav1.GetOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			if eipDeleteErr == nil {
+				g.Expect(eip.DeletionTimestamp).NotTo(gomega.BeNil())
+			}
+			g.Expect(eip.Finalizers).To(gomega.ContainElement(util.KubeOVNControllerFinalizer))
+		}, 5*time.Second, time.Second).Should(gomega.Succeed(), "the EIP must remain protected throughout the observation window")
 
 		ginkgo.By("8. Delete the FIP to unblock EIP deletion")
 		iptablesFIPClient.DeleteSync(fipName)
@@ -3639,17 +3642,14 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		framework.ExpectTrue(createdGw.Spec.NoDefaultEIP, "noDefaultEIP should be true")
 
 		ginkgo.By("6. Verifying no default EIP is created")
-		time.Sleep(10 * time.Second)
-		eips, err := f.KubeOVNClientSet.KubeovnV1().IptablesEIPs().List(context.Background(), metav1.ListOptions{})
-		framework.ExpectNoError(err, "Failed to list IptablesEIPs")
-		hasDefaultEIP := false
-		for _, eip := range eips.Items {
-			if eip.Spec.NatGwDp == vpcNatGwName {
-				hasDefaultEIP = true
-				break
+		gomega.Consistently(func(g gomega.Gomega) {
+			eips, err := f.KubeOVNClientSet.KubeovnV1().IptablesEIPs().List(context.Background(), metav1.ListOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			for _, eip := range eips.Items {
+				g.Expect(eip.Spec.NatGwDp).NotTo(gomega.Equal(vpcNatGwName),
+					"no default EIP should be created when noDefaultEIP is true")
 			}
-		}
-		framework.ExpectFalse(hasDefaultEIP, "No default EIP should be created when noDefaultEIP is true")
+		}, 10*time.Second, time.Second).Should(gomega.Succeed())
 
 		ginkgo.By("7. Testing manual EIP creation")
 		eipName := "manual-eip-" + framework.RandomSuffix()
@@ -4109,16 +4109,18 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 			"New FIP SNAT rule should exist after spec update")
 
 		ginkgo.By("8. Verifying FIP Status reflects new values (dimension 2)")
-		fip = iptablesFIPClient.Get(fipName)
-		framework.ExpectEqual(fip.Status.V4ip, newFipEip.Status.IP,
-			"FIP Status.V4ip should match new EIP IP")
-		framework.ExpectEqual(fip.Status.InternalIP, newFipVip.Status.V4ip,
-			"FIP Status.InternalIP should match new InternalIP")
-		framework.ExpectTrue(fip.Status.Ready, "FIP should be ready after update")
-
-		ginkgo.By("9. Verifying FIP Label reflects new EIP (dimension 3)")
-		framework.ExpectHaveKeyWithValue(fip.Labels, util.EipV4IpLabel, newFipEip.Spec.V4ip)
-		framework.ExpectHaveKeyWithValue(fip.Annotations, util.VpcEipAnnotation, newFipEipName)
+		// Gateway replay can invalidate Ready after PatchSync returns. Check the
+		// applied values and readiness together on each observation.
+		gomega.Eventually(func() (*apiv1.IptablesFIPRule, error) {
+			return iptablesFIPClient.IptablesFIPRuleInterface.Get(context.Background(), fipName, metav1.GetOptions{})
+		}, 2*time.Minute, time.Second).Should(gomega.SatisfyAll(
+			gomega.HaveField("Status.Ready", gomega.BeTrue()),
+			gomega.HaveField("Status.NatGwDp", gomega.Equal(vpcNatGwName)),
+			gomega.HaveField("Status.V4ip", gomega.Equal(newFipEip.Status.IP)),
+			gomega.HaveField("Status.InternalIP", gomega.Equal(newFipVip.Status.V4ip)),
+			gomega.HaveField("Labels", gomega.HaveKeyWithValue(util.EipV4IpLabel, newFipEip.Spec.V4ip)),
+			gomega.HaveField("Annotations", gomega.HaveKeyWithValue(util.VpcEipAnnotation, newFipEip.Name)),
+		), "the applied NAT status and EIP reference should converge after the spec update")
 
 		// ===================== DNAT spec update =====================
 		ginkgo.By("10. Creating VIPs for DNAT (old and new InternalIP)")
@@ -4179,12 +4181,19 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 			"New DNAT rule should exist after spec update")
 
 		ginkgo.By("17. Verifying DNAT Status reflects new values")
-		dnat = iptablesDnatRuleClient.Get(dnatName)
-		framework.ExpectEqual(dnat.Status.InternalIP, newDnatVip.Status.V4ip,
-			"DNAT Status.InternalIP should match new InternalIP")
-		framework.ExpectEqual(dnat.Status.InternalPort, "9090",
-			"DNAT Status.InternalPort should match new InternalPort")
-		framework.ExpectTrue(dnat.Status.Ready, "DNAT should be ready after update")
+		gomega.Eventually(func() (*apiv1.IptablesDnatRule, error) {
+			return iptablesDnatRuleClient.IptablesDnatRuleInterface.Get(context.Background(), dnatName, metav1.GetOptions{})
+		}, 2*time.Minute, time.Second).Should(gomega.SatisfyAll(
+			gomega.HaveField("Status.Ready", gomega.BeTrue()),
+			gomega.HaveField("Status.NatGwDp", gomega.Equal(vpcNatGwName)),
+			gomega.HaveField("Status.V4ip", gomega.Equal(dnatEip.Status.IP)),
+			gomega.HaveField("Status.InternalIP", gomega.Equal(newDnatVip.Status.V4ip)),
+			gomega.HaveField("Status.InternalPort", gomega.Equal("9090")),
+			gomega.HaveField("Status.ExternalPort", gomega.Equal("80")),
+			gomega.HaveField("Status.Protocol", gomega.Equal("tcp")),
+			gomega.HaveField("Labels", gomega.HaveKeyWithValue(util.EipV4IpLabel, dnatEip.Spec.V4ip)),
+			gomega.HaveField("Annotations", gomega.HaveKeyWithValue(util.VpcEipAnnotation, dnatEip.Name)),
+		), "the applied NAT status and EIP reference should converge after the spec update")
 
 		// --- DNAT second update: change EIP + ExternalPort + Protocol (identity side) ---
 		ginkgo.By("17a. Updating DNAT: changing EIP to dnatEip2, ExternalPort, and Protocol (all identity fields)")
@@ -4208,16 +4217,19 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 			"New DNAT rule should exist with new EIP, ExternalPort, Protocol")
 
 		ginkgo.By("17d. Verifying DNAT Status reflects all new values")
-		dnat = iptablesDnatRuleClient.Get(dnatName)
-		framework.ExpectEqual(dnat.Status.V4ip, dnatEip2.Status.IP,
-			"DNAT Status.V4ip should match new EIP IP")
-		framework.ExpectEqual(dnat.Status.ExternalPort, "443",
-			"DNAT Status.ExternalPort should match new ExternalPort")
-		framework.ExpectEqual(dnat.Status.Protocol, "udp",
-			"DNAT Status.Protocol should match new Protocol")
-		framework.ExpectTrue(dnat.Status.Ready, "DNAT should be ready after identity change")
-		framework.ExpectHaveKeyWithValue(dnat.Labels, util.EipV4IpLabel, dnatEip2.Spec.V4ip)
-		framework.ExpectHaveKeyWithValue(dnat.Annotations, util.VpcEipAnnotation, dnatEip2Name)
+		gomega.Eventually(func() (*apiv1.IptablesDnatRule, error) {
+			return iptablesDnatRuleClient.IptablesDnatRuleInterface.Get(context.Background(), dnatName, metav1.GetOptions{})
+		}, 2*time.Minute, time.Second).Should(gomega.SatisfyAll(
+			gomega.HaveField("Status.Ready", gomega.BeTrue()),
+			gomega.HaveField("Status.NatGwDp", gomega.Equal(vpcNatGwName)),
+			gomega.HaveField("Status.V4ip", gomega.Equal(dnatEip2.Status.IP)),
+			gomega.HaveField("Status.InternalIP", gomega.Equal(newDnatVip.Status.V4ip)),
+			gomega.HaveField("Status.InternalPort", gomega.Equal("9090")),
+			gomega.HaveField("Status.ExternalPort", gomega.Equal("443")),
+			gomega.HaveField("Status.Protocol", gomega.Equal("udp")),
+			gomega.HaveField("Labels", gomega.HaveKeyWithValue(util.EipV4IpLabel, dnatEip2.Spec.V4ip)),
+			gomega.HaveField("Annotations", gomega.HaveKeyWithValue(util.VpcEipAnnotation, dnatEip2.Name)),
+		), "the applied NAT status and EIP reference should converge after the spec update")
 
 		// ===================== SNAT spec update =====================
 		ginkgo.By("18. Creating EIPs for SNAT (old, new, and third)")
@@ -4273,14 +4285,16 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 			"New SNAT rule should exist after spec update")
 
 		ginkgo.By("24. Verifying SNAT Status reflects new values")
-		snat = iptablesSnatRuleClient.Get(snatName)
-		framework.ExpectEqual(snat.Status.V4ip, newSnatEip.Status.IP,
-			"SNAT Status.V4ip should match new EIP IP")
-		framework.ExpectEqual(snat.Status.InternalCIDR, newSnatCIDR,
-			"SNAT Status.InternalCIDR should match new InternalCIDR")
-		framework.ExpectTrue(snat.Status.Ready, "SNAT should be ready after update")
-		framework.ExpectHaveKeyWithValue(snat.Labels, util.EipV4IpLabel, newSnatEip.Spec.V4ip)
-		framework.ExpectHaveKeyWithValue(snat.Annotations, util.VpcEipAnnotation, newSnatEipName)
+		gomega.Eventually(func() (*apiv1.IptablesSnatRule, error) {
+			return iptablesSnatRuleClient.IptablesSnatRuleInterface.Get(context.Background(), snatName, metav1.GetOptions{})
+		}, 2*time.Minute, time.Second).Should(gomega.SatisfyAll(
+			gomega.HaveField("Status.Ready", gomega.BeTrue()),
+			gomega.HaveField("Status.NatGwDp", gomega.Equal(vpcNatGwName)),
+			gomega.HaveField("Status.V4ip", gomega.Equal(newSnatEip.Status.IP)),
+			gomega.HaveField("Status.InternalCIDR", gomega.Equal(newSnatCIDR)),
+			gomega.HaveField("Labels", gomega.HaveKeyWithValue(util.EipV4IpLabel, newSnatEip.Spec.V4ip)),
+			gomega.HaveField("Annotations", gomega.HaveKeyWithValue(util.VpcEipAnnotation, newSnatEip.Name)),
+		), "the applied NAT status and EIP reference should converge after the spec update")
 
 		// --- SNAT second update: change only EIP, keep InternalCIDR unchanged ---
 		ginkgo.By("24a. Updating SNAT: changing only EIP, keeping InternalCIDR=" + newSnatCIDR)
@@ -4302,14 +4316,16 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 			"New SNAT rule should exist with third EIP and same CIDR")
 
 		ginkgo.By("24d. Verifying SNAT Status and labels reflect third EIP")
-		snat = iptablesSnatRuleClient.Get(snatName)
-		framework.ExpectEqual(snat.Status.V4ip, snatEip3.Status.IP,
-			"SNAT Status.V4ip should match third EIP IP")
-		framework.ExpectEqual(snat.Status.InternalCIDR, newSnatCIDR,
-			"SNAT Status.InternalCIDR should remain unchanged after EIP-only change")
-		framework.ExpectTrue(snat.Status.Ready, "SNAT should be ready after EIP-only change")
-		framework.ExpectHaveKeyWithValue(snat.Labels, util.EipV4IpLabel, snatEip3.Spec.V4ip)
-		framework.ExpectHaveKeyWithValue(snat.Annotations, util.VpcEipAnnotation, snatEip3Name)
+		gomega.Eventually(func() (*apiv1.IptablesSnatRule, error) {
+			return iptablesSnatRuleClient.IptablesSnatRuleInterface.Get(context.Background(), snatName, metav1.GetOptions{})
+		}, 2*time.Minute, time.Second).Should(gomega.SatisfyAll(
+			gomega.HaveField("Status.Ready", gomega.BeTrue()),
+			gomega.HaveField("Status.NatGwDp", gomega.Equal(vpcNatGwName)),
+			gomega.HaveField("Status.V4ip", gomega.Equal(snatEip3.Status.IP)),
+			gomega.HaveField("Status.InternalCIDR", gomega.Equal(newSnatCIDR)),
+			gomega.HaveField("Labels", gomega.HaveKeyWithValue(util.EipV4IpLabel, snatEip3.Spec.V4ip)),
+			gomega.HaveField("Annotations", gomega.HaveKeyWithValue(util.VpcEipAnnotation, snatEip3.Name)),
+		), "the applied NAT status and EIP reference should converge after the spec update")
 	})
 
 	framework.ConformanceIt("[7] SHARED_SNAT rules are ordered by longest-prefix-first", func() {

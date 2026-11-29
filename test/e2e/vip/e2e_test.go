@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/test/e2e"
@@ -254,65 +255,49 @@ var _ = framework.Describe("[group:vip]", func() {
 		framework.ExpectContainElement(testVip.Finalizers, util.KubeOVNControllerFinalizer)
 
 		ginkgo.By("3. Wait for subnet status to be updated after VIP creation")
-		time.Sleep(5 * time.Second)
 
 		ginkgo.By("4. Verify subnet status after VIP creation")
-		afterCreateSubnet := subnetClient.Get(subnetName)
-		switch afterCreateSubnet.Spec.Protocol {
-		case apiv1.ProtocolIPv4:
-			// Verify IP count changed
-			framework.ExpectTrue(initialV4AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V4AvailableIPs),
-				"V4AvailableIPs should decrease by 1 after VIP creation")
-			framework.ExpectTrue(initialV4UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V4UsingIPs),
-				"V4UsingIPs should increase by 1 after VIP creation")
+		var afterCreateSubnet *apiv1.Subnet
+		gomega.Eventually(func(g gomega.Gomega) {
+			afterCreateSubnet = subnetClient.Get(subnetName)
+			switch afterCreateSubnet.Spec.Protocol {
+			case apiv1.ProtocolIPv4:
+				// Verify IP count changed
+				g.Expect(initialV4AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue(), "V4AvailableIPs should decrease by 1 after VIP creation")
+				g.Expect(initialV4UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V4UsingIPs)).To(gomega.BeTrue(), "V4UsingIPs should increase by 1 after VIP creation")
 
-			// Verify IP range changed
-			framework.ExpectNotEqual(initialV4AvailableIPRange, afterCreateSubnet.Status.V4AvailableIPRange,
-				"V4AvailableIPRange should change after VIP creation")
-			framework.ExpectNotEqual(initialV4UsingIPRange, afterCreateSubnet.Status.V4UsingIPRange,
-				"V4UsingIPRange should change after VIP creation")
+				// Verify IP range changed
+				g.Expect(initialV4AvailableIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V4AvailableIPRange), "V4AvailableIPRange should change after VIP creation")
+				g.Expect(initialV4UsingIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V4UsingIPRange), "V4UsingIPRange should change after VIP creation")
 
-			// Verify the VIP's IP is in the using range
-			vipIP := testVip.Status.V4ip
-			framework.ExpectTrue(strings.Contains(afterCreateSubnet.Status.V4UsingIPRange, vipIP),
-				"VIP IP %s should be in V4UsingIPRange %s", vipIP, afterCreateSubnet.Status.V4UsingIPRange)
-		case apiv1.ProtocolIPv6:
-			// Verify IP count changed
-			framework.ExpectTrue(initialV6AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V6AvailableIPs),
-				"V6AvailableIPs should decrease by 1 after VIP creation")
-			framework.ExpectTrue(initialV6UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V6UsingIPs),
-				"V6UsingIPs should increase by 1 after VIP creation")
+				// Verify the VIP's IP is in the using range
+				vipIP := testVip.Status.V4ip
+				g.Expect(strings.Contains(afterCreateSubnet.Status.V4UsingIPRange, vipIP)).To(gomega.BeTrue(), "VIP IP %s should be in V4UsingIPRange %s", vipIP, afterCreateSubnet.Status.V4UsingIPRange)
+			case apiv1.ProtocolIPv6:
+				// Verify IP count changed
+				g.Expect(initialV6AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue(), "V6AvailableIPs should decrease by 1 after VIP creation")
+				g.Expect(initialV6UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V6UsingIPs)).To(gomega.BeTrue(), "V6UsingIPs should increase by 1 after VIP creation")
 
-			// Verify IP range changed
-			framework.ExpectNotEqual(initialV6AvailableIPRange, afterCreateSubnet.Status.V6AvailableIPRange,
-				"V6AvailableIPRange should change after VIP creation")
-			framework.ExpectNotEqual(initialV6UsingIPRange, afterCreateSubnet.Status.V6UsingIPRange,
-				"V6UsingIPRange should change after VIP creation")
+				// Verify IP range changed
+				g.Expect(initialV6AvailableIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V6AvailableIPRange), "V6AvailableIPRange should change after VIP creation")
+				g.Expect(initialV6UsingIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V6UsingIPRange), "V6UsingIPRange should change after VIP creation")
 
-			// Verify the VIP's IP is in the using range
-			vipIP := testVip.Status.V6ip
-			framework.ExpectTrue(strings.Contains(afterCreateSubnet.Status.V6UsingIPRange, vipIP),
-				"VIP IP %s should be in V6UsingIPRange %s", vipIP, afterCreateSubnet.Status.V6UsingIPRange)
-		default:
-			// Dual stack
-			framework.ExpectTrue(initialV4AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V4AvailableIPs),
-				"V4AvailableIPs should decrease by 1 after VIP creation")
-			framework.ExpectTrue(initialV4UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V4UsingIPs),
-				"V4UsingIPs should increase by 1 after VIP creation")
-			framework.ExpectTrue(initialV6AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V6AvailableIPs),
-				"V6AvailableIPs should decrease by 1 after VIP creation")
-			framework.ExpectTrue(initialV6UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V6UsingIPs),
-				"V6UsingIPs should increase by 1 after VIP creation")
+				// Verify the VIP's IP is in the using range
+				vipIP := testVip.Status.V6ip
+				g.Expect(strings.Contains(afterCreateSubnet.Status.V6UsingIPRange, vipIP)).To(gomega.BeTrue(), "VIP IP %s should be in V6UsingIPRange %s", vipIP, afterCreateSubnet.Status.V6UsingIPRange)
+			default:
+				// Dual stack
+				g.Expect(initialV4AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue(), "V4AvailableIPs should decrease by 1 after VIP creation")
+				g.Expect(initialV4UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V4UsingIPs)).To(gomega.BeTrue(), "V4UsingIPs should increase by 1 after VIP creation")
+				g.Expect(initialV6AvailableIPs.SubInt(1).Equal(afterCreateSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue(), "V6AvailableIPs should decrease by 1 after VIP creation")
+				g.Expect(initialV6UsingIPs.AddInt(1).Equal(afterCreateSubnet.Status.V6UsingIPs)).To(gomega.BeTrue(), "V6UsingIPs should increase by 1 after VIP creation")
 
-			framework.ExpectNotEqual(initialV4AvailableIPRange, afterCreateSubnet.Status.V4AvailableIPRange,
-				"V4AvailableIPRange should change after VIP creation")
-			framework.ExpectNotEqual(initialV4UsingIPRange, afterCreateSubnet.Status.V4UsingIPRange,
-				"V4UsingIPRange should change after VIP creation")
-			framework.ExpectNotEqual(initialV6AvailableIPRange, afterCreateSubnet.Status.V6AvailableIPRange,
-				"V6AvailableIPRange should change after VIP creation")
-			framework.ExpectNotEqual(initialV6UsingIPRange, afterCreateSubnet.Status.V6UsingIPRange,
-				"V6UsingIPRange should change after VIP creation")
-		}
+				g.Expect(initialV4AvailableIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V4AvailableIPRange), "V4AvailableIPRange should change after VIP creation")
+				g.Expect(initialV4UsingIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V4UsingIPRange), "V4UsingIPRange should change after VIP creation")
+				g.Expect(initialV6AvailableIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V6AvailableIPRange), "V6AvailableIPRange should change after VIP creation")
+				g.Expect(initialV6UsingIPRange).NotTo(gomega.Equal(afterCreateSubnet.Status.V6UsingIPRange), "V6UsingIPRange should change after VIP creation")
+			}
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "subnet address accounting should converge")
 
 		// Store the status after creation for later comparison
 		afterCreateV4AvailableIPs := afterCreateSubnet.Status.V4AvailableIPs
@@ -328,76 +313,54 @@ var _ = framework.Describe("[group:vip]", func() {
 		vipClient.DeleteSync(testVipName)
 
 		ginkgo.By("6. Wait for subnet status to be updated after VIP deletion")
-		time.Sleep(5 * time.Second)
 
 		ginkgo.By("7. Verify subnet status after VIP deletion")
-		afterDeleteSubnet := subnetClient.Get(subnetName)
-		switch afterDeleteSubnet.Spec.Protocol {
-		case apiv1.ProtocolIPv4:
-			// Verify IP count is restored
-			framework.ExpectTrue(afterCreateV4AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V4AvailableIPs),
-				"V4AvailableIPs should increase by 1 after VIP deletion")
-			framework.ExpectTrue(afterCreateV4UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V4UsingIPs),
-				"V4UsingIPs should decrease by 1 after VIP deletion")
+		var afterDeleteSubnet *apiv1.Subnet
+		gomega.Eventually(func(g gomega.Gomega) {
+			afterDeleteSubnet = subnetClient.Get(subnetName)
+			switch afterDeleteSubnet.Spec.Protocol {
+			case apiv1.ProtocolIPv4:
+				// Verify IP count is restored
+				g.Expect(afterCreateV4AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue(), "V4AvailableIPs should increase by 1 after VIP deletion")
+				g.Expect(afterCreateV4UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V4UsingIPs)).To(gomega.BeTrue(), "V4UsingIPs should decrease by 1 after VIP deletion")
 
-			// Verify IP range changed
-			framework.ExpectNotEqual(afterCreateV4AvailableIPRange, afterDeleteSubnet.Status.V4AvailableIPRange,
-				"V4AvailableIPRange should change after VIP deletion")
-			framework.ExpectNotEqual(afterCreateV4UsingIPRange, afterDeleteSubnet.Status.V4UsingIPRange,
-				"V4UsingIPRange should change after VIP deletion")
+				// Verify IP range changed
+				g.Expect(afterCreateV4AvailableIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V4AvailableIPRange), "V4AvailableIPRange should change after VIP deletion")
+				g.Expect(afterCreateV4UsingIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V4UsingIPRange), "V4UsingIPRange should change after VIP deletion")
 
-			// Verify counts match initial state
-			framework.ExpectEqual(initialV4AvailableIPs, afterDeleteSubnet.Status.V4AvailableIPs,
-				"V4AvailableIPs should return to initial value after VIP deletion")
-			framework.ExpectEqual(initialV4UsingIPs, afterDeleteSubnet.Status.V4UsingIPs,
-				"V4UsingIPs should return to initial value after VIP deletion")
-		case apiv1.ProtocolIPv6:
-			// Verify IP count is restored
-			framework.ExpectTrue(afterCreateV6AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V6AvailableIPs),
-				"V6AvailableIPs should increase by 1 after VIP deletion")
-			framework.ExpectTrue(afterCreateV6UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V6UsingIPs),
-				"V6UsingIPs should decrease by 1 after VIP deletion")
+				// Verify counts match initial state
+				g.Expect(initialV4AvailableIPs).To(gomega.Equal(afterDeleteSubnet.Status.V4AvailableIPs), "V4AvailableIPs should return to initial value after VIP deletion")
+				g.Expect(initialV4UsingIPs).To(gomega.Equal(afterDeleteSubnet.Status.V4UsingIPs), "V4UsingIPs should return to initial value after VIP deletion")
+			case apiv1.ProtocolIPv6:
+				// Verify IP count is restored
+				g.Expect(afterCreateV6AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue(), "V6AvailableIPs should increase by 1 after VIP deletion")
+				g.Expect(afterCreateV6UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V6UsingIPs)).To(gomega.BeTrue(), "V6UsingIPs should decrease by 1 after VIP deletion")
 
-			// Verify IP range changed
-			framework.ExpectNotEqual(afterCreateV6AvailableIPRange, afterDeleteSubnet.Status.V6AvailableIPRange,
-				"V6AvailableIPRange should change after VIP deletion")
-			framework.ExpectNotEqual(afterCreateV6UsingIPRange, afterDeleteSubnet.Status.V6UsingIPRange,
-				"V6UsingIPRange should change after VIP deletion")
+				// Verify IP range changed
+				g.Expect(afterCreateV6AvailableIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V6AvailableIPRange), "V6AvailableIPRange should change after VIP deletion")
+				g.Expect(afterCreateV6UsingIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V6UsingIPRange), "V6UsingIPRange should change after VIP deletion")
 
-			// Verify counts match initial state
-			framework.ExpectEqual(initialV6AvailableIPs, afterDeleteSubnet.Status.V6AvailableIPs,
-				"V6AvailableIPs should return to initial value after VIP deletion")
-			framework.ExpectEqual(initialV6UsingIPs, afterDeleteSubnet.Status.V6UsingIPs,
-				"V6UsingIPs should return to initial value after VIP deletion")
-		default:
-			// Dual stack
-			framework.ExpectTrue(afterCreateV4AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V4AvailableIPs),
-				"V4AvailableIPs should increase by 1 after VIP deletion")
-			framework.ExpectTrue(afterCreateV4UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V4UsingIPs),
-				"V4UsingIPs should decrease by 1 after VIP deletion")
-			framework.ExpectTrue(afterCreateV6AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V6AvailableIPs),
-				"V6AvailableIPs should increase by 1 after VIP deletion")
-			framework.ExpectTrue(afterCreateV6UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V6UsingIPs),
-				"V6UsingIPs should decrease by 1 after VIP deletion")
+				// Verify counts match initial state
+				g.Expect(initialV6AvailableIPs).To(gomega.Equal(afterDeleteSubnet.Status.V6AvailableIPs), "V6AvailableIPs should return to initial value after VIP deletion")
+				g.Expect(initialV6UsingIPs).To(gomega.Equal(afterDeleteSubnet.Status.V6UsingIPs), "V6UsingIPs should return to initial value after VIP deletion")
+			default:
+				// Dual stack
+				g.Expect(afterCreateV4AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue(), "V4AvailableIPs should increase by 1 after VIP deletion")
+				g.Expect(afterCreateV4UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V4UsingIPs)).To(gomega.BeTrue(), "V4UsingIPs should decrease by 1 after VIP deletion")
+				g.Expect(afterCreateV6AvailableIPs.AddInt(1).Equal(afterDeleteSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue(), "V6AvailableIPs should increase by 1 after VIP deletion")
+				g.Expect(afterCreateV6UsingIPs.SubInt(1).Equal(afterDeleteSubnet.Status.V6UsingIPs)).To(gomega.BeTrue(), "V6UsingIPs should decrease by 1 after VIP deletion")
 
-			framework.ExpectNotEqual(afterCreateV4AvailableIPRange, afterDeleteSubnet.Status.V4AvailableIPRange,
-				"V4AvailableIPRange should change after VIP deletion")
-			framework.ExpectNotEqual(afterCreateV4UsingIPRange, afterDeleteSubnet.Status.V4UsingIPRange,
-				"V4UsingIPRange should change after VIP deletion")
-			framework.ExpectNotEqual(afterCreateV6AvailableIPRange, afterDeleteSubnet.Status.V6AvailableIPRange,
-				"V6AvailableIPRange should change after VIP deletion")
-			framework.ExpectNotEqual(afterCreateV6UsingIPRange, afterDeleteSubnet.Status.V6UsingIPRange,
-				"V6UsingIPRange should change after VIP deletion")
+				g.Expect(afterCreateV4AvailableIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V4AvailableIPRange), "V4AvailableIPRange should change after VIP deletion")
+				g.Expect(afterCreateV4UsingIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V4UsingIPRange), "V4UsingIPRange should change after VIP deletion")
+				g.Expect(afterCreateV6AvailableIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V6AvailableIPRange), "V6AvailableIPRange should change after VIP deletion")
+				g.Expect(afterCreateV6UsingIPRange).NotTo(gomega.Equal(afterDeleteSubnet.Status.V6UsingIPRange), "V6UsingIPRange should change after VIP deletion")
 
-			framework.ExpectEqual(initialV4AvailableIPs, afterDeleteSubnet.Status.V4AvailableIPs,
-				"V4AvailableIPs should return to initial value after VIP deletion")
-			framework.ExpectEqual(initialV4UsingIPs, afterDeleteSubnet.Status.V4UsingIPs,
-				"V4UsingIPs should return to initial value after VIP deletion")
-			framework.ExpectEqual(initialV6AvailableIPs, afterDeleteSubnet.Status.V6AvailableIPs,
-				"V6AvailableIPs should return to initial value after VIP deletion")
-			framework.ExpectEqual(initialV6UsingIPs, afterDeleteSubnet.Status.V6UsingIPs,
-				"V6UsingIPs should return to initial value after VIP deletion")
-		}
+				g.Expect(initialV4AvailableIPs).To(gomega.Equal(afterDeleteSubnet.Status.V4AvailableIPs), "V4AvailableIPs should return to initial value after VIP deletion")
+				g.Expect(initialV4UsingIPs).To(gomega.Equal(afterDeleteSubnet.Status.V4UsingIPs), "V4UsingIPs should return to initial value after VIP deletion")
+				g.Expect(initialV6AvailableIPs).To(gomega.Equal(afterDeleteSubnet.Status.V6AvailableIPs), "V6AvailableIPs should return to initial value after VIP deletion")
+				g.Expect(initialV6UsingIPs).To(gomega.Equal(afterDeleteSubnet.Status.V6UsingIPs), "V6UsingIPs should return to initial value after VIP deletion")
+			}
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "subnet address accounting should converge")
 
 		ginkgo.By("8. Test completed: VIP creation and deletion properly updates subnet status via finalizer handlers")
 	})
@@ -422,36 +385,40 @@ var _ = framework.Describe("[group:vip]", func() {
 
 		// Wait for subnet status to be updated
 		ginkgo.By("Waiting for subnet status to be updated after VIP creation")
-		time.Sleep(5 * time.Second)
-		newSubnet := subnetClient.Get(subnetName)
-		if newSubnet.Spec.Protocol == apiv1.ProtocolIPv4 {
-			framework.ExpectTrue(oldSubnet.Status.V4AvailableIPs.SubInt(1).Equal(newSubnet.Status.V4AvailableIPs))
-			framework.ExpectTrue(oldSubnet.Status.V4UsingIPs.AddInt(1).Equal(newSubnet.Status.V4UsingIPs))
-			framework.ExpectNotEqual(oldSubnet.Status.V4AvailableIPRange, newSubnet.Status.V4AvailableIPRange)
-			framework.ExpectNotEqual(oldSubnet.Status.V4UsingIPRange, newSubnet.Status.V4UsingIPRange)
-		} else {
-			framework.ExpectTrue(oldSubnet.Status.V6AvailableIPs.SubInt(1).Equal(newSubnet.Status.V6AvailableIPs))
-			framework.ExpectTrue(oldSubnet.Status.V6UsingIPs.AddInt(1).Equal(newSubnet.Status.V6UsingIPs))
-			framework.ExpectNotEqual(oldSubnet.Status.V6AvailableIPRange, newSubnet.Status.V6AvailableIPRange)
-			framework.ExpectNotEqual(oldSubnet.Status.V6UsingIPRange, newSubnet.Status.V6UsingIPRange)
-		}
+		var newSubnet *apiv1.Subnet
+		gomega.Eventually(func(g gomega.Gomega) {
+			newSubnet = subnetClient.Get(subnetName)
+			if newSubnet.Spec.Protocol == apiv1.ProtocolIPv4 {
+				g.Expect(oldSubnet.Status.V4AvailableIPs.SubInt(1).Equal(newSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V4UsingIPs.AddInt(1).Equal(newSubnet.Status.V4UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V4AvailableIPRange).NotTo(gomega.Equal(newSubnet.Status.V4AvailableIPRange))
+				g.Expect(oldSubnet.Status.V4UsingIPRange).NotTo(gomega.Equal(newSubnet.Status.V4UsingIPRange))
+			} else {
+				g.Expect(oldSubnet.Status.V6AvailableIPs.SubInt(1).Equal(newSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V6UsingIPs.AddInt(1).Equal(newSubnet.Status.V6UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V6AvailableIPRange).NotTo(gomega.Equal(newSubnet.Status.V6AvailableIPRange))
+				g.Expect(oldSubnet.Status.V6UsingIPRange).NotTo(gomega.Equal(newSubnet.Status.V6UsingIPRange))
+			}
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "subnet address accounting should converge")
+
 		oldSubnet = newSubnet
 		// delete counting vip
 		ginkgo.By("Deleting counting VIP and waiting for subnet status update")
 		vipClient.DeleteSync(countingVipName)
-		time.Sleep(5 * time.Second)
-		newSubnet = subnetClient.Get(subnetName)
-		if newSubnet.Spec.Protocol == apiv1.ProtocolIPv4 {
-			framework.ExpectTrue(oldSubnet.Status.V4AvailableIPs.AddInt(1).Equal(newSubnet.Status.V4AvailableIPs))
-			framework.ExpectTrue(oldSubnet.Status.V4UsingIPs.SubInt(1).Equal(newSubnet.Status.V4UsingIPs))
-			framework.ExpectNotEqual(oldSubnet.Status.V4AvailableIPRange, newSubnet.Status.V4AvailableIPRange)
-			framework.ExpectNotEqual(oldSubnet.Status.V4UsingIPRange, newSubnet.Status.V4UsingIPRange)
-		} else {
-			framework.ExpectTrue(oldSubnet.Status.V6AvailableIPs.AddInt(1).Equal(newSubnet.Status.V6AvailableIPs))
-			framework.ExpectTrue(oldSubnet.Status.V6UsingIPs.SubInt(1).Equal(newSubnet.Status.V6UsingIPs))
-			framework.ExpectNotEqual(oldSubnet.Status.V6AvailableIPRange, newSubnet.Status.V6AvailableIPRange)
-			framework.ExpectNotEqual(oldSubnet.Status.V6UsingIPRange, newSubnet.Status.V6UsingIPRange)
-		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			newSubnet = subnetClient.Get(subnetName)
+			if newSubnet.Spec.Protocol == apiv1.ProtocolIPv4 {
+				g.Expect(oldSubnet.Status.V4AvailableIPs.AddInt(1).Equal(newSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V4UsingIPs.SubInt(1).Equal(newSubnet.Status.V4UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V4AvailableIPRange).NotTo(gomega.Equal(newSubnet.Status.V4AvailableIPRange))
+				g.Expect(oldSubnet.Status.V4UsingIPRange).NotTo(gomega.Equal(newSubnet.Status.V4UsingIPRange))
+			} else {
+				g.Expect(oldSubnet.Status.V6AvailableIPs.AddInt(1).Equal(newSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V6UsingIPs.SubInt(1).Equal(newSubnet.Status.V6UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldSubnet.Status.V6AvailableIPRange).NotTo(gomega.Equal(newSubnet.Status.V6AvailableIPRange))
+				g.Expect(oldSubnet.Status.V6UsingIPRange).NotTo(gomega.Equal(newSubnet.Status.V6UsingIPRange))
+			}
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "subnet address accounting should converge after VIP deletion")
 		ginkgo.By("1. Test allowed address pair vip")
 		if f.IsIPv6() {
 			ginkgo.By("Should create lower case static ipv6 address vip " + lowerCaseStaticIpv6VipName)
@@ -461,9 +428,9 @@ var _ = framework.Describe("[group:vip]", func() {
 			ginkgo.By("Should not create upper case static ipv6 address vip " + upperCaseStaticIpv6VipName)
 			upperCaseStaticIpv6Vip := makeOvnVip(namespaceName, upperCaseStaticIpv6VipName, util.DefaultSubnet, "", upperCaseV6IP, "", nil)
 			_ = vipClient.Create(upperCaseStaticIpv6Vip)
-			time.Sleep(10 * time.Second)
-			upperCaseStaticIpv6Vip = vipClient.Get(upperCaseStaticIpv6VipName)
-			framework.ExpectEqual(upperCaseStaticIpv6Vip.Status.V6ip, "")
+			gomega.Consistently(func() string {
+				return vipClient.Get(upperCaseStaticIpv6VipName).Status.V6ip
+			}, 10*time.Second, time.Second).Should(gomega.BeEmpty(), "the invalid VIP must remain unallocated")
 		}
 		// create vip1 and vip2, should have different ip and mac
 		ginkgo.By("Creating allowed address pair vip, should have different ip and mac")

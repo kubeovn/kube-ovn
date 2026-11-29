@@ -20,6 +20,7 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -501,9 +502,14 @@ var _ = framework.Describe("[group:ovn-vpc-nat-gw]", func() {
 		ginkgo.By("Deleting bfd custom vpc " + bfdVpcName)
 		vpcClient.DeleteSync(bfdVpcName)
 
-		ginkgo.By("Deleting underlay vlan subnet")
-		time.Sleep(1 * time.Second)
-		// wait 1s to make sure webhook allow delete subnet
+		ginkgo.By("Waiting for underlay subnet addresses to be released")
+		for _, name := range []string{underlaySubnetName, underlayExtraSubnetName} {
+			gomega.Eventually(func(g gomega.Gomega) {
+				subnet := subnetClient.Get(name)
+				g.Expect(subnet.Status.V4UsingIPs.EqualInt64(0)).To(gomega.BeTrue())
+				g.Expect(subnet.Status.V6UsingIPs.EqualInt64(0)).To(gomega.BeTrue())
+			}, 2*time.Minute, time.Second).Should(gomega.Succeed(), "the subnet must be unused before deletion")
+		}
 		ginkgo.By("Deleting underlay subnet " + underlaySubnetName)
 		subnetClient.DeleteSync(underlaySubnetName)
 		ginkgo.By("Deleting extra underlay subnet " + underlayExtraSubnetName)
@@ -601,36 +607,40 @@ var _ = framework.Describe("[group:ovn-vpc-nat-gw]", func() {
 		ginkgo.By("Checking underlay vlan " + oldUnderlayExternalSubnet.Name)
 		framework.ExpectEqual(oldUnderlayExternalSubnet.Spec.Vlan, vlanName)
 		framework.ExpectNotEqual(oldUnderlayExternalSubnet.Spec.CIDRBlock, "")
-		time.Sleep(3 * time.Second)
-		newUnerlayExternalSubnet := subnetClient.Get(underlaySubnetName)
 		ginkgo.By("Check status using ovn eip for subnet " + underlaySubnetName)
-		if newUnerlayExternalSubnet.Spec.Protocol == kubeovnv1.ProtocolIPv4 {
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V4AvailableIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V4AvailableIPs))
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V4UsingIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V4UsingIPs))
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V4AvailableIPRange, newUnerlayExternalSubnet.Status.V4AvailableIPRange)
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V4UsingIPRange, newUnerlayExternalSubnet.Status.V4UsingIPRange)
-		} else {
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V6AvailableIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V6AvailableIPs))
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V6UsingIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V6UsingIPs))
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V6AvailableIPRange, newUnerlayExternalSubnet.Status.V6AvailableIPRange)
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V6UsingIPRange, newUnerlayExternalSubnet.Status.V6UsingIPRange)
-		}
+		var newUnerlayExternalSubnet *kubeovnv1.Subnet
+		gomega.Eventually(func(g gomega.Gomega) {
+			newUnerlayExternalSubnet = subnetClient.Get(underlaySubnetName)
+			if newUnerlayExternalSubnet.Spec.Protocol == kubeovnv1.ProtocolIPv4 {
+				g.Expect(oldUnderlayExternalSubnet.Status.V4AvailableIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V4UsingIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V4UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V4AvailableIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V4AvailableIPRange))
+				g.Expect(oldUnderlayExternalSubnet.Status.V4UsingIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V4UsingIPRange))
+			} else {
+				g.Expect(oldUnderlayExternalSubnet.Status.V6AvailableIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V6UsingIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V6UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V6AvailableIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V6AvailableIPRange))
+				g.Expect(oldUnderlayExternalSubnet.Status.V6UsingIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V6UsingIPRange))
+			}
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "subnet address accounting should converge")
+
 		// delete counting eip
 		oldUnderlayExternalSubnet = newUnerlayExternalSubnet
 		ovnEipClient.DeleteSync(countingEipName)
-		time.Sleep(3 * time.Second)
-		newUnerlayExternalSubnet = subnetClient.Get(underlaySubnetName)
-		if newUnerlayExternalSubnet.Spec.Protocol == kubeovnv1.ProtocolIPv4 {
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V4AvailableIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V4AvailableIPs))
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V4UsingIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V4UsingIPs))
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V4AvailableIPRange, newUnerlayExternalSubnet.Status.V4AvailableIPRange)
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V4UsingIPRange, newUnerlayExternalSubnet.Status.V4UsingIPRange)
-		} else {
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V6AvailableIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V6AvailableIPs))
-			framework.ExpectTrue(oldUnderlayExternalSubnet.Status.V6UsingIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V6UsingIPs))
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V6AvailableIPRange, newUnerlayExternalSubnet.Status.V6AvailableIPRange)
-			framework.ExpectNotEqual(oldUnderlayExternalSubnet.Status.V6UsingIPRange, newUnerlayExternalSubnet.Status.V6UsingIPRange)
-		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			newUnerlayExternalSubnet = subnetClient.Get(underlaySubnetName)
+			if newUnerlayExternalSubnet.Spec.Protocol == kubeovnv1.ProtocolIPv4 {
+				g.Expect(oldUnderlayExternalSubnet.Status.V4AvailableIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V4AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V4UsingIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V4UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V4AvailableIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V4AvailableIPRange))
+				g.Expect(oldUnderlayExternalSubnet.Status.V4UsingIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V4UsingIPRange))
+			} else {
+				g.Expect(oldUnderlayExternalSubnet.Status.V6AvailableIPs.AddInt(1).Equal(newUnerlayExternalSubnet.Status.V6AvailableIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V6UsingIPs.SubInt(1).Equal(newUnerlayExternalSubnet.Status.V6UsingIPs)).To(gomega.BeTrue())
+				g.Expect(oldUnderlayExternalSubnet.Status.V6AvailableIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V6AvailableIPRange))
+				g.Expect(oldUnderlayExternalSubnet.Status.V6UsingIPRange).NotTo(gomega.Equal(newUnerlayExternalSubnet.Status.V6UsingIPRange))
+			}
+		}, time.Minute, time.Second).Should(gomega.Succeed(), "subnet address accounting should converge after EIP deletion")
 
 		externalGwNodes := strings.Join(gwNodeNames, ",")
 		ginkgo.By("Creating config map ovn-external-gw-config for centralized case")
