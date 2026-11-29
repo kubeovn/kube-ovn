@@ -314,7 +314,7 @@ replace (
 	k8s.io/mount-utils => k8s.io/mount-utils v0.37.3
 	k8s.io/pod-security-admission => k8s.io/pod-security-admission v0.37.3
 	k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.37.3
-	kubevirt.io/client-go => github.com/kubeovn/kubevirt-client-go v0.0.0-20260903111510-fc88ccd3d6e8
+	kubevirt.io/client-go => github.com/kubeovn/kubevirt-client-go v0.0.0-20261129042209-7f9e3ccfbff6
 )
 
 tool (

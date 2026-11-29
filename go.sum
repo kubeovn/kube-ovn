@@ -334,8 +334,8 @@ github.com/kubeovn/go-iptables v0.0.0-20261104030023-601476609404 h1:TANqGtZVOXf
 github.com/kubeovn/go-iptables v0.0.0-20261104030023-601476609404/go.mod h1:jY1XeGzkx8ASNJ+SqQSxTESNXARkjvt+I6IJOTnzIjw=
 github.com/kubeovn/gonetworkmanager/v3 v3.0.0-20260127125406-1297b522ba92 h1:6x474ooEGbRRS5YD6TFH4HOkF9Ag8IepQF1VhT+tbMw=
 github.com/kubeovn/gonetworkmanager/v3 v3.0.0-20260127125406-1297b522ba92/go.mod h1:/SGJYGjOEAz+rw8JvkkbpcAyjQF1v4XPgpn1HqRg1fs=
-github.com/kubeovn/kubevirt-client-go v0.0.0-20260903111510-fc88ccd3d6e8 h1:4vSHwLAMWWuaamBNVJY9S06ZNCrl7cPY+dnlpq1S6uI=
-github.com/kubeovn/kubevirt-client-go v0.0.0-20260903111510-fc88ccd3d6e8/go.mod h1:HhSgwIF+6fKc6SzptHUgaUcQcfnKEAL8idR6dvS4sSc=
+github.com/kubeovn/kubevirt-client-go v0.0.0-20261129042209-7f9e3ccfbff6 h1:bZ6e1Iqxn0TqB1Ofv2CPB66TPIKbXkFeQVj04d7MsHU=
+github.com/kubeovn/kubevirt-client-go v0.0.0-20261129042209-7f9e3ccfbff6/go.mod h1:qE1n5JDWSxFzJnaZ74D1pvU5lqtdIFQXsEaHItf8oWs=
 github.com/kubeovn/libovsdb v0.0.0-20261104014533-fbaee111a806 h1:xu6RJUWcLKmypUIyW+eXcDnfrcOpOJPLwMB+rzKqld4=
 github.com/kubeovn/libovsdb v0.0.0-20261104014533-fbaee111a806/go.mod h1:tapEiMzCs4KDka4m+vYpDK8OHmBV1kQnxrsEQhzZsUY=
 github.com/kubeovn/ovsdb v0.0.0-20240410091831-5dd26006c475 h1:KZba2Kj9TXCUdUSqOR3eiy4VvkkIyhDVImYmYs6GQWU=
