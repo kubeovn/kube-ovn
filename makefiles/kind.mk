@@ -643,7 +643,8 @@ kind-install-kubevirt:
 	$(call kind_load_image,kube-ovn,$(KUBEVIRT_CONTAINERDISK_IMAGE),1)
 	$(call kind_alias_image_digests,kube-ovn,$(KUBEVIRT_CONTAINERDISK_IMAGE))
 
-	kubectl apply -f "$(KUBEVIRT_OPERATOR_YAML)"
+	# KubeVirt v1.10.0's CRD exceeds the client-side apply annotation limit.
+	kubectl apply --server-side -f "$(KUBEVIRT_OPERATOR_YAML)"
 	kubectl -n kubevirt scale deploy virt-operator --replicas=1
 	$(call kubectl_wait_exist_and_ready,kubevirt,deployment,virt-operator)
 	$(call kubectl_wait_exist,,crd,kubevirts.kubevirt.io)
