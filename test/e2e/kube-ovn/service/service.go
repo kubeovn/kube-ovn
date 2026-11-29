@@ -58,6 +58,50 @@ var _ = framework.Describe("[group:service]", func() {
 		subnetClient.DeleteSync(subnetName)
 	})
 
+	framework.ConformanceIt("should reject ClusterIP connections when no ready endpoints exist", func() {
+		f.SkipVersionPriorTo(1, 17, "empty backend ClusterIP rejection was fixed in v1.17")
+		subnet := framework.MakeSubnet(subnetName, "", cidr, "", "", "", nil, nil, nil)
+		subnet.Spec.EnableLb = new(true)
+		_ = subnetClient.CreateSync(subnet)
+		annotations := map[string]string{util.LogicalSwitchAnnotation: subnetName}
+		probe := framework.MakePod(namespaceName, podName, nil, annotations, framework.AgnhostImage, nil, []string{"pause"})
+		_ = podClient.CreateSync(probe)
+		selector := map[string]string{"app": hostPodName}
+		ports := []corev1.ServicePort{{Name: "tcp", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(8080)}}
+		service := framework.MakeService(serviceName, corev1.ServiceTypeClusterIP, nil, selector, ports, corev1.ServiceAffinityNone)
+		service = serviceClient.Create(service)
+		checkConnections := func(refused bool) {
+			ginkgo.GinkgoHelper()
+			for _, ip := range util.ServiceClusterIPs(*service) {
+				address := util.JoinHostPort(ip, ports[0].Port)
+				framework.WaitUntil(time.Second, 30*time.Second, func(_ context.Context) (bool, error) {
+					_, err := e2epodoutput.RunHostCmd(namespaceName, podName, "/agnhost connect --timeout=3s "+address)
+					if refused {
+						return err != nil && strings.Contains(err.Error(), "REFUSED"), nil
+					}
+					return err == nil, nil
+				}, fmt.Sprintf("ClusterIP %s connection refused=%t", address, refused))
+			}
+		}
+
+		ginkgo.By("Rejecting connections to a Service that has never had endpoints")
+		checkConnections(true)
+		ginkgo.By("Connecting after a ready backend appears")
+		backend := framework.MakePod(namespaceName, hostPodName, selector, annotations, framework.AgnhostImage, nil, []string{"netexec", "--http-port=8080"})
+		_ = podClient.CreateSync(backend)
+		checkConnections(false)
+		ginkgo.By("Rejecting connections after the last endpoint disappears")
+		modified := service.DeepCopy()
+		modified.Spec.Selector = map[string]string{"app": "no-matching-backend"}
+		service = serviceClient.Patch(service, modified)
+		checkConnections(true)
+		ginkgo.By("Connecting again after endpoints are restored")
+		modified = service.DeepCopy()
+		modified.Spec.Selector = selector
+		service = serviceClient.Patch(service, modified)
+		checkConnections(false)
+	})
+
 	framework.ConformanceIt("should be able to connect to NodePort service with external traffic policy set to Local from other nodes", func() {
 		f.SkipVersionPriorTo(1, 9, "This case is not adapted before v1.9")
 		ginkgo.By("Creating subnet " + subnetName)
@@ -123,6 +167,60 @@ var _ = framework.Describe("[group:service]", func() {
 			ipv4, ipv6 := util.GetNodeInternalIP(node)
 			fnCheck(node.Name, ipv4, nodePort)
 			fnCheck(node.Name, ipv6, nodePort)
+		}
+	})
+
+	framework.ConformanceIt("should reach static Cluster NodePort backends from a Pod with either external traffic policy", func() {
+		f.SkipVersionPriorTo(1, 17, "Static service-owned NodePort LBs require v1.17")
+		nodes, err := e2enode.GetReadySchedulableNodes(context.Background(), cs)
+		framework.ExpectNoError(err)
+		if len(nodes.Items) < 2 {
+			ginkgo.Skip("this test requires two schedulable nodes")
+		}
+		_ = subnetClient.CreateSync(framework.MakeSubnet(subnetName, "", cidr, "", "", "", nil, nil, nil))
+		labels := map[string]string{"app": podName}
+		annotations := map[string]string{util.LogicalSwitchAnnotation: subnetName}
+		args := []string{"netexec", "--http-port=8080", "--udp-port=8080"}
+		backend := framework.MakePod(namespaceName, podName, labels, annotations, framework.AgnhostImage, nil, args)
+		backend.Spec.NodeName = nodes.Items[0].Name
+		_ = podClient.CreateSync(backend)
+		client := framework.MakePod(namespaceName, hostPodName, nil, annotations, framework.AgnhostImage, nil, args)
+		client.Spec.NodeName = nodes.Items[1].Name
+		_ = podClient.CreateSync(client)
+		ports := []corev1.ServicePort{
+			{Name: "tcp", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(8080)},
+			{Name: "udp", Protocol: corev1.ProtocolUDP, Port: 80, TargetPort: intstr.FromInt32(8080)},
+		}
+		svc := framework.MakeService(serviceName, corev1.ServiceTypeNodePort, nil, labels, ports, corev1.ServiceAffinityClientIP)
+		svc.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicyPreferDualStack)
+		svc.Spec.SessionAffinityConfig = &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{TimeoutSeconds: new(int32(42))}}
+		svc = serviceClient.CreateSync(svc, func(s *corev1.Service) (bool, error) {
+			return len(s.Spec.Ports) == 2 && s.Spec.Ports[0].NodePort != 0, nil
+		}, "NodePorts are allocated")
+		changed := svc.DeepCopy()
+		changed.Spec.Ports[1].NodePort = svc.Spec.Ports[0].NodePort
+		svc = serviceClient.Patch(svc, changed)
+		ipv4, ipv6 := util.GetNodeInternalIP(nodes.Items[1])
+		for _, policy := range []corev1.ServiceExternalTrafficPolicy{corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal} {
+			changed = svc.DeepCopy()
+			changed.Spec.ExternalTrafficPolicy = policy
+			svc = serviceClient.Patch(svc, changed)
+			for _, address := range []string{ipv4, ipv6} {
+				if address == "" || f.IsIPv4() && util.CheckProtocol(address) == "IPv6" || f.IsIPv6() && util.CheckProtocol(address) == "IPv4" {
+					continue
+				}
+				ginkgo.By(fmt.Sprintf("Checking Pod access to %s with ETP %s and no local endpoint", address, policy))
+				for _, protocol := range []string{"tcp", "udp"} {
+					cmd := fmt.Sprintf("curl -q -g -fsS --connect-timeout 2 --max-time 3 'http://%s/hostname'", util.JoinHostPort(address, svc.Spec.Ports[0].NodePort))
+					if protocol == "udp" {
+						cmd = fmt.Sprintf("curl -q -g -fsS --max-time 3 'http://127.0.0.1:8080/dial?host=%s&port=%d&protocol=udp&request=hostname&tries=1'", address, svc.Spec.Ports[0].NodePort)
+					}
+					framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+						out, err := e2epodoutput.RunHostCmd(namespaceName, hostPodName, cmd)
+						return err == nil && strings.Contains(out, podName), nil
+					}, "NodePort reaches the remote backend")
+				}
+			}
 		}
 	})
 

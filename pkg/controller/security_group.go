@@ -88,6 +88,11 @@ func (c *Controller) syncSecurityGroup() error {
 		return err
 	}
 	for _, sg := range sgs {
+		// Invalid legacy objects must not prevent the controller from starting.
+		if err := c.validateSgRule(sg.DeepCopy()); err != nil {
+			klog.Errorf("skip syncing invalid security group %s: %v", sg.Name, err)
+			continue
+		}
 		lost, err := c.securityGroupLostACL(sg)
 		if err != nil {
 			err = fmt.Errorf("failed to check if security group %s lost acl: %w", sg.Name, err)
@@ -150,7 +155,19 @@ func (c *Controller) handleAddOrUpdateSg(key string, force bool) error {
 	}
 	sg := cachedSg.DeepCopy()
 
+	newIngressMd5 := hex.EncodeToString(structhash.Md5(sg.Spec.IngressRules, 1))
+	newEgressMd5 := hex.EncodeToString(structhash.Md5(sg.Spec.EgressRules, 1))
 	if err = c.validateSgRule(sg); err != nil {
+		tierErr := util.ValidateSecurityGroupTier(sg.Spec.Tier)
+		ingressErr := c.validateSgRules(sg, sg.Spec.IngressRules)
+		egressErr := c.validateSgRules(sg, sg.Spec.EgressRules)
+		if tierErr != nil || ingressErr != nil || newIngressMd5 != sg.Status.IngressMd5 || sg.Status.AllowSameGroupTraffic != sg.Spec.AllowSameGroupTraffic {
+			sg.Status.IngressLastSyncSuccess = false
+		}
+		if tierErr != nil || egressErr != nil || newEgressMd5 != sg.Status.EgressMd5 || sg.Status.AllowSameGroupTraffic != sg.Spec.AllowSameGroupTraffic {
+			sg.Status.EgressLastSyncSuccess = false
+		}
+		c.patchSgStatus(sg)
 		klog.Error(err)
 		return err
 	}
@@ -181,8 +198,6 @@ func (c *Controller) handleAddOrUpdateSg(key string, force bool) error {
 	}
 
 	var ingressNeedUpdate, egressNeedUpdate bool
-	newIngressMd5 := hex.EncodeToString(structhash.Md5(sg.Spec.IngressRules, 1))
-	newEgressMd5 := hex.EncodeToString(structhash.Md5(sg.Spec.EgressRules, 1))
 	if force {
 		klog.Infof("force update sg %s", sg.Name)
 		ingressNeedUpdate = true
@@ -250,13 +265,17 @@ func (c *Controller) handleAddOrUpdateSg(key string, force bool) error {
 }
 
 func (c *Controller) validateSgRule(sg *kubeovnv1.SecurityGroup) error {
-	// check sg rules
-	allRules := append(sg.Spec.IngressRules, sg.Spec.EgressRules...)
 	if err := util.ValidateSecurityGroupTier(sg.Spec.Tier); err != nil {
 		return err
 	}
+	if err := c.validateSgRules(sg, sg.Spec.IngressRules); err != nil {
+		return err
+	}
+	return c.validateSgRules(sg, sg.Spec.EgressRules)
+}
 
-	for _, rule := range allRules {
+func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeovnv1.SecurityGroupRule) error {
+	for _, rule := range rules {
 		if rule.IPVersion != "ipv4" && rule.IPVersion != "ipv6" {
 			return errors.New("IPVersion should be 'ipv4' or 'ipv6'")
 		}
@@ -271,14 +290,8 @@ func (c *Controller) validateSgRule(sg *kubeovnv1.SecurityGroup) error {
 
 		switch rule.RemoteType {
 		case kubeovnv1.SgRemoteTypeAddress:
-			if strings.Contains(rule.RemoteAddress, "/") {
-				if err := util.CheckCidrs(rule.RemoteAddress); err != nil {
-					return fmt.Errorf("invalid CIDR '%s'", rule.RemoteAddress)
-				}
-			} else {
-				if !util.IsValidIP(rule.RemoteAddress) {
-					return fmt.Errorf("invalid ip address '%s'", rule.RemoteAddress)
-				}
+			if util.IPToString(rule.RemoteAddress) == "" {
+				return fmt.Errorf("invalid IP or CIDR '%s'", rule.RemoteAddress)
 			}
 		case kubeovnv1.SgRemoteTypeSg:
 			_, err := c.sgsLister.Get(rule.RemoteSecurityGroup)
@@ -290,15 +303,13 @@ func (c *Controller) validateSgRule(sg *kubeovnv1.SecurityGroup) error {
 		}
 
 		if rule.LocalAddress != "" {
-			if strings.Contains(rule.LocalAddress, "/") {
-				if err := util.CheckCidrs(rule.LocalAddress); err != nil {
-					return fmt.Errorf("invalid CIDR '%s'", rule.LocalAddress)
-				}
-			} else {
-				if !util.IsValidIP(rule.LocalAddress) {
-					return fmt.Errorf("invalid ip address '%s'", rule.LocalAddress)
-				}
+			if util.IPToString(rule.LocalAddress) == "" {
+				return fmt.Errorf("invalid IP or CIDR '%s'", rule.LocalAddress)
 			}
+		}
+
+		if err := kubeovnv1.ValidateSgProtocol(rule.Protocol); err != nil {
+			return err
 		}
 
 		if rule.Protocol == kubeovnv1.SgProtocolTCP || rule.Protocol == kubeovnv1.SgProtocolUDP {

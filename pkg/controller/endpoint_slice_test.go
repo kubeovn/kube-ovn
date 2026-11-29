@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,14 @@ func TestEnqueueEndpointSliceServicePriority(t *testing.T) {
 				Type: corev1.ServiceTypeClusterIP,
 			}},
 		},
+		{
+			name: "NodePort service",
+			service: &corev1.Service{Spec: corev1.ServiceSpec{
+				Type:  corev1.ServiceTypeNodePort,
+				Ports: []corev1.ServicePort{{NodePort: 30080}},
+			}},
+			priority: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -113,6 +122,47 @@ func TestEnqueueEndpointSliceServicePriority(t *testing.T) {
 			priorityQueue.ShutDown()
 		})
 	}
+}
+
+func TestNodePortNodeAddresses(t *testing.T) {
+	node := &corev1.Node{Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+		{Type: corev1.NodeExternalIP, Address: "203.0.113.10"},
+		{Type: corev1.NodeInternalIP, Address: "10.0.0.10"},
+		{Type: corev1.NodeInternalIP, Address: "10.0.0.10"},
+		{Type: corev1.NodeHostName, Address: "node-a"},
+	}}}
+	assert.Equal(t, []string{"10.0.0.10", "203.0.113.10"}, nodePortNodeAddresses(node))
+}
+
+func TestEndpointSliceServiceProfileIncludesNodePortAddresses(t *testing.T) {
+	nodes := []*corev1.Node{
+		{Name: "node-a", Labels: map[string]string{corev1.LabelTopologyZone: "zone-a"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.10"}, {Type: corev1.NodeExternalIP, Address: "203.0.113.10"}}}},
+		{Name: "node-b", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.11"}}}},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Nodes: nodes})
+	require.NoError(t, err)
+	svc := &corev1.Service{Namespace: "default", Name: "nodeport", Spec: corev1.ServiceSpec{
+		Type: corev1.ServiceTypeNodePort, ClusterIP: "10.96.0.10", Ports: []corev1.ServicePort{{NodePort: 30080}},
+	}}
+	profile, err := fake.fakeController.endpointSliceServiceProfile(svc)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.0.0.10", "10.0.0.11", "203.0.113.10"}, profile.nodePortVIPs)
+	assert.Equal(t, []string{"10.96.0.10"}, profile.lbVips)
+}
+
+func TestEndpointSliceServiceProfileDeduplicatesNodePortAddressesAcrossNodes(t *testing.T) {
+	nodes := []*corev1.Node{
+		{Name: "node-a", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.10"}}}},
+		{Name: "node-b", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.10"}}}},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Nodes: nodes})
+	require.NoError(t, err)
+	svc := &corev1.Service{Namespace: "default", Name: "nodeport", Spec: corev1.ServiceSpec{
+		Type: corev1.ServiceTypeNodePort, ClusterIP: "10.96.0.10", Ports: []corev1.ServicePort{{NodePort: 30080}},
+	}}
+	profile, err := fake.fakeController.endpointSliceServiceProfile(svc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.10"}, profile.nodePortVIPs)
 }
 
 func TestEnqueueEndpointSliceGatewayAddDelete(t *testing.T) {
@@ -985,7 +1035,7 @@ func TestEndpointSliceServiceProfileDistributedLocalDoesNotPreferLocalBackend(t 
 	profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 	require.NoError(t, err)
 	require.True(t, profile.distributedLocal)
-	require.True(t, profile.ignoreHealthCheck)
+	require.Equal(t, map[string]bool{"10.96.0.10": false}, profile.healthCheckVIPs)
 }
 
 func TestEndpointSliceServiceProfileLoadBalancerETPLocalKeepsClusterIPInternal(t *testing.T) {
@@ -1002,7 +1052,7 @@ func TestEndpointSliceServiceProfileLoadBalancerETPLocalKeepsClusterIPInternal(t
 
 	profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 	require.NoError(t, err)
-	require.True(t, profile.ignoreHealthCheck)
+	require.Equal(t, map[string]bool{"10.96.0.10": false, "172.19.0.100": false}, profile.healthCheckVIPs)
 	require.Equal(t, serviceLBInternalTraffic, profile.trafficClasses["10.96.0.10"])
 	require.Equal(t, serviceLBExternalTraffic, profile.trafficClasses["172.19.0.100"])
 }
@@ -1020,7 +1070,7 @@ func TestEndpointSliceServiceProfileClusterIPDoesNotEnableHealthCheck(t *testing
 
 	profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 	require.NoError(t, err)
-	require.True(t, profile.ignoreHealthCheck)
+	require.Equal(t, map[string]bool{"10.96.0.10": false, "fd00::10": false}, profile.healthCheckVIPs)
 	require.Equal(t, []string{"10.96.0.10", "fd00::10"}, profile.lbVips)
 }
 
@@ -1036,7 +1086,7 @@ func TestEndpointSliceServiceProfileSwitchLBRuleEnablesHealthCheck(t *testing.T)
 
 	profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 	require.NoError(t, err)
-	require.False(t, profile.ignoreHealthCheck)
+	require.Equal(t, map[string]bool{"10.0.0.20": true}, profile.healthCheckVIPs)
 	require.Equal(t, []string{"10.0.0.20"}, profile.lbVips)
 }
 
@@ -1055,7 +1105,7 @@ func TestEndpointSliceServiceProfileRouterLBRuleHealthCheck(t *testing.T) {
 		}
 		profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 		require.NoError(t, err)
-		require.True(t, profile.ignoreHealthCheck)
+		require.Equal(t, map[string]bool{"192.0.2.10": false}, profile.healthCheckVIPs)
 		require.Equal(t, []string{"192.0.2.10"}, profile.lbVips)
 	})
 
@@ -1072,23 +1122,57 @@ func TestEndpointSliceServiceProfileRouterLBRuleHealthCheck(t *testing.T) {
 		}
 		profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 		require.NoError(t, err)
-		require.False(t, profile.ignoreHealthCheck)
+		require.Equal(t, map[string]bool{"192.0.2.10": true}, profile.healthCheckVIPs)
 		require.Equal(t, []string{"192.0.2.10"}, profile.lbVips)
+	})
+
+	t.Run("IPv6 and dual-stack VIPs enable checks", func(t *testing.T) {
+		t.Parallel()
+		for _, vips := range []string{"fd00::10", "192.0.2.10,fd00::10"} {
+			svc := &corev1.Service{
+				Namespace: "default",
+				Name:      "rlr-web",
+				Annotations: map[string]string{
+					util.RouterLBRuleVipsAnnotation: vips,
+					util.ServiceHealthCheck:         "true",
+				},
+				Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, ClusterIP: corev1.ClusterIPNone},
+			}
+			profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
+			require.NoError(t, err)
+			for vip := range strings.SplitSeq(vips, ",") {
+				require.True(t, profile.healthCheckVIPs[vip])
+			}
+		}
+	})
+
+	t.Run("malformed VIP does not enable an IPv6 check", func(t *testing.T) {
+		t.Parallel()
+		svc := &corev1.Service{
+			Namespace: "default",
+			Name:      "rlr-web",
+			Annotations: map[string]string{
+				util.RouterLBRuleVipsAnnotation: "not-an-ip",
+				util.ServiceHealthCheck:         "true",
+			},
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, ClusterIP: corev1.ClusterIPNone},
+		}
+		profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
+		require.NoError(t, err)
+		require.False(t, profile.healthCheckVIPs["not-an-ip"])
 	})
 }
 
-func TestFilterIPPortMappingByVIP(t *testing.T) {
-	mapping := IPPortMapping{
-		"10.0.0.2":  "pod-a",
-		"[fd00::2]": "pod-b",
-		"fd00::3":   "pod-c",
+func TestFormatHealthCheckSourceIP(t *testing.T) {
+	tests := map[string]string{
+		"10.0.0.10": "10.0.0.10",
+		"fd00::10":  "[fd00::10]",
 	}
-
-	got := filterIPPortMappingByVIP(mapping, "10.96.0.10")
-	require.Equal(t, IPPortMapping{"10.0.0.2": "pod-a"}, got)
-
-	got = filterIPPortMappingByVIP(mapping, "fd00::10")
-	require.Equal(t, IPPortMapping{"[fd00::2]": "pod-b", "fd00::3": "pod-c"}, got)
+	for input, want := range tests {
+		t.Run(input, func(t *testing.T) {
+			require.Equal(t, want, formatHealthCheckSourceIP(input))
+		})
+	}
 }
 
 func TestDeleteSubnetHealthCheckVip(t *testing.T) {

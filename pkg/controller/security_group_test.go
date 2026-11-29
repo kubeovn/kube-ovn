@@ -241,6 +241,114 @@ func TestHandleAddOrUpdateSgForceRecordsRuleHashes(t *testing.T) {
 	require.True(t, updated.Status.EgressLastSyncSuccess)
 }
 
+type sgSyncStatusTestCase struct {
+	name                                string
+	tier                                int
+	ingressRules, egressRules           []kubeovnv1.SecurityGroupRule
+	lastSyncedIngress, lastSyncedEgress []kubeovnv1.SecurityGroupRule
+	allowSameGroupTraffic               bool
+	ingressSynced, egressSynced         bool
+	expectedError                       string
+}
+
+func TestHandleAddOrUpdateSgClearsOnlyInvalidSyncStatus(t *testing.T) {
+	for _, tc := range sgSyncStatusTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertSgSyncStatus(t, tc)
+		})
+	}
+}
+
+func sgSyncStatusTestCases() []sgSyncStatusTestCase {
+	validRule := kubeovnv1.SecurityGroupRule{
+		IPVersion:     "ipv4",
+		Priority:      1,
+		RemoteType:    kubeovnv1.SgRemoteTypeAddress,
+		RemoteAddress: "10.0.0.1/32",
+		Protocol:      kubeovnv1.SgProtocolICMP,
+		Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
+	}
+	invalidRule := validRule
+	invalidRule.RemoteAddress = "10.0.0.1/32,10.0.0.2/32"
+	invalidLocalRule := validRule
+	invalidLocalRule.LocalAddress = "192.0.2.1/32,192.0.2.2/32"
+	changedRule := validRule
+	changedRule.RemoteAddress = "10.0.0.2/32"
+	synced := []kubeovnv1.SecurityGroupRule{validRule}
+	invalid := []kubeovnv1.SecurityGroupRule{invalidRule}
+	invalidLocal := []kubeovnv1.SecurityGroupRule{invalidLocalRule}
+	changed := []kubeovnv1.SecurityGroupRule{changedRule}
+
+	return []sgSyncStatusTestCase{
+		{
+			name: "invalid ingress preserves synced egress", ingressRules: invalid, egressRules: synced,
+			lastSyncedIngress: synced, lastSyncedEgress: synced, egressSynced: true,
+		},
+		{
+			name: "invalid ingress clears changed egress", ingressRules: invalid, egressRules: changed,
+			lastSyncedIngress: synced, lastSyncedEgress: synced,
+		},
+		{
+			name:         "invalid ingress and changed allow same group traffic clears both statuses",
+			ingressRules: invalid, egressRules: synced, lastSyncedIngress: synced, lastSyncedEgress: synced,
+			allowSameGroupTraffic: true,
+		},
+		{
+			name: "invalid local address clears ingress status", ingressRules: invalidLocal, egressRules: synced,
+			lastSyncedIngress: synced, lastSyncedEgress: synced, expectedError: "invalid IP or CIDR",
+			egressSynced: true,
+		},
+		{
+			name: "invalid egress preserves synced ingress", ingressRules: synced, egressRules: invalid,
+			lastSyncedIngress: synced, lastSyncedEgress: synced, ingressSynced: true,
+		},
+		{
+			name: "invalid egress clears changed ingress", ingressRules: changed, egressRules: invalid,
+			lastSyncedIngress: synced, lastSyncedEgress: synced,
+		},
+		{
+			name: "invalid tier clears both statuses", tier: util.SecurityGroupAPITierMaximum + 1,
+			ingressRules: synced, egressRules: synced, lastSyncedIngress: synced, lastSyncedEgress: synced,
+			expectedError: "SecurityGroupTier",
+		},
+	}
+}
+
+func assertSgSyncStatus(t *testing.T, tc sgSyncStatusTestCase) {
+	t.Helper()
+	fc := newFakeController(t)
+	ctrl := fc.fakeController
+	ctrl.sgKeyMutex = keymutex.NewHashed(0)
+	sg := &kubeovnv1.SecurityGroup{
+		Name: "test-sg",
+		Spec: kubeovnv1.SecurityGroupSpec{
+			Tier: tc.tier, IngressRules: tc.ingressRules, EgressRules: tc.egressRules,
+			AllowSameGroupTraffic: tc.allowSameGroupTraffic,
+		},
+		Status: kubeovnv1.SecurityGroupStatus{
+			IngressMd5:             hex.EncodeToString(structhash.Md5(tc.lastSyncedIngress, 1)),
+			EgressMd5:              hex.EncodeToString(structhash.Md5(tc.lastSyncedEgress, 1)),
+			IngressLastSyncSuccess: true, EgressLastSyncSuccess: true,
+		},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(sg))
+	ctrl.sgsLister = kubeovnlister.NewSecurityGroupLister(indexer)
+	_, err := ctrl.config.KubeOvnClient.KubeovnV1().SecurityGroups().Create(t.Context(), sg, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	err = ctrl.handleAddOrUpdateSg(sg.Name, false)
+	if tc.expectedError == "" {
+		require.ErrorContains(t, err, "invalid IP or CIDR")
+	} else {
+		require.ErrorContains(t, err, tc.expectedError)
+	}
+	updated, err := ctrl.config.KubeOvnClient.KubeovnV1().SecurityGroups().Get(t.Context(), sg.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, tc.ingressSynced, updated.Status.IngressLastSyncSuccess)
+	require.Equal(t, tc.egressSynced, updated.Status.EgressLastSyncSuccess)
+}
+
 func Test_validateSgRule(t *testing.T) {
 	t.Parallel()
 
@@ -300,7 +408,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "invalid CIDR")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("invalid local address IP", func(t *testing.T) {
@@ -316,7 +424,38 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "invalid ip address")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
+	})
+
+	t.Run("invalid comma separated remote address", func(t *testing.T) {
+		t.Parallel()
+
+		sg := baseSG(kubeovnv1.SecurityGroupRule{
+			IPVersion:     "ipv4",
+			Priority:      1,
+			RemoteType:    kubeovnv1.SgRemoteTypeAddress,
+			RemoteAddress: "10.0.0.1/32,10.0.0.2/32",
+			Protocol:      "all",
+			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
+		})
+		err := ctrl.validateSgRule(sg)
+		require.ErrorContains(t, err, "invalid IP or CIDR")
+	})
+
+	t.Run("invalid comma separated local address", func(t *testing.T) {
+		t.Parallel()
+
+		sg := baseSG(kubeovnv1.SecurityGroupRule{
+			IPVersion:     "ipv4",
+			Priority:      1,
+			RemoteType:    kubeovnv1.SgRemoteTypeAddress,
+			RemoteAddress: "10.0.0.1/32",
+			LocalAddress:  "192.168.1.1/32,192.168.1.2/32",
+			Protocol:      "all",
+			Policy:        kubeovnv1.SgPolicy(ovnnb.ACLActionAllow),
+		})
+		err := ctrl.validateSgRule(sg)
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("valid local port range with TCP and local address", func(t *testing.T) {
@@ -378,4 +517,99 @@ func Test_validateSgRule(t *testing.T) {
 		err := ctrl.validateSgRule(sg)
 		require.ErrorContains(t, err, "range Minimum value greater than maximum value")
 	})
+
+	t.Run("unknown protocol", func(t *testing.T) {
+		t.Parallel()
+
+		for _, protocol := range []kubeovnv1.SgProtocol{"gre", "TCP", "sctp"} {
+			t.Run(string(protocol), func(t *testing.T) {
+				t.Parallel()
+
+				sg := baseSG(kubeovnv1.SecurityGroupRule{
+					IPVersion:     "ipv4",
+					Priority:      1,
+					RemoteType:    kubeovnv1.SgRemoteTypeAddress,
+					RemoteAddress: "10.0.0.1",
+					Protocol:      protocol,
+					Policy:        kubeovnv1.SgPolicyAllow,
+				})
+				err := ctrl.validateSgRule(sg)
+				require.ErrorContains(t, err, "invalid security group protocol")
+			})
+		}
+	})
+}
+
+func TestSyncSecurityGroupSkipsLegacyInvalidProtocol(t *testing.T) {
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			client := newInMemoryOVNNbClient(t)
+			fc := newFakeController(t)
+			ctrl := fc.fakeController
+			ctrl.OVNNbClient = client
+			ctrl.OVNNbTables = client
+			ctrl.sgKeyMutex = keymutex.NewHashed(0)
+			ctrl.syncSgPortsQueue = newTypedRateLimitingQueue[string](t.Name(), nil)
+			t.Cleanup(ctrl.syncSgPortsQueue.ShutDown)
+			rule := kubeovnv1.SecurityGroupRule{
+				IPVersion: "ipv4", Priority: 1, RemoteType: kubeovnv1.SgRemoteTypeAddress,
+				RemoteAddress: "192.0.2.1", Protocol: "gre", Policy: kubeovnv1.SgPolicyAllow,
+			}
+			invalid := &kubeovnv1.SecurityGroup{
+				Name: "legacy-invalid",
+				Spec: kubeovnv1.SecurityGroupSpec{Tier: util.SecurityGroupAPITierMinimum},
+			}
+			if direction == "ingress" {
+				invalid.Spec.IngressRules = []kubeovnv1.SecurityGroupRule{rule}
+			} else {
+				invalid.Spec.EgressRules = []kubeovnv1.SecurityGroupRule{rule}
+			}
+			pgName := ovs.GetSgPortGroupName(invalid.Name)
+			require.NoError(t, client.CreatePortGroup(pgName, nil))
+			valid := &kubeovnv1.SecurityGroup{
+				Name: "valid",
+				Spec: kubeovnv1.SecurityGroupSpec{
+					Tier: util.SecurityGroupAPITierMinimum,
+					IngressRules: []kubeovnv1.SecurityGroupRule{{
+						IPVersion: "ipv4", Priority: 1, RemoteType: kubeovnv1.SgRemoteTypeAddress,
+						RemoteAddress: "192.0.2.2", Protocol: kubeovnv1.SgProtocolTCP,
+						PortRangeMin: 80, PortRangeMax: 80, Policy: kubeovnv1.SgPolicyAllow,
+					}},
+				},
+			}
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(invalid))
+			require.NoError(t, indexer.Add(valid))
+			ctrl.sgsLister = kubeovnlister.NewSecurityGroupLister(indexer)
+			ctrl.config.KubeOvnClient = kubeovnfake.NewSimpleClientset()
+			for _, sg := range []*kubeovnv1.SecurityGroup{invalid, valid} {
+				_, err := ctrl.config.KubeOvnClient.KubeovnV1().SecurityGroups().Create(t.Context(), sg, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, ctrl.syncSecurityGroup())
+			updated, err := ctrl.config.KubeOvnClient.KubeovnV1().SecurityGroups().Get(t.Context(), valid.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.True(t, updated.Status.IngressLastSyncSuccess)
+			pg, err := client.GetPortGroup(ovs.GetSgPortGroupName(valid.Name), false)
+			require.NoError(t, err)
+			require.NotEmpty(t, pg.ACLs)
+			pg, err = client.GetPortGroup(pgName, false)
+			require.NoError(t, err)
+			require.Empty(t, pg.ACLs)
+		})
+	}
+}
+
+func TestSyncSecurityGroupReturnsDatabaseError(t *testing.T) {
+	fc := newFakeController(t)
+	ctrl := fc.fakeController
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	sg := &kubeovnv1.SecurityGroup{Name: "valid", Spec: kubeovnv1.SecurityGroupSpec{Tier: util.SecurityGroupAPITierMinimum}}
+	require.NoError(t, indexer.Add(sg))
+	ctrl.sgsLister = kubeovnlister.NewSecurityGroupLister(indexer)
+	dbErr := errors.New("database unavailable")
+	fc.mockOvnClient.EXPECT().GetPortGroup(ovs.GetSgPortGroupName(sg.Name), true).Return(nil, dbErr)
+
+	require.ErrorIs(t, ctrl.syncSecurityGroup(), dbErr)
 }

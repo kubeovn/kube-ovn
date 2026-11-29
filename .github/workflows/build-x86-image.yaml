@@ -31,7 +31,7 @@ env:
   # renovate: datasource=github-releases depName=helm packageName=helm/helm
   HELM_VERSION: v4.3.2
   # renovate: datasource=github-releases depName=talos packageName=siderolabs/talos
-  TALOS_VERSION: v1.14.6
+  TALOS_VERSION: v1.14.7
 
 jobs:
   network-e2e-diagnostics-validation:
@@ -138,6 +138,15 @@ jobs:
             make base-amd64
             make base-tar-amd64
 
+      - name: Test Raft rejoin with a historical singleton snapshot
+        if: steps.check.outputs.build-base == 1
+        run: |
+          docker run --rm --network=none --read-only --tmpfs /tmp \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovsdb-raft-rejoin.py,target=/ovsdb-raft-rejoin.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
+            -B /ovsdb-raft-rejoin.py
+
       - name: Test OVN router ARP and ND
         if: steps.check.outputs.build-base == 1 && hashFiles('dist/images/tests/ovn-router-arp-nd.py') != ''
         run: |
@@ -173,6 +182,7 @@ jobs:
           cat > "$tmp_dir/on_changes.txt" <<EOF
           dist/images/Dockerfile.base-dpdk
           dist/images/patches/
+          dist/images/tests/ovsdb-raft-rejoin.py
           EOF
           if git diff --name-only HEAD^ HEAD | grep -Ff "$tmp_dir/on_changes.txt"; then
             echo build-dpdk-base=1 >> "$GITHUB_OUTPUT"
@@ -199,6 +209,15 @@ jobs:
         run: |
           make base-amd64-dpdk
           make base-tar-amd64-dpdk
+
+      - name: Test DPDK Raft rejoin with a historical singleton snapshot
+        if: steps.check.outputs.build-dpdk-base == 1
+        run: |
+          docker run --rm --network=none --read-only --tmpfs /tmp \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovsdb-raft-rejoin.py,target=/ovsdb-raft-rejoin.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64-dpdk" \
+            -B /ovsdb-raft-rejoin.py
 
       - name: Upload dpdk base images to artifact
         if: steps.check.outputs.build-dpdk-base == 1
@@ -272,6 +291,7 @@ jobs:
       - name: Unit test
         run: |
           python3 hack/test-ovn-db-mode.py
+          python3 hack/test-ovn-db-check.py
           bash dist/images/init-vpc-egress-gateway_test.sh
           bash dist/images/init-vpc-egress-gateway-primary-cni_test.sh
           make ut
@@ -299,6 +319,15 @@ jobs:
           docker load --input image-amd64.tar
           docker tag kubeovn/kube-ovn-base:$TAG-amd64 kubeovn/kube-ovn-base:$TAG
           docker tag kubeovn/kube-ovn-base:$TAG-debug-amd64 kubeovn/kube-ovn-base:$TAG-debug
+
+      - name: Test static NodePort logical flows
+        run: |
+          go test -c -o /tmp/nodeport-lb.test ./pkg/controller
+          docker run --rm --network=none --read-only --tmpfs /tmp \
+            --mount "type=bind,source=$PWD/hack/test-service-nodeport-flows.sh,target=/test-service-nodeport-flows.sh,readonly" \
+            --mount "type=bind,source=/tmp/nodeport-lb.test,target=/nodeport-lb.test,readonly" \
+            --env NODEPORT_LB_TEST_BINARY=/nodeport-lb.test \
+            --entrypoint bash "kubeovn/kube-ovn-base:$TAG" /test-service-nodeport-flows.sh
 
       - name: Download dpdk base images
         if: needs.build-kube-ovn-dpdk-base.outputs.build-dpdk-base == 1
@@ -4793,12 +4822,33 @@ jobs:
         id: install
         run: make kind-install-${{ matrix.mode }}
 
+      - name: Install packet capture tools
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcpdump
+
       - name: Run E2E
         id: e2e
         working-directory: ${{ env.E2E_DIR }}
         env:
           E2E_BRANCH: ${{ github.base_ref || github.ref_name }}
+          E2E_NODEPORT_DIAGNOSTICS_DIR: ${{ github.workspace }}/nodeport-diagnostics
         run: make kube-ovn-connectivity-e2e
+
+      - name: Stop NodePort packet captures
+        if: always() && steps.e2e.outcome != 'skipped'
+        env:
+          E2E_NODEPORT_DIAGNOSTICS_DIR: ${{ github.workspace }}/nodeport-diagnostics
+        run: bash "$E2E_DIR/test/e2e/connectivity/diagnostics.sh" stop
+
+      - name: Upload NodePort diagnostics
+        if: always() && steps.e2e.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nodeport-diagnostics-${{ matrix.mode }}
+          path: nodeport-diagnostics
+          if-no-files-found: warn
 
       - name: kubectl ko logs
         if: failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure')

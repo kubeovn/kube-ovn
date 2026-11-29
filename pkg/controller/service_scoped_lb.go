@@ -53,6 +53,7 @@ type serviceLBTrafficClass string
 const (
 	serviceLBInternalTraffic serviceLBTrafficClass = "internal"
 	serviceLBExternalTraffic serviceLBTrafficClass = "external"
+	serviceLBNodePortTraffic serviceLBTrafficClass = "nodeport"
 )
 
 func subnetEnablesServiceLB(subnet *kubeovnv1.Subnet, defaultEnable bool) bool {
@@ -67,6 +68,28 @@ func serviceUsesScopedLB(svc *v1.Service) bool {
 		return true
 	}
 	return svc.Spec.Type != v1.ServiceTypeExternalName && svc.Spec.ClusterIP != v1.ClusterIPNone
+}
+
+func serviceRejectsEmptyBackends(svc *v1.Service, trafficClass serviceLBTrafficClass) bool {
+	// Legacy VPC load balancers are shared across services and do not carry the
+	// service-scoped reject option. Keep their headless Service behavior, which
+	// removes an empty VIP instead of retaining it without a rejection action.
+	if !serviceUsesScopedLB(svc) {
+		return false
+	}
+	// Keep distributed and external-local template load balancers' drop semantics.
+	// Other service-scoped load balancers reject an empty backend set so their VIP
+	// remains present and OVN rejects new connections until an endpoint returns.
+	if (trafficClass == serviceLBInternalTraffic && serviceUsesDistributedLB(svc)) ||
+		(trafficClass == serviceLBExternalTraffic && serviceUsesExternalLocalTemplate(svc)) {
+		return false
+	}
+	switch serviceScopedLBOwner(svc).kind {
+	case serviceLBOwnerKind, switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind:
+		return true
+	default:
+		return false
+	}
 }
 
 func serviceScopedLBOwner(svc *v1.Service) serviceLBOwner {
@@ -159,6 +182,13 @@ func serviceUsesDistributedLB(svc *v1.Service) bool {
 
 func serviceUsesTemplateLB(svc *v1.Service) bool {
 	return serviceUsesTrafficDistribution(svc) && !serviceUsesDistributedLB(svc)
+}
+
+// serviceHasNodePorts reports whether an ordinary Service has allocated NodePorts.
+func serviceHasNodePorts(svc *v1.Service) bool {
+	return serviceUsesScopedLB(svc) && serviceScopedLBOwner(svc).kind == serviceLBOwnerKind &&
+		(svc.Spec.Type == v1.ServiceTypeNodePort || svc.Spec.Type == v1.ServiceTypeLoadBalancer) &&
+		slices.ContainsFunc(svc.Spec.Ports, func(port v1.ServicePort) bool { return port.NodePort != 0 })
 }
 
 func serviceUsesTrafficDistribution(svc *v1.Service) bool {
@@ -398,6 +428,11 @@ func (c *Controller) ensureServiceScopedLBForTrafficClass(svc *v1.Service, proto
 	distributed := trafficClass == serviceLBInternalTraffic && serviceUsesDistributedLB(svc)
 	options := make(map[string]string)
 	deleteOptions := make([]string, 0, 2)
+	if serviceRejectsEmptyBackends(svc, trafficClass) {
+		options["reject"] = "true"
+	} else {
+		deleteOptions = append(deleteOptions, "reject")
+	}
 	if svc.Spec.SessionAffinity == v1.ServiceAffinityClientIP {
 		options["affinity_timeout"] = strconv.Itoa(timeout)
 	} else {
@@ -522,6 +557,11 @@ func (c *Controller) serviceScopedLoadBalancerNamesForVPC(vpcName string) ([]str
 			continue
 		}
 		for _, name := range serviceScopedLBNames(svc) {
+			// NodePort attachments must be committed together with their
+			// ingress guards by the owning Service, including on new subnets.
+			if strings.HasSuffix(name, ":"+string(serviceLBNodePortTraffic)) {
+				continue
+			}
 			names[name] = struct{}{}
 		}
 	}
@@ -677,16 +717,11 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 		if err := c.reconcileServiceScopedLoadBalancerAttachments(vpcName, lbNames...); err != nil {
 			return err
 		}
-		// ClusterIP services keep their internal LB switch-only so host-network
-		// requests preserve the node source address. NodePort traffic enters via
-		// the node's router port, so its LB must also be attached to the router.
-		// LoadBalancer Services also receive allocated NodePort values, but their
-		// internal and external traffic still use separate LB attachment scopes.
-		// Only a Service explicitly typed NodePort needs every scoped LB on the
-		// router for node-port ingress.
-		isNodePort := svc.Spec.Type == v1.ServiceTypeNodePort
-		if svc.Spec.Type != v1.ServiceTypeLoadBalancer && !isNodePort {
-			return nil
+		// Internal LBs stay switch-only. NodePort LBs on logical-gateway or U2O
+		// underlay subnets use the VPC router path; ordinary subnets use switch
+		// attachment so the two ingress pipelines do not process the same VIP.
+		if svc.Spec.Type != v1.ServiceTypeLoadBalancer {
+			return c.detachServiceScopedLoadBalancersFromRouters(lbNames...)
 		}
 
 		// ClusterIP traffic is handled on each enabled logical switch, matching
@@ -703,9 +738,7 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 		}
 		var routerLBNames, nonRouterLBNames []string
 		for _, name := range lbNames {
-			if isNodePort {
-				routerLBNames = append(routerLBNames, name)
-			} else if _, ok := externalNames[name]; ok {
+			if _, ok := externalNames[name]; ok {
 				routerLBNames = append(routerLBNames, name)
 			} else {
 				nonRouterLBNames = append(nonRouterLBNames, name)
@@ -740,6 +773,9 @@ func (c *Controller) serviceScopedVipAttachSubnets(svc *v1.Service, subnetName s
 }
 
 func (c *Controller) deleteServiceScopedLoadBalancers(svc *v1.Service) error {
+	if client, ok := c.OVNNbClient.(resourceLoadBalancerClient); ok {
+		return client.ReconcileLoadBalancers(newServiceLoadBalancerReconciliation(svc).batch)
+	}
 	owner := serviceScopedLBOwner(svc)
 	if owner.uid == "" {
 		return nil
@@ -1009,7 +1045,13 @@ func serviceScopedLBNames(svc *v1.Service) []string {
 		} else if svc.Spec.Type == v1.ServiceTypeLoadBalancer || serviceUsesDistributedLB(svc) {
 			trafficClasses = append(trafficClasses, serviceLBExternalTraffic)
 		}
+		if serviceHasNodePorts(svc) {
+			trafficClasses = append(trafficClasses, serviceLBNodePortTraffic)
+		}
 		for _, trafficClass := range trafficClasses {
+			if trafficClass == serviceLBNodePortTraffic && port.NodePort == 0 {
+				continue
+			}
 			families := []string{""}
 			switch trafficClass {
 			case serviceLBInternalTraffic:

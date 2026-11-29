@@ -2,16 +2,21 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
 	metallbv1beta1 "go.universe.tf/metallb/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/keymutex"
 
@@ -99,6 +104,195 @@ func serviceLBReconcileFixture(t *testing.T, serviceType corev1.ServiceType, tem
 		{AddressType: discoveryv1.AddressTypeIPv6, Ports: ports, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"fd00::2"}, NodeName: new("node")}}},
 	}
 	return ctrl, nbClient, svc, endpoints
+}
+
+func routerLBRuleHealthCheckReconcileFixture(t *testing.T, vips string) (*Controller, *ovs.OVNNbClient, *corev1.Service, []*discoveryv1.EndpointSlice) {
+	t.Helper()
+
+	svc := &corev1.Service{
+		Namespace: "default",
+		Name:      generateRlrSvcName("rlr1"),
+		UID:       "service-uid",
+		Annotations: map[string]string{
+			util.LogicalRouterAnnotation:    "vpc",
+			util.VpcAnnotation:              "vpc",
+			util.LogicalSwitchAnnotation:    "subnet",
+			util.RouterLBRuleVipsAnnotation: vips,
+			util.ServiceHealthCheck:         "true",
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: corev1.ClusterIPNone,
+			Ports: []corev1.ServicePort{{
+				Name:     "web",
+				Protocol: corev1.ProtocolTCP,
+				Port:     80,
+			}},
+			Selector: map[string]string{"app": "backend"},
+		},
+	}
+	setServiceScopedLBOwner(svc, routerLBRuleLBOwnerKind, "rlr1", "rlr-uid")
+
+	hasIPv4, hasIPv6 := false, false
+	for vip := range strings.SplitSeq(vips, ",") {
+		switch util.CheckProtocol(strings.TrimSpace(vip)) {
+		case kubeovnv1.ProtocolIPv4:
+			hasIPv4 = true
+		case kubeovnv1.ProtocolIPv6:
+			hasIPv6 = true
+		}
+	}
+	addresses := make([]string, 0, 2)
+	if hasIPv4 {
+		addresses = append(addresses, "10.0.0.2")
+	}
+	if hasIPv6 {
+		addresses = append(addresses, "fd00::2")
+	}
+	pod := &corev1.Pod{
+		Namespace: "default",
+		Name:      "backend",
+		Labels:    map[string]string{"app": "backend"},
+		Annotations: map[string]string{
+			util.LogicalSwitchAnnotation: "subnet",
+			util.LogicalRouterAnnotation: "vpc",
+			util.IPAddressAnnotation:     strings.Join(addresses, ","),
+		},
+	}
+	subnet := &kubeovnv1.Subnet{Name: "subnet", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc", Provider: util.OvnProvider}}
+	healthCheckVIP := &kubeovnv1.Vip{
+		Name:   "subnet",
+		Spec:   kubeovnv1.VipSpec{Subnet: "subnet"},
+		Status: kubeovnv1.VipStatus{},
+	}
+	if hasIPv4 {
+		healthCheckVIP.Status.V4ip = "10.0.0.254"
+	}
+	if hasIPv6 {
+		healthCheckVIP.Status.V6ip = "fd00::254"
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Services: []*corev1.Service{svc},
+		Pods:     []*corev1.Pod{pod},
+		Subnets:  []*kubeovnv1.Subnet{subnet},
+		Vips:     []*kubeovnv1.Vip{healthCheckVIP},
+		Vpcs:     []*kubeovnv1.Vpc{{Name: "vpc"}},
+	})
+	require.NoError(t, err)
+
+	ctrl := fc.fakeController
+	ctrl.config.EnableOvnLB = true
+	ctrl.config.ClusterRouter = "vpc"
+	nbClient := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nbClient
+	require.NoError(t, nbClient.CreateBareLogicalSwitch("subnet"))
+	require.NoError(t, nbClient.CreateLogicalRouter("vpc"))
+
+	targetRef := &corev1.ObjectReference{Kind: util.KindPod, Namespace: "default", Name: pod.Name}
+	portName := "web"
+	protocol := corev1.ProtocolTCP
+	port := int32(8080)
+	endpoints := make([]*discoveryv1.EndpointSlice, 0, 2)
+	if hasIPv4 {
+		endpoints = append(endpoints, &discoveryv1.EndpointSlice{
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Ports:       []discoveryv1.EndpointPort{{Name: &portName, Protocol: &protocol, Port: &port}},
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.2"}, TargetRef: targetRef}},
+		})
+	}
+	if hasIPv6 {
+		endpoints = append(endpoints, &discoveryv1.EndpointSlice{
+			AddressType: discoveryv1.AddressTypeIPv6,
+			Ports:       []discoveryv1.EndpointPort{{Name: &portName, Protocol: &protocol, Port: &port}},
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"fd00::2"}, TargetRef: targetRef}},
+		})
+	}
+	portNameForOVN := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", portNameForOVN, strings.Join(addresses, ","), "00:00:00:00:00:02"))
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	return ctrl, nbClient, svc, endpoints
+}
+
+func TestRouterLBRuleHealthCheckReconcileUsesIPv6SourceBrackets(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vips string
+	}{
+		{name: "IPv6-only", vips: "fd00::100"},
+		{name: "dual-stack", vips: "192.0.2.100,fd00::100"},
+		{name: "dual-stack reversed", vips: "fd00::100,192.0.2.100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, nbClient, svc, _ := routerLBRuleHealthCheckReconcileFixture(t, tc.vips)
+			lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+			lb, err := nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			lspName := ovs.PodNameToPortName("backend", "default", util.OvnProvider)
+			wantVIPs := map[string]string{"[fd00::100]:80": "[fd00::2]:8080"}
+			wantMappings := map[string]string{"[fd00::2]": lspName + ":[fd00::254]"}
+			wantHealthCheckVIPs := []string{"[fd00::100]:80"}
+			if strings.Contains(tc.name, "dual-stack") {
+				wantVIPs["192.0.2.100:80"] = "10.0.0.2:8080"
+				wantMappings["10.0.0.2"] = lspName + ":10.0.0.254"
+				wantHealthCheckVIPs = append(wantHealthCheckVIPs, "192.0.2.100:80")
+			}
+			require.Equal(t, wantVIPs, lb.Vips)
+			require.Equal(t, wantMappings, lb.IPPortMappings)
+
+			healthChecks, err := nbClient.ListLoadBalancerHealthChecks(nil)
+			require.NoError(t, err)
+			require.Len(t, healthChecks, len(wantHealthCheckVIPs))
+			healthCheckUUIDs := make([]string, 0, len(healthChecks))
+			healthCheckVIPs := make([]string, 0, len(healthChecks))
+			healthChecksByVIP := make(map[string]string, len(healthChecks))
+			for _, healthCheck := range healthChecks {
+				healthCheckUUIDs = append(healthCheckUUIDs, healthCheck.UUID)
+				healthCheckVIPs = append(healthCheckVIPs, healthCheck.Vip)
+				healthChecksByVIP[healthCheck.Vip] = healthCheck.UUID
+			}
+			require.ElementsMatch(t, lb.HealthCheck, healthCheckUUIDs)
+			require.ElementsMatch(t, wantHealthCheckVIPs, healthCheckVIPs)
+			for _, vip := range wantHealthCheckVIPs {
+				require.Contains(t, lb.HealthCheck, healthChecksByVIP[vip])
+			}
+		})
+	}
+}
+
+func TestRouterLBRuleHealthCheckReconcileDisablesAndPrunesFamilyMappings(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := routerLBRuleHealthCheckReconcileFixture(t, "192.0.2.100,fd00::100")
+	lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+
+	svc.Annotations[util.ServiceHealthCheck] = "false"
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	lb, err := nbClient.GetLoadBalancer(lbName, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"192.0.2.100:80": "10.0.0.2:8080",
+		"[fd00::100]:80": "[fd00::2]:8080",
+	}, lb.Vips)
+	require.Empty(t, lb.HealthCheck)
+	require.Empty(t, lb.IPPortMappings)
+	healthChecks, err := nbClient.ListLoadBalancerHealthChecks(nil)
+	require.NoError(t, err)
+	require.Empty(t, healthChecks)
+
+	svc.Annotations[util.ServiceHealthCheck] = "true"
+	endpoints[0].Endpoints[0].TargetRef = nil
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	lb, err = nbClient.GetLoadBalancer(lbName, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"192.0.2.100:80": "10.0.0.2:8080",
+		"[fd00::100]:80": "[fd00::2]:8080",
+	}, lb.Vips)
+	require.Equal(t, map[string]string{"[fd00::2]": "backend.default:[fd00::254]"}, lb.IPPortMappings)
+	require.Len(t, lb.HealthCheck, 1)
+	healthChecks, err = nbClient.ListLoadBalancerHealthChecks(nil)
+	require.NoError(t, err)
+	require.Len(t, healthChecks, 1)
+	require.Equal(t, "[fd00::100]:80", healthChecks[0].Vip)
+	require.Equal(t, lb.HealthCheck[0], healthChecks[0].UUID)
 }
 
 func TestServiceLoadBalancersReconcileAtomically(t *testing.T) {
@@ -305,11 +499,13 @@ func TestServiceLoadBalancerProtocolChangeRollsBack(t *testing.T) {
 	require.Nil(t, udp)
 	tcp, err := nbClient.GetLoadBalancer(serviceScopedLBName(svc, corev1.ProtocolTCP), false)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{"10.96.0.10:80": "10.0.0.3:8080", "10.96.0.10:81": "10.0.0.3:8081"}, tcp.Vips)
+	require.Equal(t, map[string]string{
+		"10.96.0.10:80": "10.0.0.3:8080", "10.96.0.10:81": "10.0.0.3:8081", "[fd00::10]:80": "", "[fd00::10]:81": "",
+	}, tcp.Vips)
 	require.Equal(t, "10800", tcp.Options["affinity_timeout"])
 	sctp, err := nbClient.GetLoadBalancer(serviceScopedLBName(svc, corev1.ProtocolSCTP), false)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{"10.96.0.10:9000": "10.0.0.3:9000"}, sctp.Vips)
+	require.Equal(t, map[string]string{"10.96.0.10:9000": "10.0.0.3:9000", "[fd00::10]:9000": ""}, sctp.Vips)
 	recorder.transactions = nil
 	require.NoError(t, ctrl.handleDeleteService(&vpcService{Svc: svc, Vpc: "vpc"}))
 	require.Len(t, recorder.transactions, 1, "Service deletion must delete all protocol LBs together")
@@ -365,10 +561,188 @@ func TestServiceLoadBalancerEmptyEndpointsIsAtomic(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, lbs, 2)
 	for _, lb := range lbs {
-		require.Empty(t, lb.Vips)
+		require.Equal(t, "true", lb.Options["reject"])
+		require.NotEmpty(t, lb.Vips)
+		for _, backends := range lb.Vips {
+			require.Empty(t, backends)
+		}
 		require.Empty(t, lb.IPPortMappings)
 		require.Empty(t, lb.HealthCheck)
 	}
+}
+
+func TestServiceLoadBalancerEmptyBackendLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		serviceType corev1.ServiceType
+		template    bool
+		affinity    corev1.ServiceAffinity
+	}{
+		{"ClusterIP", corev1.ServiceTypeClusterIP, false, corev1.ServiceAffinityNone},
+		{"session affinity", corev1.ServiceTypeClusterIP, false, corev1.ServiceAffinityClientIP},
+		{"traffic distribution", corev1.ServiceTypeClusterIP, true, corev1.ServiceAffinityNone},
+		{"NodePort ClusterIP", corev1.ServiceTypeNodePort, false, corev1.ServiceAffinityNone},
+		{"LoadBalancer ClusterIP", corev1.ServiceTypeLoadBalancer, false, corev1.ServiceAffinityNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, tc.serviceType, tc.template)
+			svc.Spec.SessionAffinity = tc.affinity
+			svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{Name: "sctp", Protocol: corev1.ProtocolSCTP, Port: 9000})
+			for _, slice := range endpoints {
+				slice.Ports = append(slice.Ports, discoveryv1.EndpointPort{Name: new("sctp"), Protocol: new(corev1.ProtocolSCTP), Port: new(int32(9000))})
+			}
+			unready := []*discoveryv1.EndpointSlice{endpoints[0].DeepCopy(), endpoints[1].DeepCopy()}
+			for _, slice := range unready {
+				slice.Endpoints[0].Conditions.Ready = new(false)
+			}
+			for _, stage := range []struct {
+				name      string
+				endpoints []*discoveryv1.EndpointSlice
+				empty     bool
+			}{
+				{"initially empty", nil, true},
+				{"ready", endpoints, false},
+				{"all unready", unready, true},
+				{"removed", nil, true},
+				{"restored", endpoints, false},
+			} {
+				t.Run(stage.name, func(t *testing.T) {
+					require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, stage.endpoints))
+					assertServiceClusterVIPBackends(t, nbClient, svc, stage.empty)
+					if tc.serviceType == corev1.ServiceTypeLoadBalancer {
+						if tc.template {
+							assertServiceExternalLocalTemplateState(t, nbClient, svc)
+						} else {
+							assertServiceExternalVIPBackends(t, nbClient, svc, stage.empty)
+						}
+					}
+				})
+			}
+			require.NoError(t, ctrl.handleDeleteService(&vpcService{Svc: svc, Vpc: "vpc"}))
+			remaining, err := nbClient.ListLoadBalancers(serviceScopedLBOwner(svc).ownsLoadBalancer)
+			require.NoError(t, err)
+			require.Empty(t, remaining)
+		})
+	}
+}
+
+func assertServiceClusterVIPBackends(t *testing.T, nbClient *ovs.OVNNbClient, svc *corev1.Service, empty bool) {
+	t.Helper()
+	var variables []ovnnb.ChassisTemplateVar
+	require.NoError(t, nbClient.WhereCache(func(*ovnnb.ChassisTemplateVar) bool { return true }).List(t.Context(), &variables))
+	for _, port := range svc.Spec.Ports {
+		for _, ip := range svc.Spec.ClusterIPs {
+			family := ""
+			if serviceUsesTemplateLB(svc) {
+				family = strings.ToLower(util.CheckProtocol(ip))
+			}
+			lb, err := nbClient.GetLoadBalancer(serviceScopedLBNameForTrafficClassAndFamily(svc, port.Protocol, serviceLBInternalTraffic, family), false)
+			require.NoError(t, err)
+			require.Equal(t, "true", lb.Options["reject"])
+			vip := util.JoinHostPort(ip, port.Port)
+			if serviceUsesTemplateLB(svc) {
+				require.Len(t, variables, 1)
+				base := fmt.Sprintf("%s%s_%s", serviceTrafficDistributionVariablePrefix(svc), strings.ToLower(string(port.Protocol)), util.Sha256Hash([]byte(vip))[:8])
+				vip = "^" + base + "_vip:" + strconv.Itoa(int(port.Port))
+				require.Equal(t, ip, variables[0].Variables[base+"_vip"])
+				value, exists := lb.Vips[vip]
+				require.True(t, exists)
+				if empty {
+					require.Empty(t, value, "northd must see empty backends before chassis variables are resolved")
+				} else {
+					require.Equal(t, "^"+base+"_backends", value)
+				}
+				_, exists = variables[0].Variables[base+"_backends"]
+				require.True(t, exists)
+				require.Equal(t, empty, variables[0].Variables[base+"_backends"] == "")
+			} else {
+				backends, exists := lb.Vips[vip]
+				require.True(t, exists, "VIP %s must remain while its Service exists", vip)
+				require.Equal(t, empty, backends == "", vip)
+			}
+		}
+	}
+}
+
+func assertServiceExternalVIPBackends(t *testing.T, nbClient *ovs.OVNNbClient, svc *corev1.Service, empty bool) {
+	t.Helper()
+	var vips []string
+	switch {
+	case svc.Annotations[util.SwitchLBRuleVipsAnnotation] != "":
+		vips = []string{svc.Annotations[util.SwitchLBRuleVipsAnnotation]}
+	case svc.Annotations[util.RouterLBRuleVipsAnnotation] != "":
+		vips = strings.Split(svc.Annotations[util.RouterLBRuleVipsAnnotation], ",")
+	default:
+		for _, ingress := range svc.Status.LoadBalancer.Ingress {
+			if ingress.IP != "" {
+				vips = append(vips, ingress.IP)
+			}
+		}
+	}
+	for _, lbVip := range vips {
+		lbVip = strings.TrimSpace(lbVip)
+		if lbVip == "" {
+			continue
+		}
+		for _, port := range svc.Spec.Ports {
+			lbName := serviceScopedExternalLBName(svc, port.Protocol, lbVip)
+			lb, err := nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			require.Equal(t, "true", lb.Options["reject"], lbName)
+			vip := util.JoinHostPort(lbVip, port.Port)
+			backends, exists := lb.Vips[vip]
+			require.True(t, exists, "VIP %s must remain while its Service exists", vip)
+			require.Equal(t, empty, backends == "", vip)
+		}
+	}
+}
+
+func assertServiceExternalLocalTemplateState(t *testing.T, nbClient *ovs.OVNNbClient, svc *corev1.Service) {
+	t.Helper()
+	for _, ingress := range svc.Status.LoadBalancer.Ingress {
+		if ingress.IP == "" {
+			continue
+		}
+		for _, port := range svc.Spec.Ports {
+			lbName := serviceScopedExternalLBName(svc, port.Protocol, ingress.IP)
+			lb, err := nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			require.NotContains(t, lb.Options, "reject", lbName)
+			require.NotEmpty(t, lb.Vips, lbName)
+		}
+	}
+}
+
+func TestServiceLoadBalancerRejectPolicyTransitions(t *testing.T) {
+	ctrl, nbClient, svc, _ := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	svc.Spec.Selector = map[string]string{"app": "no-matching-backend"}
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, nil))
+	assertServiceClusterVIPBackends(t, nbClient, svc, true)
+	svc.Spec.InternalTrafficPolicy = new(corev1.ServiceInternalTrafficPolicyLocal)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, nil))
+	lbs, err := nbClient.ListLoadBalancers(serviceScopedLBOwner(svc).ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, lbs)
+	for _, lb := range lbs {
+		require.NotContains(t, lb.Options, "reject")
+		require.Empty(t, lb.Vips)
+	}
+	svc.Spec.InternalTrafficPolicy = new(corev1.ServiceInternalTrafficPolicyCluster)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, nil))
+	assertServiceClusterVIPBackends(t, nbClient, svc, true)
+}
+
+func TestServiceLoadBalancerExternalRejectWithDistributedInternalTraffic(t *testing.T) {
+	ctrl, nbClient, svc, _ := serviceLBReconcileFixture(t, corev1.ServiceTypeLoadBalancer, false)
+	svc.Spec.InternalTrafficPolicy = new(corev1.ServiceInternalTrafficPolicyLocal)
+	svc.Spec.Selector = map[string]string{"app": "backend"}
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, nil))
+	assertServiceExternalVIPBackends(t, nbClient, svc, true)
+
+	internal, err := nbClient.GetLoadBalancer(serviceScopedLBNameForTrafficClassAndFamily(svc, corev1.ProtocolTCP, serviceLBInternalTraffic, ""), false)
+	require.NoError(t, err)
+	require.NotContains(t, internal.Options, "reject")
+	require.Empty(t, internal.Vips)
 }
 
 func TestRuleServiceLoadBalancersAreAtomic(t *testing.T) {
@@ -410,6 +784,269 @@ func TestRuleServiceLoadBalancersAreAtomic(t *testing.T) {
 			} else {
 				require.Empty(t, lr.LoadBalancer)
 			}
+
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, nil))
+			assertServiceExternalVIPBackends(t, nbClient, svc, true)
 		})
 	}
+}
+
+func TestRuleServiceSkipsHealthCheckWithoutOVNBackendMapping(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	svc.Spec.ClusterIP = corev1.ClusterIPNone
+	svc.Spec.ClusterIPs = nil
+	svc.Annotations[util.SwitchLBRuleVipsAnnotation] = "10.96.0.20"
+	setServiceScopedLBOwner(svc, switchLBRuleLBOwnerKind, "rule", "rule-uid")
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(&corev1.Pod{
+		Namespace: svc.Namespace, Name: "unrelated",
+		Annotations: map[string]string{nadv1.NetworkAttachmentAnnot: "["},
+	}))
+	ctrl.podsLister = corelisters.NewPodLister(indexer)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+
+	_, err := ctrl.config.KubeOvnClient.KubeovnV1().Vips().Get(t.Context(), "subnet", metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err))
+
+	lbs, err := nbClient.ListLoadBalancers(serviceScopedLBOwner(svc).ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, lbs)
+	backendFound := false
+	for _, lb := range lbs {
+		require.Empty(t, lb.HealthCheck, lb.Name)
+		if backend, ok := lb.Vips["10.96.0.20:80"]; ok {
+			require.Equal(t, "10.0.0.2:8080", backend)
+			backendFound = true
+		}
+	}
+	require.True(t, backendFound)
+}
+
+func TestRuleServiceSkipsHealthCheckForUnmappedEligibleBackend(t *testing.T) {
+	for _, backendReady := range []bool{false, true} {
+		t.Run(fmt.Sprintf("OVN backend ready=%t", backendReady), func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+			svc.Spec.ClusterIP = corev1.ClusterIPNone
+			svc.Spec.ClusterIPs = nil
+			svc.Spec.Ports = svc.Spec.Ports[:1]
+			svc.Spec.Selector = map[string]string{"app": "backend"}
+			svc.Annotations[util.SwitchLBRuleVipsAnnotation] = "10.96.0.20"
+			setServiceScopedLBOwner(svc, switchLBRuleLBOwnerKind, "rule", "rule-uid")
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			ctrl.podsLister = corelisters.NewPodLister(indexer)
+			for _, pod := range []*corev1.Pod{
+				{Name: "agent", Namespace: svc.Namespace, Spec: corev1.PodSpec{HostNetwork: true}},
+				{Name: "backend", Namespace: svc.Namespace, Annotations: map[string]string{
+					util.LogicalSwitchAnnotation: "subnet", util.IPAddressAnnotation: "10.0.0.3",
+				}},
+			} {
+				require.NoError(t, indexer.Add(pod))
+			}
+			require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", "backend.default", "10.0.0.3", "00:00:00:00:00:03"))
+			endpoints[0].Endpoints[0].TargetRef = &corev1.ObjectReference{Kind: "Pod", Namespace: svc.Namespace, Name: "agent"}
+			endpoints[0].Endpoints = append(endpoints[0].Endpoints, discoveryv1.Endpoint{
+				Addresses:  []string{"10.0.0.3"},
+				TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: svc.Namespace, Name: "backend"},
+				Conditions: discoveryv1.EndpointConditions{Ready: new(backendReady)},
+			})
+
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints[:1]))
+
+			_, err := ctrl.config.KubeOvnClient.KubeovnV1().Vips().Get(t.Context(), "subnet", metav1.GetOptions{})
+			require.True(t, k8serrors.IsNotFound(err))
+			lbName := serviceScopedExternalLBName(svc, corev1.ProtocolTCP, "10.96.0.20")
+			lb, err := nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			wantBackend := "10.0.0.2:8080"
+			if backendReady {
+				wantBackend += ",10.0.0.3:8080"
+			}
+			require.Equal(t, map[string]string{"10.96.0.20:80": wantBackend}, lb.Vips)
+			require.Empty(t, lb.HealthCheck)
+			require.Empty(t, lb.IPPortMappings)
+		})
+	}
+}
+
+type serviceLBCompatibilityClient struct {
+	ovs.NbClient
+}
+
+func TestServiceLoadBalancerCompatibilityPathDisablesHealthCheck(t *testing.T) {
+	ctrl, nbClient, svc, _ := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	ctrl.OVNNbClient = serviceLBCompatibilityClient{NbClient: nbClient}
+	const lbName, vip, backend = "legacy", "10.96.0.10:80", "10.0.0.2:8080"
+	require.NoError(t, nbClient.CreateLoadBalancer(lbName, "tcp"))
+	require.NoError(t, nbClient.LoadBalancerAddVip(lbName, vip, backend))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, false, map[string]string{"10.0.0.2": "backend.default:10.0.0.254"}, nil))
+
+	mapping := IPPortMapping{"10.0.0.2": "backend.default"}
+	ctx := &endpointSliceReconcileContext{
+		service: svc, vpc: &kubeovnv1.Vpc{Name: "vpc"},
+		desiredScopedVIPs: make(map[string]map[string]struct{}),
+	}
+	state := &serviceEndpointVIPState{
+		lb: lbName, vip: vip, port: svc.Spec.Ports[0],
+		backends: []string{backend}, mapping: mapping, distributed: true,
+	}
+	require.NoError(t, ctrl.addServiceEndpointVIP(ctx, state))
+
+	lb, check, err := nbClient.GetLoadBalancerHealthCheck(lbName, vip, true)
+	require.NoError(t, err)
+	require.Nil(t, check)
+	require.Equal(t, map[string]string{vip: backend}, lb.Vips)
+	require.Equal(t, map[string]string(mapping), lb.IPPortMappings)
+}
+
+func TestRuleServiceHealthChecksRemainPerVIP(t *testing.T) {
+	service := &corev1.Service{
+		Namespace: "default",
+		Name:      "rlr-service",
+		UID:       "service-uid",
+		Annotations: map[string]string{
+			util.LogicalRouterAnnotation:    "vpc",
+			util.VpcAnnotation:              "vpc",
+			util.LogicalSwitchAnnotation:    "subnet",
+			util.RouterLBRuleVipsAnnotation: "fd00::20,10.96.0.20",
+			util.ServiceHealthCheck:         "true",
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: corev1.ClusterIPNone,
+			Ports:     []corev1.ServicePort{{Name: "web", Protocol: corev1.ProtocolTCP, Port: 80}},
+			Selector:  map[string]string{"app": "backend"},
+		},
+	}
+	setServiceScopedLBOwner(service, routerLBRuleLBOwnerKind, "rule", "rule-uid")
+	pod := &corev1.Pod{
+		Namespace: "default",
+		Name:      "backend",
+		Annotations: map[string]string{
+			util.LogicalSwitchAnnotation: "subnet",
+			util.IPAddressAnnotation:     "10.0.0.2,fd00::2",
+		},
+	}
+	endpointSlice := &discoveryv1.EndpointSlice{
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports:       []discoveryv1.EndpointPort{{Name: new("web"), Protocol: new(corev1.ProtocolTCP), Port: new(int32(8080))}},
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses: []string{"10.0.0.2"},
+			TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "default", Name: "backend"},
+		}},
+	}
+	ipv6Endpoints := endpointSlice.DeepCopy()
+	ipv6Endpoints.AddressType = discoveryv1.AddressTypeIPv6
+	ipv6Endpoints.Endpoints[0].Addresses = []string{"fd00::2"}
+	healthCheckVIP := &kubeovnv1.Vip{
+		Name:   "subnet",
+		Spec:   kubeovnv1.VipSpec{Subnet: "subnet"},
+		Status: kubeovnv1.VipStatus{V4ip: "10.0.0.254", V6ip: "fd00::254"},
+	}
+	subnet := &kubeovnv1.Subnet{Name: "subnet", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc", Provider: util.OvnProvider}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Services: []*corev1.Service{service},
+		Pods:     []*corev1.Pod{pod},
+		Subnets:  []*kubeovnv1.Subnet{subnet},
+		Vpcs:     []*kubeovnv1.Vpc{{Name: "vpc"}},
+		Vips:     []*kubeovnv1.Vip{healthCheckVIP},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	ctrl.svcKeyMutex = keymutex.NewHashed(0)
+	ctrl.config.EnableOvnLB = true
+	ctrl.config.ClusterRouter = "vpc"
+	nbClient := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nbClient
+	require.NoError(t, nbClient.CreateBareLogicalSwitch("subnet"))
+	require.NoError(t, nbClient.CreateLogicalRouter("vpc"))
+
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	lbName := serviceScopedExternalLBName(service, corev1.ProtocolTCP, "10.96.0.20")
+	endpoints := []*discoveryv1.EndpointSlice{endpointSlice, ipv6Endpoints}
+
+	assertForwardingWithoutProbe := func() {
+		t.Helper()
+		lb, check, err := nbClient.GetLoadBalancerHealthCheck(lbName, "10.96.0.20:80", true)
+		require.NoError(t, err)
+		require.Nil(t, check)
+		require.Equal(t, map[string]string{"10.96.0.20:80": "10.0.0.2:8080", "[fd00::20]:80": "[fd00::2]:8080"}, lb.Vips)
+	}
+	require.ErrorContains(t, ctrl.reconcileServiceEndpointSlices(service, endpoints), "waiting for health-check backend logical port")
+	assertForwardingWithoutProbe()
+
+	require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", portName, "10.0.0.2,fd00::2", "00:00:00:00:00:02"))
+	stalePod := pod.DeepCopy()
+	delete(stalePod.Annotations, util.IPAddressAnnotation)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(stalePod))
+	ctrl.podsLister = corelisters.NewPodLister(indexer)
+	require.ErrorContains(t, ctrl.reconcileServiceEndpointSlices(service, endpoints), "waiting for OVN IP annotation")
+	assertForwardingWithoutProbe()
+
+	require.NoError(t, indexer.Update(pod))
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(service, endpoints))
+
+	lb, check, err := nbClient.GetLoadBalancerHealthCheck(lbName, "10.96.0.20:80", false)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	require.Equal(t, map[string]string{"10.96.0.20:80": "10.0.0.2:8080", "[fd00::20]:80": "[fd00::2]:8080"}, lb.Vips)
+	require.Equal(t, map[string]string{
+		"10.0.0.2":  portName + ":10.0.0.254",
+		"[fd00::2]": portName + ":[fd00::254]",
+	}, lb.IPPortMappings)
+	_, check, err = nbClient.GetLoadBalancerHealthCheck(lbName, "[fd00::20]:80", false)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+}
+
+func TestRuleServiceKeepsForwardingWhenHealthCheckVIPIsUnavailable(t *testing.T) {
+	ctrl, nbClient, svc, _ := routerLBRuleHealthCheckReconcileFixture(t, "10.96.0.20")
+	lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+
+	require.NoError(t, ctrl.config.KubeOvnClient.KubeovnV1().Vips().Delete(t.Context(), "subnet", metav1.DeleteOptions{}))
+	ctrl.virtualIpsLister = kubeovnlister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+
+	err := ctrl.reconcileServiceEndpointSlices(svc, []*discoveryv1.EndpointSlice{
+		{
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Ports:       []discoveryv1.EndpointPort{{Name: new("web"), Protocol: new(corev1.ProtocolTCP), Port: new(int32(8080))}},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses: []string{"10.0.0.2"},
+				TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "default", Name: "backend"},
+			}},
+		},
+	})
+	require.ErrorContains(t, err, "get health-check VIP for service")
+
+	lb, check, err := nbClient.GetLoadBalancerHealthCheck(lbName, "10.96.0.20:80", true)
+	require.NoError(t, err)
+	require.Nil(t, check)
+	require.Equal(t, map[string]string{"10.96.0.20:80": "10.0.0.2:8080"}, lb.Vips)
+}
+
+func TestDistributedServiceMappingIsKeptWithoutHealthCheck(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	svc.Spec.ClusterIPs = []string{"10.96.0.10"}
+	svc.Spec.Ports = svc.Spec.Ports[:1]
+	svc.Spec.InternalTrafficPolicy = new(corev1.ServiceInternalTrafficPolicyLocal)
+	svc.Spec.Selector = map[string]string{"app": "backend"}
+	pod := &corev1.Pod{
+		Namespace: svc.Namespace, Name: "backend",
+		Annotations: map[string]string{util.LogicalSwitchAnnotation: "subnet", util.IPAddressAnnotation: "10.0.0.2"},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(pod))
+	ctrl.podsLister = corelisters.NewPodLister(indexer)
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", portName, "10.0.0.2", "00:00:00:00:00:02"))
+	endpoints[0].Endpoints[0].TargetRef = &corev1.ObjectReference{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name}
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints[:1]))
+
+	lb, err := nbClient.GetLoadBalancer(serviceScopedLBName(svc, corev1.ProtocolTCP), false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"10.96.0.10:80": "10.0.0.2:8080"}, lb.Vips)
+	require.Equal(t, map[string]string{"10.0.0.2": portName}, lb.IPPortMappings)
+	require.Empty(t, lb.HealthCheck)
 }
