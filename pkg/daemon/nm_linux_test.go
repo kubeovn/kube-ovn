@@ -2,57 +2,35 @@ package daemon
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	godbus "github.com/godbus/dbus/v5"
-	"github.com/kubeovn/gonetworkmanager/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kubeovn/kube-ovn/pkg/nmhelper"
 )
 
-type fakeNMDevice struct {
-	gonetworkmanager.Device
-	err     error
-	managed []bool
-}
+// With the switch off, cni-server must not touch NetworkManager: no D-Bus
+// connection, and no netlink lookup (it would fail for missing0).
+func TestNetworkManagerSyncerDisabled(t *testing.T) {
+	connections := systemBus(t)
+	syncer := newNetworkManagerSyncer(false)
+	syncer.Run(func(string, string, bool) (int, error) {
+		t.Error("the disabled syncer must not handle NetworkManager events")
+		return 0, nil
+	})
+	require.NoError(t, syncer.AddDevice("missing0", "br-missing0"))
+	require.NoError(t, syncer.SetManaged("missing0", false))
+	syncer.RemoveDevice("missing0")
+	require.Zero(t, connections.Load())
 
-func (d *fakeNMDevice) SetPropertyManaged(managed bool) error {
-	d.managed = append(d.managed, managed)
-	return d.err
-}
-
-func TestSetUnmanagedDirect(t *testing.T) {
-	// NetworkManager returns this value, not a pointer, through godbus.
-	denied := godbus.Error{Name: "org.freedesktop.NetworkManager.PermissionDenied", Body: []any{"Not authorized to perform this operation"}}
-	for name, err := range map[string]error{"denied": denied, "wrapped denied": fmt.Errorf("set property: %w", denied)} {
-		t.Run(name, func(t *testing.T) {
-			device := &fakeNMDevice{err: err}
-			got := setUnmanagedFunc(false, "")(device, "enp2s0")
-			require.Equal(t, []bool{false}, device.managed)
-			require.ErrorContains(t, got, "NetworkManager denied setting enp2s0 unmanaged")
-			require.ErrorContains(t, got, "ENABLE_NM_HELPER in install.sh, func.ENABLE_NM_HELPER or features.enableNmHelper in the charts")
-			require.ErrorContains(t, got, "or mark enp2s0 unmanaged on the host")
-			var dbusErr godbus.Error
-			require.ErrorAs(t, got, &dbusErr)
-			require.Equal(t, denied.Name, dbusErr.Name)
-		})
-	}
-	for name, err := range map[string]error{
-		"success":     nil,
-		"other D-Bus": godbus.Error{Name: "org.freedesktop.NetworkManager.UnknownDevice", Body: []any{"No device found"}},
-		"plain error": errors.New("connection closed"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			device := &fakeNMDevice{err: err}
-			require.Equal(t, err, setUnmanagedFunc(false, "")(device, "enp2s0"))
-			require.Equal(t, []bool{false}, device.managed)
-		})
-	}
+	// The switch on connects, so the check above can see a connection.
+	newNetworkManagerSyncer(true)
+	require.Eventually(t, func() bool { return connections.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestSetUnmanagedThroughHelper(t *testing.T) {
@@ -78,20 +56,41 @@ func TestSetUnmanagedThroughHelper(t *testing.T) {
 	}()
 	t.Cleanup(func() { _ = listener.Close(); require.ErrorIs(t, <-done, net.ErrClosed) })
 
-	device := &fakeNMDevice{}
-	setUnmanaged := setUnmanagedFunc(true, socket)
-	require.NoError(t, setUnmanaged(device, "enp2s0"))
+	require.NoError(t, setUnmanaged(socket, "enp2s0"))
 	require.Equal(t, "enp2s0", <-calls)
-	err = setUnmanaged(device, "missing0")
+	err = setUnmanaged(socket, "missing0")
 	require.EqualError(t, err, `failed to set missing0 unmanaged: NetworkManager helper replied "no device found"`)
 	require.Equal(t, "missing0", <-calls)
-	require.Empty(t, device.managed, "the helper path must not write through the daemon's D-Bus connection")
 }
 
-// No silent fallback to the direct write when the helper is unreachable; runs as any UID.
+// The write fails when the helper is unreachable; runs as any UID.
 func TestSetUnmanagedHelperUnreachable(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "nm-helper.sock")
-	device := &fakeNMDevice{}
-	require.ErrorContains(t, setUnmanagedFunc(true, socket)(device, "enp2s0"), "failed to set enp2s0 unmanaged: dial unixpacket "+socket)
-	require.Empty(t, device.managed)
+	require.ErrorContains(t, setUnmanaged(socket, "enp2s0"), "failed to set enp2s0 unmanaged: dial unixpacket "+socket)
+}
+
+// systemBus points DBUS_SYSTEM_BUS_ADDRESS at a socket that counts and closes
+// every connection.
+func systemBus(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "nm-bus-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	socket := filepath.Join(dir, "bus.sock")
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+socket)
+	var connections atomic.Int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	return &connections
 }

@@ -2,13 +2,11 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	godbus "github.com/godbus/dbus/v5"
 	"github.com/kubeovn/dbus/v5"
 	"github.com/kubeovn/gonetworkmanager/v3"
 	"github.com/scylladb/go-set/strset"
@@ -29,19 +27,24 @@ const (
 )
 
 type networkManagerSyncer struct {
-	manager      gonetworkmanager.NetworkManager
-	workqueue    workqueue.TypedInterface[string]
-	devices      *strset.Set
-	bridgeMap    map[string]string
-	lock         sync.Mutex
-	setUnmanaged func(device gonetworkmanager.Device, name string) error
+	manager   gonetworkmanager.NetworkManager
+	workqueue workqueue.TypedInterface[string]
+	devices   *strset.Set
+	bridgeMap map[string]string
+	lock      sync.Mutex
 }
 
+// newNetworkManagerSyncer returns a syncer that does nothing unless the
+// NetworkManager helper is enabled, so that with the switch off cni-server makes
+// no D-Bus, NetworkManager or netlink calls for NetworkManager.
 func newNetworkManagerSyncer(enableHelper bool) *networkManagerSyncer {
+	syncer := &networkManagerSyncer{}
+	if !enableHelper {
+		return syncer
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-
-	syncer := &networkManagerSyncer{}
 
 	_, err := dbus.SystemBus(dbus.WithContext(ctx))
 	if err != nil {
@@ -74,7 +77,6 @@ func newNetworkManagerSyncer(enableHelper bool) *networkManagerSyncer {
 	syncer.workqueue = workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Name: "NetworkManagerSyncer"})
 	syncer.devices = strset.New()
 	syncer.bridgeMap = make(map[string]string)
-	syncer.setUnmanaged = setUnmanagedFunc(enableHelper, nmhelper.Socket)
 	return syncer
 }
 
@@ -319,7 +321,7 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 		if managed {
 			err = device.SetPropertyManaged(true)
 		} else {
-			err = n.setUnmanaged(device, name)
+			err = setUnmanaged(nmhelper.Socket, name)
 		}
 		if err != nil {
 			klog.Errorf("failed to set device property managed to %v: %v", managed, err)
@@ -332,27 +334,11 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 	return nil
 }
 
-// setUnmanagedFunc returns the write that sets a device unmanaged: a request
-// to the nm-helper container when it is enabled, a direct D-Bus call otherwise.
-func setUnmanagedFunc(enableHelper bool, helperSocket string) func(gonetworkmanager.Device, string) error {
-	if !enableHelper {
-		return setUnmanagedDirect
+// setUnmanaged asks the nm-helper container to set a device unmanaged; it is
+// the only such write, cni-server never does it itself.
+func setUnmanaged(socket, name string) error {
+	if err := nmhelper.SetUnmanaged(socket, name); err != nil {
+		return fmt.Errorf("failed to set %s unmanaged: %w", name, err)
 	}
-	return func(_ gonetworkmanager.Device, name string) error {
-		if err := nmhelper.SetUnmanaged(helperSocket, name); err != nil {
-			return fmt.Errorf("failed to set %s unmanaged: %w", name, err)
-		}
-		return nil
-	}
-}
-
-// setUnmanagedDirect is denied on a default polkit setup: NetworkManager
-// authorizes this write without polkit only for UID 0, and cni-server runs as UID 65534.
-func setUnmanagedDirect(device gonetworkmanager.Device, name string) error {
-	err := device.SetPropertyManaged(false)
-	var dbusErr godbus.Error
-	if errors.As(err, &dbusErr) && dbusErr.Name == "org.freedesktop.NetworkManager.PermissionDenied" {
-		return fmt.Errorf("NetworkManager denied setting %s unmanaged: enable the NetworkManager helper (ENABLE_NM_HELPER in install.sh, func.ENABLE_NM_HELPER or features.enableNmHelper in the charts) or mark %s unmanaged on the host: %w", name, name, err)
-	}
-	return err
+	return nil
 }

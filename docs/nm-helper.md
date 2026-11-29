@@ -1,29 +1,41 @@
 # NetworkManager helper
 
-Before a ProviderNetwork moves a host NIC into its OVS bridge, `cni-server` sets
-the NIC unmanaged in NetworkManager, so that NetworkManager does not restore the
-addresses and routes that move to the bridge. The step is one D-Bus write of the
-device's `Managed` property. NetworkManager authorizes that write without polkit
-only for UID 0. Since v1.17, `cni-server` runs as UID 65534, so with the default
-polkit policy NetworkManager rejects the write with
-`org.freedesktop.NetworkManager.PermissionDenied` and the ProviderNetwork fails.
+Before a ProviderNetwork moves a host NIC into its OVS bridge, the NIC must be
+unmanaged in NetworkManager, so that NetworkManager does not restore the
+addresses and routes that move to the bridge. Setting it is one D-Bus write of
+the device's `Managed` property. NetworkManager authorizes that write without
+polkit only for UID 0. Since v1.17, `cni-server` runs as UID 65534, so with the
+default polkit policy NetworkManager rejects that write from `cni-server` with
+`org.freedesktop.NetworkManager.PermissionDenied`.
 
-The optional `nm-helper` container does this one write as root. `cni-server`
-keeps the rest of the NetworkManager logic: device lookup, the checks that can
-skip the write, and the IP configuration signals that trigger a new transfer. It
-sends only the final write to the helper.
+The optional `nm-helper` container does this one write as root. With the helper
+enabled, `cni-server` keeps the rest of the NetworkManager logic: device lookup,
+the checks that can skip the write, and the IP configuration signals that
+trigger a new transfer. It sends only the final write to the helper.
 
 The legacy chart's `func.ENABLE_NM_HELPER`, the v2 chart's
 `features.enableNmHelper`, and the installer's `ENABLE_NM_HELPER` control the
 daemon flag `--enable-nm-helper`, the helper container, the socket mounts and
-the socket volume. All three default to `false`. When the helper is disabled,
-`cni-server` writes to NetworkManager directly, as before. If NetworkManager
-denies that write, the error names the NIC and both fixes: enable the helper, or
-mark the NIC unmanaged on the host, for example with
-`unmanaged-devices=interface-name:<nic>` in the `[keyfile]` section of a file in
-`/etc/NetworkManager/conf.d/`. When the helper is enabled, `cni-server` never
-falls back to the direct write. A failed request fails the ProviderNetwork
-setup, and the ProviderNetwork handler retries it.
+the socket volume. All three default to `false`. When the switch is off,
+`cni-server` does not use NetworkManager at all: it opens no D-Bus connection,
+makes no NetworkManager queries, writes nothing, and does not move addresses and
+routes back to the bridge when NetworkManager changes the NIC's IP
+configuration. A NIC that NetworkManager manages can then get them back, for
+example when its DHCP lease renews. Before you create a ProviderNetwork with the
+switch off, make NetworkManager leave the NIC alone persistently, for example
+with `unmanaged-devices=interface-name:<nic>` in the `[keyfile]` section of a
+file in `/etc/NetworkManager/conf.d/`, or with a udev rule that sets
+`ENV{NM_UNMANAGED}=1`. NetworkManager then also stops the NIC's DHCP client.
+Earlier releases set the NIC unmanaged at run time, which NetworkManager forgets
+when the node reboots, so a NIC that `nmcli` shows as unmanaged before an
+upgrade can be managed again after the next reboot. Turn the switch on instead
+for a NIC with a VLAN interface that NetworkManager manages, a team device, or a
+NIC with DNS servers on NetworkManager 1.18. `cni-server` never sets these NICs
+unmanaged, because NetworkManager would take the VLAN interface down or drop the
+DNS servers, and moves the addresses back instead. When the switch is on, the
+helper does the only write, and `cni-server` never writes to NetworkManager
+itself. A failed request fails the ProviderNetwork setup, and the ProviderNetwork
+handler retries it.
 
 The helper is the `kube-ovn-nm-helper` binary from the same image. It runs as
 UID 0 with primary GID 65534, is not privileged, keeps

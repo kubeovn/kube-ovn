@@ -1756,7 +1756,7 @@ true
 false
 </pre>
 </td>
-			<td>Enable the NetworkManager helper, which sets ProviderNetwork NICs unmanaged as root</td>
+			<td>Enable the NetworkManager helper, which sets ProviderNetwork NICs unmanaged as root. When disabled, cni-server does not use NetworkManager</td>
 		</tr>
 		<tr>
 			<td>features.enableOvnInterconnections</td>
