@@ -97,11 +97,7 @@ func InitMirror(config *Configuration) error {
 	return configureEmptyMirror(config.MirrorNic, config.MTU)
 }
 
-func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []string, exchangeLinkName, macLearningFallback bool, vlanInterfaceMap map[string]int) (int, error) { // create and configure external bridge
-	if err := validateProviderVlanInterfaceMap(vlanInterfaceMap); err != nil {
-		return 0, err
-	}
-
+func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []string, exchangeLinkName, macLearningFallback bool) (int, error) { // create and configure external bridge
 	brName := util.ExternalBridgeName(provider)
 	if exchangeLinkName {
 		exchanged, err := c.changeProviderNicName(nic, brName)
@@ -115,7 +111,7 @@ func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []strin
 	}
 
 	klog.V(3).Infof("configure external bridge %s", brName)
-	if err := c.configExternalBridge(provider, brName, nic, exchangeLinkName, macLearningFallback, vlanInterfaceMap); err != nil {
+	if err := c.configExternalBridge(provider, brName, nic, exchangeLinkName, macLearningFallback); err != nil {
 		errMsg := fmt.Errorf("failed to create and configure external bridge %s: %w", brName, err)
 		klog.Error(errMsg)
 		return 0, errMsg
@@ -137,19 +133,10 @@ func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []strin
 		return 0, errMsg
 	}
 
-	// add vlan interfaces to the external bridge
-	if len(vlanInterfaceMap) > 0 {
-		if err = c.configProviderVlanInterfaces(vlanInterfaceMap, brName); err != nil {
-			errMsg := fmt.Errorf("failed to add vlan interfaces to external bridge %s: %w", brName, err)
-			klog.Error(errMsg)
-			return 0, errMsg
-		}
-	}
-
 	return mtu, nil
 }
 
-func (c *Controller) ovsCleanProviderNetwork(provider, nic string, vlanInterfaces []string) error {
+func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 	mappings, err := getOvnMappings("ovn-bridge-mappings")
 	if err != nil {
 		klog.Error(err)
@@ -199,9 +186,13 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string, vlanInterface
 	}
 
 	if !isUserspaceDP {
-		ctx := providerVlanRestoreContext{provider: provider, bridge: brName, nic: nic, vlanInterfaces: vlanInterfaces}
-		if err := c.cleanProviderBridgePorts(ctx); err != nil {
-			return err
+		if output, err = ovs.Exec("list-ports", brName); err != nil {
+			return fmt.Errorf("failed to list ports of OVS bridge %s: %w: %q", brName, err, output)
+		}
+		for _, port := range providerBridgePorts(output) {
+			if err := c.cleanProviderBridgePort(port, brName); err != nil {
+				return err
+			}
 		}
 
 		// remove OVS bridge
@@ -227,19 +218,6 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string, vlanInterface
 	return removeOvnMapping("ovn-bridge-mappings", provider)
 }
 
-func (c *Controller) cleanProviderBridgePorts(ctx providerVlanRestoreContext) error {
-	output, err := ovs.Exec("list-ports", ctx.bridge)
-	if err != nil {
-		return fmt.Errorf("failed to list ports of OVS bridge %s: %w: %q", ctx.bridge, err, output)
-	}
-	for _, port := range providerBridgePorts(output) {
-		if err := c.cleanProviderBridgePort(port, ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func providerBridgePorts(output string) []string {
 	if output == "" {
 		return nil
@@ -247,7 +225,7 @@ func providerBridgePorts(output string) []string {
 	return slices.Collect(strings.SplitSeq(output, "\n"))
 }
 
-func (c *Controller) cleanProviderBridgePort(port string, ctx providerVlanRestoreContext) error {
+func (c *Controller) cleanProviderBridgePort(port, bridge string) error {
 	output, err := ovs.Exec("--data=bare", "--no-heading", "--columns=_uuid", "find", "port", "name="+port, `external-ids:ovn-localnet-port!=""`)
 	if err != nil {
 		return fmt.Errorf("failed to find OVS port %s: %w: %q", port, err, output)
@@ -255,25 +233,8 @@ func (c *Controller) cleanProviderBridgePort(port string, ctx providerVlanRestor
 	if output != "" {
 		return nil
 	}
-	owned, err := ovs.ValidatePortVendor(port)
-	if err != nil {
-		return fmt.Errorf("failed to check vendor of port %s: %w", port, err)
+	if err := c.removeProviderNic(port, bridge); err != nil {
+		return fmt.Errorf("failed to remove port %s from external bridge %s: %w", port, bridge, err)
 	}
-	switch providerBridgePortCleanupAction(port, ctx.bridge, owned) {
-	case providerBridgePortReject:
-		return fmt.Errorf("refusing to remove OVS bridge %s: VLAN-shaped port %s has different vendor", ctx.bridge, port)
-	case providerBridgePortRemoveVlan:
-		_, vlanID := util.IsVlanInternalPortForBridge(port, ctx.bridge)
-		klog.Infof("removing VLAN internal port %s (VLAN %d) from bridge %s", port, vlanID, ctx.bridge)
-		if err := c.removeProviderVlanInterface(port, ctx, vlanID); err != nil {
-			return fmt.Errorf("failed to remove VLAN internal port %s from external bridge %s: %w", port, ctx.bridge, err)
-		}
-	case providerBridgePortRemoveNic:
-		klog.Infof("removing ovs port %s from bridge %s", port, ctx.bridge)
-		if err := c.removeProviderNic(port, ctx.bridge); err != nil {
-			return fmt.Errorf("failed to remove port %s from external bridge %s: %w", port, ctx.bridge, err)
-		}
-	}
-	klog.Infof("ovs port %s has been removed from bridge %s", port, ctx.bridge)
 	return nil
 }
