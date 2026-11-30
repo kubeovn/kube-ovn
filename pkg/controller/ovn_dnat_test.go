@@ -144,6 +144,7 @@ func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 		name          string
 		externalIDs   map[string]string
 		missingStatus bool
+		detached      bool
 		vips          map[string]string
 		want          map[string]string
 	}{
@@ -151,7 +152,14 @@ func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 			name: "legacy", vips: map[string]string{"10.0.0.10:2222": "10.0.1.5:22"},
 		},
 		{
+			name: "legacy with unrelated IDs", externalIDs: map[string]string{"other-key": "other-value"},
+			vips: map[string]string{"10.0.0.10:2222": "10.0.1.5:22"},
+		},
+		{
 			name: "legacy empty",
+		},
+		{
+			name: "legacy empty detached", detached: true,
 		},
 		{
 			name: "legacy with missing status", missingStatus: true,
@@ -215,7 +223,9 @@ func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 			require.NoError(t, err)
 			lb.ExternalIDs = tt.externalIDs
 			require.NoError(t, nbClient.UpdateLoadBalancer(lb, &lb.ExternalIDs))
-			require.NoError(t, nbClient.LogicalRouterUpdateLoadBalancers(dnat.Spec.Vpc, ovsdb.MutateOperationInsert, dnat.Name))
+			if !tt.detached {
+				require.NoError(t, nbClient.LogicalRouterUpdateLoadBalancers(dnat.Spec.Vpc, ovsdb.MutateOperationInsert, dnat.Name))
+			}
 
 			require.NoError(t, ctrl.handleDelOvnDnatRule(dnat.Name))
 
@@ -223,16 +233,103 @@ func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 			require.NoError(t, err)
 			router, err := nbClient.GetLogicalRouter(dnat.Spec.Vpc, false)
 			require.NoError(t, err)
-			if tt.want == nil {
+			switch {
+			case tt.detached:
+				require.NotNil(t, got)
+				require.Equal(t, lb.UUID, got.UUID)
+				require.Empty(t, got.Vips)
+				require.Empty(t, router.LoadBalancer)
+			case tt.want == nil:
 				require.Nil(t, got)
 				require.Empty(t, router.LoadBalancer)
-			} else {
+			default:
 				require.NotNil(t, got)
 				require.Equal(t, tt.want, got.Vips)
 				require.Equal(t, []string{lb.UUID}, router.LoadBalancer)
 			}
 			getDnatAfterDeletion(t, ctrl, dnat.Name, false)
 		})
+	}
+}
+
+func TestDnatDelete_RouterAttachment(t *testing.T) {
+	t.Parallel()
+
+	for _, handler := range []struct {
+		name string
+		run  func(*Controller, string) error
+	}{
+		{name: "delete", run: (*Controller).handleDelOvnDnatRule},
+		{name: "update", run: (*Controller).handleUpdateOvnDnatRule},
+	} {
+		for _, tt := range []struct {
+			name              string
+			initiallyAttached bool
+		}{
+			{name: "stale monitor"},
+			{name: "concurrent detach", initiallyAttached: true},
+		} {
+			t.Run(handler.name+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				dnat := &kubeovnv1.OvnDnatRule{
+					Name:              "test-dnat",
+					Finalizers:        []string{util.KubeOVNControllerFinalizer},
+					DeletionTimestamp: new(metav1.Now()),
+					Status:            kubeovnv1.OvnDnatRuleStatus{Vpc: "test-vpc", Protocol: "tcp"},
+				}
+				ctrl, nbClient := newDnatDeletionController(t, dnat)
+				vpc := dnat.Status.Vpc
+				require.NoError(t, nbClient.CreateLogicalRouter(vpc))
+				require.NoError(t, nbClient.CreateLoadBalancer(dnat.Name, dnat.Status.Protocol))
+				const vip = "10.0.0.10:2222"
+				require.NoError(t, nbClient.LoadBalancerAddVip(dnat.Name, vip, "10.0.1.5:22"))
+				require.NoError(t, nbClient.LoadBalancerDeleteVip(dnat.Name, vip, true))
+				lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
+				require.NoError(t, err)
+				lb.ExternalIDs = nil
+				require.NoError(t, nbClient.UpdateLoadBalancer(lb, &lb.ExternalIDs))
+				updateAttachment := func(mutation ovsdb.Mutator) {
+					require.NoError(t, nbClient.LogicalRouterUpdateLoadBalancers(vpc, mutation, dnat.Name))
+				}
+				if tt.initiallyAttached {
+					updateAttachment(ovsdb.MutateOperationInsert)
+				}
+				snapshot, err := nbClient.GetLogicalRouter(vpc, false)
+				require.NoError(t, err)
+				provider := dnatRouterAttachmentProvider{Provider: nbClient, snapshot: snapshot}
+				if tt.initiallyAttached {
+					require.Contains(t, snapshot.LoadBalancer, lb.UUID)
+					provider.beforeCleanup = func() { updateAttachment(ovsdb.MutateOperationDelete) }
+				} else {
+					require.Empty(t, snapshot.LoadBalancer)
+					updateAttachment(ovsdb.MutateOperationInsert)
+				}
+				ctrl.OVNNbTables = provider
+
+				var timedOut *ovsdb.TimedOut
+				require.ErrorAs(t, handler.run(ctrl, dnat.Name), &timedOut)
+				getDnatAfterDeletion(t, ctrl, dnat.Name, true)
+				got, err := nbClient.GetLoadBalancer(dnat.Name, false)
+				require.NoError(t, err)
+				require.Equal(t, lb.UUID, got.UUID)
+
+				ctrl.OVNNbTables = nbClient
+				require.NoError(t, handler.run(ctrl, dnat.Name))
+				getDnatAfterDeletion(t, ctrl, dnat.Name, false)
+				got, err = nbClient.GetLoadBalancer(dnat.Name, true)
+				require.NoError(t, err)
+				if tt.initiallyAttached {
+					require.NotNil(t, got)
+					require.Equal(t, lb.UUID, got.UUID)
+				} else {
+					require.Nil(t, got)
+				}
+				router, err := nbClient.GetLogicalRouter(vpc, false)
+				require.NoError(t, err)
+				require.Empty(t, router.LoadBalancer)
+			})
+		}
 	}
 }
 
@@ -301,6 +398,49 @@ func getDnatAfterDeletion(t *testing.T, ctrl *Controller, name string, hasFinali
 	} else {
 		require.NotContains(t, dnat.Finalizers, util.KubeOVNControllerFinalizer)
 	}
+}
+
+type dnatRouterAttachmentProvider struct {
+	table.Provider
+	snapshot      *ovnnb.LogicalRouter
+	beforeCleanup func()
+}
+
+func (p dnatRouterAttachmentProvider) Table(prototype model.Model) table.Handle {
+	handle := p.Provider.Table(prototype)
+	switch prototype.(type) {
+	case *ovnnb.LogicalRouter:
+		return frozenDnatRouterHandle{Handle: handle, snapshot: p.snapshot}
+	case *ovnnb.LoadBalancer:
+		return dnatCleanupHandle{Handle: handle, beforeCleanup: p.beforeCleanup}
+	default:
+		return handle
+	}
+}
+
+type frozenDnatRouterHandle struct {
+	table.Handle
+	snapshot *ovnnb.LogicalRouter
+}
+
+func (h frozenDnatRouterHandle) Filter(_ context.Context, pred, result any) error {
+	if pred.(func(*ovnnb.LogicalRouter) bool)(h.snapshot) {
+		rows := result.(*[]ovnnb.LogicalRouter)
+		*rows = append(*rows, *h.snapshot)
+	}
+	return nil
+}
+
+type dnatCleanupHandle struct {
+	table.Handle
+	beforeCleanup func()
+}
+
+func (h dnatCleanupHandle) Transact(ctx context.Context, method string, operations ...ovsdb.Operation) error {
+	if h.beforeCleanup != nil {
+		h.beforeCleanup()
+	}
+	return h.Handle.Transact(ctx, method, operations...)
 }
 
 type frozenDnatLoadBalancerProvider struct {
