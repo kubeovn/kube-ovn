@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -245,11 +247,6 @@ func (c *Controller) handleDelOvnDnatRule(key string) error {
 		klog.Error(err)
 		return err
 	}
-	if cachedDnat.Status.Vpc == "" {
-		err := fmt.Errorf("failed to delete dnat %s, no vpc", cachedDnat.Name)
-		klog.Error(err)
-		return err
-	}
 	if err := c.deleteDnatLoadBalancer(cachedDnat); err != nil {
 		return err
 	}
@@ -276,15 +273,6 @@ func (c *Controller) handleUpdateOvnDnatRule(key string) error {
 	// Handle deletion first (for DNATs with finalizers)
 	if !cachedDnat.DeletionTimestamp.IsZero() {
 		klog.Infof("handle deleting ovn dnat %s", key)
-		if cachedDnat.Status.Vpc == "" {
-			// Already cleaned, just remove finalizer
-			if err = c.handleDelOvnDnatFinalizer(cachedDnat); err != nil {
-				klog.Errorf("failed to remove finalizer for ovn dnat %s, %v", cachedDnat.Name, err)
-				return err
-			}
-			return nil
-		}
-
 		if err := c.deleteDnatLoadBalancer(cachedDnat); err != nil {
 			return err
 		}
@@ -591,36 +579,172 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 func (c *Controller) deleteDnatLoadBalancer(dnat *kubeovnv1.OvnDnatRule) error {
 	lb, err := c.getLoadBalancer(dnat.Name, true)
 	if err != nil {
-		klog.Errorf("failed to get load balancer for ovn dnat %s: %v", dnat.Name, err)
-		return err
+		return fmt.Errorf("get load balancer for ovn dnat %s: %w", dnat.Name, err)
 	}
-	if lb == nil || lb.ExternalIDs["vendor"] != util.CniTypeName {
+	byName := ovsdb.NewCondition("name", ovsdb.ConditionEqual, dnat.Name)
+	if lb == nil {
+		// A cache miss can also precede the monitor update for a newly created row.
+		return c.transactDnatCleanup(dnat.Name, ovsdb.Operation{
+			Op: ovsdb.OperationWait, Table: ovnnb.LoadBalancerTable, Timeout: new(0),
+			Where: []ovsdb.Condition{byName}, Columns: []string{"_uuid"},
+			Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{},
+		})
+	}
+
+	managed := lb.ExternalIDs["vendor"] == util.CniTypeName
+	if !managed && len(lb.ExternalIDs) != 0 {
 		return nil
 	}
 
-	// IPv4 and IPv6 DNAT share one load balancer. Remove only this rule's VIPs.
-	for _, ip := range []string{dnat.Status.V4Eip, dnat.Status.V6Eip} {
-		if ip == "" || dnat.Status.ExternalPort == "" {
-			continue
+	needsOwnershipProof := !managed || dnat.Status.Vpc == ""
+	var ops []ovsdb.Operation
+	vipsToRemove := make(map[string]string)
+	if len(lb.Vips) != 0 {
+		ruleVIPs, err := c.dnatCleanupVIPs(dnat)
+		if err != nil {
+			return err
 		}
-		vip := net.JoinHostPort(ip, dnat.Status.ExternalPort)
-		if err := c.deleteLoadBalancerVIP(dnat.Name, vip, true); err != nil {
-			klog.Errorf("failed to delete vip %s for ovn dnat %s: %v", vip, dnat.Name, err)
+		for vip, target := range ruleVIPs {
+			if current, ok := lb.Vips[vip]; ok && ((!needsOwnershipProof && target.applied) || (target.backend != "" && current == target.backend)) {
+				vipsToRemove[vip] = current
+			}
+		}
+	} else if needsOwnershipProof {
+		// An empty row without the vendor or applied VPC needs evidence from the rule's router.
+		ops, err = c.dnatRouterAttachmentGuard(dnat, lb)
+		if err != nil || len(ops) == 0 {
 			return err
 		}
 	}
 
-	// An empty load balancer is a root row. Deleting it also removes its weak
-	// references from logical routers.
-	empty := func(row *ovnnb.LoadBalancer) bool {
-		return row.UUID == lb.UUID && len(row.Vips) == 0
-	}
-	if err := c.deleteFiltered(&ovnnb.LoadBalancer{}, "lb-del",
-		func() error { return c.OVNNbClient.DeleteLoadBalancers(empty) }, empty); err != nil {
-		klog.Errorf("failed to delete load balancer for ovn dnat %s: %v", dnat.Name, err)
+	cleanup, err := dnatLoadBalancerCleanupOps(lb, vipsToRemove, byName, needsOwnershipProof)
+	if err != nil {
 		return err
 	}
+	return c.transactDnatCleanup(dnat.Name, append(ops, cleanup...)...)
+}
+
+func (c *Controller) dnatRouterAttachmentGuard(dnat *kubeovnv1.OvnDnatRule, lb *ovnnb.LoadBalancer) ([]ovsdb.Operation, error) {
+	vpc := cmp.Or(dnat.Status.Vpc, dnat.Spec.Vpc)
+	protocol := cmp.Or(dnat.Status.Protocol, dnat.Spec.Protocol)
+	if vpc == "" || protocol == "" || lb.Protocol == nil || !strings.EqualFold(protocol, *lb.Protocol) {
+		return nil, nil
+	}
+	router, err := c.getLogicalRouter(vpc, true)
+	if err != nil {
+		return nil, err
+	}
+	if router == nil || !slices.Contains(router.LoadBalancer, lb.UUID) {
+		return nil, nil
+	}
+	uuid := ovsdb.UUID{GoUUID: router.UUID}
+	return []ovsdb.Operation{{
+		Op: ovsdb.OperationWait, Table: ovnnb.LogicalRouterTable, Timeout: new(0),
+		Where: []ovsdb.Condition{
+			ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, uuid),
+			ovsdb.NewCondition("name", ovsdb.ConditionEqual, vpc),
+			ovsdb.NewCondition("load_balancer", ovsdb.ConditionIncludes, ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: lb.UUID}}}),
+		},
+		Columns: []string{"_uuid"}, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{{"_uuid": uuid}},
+	}}, nil
+}
+
+func dnatLoadBalancerCleanupOps(lb *ovnnb.LoadBalancer, vipsToRemove map[string]string, byName ovsdb.Condition, needsOwnershipProof bool) ([]ovsdb.Operation, error) {
+	// Compare the monitored snapshot on the server before changing anything.
+	// If it changed, the worker retries with the finalizer still present.
+	uuid := ovsdb.UUID{GoUUID: lb.UUID}
+	byUUID := ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, uuid)
+	observedVIPs, err := ovsdb.NewOvsMap(lb.Vips)
+	if err != nil {
+		return nil, err
+	}
+	observedIDs, err := ovsdb.NewOvsMap(lb.ExternalIDs)
+	if err != nil {
+		return nil, err
+	}
+	where := []ovsdb.Condition{
+		byName,
+		byUUID,
+		ovsdb.NewCondition("vips", ovsdb.ConditionEqual, observedVIPs),
+		ovsdb.NewCondition("external_ids", ovsdb.ConditionEqual, observedIDs),
+	}
+	if needsOwnershipProof && len(lb.Vips) == 0 {
+		where = append(where, ovsdb.NewCondition("protocol", ovsdb.ConditionEqual, ovsdb.OvsSet{GoSet: []any{*lb.Protocol}}))
+	}
+	ops := []ovsdb.Operation{{
+		Op: ovsdb.OperationWait, Table: ovnnb.LoadBalancerTable, Timeout: new(0),
+		Where:   where,
+		Columns: []string{"_uuid"}, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{{"_uuid": uuid}},
+	}}
+	if len(vipsToRemove) == len(lb.Vips) {
+		// The wait proves that every VIP belongs to this rule (or the row is
+		// empty). Deleting the row also removes its weak router references.
+		ops = append(ops, ovsdb.Operation{
+			Op: ovsdb.OperationDelete, Table: ovnnb.LoadBalancerTable, Where: []ovsdb.Condition{byUUID},
+		})
+	} else if len(vipsToRemove) != 0 {
+		vips, err := ovsdb.NewOvsMap(vipsToRemove)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, ovsdb.Operation{
+			Op: ovsdb.OperationMutate, Table: ovnnb.LoadBalancerTable, Where: []ovsdb.Condition{byUUID},
+			Mutations: []ovsdb.Mutation{*ovsdb.NewMutation("vips", ovsdb.MutateOperationDelete, vips)},
+		})
+	}
+	return ops, nil
+}
+
+func (c *Controller) transactDnatCleanup(name string, ops ...ovsdb.Operation) error {
+	const method = "dnat-lb-del"
+	var err error
+	if c.OVNNbTables == nil {
+		err = c.OVNNbClient.Transact(method, ops)
+	} else {
+		err = c.transactOps(&ovnnb.LoadBalancer{}, method, ops...)
+	}
+	if err != nil {
+		return fmt.Errorf("clean up load balancer for ovn dnat %s: %w", name, err)
+	}
 	return nil
+}
+
+type dnatCleanupVIP struct {
+	backend string
+	applied bool
+}
+
+func (c *Controller) dnatCleanupVIPs(dnat *kubeovnv1.OvnDnatRule) (map[string]dnatCleanupVIP, error) {
+	externalPort := cmp.Or(dnat.Status.ExternalPort, dnat.Spec.ExternalPort)
+	if externalPort == "" {
+		return nil, nil
+	}
+	v4EIP, v6EIP := dnat.Status.V4Eip, dnat.Status.V6Eip
+	v4IP := cmp.Or(dnat.Status.V4Ip, dnat.Spec.V4Ip)
+	v6IP := cmp.Or(dnat.Status.V6Ip, dnat.Spec.V6Ip)
+	if dnat.Spec.OvnEip != "" && ((v4EIP == "" && v4IP != "") || (v6EIP == "" && v6IP != "") || (v4EIP == "" && v6EIP == "")) {
+		eip, err := c.ovnEipsLister.Get(dnat.Spec.OvnEip)
+		if err == nil {
+			v4EIP = cmp.Or(v4EIP, eip.Status.V4Ip)
+			v6EIP = cmp.Or(v6EIP, eip.Status.V6Ip)
+		} else if !k8serrors.IsNotFound(err) {
+			return nil, err
+		}
+	}
+	internalPort := cmp.Or(dnat.Status.InternalPort, dnat.Spec.InternalPort)
+	vips := make(map[string]dnatCleanupVIP, 2)
+	for _, addresses := range [][3]string{{v4EIP, v4IP, dnat.Status.V4Eip}, {v6EIP, v6IP, dnat.Status.V6Eip}} {
+		externalIP, internalIP, statusEIP := addresses[0], addresses[1], addresses[2]
+		if externalIP == "" {
+			continue
+		}
+		target := dnatCleanupVIP{applied: statusEIP != "" && dnat.Status.ExternalPort != ""}
+		if internalIP != "" && internalPort != "" {
+			target.backend = net.JoinHostPort(internalIP, internalPort)
+		}
+		vips[net.JoinHostPort(externalIP, externalPort)] = target
+	}
+	return vips, nil
 }
 
 func (c *Controller) syncOvnDnatFinalizer(cl client.Client) error {
