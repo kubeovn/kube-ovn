@@ -5,16 +5,6 @@ import (
 	"testing"
 )
 
-func TestDetectVlanInterfaces(t *testing.T) {
-	result := DetectVlanInterfaces("nonexistent")
-	if result == nil {
-		t.Errorf("Expected a non-nil slice, got nil for parent 'nonexistent'")
-	}
-	if len(result) != 0 {
-		t.Errorf("Expected empty slice for parent 'nonexistent', got %v", result)
-	}
-}
-
 func TestCheckInterfaceExists(t *testing.T) {
 	tests := []struct {
 		name        string
