@@ -69,19 +69,6 @@ func (c *Controller) listVswitchInterfaces(filter func(*vswitch.Interface) bool)
 	return rows, err
 }
 
-func (c *Controller) getVswitchPortExternalID(name, key string) (string, error) {
-	ports, err := c.listVswitchPorts(func(row *vswitch.Port) bool {
-		return row.Name == name
-	})
-	if err != nil {
-		return "", err
-	}
-	if len(ports) == 0 {
-		return "", nil
-	}
-	return ports[0].ExternalIDs[key], nil
-}
-
 func cleanVswitchDuplicatePort(provider table.Provider, ifaceID, portName string) error {
 	if provider == nil {
 		return errors.New("vswitch table provider is nil")
@@ -129,16 +116,6 @@ func (c *Controller) vswitchBridgeExists(name string) (bool, error) {
 		return false, err
 	}
 	return len(bridges) != 0, nil
-}
-
-func (c *Controller) vswitchPortExists(name string) (bool, error) {
-	ports, err := c.listVswitchPorts(func(port *vswitch.Port) bool {
-		return port.Name == name
-	})
-	if err != nil {
-		return false, err
-	}
-	return len(ports) != 0, nil
 }
 
 func (c *Controller) validateVswitchPortVendor(name string) (bool, error) {

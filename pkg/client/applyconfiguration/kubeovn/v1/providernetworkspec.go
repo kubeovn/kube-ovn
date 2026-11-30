@@ -37,10 +37,6 @@ type ProviderNetworkSpecApplyConfiguration struct {
 	ExchangeLinkName *bool `json:"exchangeLinkName,omitempty"`
 	// Automatically create VLAN subinterfaces
 	AutoCreateVlanSubinterfaces *bool `json:"autoCreateVlanSubinterfaces,omitempty"`
-	// Enable automatic detection and preservation of VLAN interfaces
-	PreserveVlanInterfaces *bool `json:"preserveVlanInterfaces,omitempty"`
-	// Optional explicit list of VLAN interface names to preserve (e.g., eth0.10, bond0.20)
-	VlanInterfaces []string `json:"vlanInterfaces,omitempty"`
 }
 
 // ProviderNetworkSpecApplyConfiguration constructs a declarative configuration of the ProviderNetworkSpec type for use with
@@ -101,23 +97,5 @@ func (b *ProviderNetworkSpecApplyConfiguration) WithExchangeLinkName(value bool)
 // If called multiple times, the AutoCreateVlanSubinterfaces field is set to the value of the last call.
 func (b *ProviderNetworkSpecApplyConfiguration) WithAutoCreateVlanSubinterfaces(value bool) *ProviderNetworkSpecApplyConfiguration {
 	b.AutoCreateVlanSubinterfaces = &value
-	return b
-}
-
-// WithPreserveVlanInterfaces sets the PreserveVlanInterfaces field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the PreserveVlanInterfaces field is set to the value of the last call.
-func (b *ProviderNetworkSpecApplyConfiguration) WithPreserveVlanInterfaces(value bool) *ProviderNetworkSpecApplyConfiguration {
-	b.PreserveVlanInterfaces = &value
-	return b
-}
-
-// WithVlanInterfaces adds the given value to the VlanInterfaces field in the declarative configuration
-// and returns the receiver, so that objects can be build by chaining "With" function invocations.
-// If called multiple times, values provided by each call will be appended to the VlanInterfaces field.
-func (b *ProviderNetworkSpecApplyConfiguration) WithVlanInterfaces(values ...string) *ProviderNetworkSpecApplyConfiguration {
-	for i := range values {
-		b.VlanInterfaces = append(b.VlanInterfaces, values[i])
-	}
 	return b
 }

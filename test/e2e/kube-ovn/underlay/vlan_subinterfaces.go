@@ -275,41 +275,6 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		providerNetworkClient.DeleteSync(providerNetworkName)
 	})
 
-	framework.ConformanceIt(`should preserve auto-created subinterfaces when preserveVlanInterfaces is true`, func() {
-		f.SkipVersionPriorTo(1, 15, "preserveVlanInterfaces is not supported before 1.15.0")
-		providerNetworkName := allocProviderNetworkName()
-		pnDefaultInterface := pnDefaultParentInterface
-		vlanID := "200"
-		vlanInterface := pnDefaultInterface + "." + vlanID
-
-		customInterfaces := makeCustomInterfaceMap(vlanID, nodeInterfaces)
-		pn := createVlanSubinterfaceTestProviderNetwork(providerNetworkName, pnDefaultInterface, true, customInterfaces)
-		pn.Spec.PreserveVlanInterfaces = true
-		pn = providerNetworkClient.CreateSync(pn)
-
-		framework.ExpectTrue(providerNetworkClient.WaitToBeReady(providerNetworkName, time.Minute))
-
-		for _, node := range readyKindNodes {
-			nodeName := node.Name()
-			nodeIface := nodeInterfaceNameFor(nodeName, vlanInterface, nodeInterfaces)
-			framework.ExpectTrue(vlanSubinterfaceExists(kindNodeMap, nodeName, nodeIface), fmt.Sprintf("VLAN subinterface %s should exist on node %s", nodeIface, nodeName))
-			framework.ExpectTrue(isKubeOVNAutoCreatedInterface(kindNodeMap, nodeName, nodeIface), fmt.Sprintf("VLAN subinterface %s should be created by Kube-OVN on node %s", nodeIface, nodeName))
-		}
-
-		original := pn.DeepCopy()
-		pn.Spec.CustomInterfaces = buildCustomInterfaces(makeCustomInterfaceMap("", nodeInterfaces))
-		providerNetworkClient.Patch(original, pn)
-		framework.ExpectTrue(providerNetworkClient.WaitToBeReady(providerNetworkName, time.Minute))
-
-		for _, node := range readyKindNodes {
-			nodeName := node.Name()
-			nodeIface := nodeInterfaceNameFor(nodeName, vlanInterface, nodeInterfaces)
-			framework.ExpectTrue(vlanSubinterfaceExists(kindNodeMap, nodeName, nodeIface), fmt.Sprintf("VLAN subinterface %s should be preserved on node %s", nodeIface, nodeName))
-		}
-
-		providerNetworkClient.DeleteSync(providerNetworkName)
-	})
-
 	framework.ConformanceIt(`should not cleanup existing subinterfaces when autoCreateVlanSubinterfaces set to false`, func() {
 		f.SkipVersionPriorTo(1, 14, "vlan subinterfaces are not supported before 1.14.0")
 		providerNetworkName := allocProviderNetworkName()
