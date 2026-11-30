@@ -4,12 +4,14 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 
 	"github.com/kubeovn/kube-ovn/pkg/nmhelper"
 )
@@ -29,8 +31,64 @@ func TestNetworkManagerSyncerDisabled(t *testing.T) {
 	require.Zero(t, connections.Load())
 
 	// The switch on connects, so the check above can see a connection.
-	newNetworkManagerSyncer(true)
+	newNetworkManagerSyncer(true).Run(func(string, string, bool) (int, error) { return 0, nil })
 	require.Eventually(t, func() bool { return connections.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// With the switch on, SetManaged must fail while cni-server cannot reach
+// NetworkManager, so that ProviderNetwork setup does not go ahead without the
+// helper's write, and must connect again on the next call, because
+// NetworkManager may start after cni-server.
+func TestNetworkManagerSyncerRetriesConnection(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "missing.sock"))
+	syncer := newNetworkManagerSyncer(true)
+	syncer.Run(func(string, string, bool) (int, error) { return 0, nil })
+	err := syncer.SetManaged("eth0", false)
+	require.ErrorIs(t, err, errNetworkManagerUnavailable)
+	require.ErrorContains(t, err, "cannot use NetworkManager on this node: failed to connect to system bus: ")
+	require.ErrorContains(t, err, "; start NetworkManager or disable the helper")
+
+	connections := systemBus(t)
+	for i := int32(1); i <= 2; i++ {
+		require.ErrorIs(t, syncer.SetManaged("eth0", false), errNetworkManagerUnavailable)
+		require.Eventually(t, func() bool { return connections.Load() == i }, 5*time.Second, 10*time.Millisecond)
+	}
+}
+
+// Cleanup renames the NIC back while cni-server cannot reach NetworkManager, and
+// setup still fails closed.
+func TestChangeProviderNicNameWithoutNetworkManager(t *testing.T) {
+	const helperEnv = "KUBE_OVN_NM_RENAME_TEST_HELPER"
+	if os.Getenv(helperEnv) != "1" {
+		// Keep network devices in a disposable network namespace.
+		args := []string{"--user", "--map-root-user", "--net"}
+		if output, err := exec.Command("unshare", append(args, "true")...).CombinedOutput(); err != nil {
+			t.Skipf("user/network namespaces are unavailable: %v: %s", err, output)
+		}
+		binary, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.Command("unshare", append(args, binary, "-test.run=^TestChangeProviderNicNameWithoutNetworkManager$", "-test.v")...)
+		cmd.Env = append(os.Environ(), helperEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		t.Logf("%s", output)
+		return
+	}
+
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "missing.sock"))
+	require.NoError(t, netlink.LinkAdd(&netlink.Dummy{Name: "br-test"}))
+	controller := &Controller{nmSyncer: newNetworkManagerSyncer(true)}
+
+	_, err := controller.changeProviderNicName("br-test", "eth-test", false)
+	require.ErrorIs(t, err, errNetworkManagerUnavailable)
+	_, err = netlink.LinkByName("br-test")
+	require.NoError(t, err, "setup must not rename the NIC without NetworkManager")
+
+	exchanged, err := controller.changeProviderNicName("br-test", "eth-test", true)
+	require.NoError(t, err)
+	require.True(t, exchanged)
+	_, err = netlink.LinkByName("eth-test")
+	require.NoError(t, err)
 }
 
 func TestSetUnmanagedThroughHelper(t *testing.T) {

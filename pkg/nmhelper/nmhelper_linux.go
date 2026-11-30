@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"golang.org/x/sys/unix"
+	"k8s.io/klog/v2"
 )
 
 const Socket = "/run/kube-ovn-nm-helper/nm-helper.sock"
@@ -71,12 +72,18 @@ func Serve(listener *net.UnixListener, setUnmanaged func(iface string) error) er
 		go func() {
 			defer func() { <-slots }()
 			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			// Without the deadline, the request could block its worker forever.
+			if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+				klog.Errorf("failed to set the NetworkManager helper request deadline, dropping the request: %v", err)
+				return
+			}
 			reply := "ok"
 			if err := handle(conn, setUnmanaged); err != nil {
 				reply = err.Error()
 			}
-			_, _ = conn.Write([]byte(reply))
+			if _, err := conn.Write([]byte(reply)); err != nil {
+				klog.Errorf("failed to send NetworkManager helper reply %q: %v", reply, err)
+			}
 		}()
 	}
 }
