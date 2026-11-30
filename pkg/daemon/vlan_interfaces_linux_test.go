@@ -68,14 +68,16 @@ func TestNonRootVlanLifecycle(t *testing.T) {
 	foreign := &netlink.Vlan{Name: "vlan-test.400", ParentIndex: parent.Index, VlanId: 400}
 	require.NoError(t, netlink.LinkAdd(foreign))
 	require.NoError(t, netlink.LinkSetAlias(foreign, "kube-ovn:other-provider"))
-	require.NoError(t, controller.cleanupAutoCreatedVlanInterfaces("test-provider", names[0], map[string]int{names[1]: 200}))
-	for _, name := range []string{names[0], names[1], foreign.Name} {
+	require.NoError(t, controller.cleanupAutoCreatedVlanInterfaces("test-provider", names[0]))
+	for _, name := range []string{names[0], foreign.Name} {
 		_, err := netlink.LinkByName(name)
 		require.NoError(t, err)
 	}
-	_, err = netlink.LinkByName(names[2])
-	require.ErrorAs(t, err, new(netlink.LinkNotFoundError))
-	require.NoError(t, controller.cleanupAutoCreatedVlanInterfaces("test-provider", "", nil))
+	for _, name := range names[1:] {
+		_, err := netlink.LinkByName(name)
+		require.ErrorAs(t, err, new(netlink.LinkNotFoundError))
+	}
+	require.NoError(t, controller.cleanupAutoCreatedVlanInterfaces("test-provider", ""))
 	for _, name := range names[:2] {
 		_, err := netlink.LinkByName(name)
 		require.ErrorAs(t, err, new(netlink.LinkNotFoundError))

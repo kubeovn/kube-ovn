@@ -154,51 +154,6 @@ func parsePatchLabels(t *testing.T, patchBytes []byte) map[string]*string {
 	return raw.Metadata.Labels
 }
 
-func TestCleanProviderNetworkPatchIncludesVlanIntLabel(t *testing.T) {
-	t.Parallel()
-
-	pnName := "test-pn"
-	nodeName := "test-node"
-
-	node := &v1.Node{
-		Name: nodeName,
-		Labels: map[string]string{
-			fmt.Sprintf(util.ProviderNetworkReadyTemplate, pnName):   "true",
-			fmt.Sprintf(util.ProviderNetworkVlanIntTemplate, pnName): "true",
-		},
-	}
-	fakeClient := fake.NewSimpleClientset(node)
-
-	c := &Controller{
-		config: &Configuration{KubeClient: fakeClient},
-	}
-	pn := &kubeovnv1.ProviderNetwork{
-		Name: pnName,
-		Spec: kubeovnv1.ProviderNetworkSpec{DefaultInterface: "eth0"},
-	}
-
-	// PatchLabels is called before ovsCleanProviderNetwork, so the patch is
-	// captured even when ovsCleanProviderNetwork fails in a test environment.
-	_ = c.cleanProviderNetwork(pn, node)
-
-	vlanIntKey := fmt.Sprintf(util.ProviderNetworkVlanIntTemplate, pnName)
-	var patchFound bool
-	for _, action := range fakeClient.Actions() {
-		pa, ok := action.(k8stesting.PatchAction)
-		if !ok {
-			continue
-		}
-		labels := parsePatchLabels(t, pa.GetPatch())
-		val, exists := labels[vlanIntKey]
-		if exists {
-			require.Nil(t, val, "VlanIntTemplate label should be set to null (removal)")
-			patchFound = true
-			break
-		}
-	}
-	require.True(t, patchFound, "patch should include %s label cleanup", vlanIntKey)
-}
-
 func TestCleanProviderNetworkLabelConsistency(t *testing.T) {
 	t.Parallel()
 
@@ -210,7 +165,6 @@ func TestCleanProviderNetworkLabelConsistency(t *testing.T) {
 		fmt.Sprintf(util.ProviderNetworkReadyTemplate, pnName),
 		fmt.Sprintf(util.ProviderNetworkInterfaceTemplate, pnName),
 		fmt.Sprintf(util.ProviderNetworkMtuTemplate, pnName),
-		fmt.Sprintf(util.ProviderNetworkVlanIntTemplate, pnName),
 	}
 
 	labels := make(map[string]string)
