@@ -55,11 +55,6 @@ type ProviderNetworkSpec struct {
 	ExchangeLinkName bool `json:"exchangeLinkName,omitempty"`
 	// Automatically create VLAN subinterfaces
 	AutoCreateVlanSubinterfaces bool `json:"autoCreateVlanSubinterfaces,omitempty"`
-	// Enable automatic detection and preservation of VLAN interfaces
-	PreserveVlanInterfaces bool `json:"preserveVlanInterfaces,omitempty"`
-	// Optional explicit list of VLAN interface names to preserve (e.g., eth0.10, bond0.20)
-	// +kubebuilder:validation:Items={Type=string,Pattern=`^[a-zA-Z0-9_-]+\\.[0-9]{1,4}$`}
-	VlanInterfaces []string `json:"vlanInterfaces,omitempty"`
 }
 
 type ProviderNetworkCondition struct {

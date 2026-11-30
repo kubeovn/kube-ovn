@@ -2328,15 +2328,6 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
-              preserveVlanInterfaces:
-                description: Enable automatic detection and preservation of VLAN interfaces
-                type: boolean
-              vlanInterfaces:
-                description: Optional explicit list of VLAN interface names to preserve
-                  (e.g., eth0.10, bond0.20)
-                items:
-                  type: string
-                type: array
             required:
             - defaultInterface
             type: object
