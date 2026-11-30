@@ -2,6 +2,7 @@ package nmhelper
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,11 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/stretchr/testify/require"
+	"k8s.io/klog/v2"
 )
 
 func TestRequestValidation(t *testing.T) {
@@ -103,6 +106,46 @@ func TestServeRejectsUnauthorizedPeer(t *testing.T) {
 	// Authentication must reject this UID before reading any request payload.
 	require.Equal(t, "unauthorized NetworkManager helper peer", exchange(t, socket, nil))
 	require.Empty(t, calls, "unauthorized peers must not reach NetworkManager")
+}
+
+// A reply that cannot be sent must be logged. The client hangs up before Serve
+// accepts the connection, so the reply always fails, whatever the test's UID.
+func TestServeLogsFailedReply(t *testing.T) {
+	var logs syncBuffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logs)
+	t.Cleanup(func() { klog.SetOutput(os.Stderr); klog.LogToStderr(true) })
+
+	socket := filepath.Join(tempDir(t), "helper.sock")
+	listener, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: socket, Net: "unixpacket"})
+	require.NoError(t, err)
+	conn, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: socket, Net: "unixpacket"})
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	done := make(chan error, 1)
+	go func() { done <- Serve(listener, func(string) error { return nil }) }()
+	t.Cleanup(func() { _ = listener.Close(); require.ErrorIs(t, <-done, net.ErrClosed) })
+	require.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), "failed to send NetworkManager helper reply")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+type syncBuffer struct {
+	lock sync.Mutex
+	buf  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.buf.String()
 }
 
 // A stalled D-Bus must not hold the request, or it would keep its Serve worker.

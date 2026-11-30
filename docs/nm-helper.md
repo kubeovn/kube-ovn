@@ -28,14 +28,25 @@ file in `/etc/NetworkManager/conf.d/`, or with a udev rule that sets
 `ENV{NM_UNMANAGED}=1`. NetworkManager then also stops the NIC's DHCP client.
 Earlier releases set the NIC unmanaged at run time, which NetworkManager forgets
 when the node reboots, so a NIC that `nmcli` shows as unmanaged before an
-upgrade can be managed again after the next reboot. Turn the switch on instead
-for a NIC with a VLAN interface that NetworkManager manages, a team device, or a
-NIC with DNS servers on NetworkManager 1.18. `cni-server` never sets these NICs
-unmanaged, because NetworkManager would take the VLAN interface down or drop the
-DNS servers, and moves the addresses back instead. When the switch is on, the
-helper does the only write, and `cni-server` never writes to NetworkManager
-itself. A failed request fails the ProviderNetwork setup, and the ProviderNetwork
-handler retries it.
+upgrade can be managed again after the next reboot. `cni-server` never sets a
+NIC unmanaged if it has a VLAN interface that NetworkManager manages, if it is a
+team device, or if it has DNS servers on NetworkManager 1.18, because
+NetworkManager would take the VLAN interface down or drop the DNS servers. With
+the switch on, it moves the addresses back instead when NetworkManager changes
+the NIC's IP configuration. It learns about the change from the
+`PropertiesChanged` signals of the `IP4Config` and `IP6Config` interfaces, which
+NetworkManager removed in 1.32, so on NetworkManager 1.32 and later nothing
+moves the addresses back for these NICs. When the switch is on, the helper does
+the only write, and `cni-server` never writes to NetworkManager itself. A failed
+request fails the ProviderNetwork setup, and the ProviderNetwork handler retries
+it. With the switch on, `cni-server` also needs NetworkManager. Until it first
+reaches NetworkManager, for example because NetworkManager starts after
+`cni-server`, ProviderNetwork setup on the node fails with an error that says
+so. The handler retries it with its usual backoff, up to 1000 seconds between
+attempts, and `cni-server` tries to connect again each time. Renaming a NIC back
+during cleanup does not need NetworkManager. On a node that does not run
+NetworkManager, setup keeps failing, so add the node to the ProviderNetwork's
+`excludeNodes` or leave the switch off.
 
 The helper is the `kube-ovn-nm-helper` binary from the same image. It runs as
 UID 0 with primary GID 65534, is not privileged, keeps
