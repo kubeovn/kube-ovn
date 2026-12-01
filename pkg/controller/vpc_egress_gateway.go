@@ -44,6 +44,7 @@ const (
 	vegBFDInitCommand    = "chmod +t /usr/local/sbin && chmod 1777 /var/run/kube-ovn/bfdd-supervisor && bash /kube-ovn/init-vpc-egress-gateway.sh"
 	vegBFDDStateDir      = "/var/run/kube-ovn/bfdd-supervisor"
 	vegBFDDStateVolume   = "bfdd-supervisor-state"
+	vegBFDDMetricsPort   = "bfdd-metrics"
 	vegBFDDSupervisorBin = "/kube-ovn/kube-ovn-bfdd-supervisor"
 )
 
@@ -1323,7 +1324,7 @@ func genVpcEgressGatewayBFDDContainer(image, bfdIP string, minTX, minRX, multipl
 	runtimeProbeHandler := vpcEgressGatewayBFDDProbeHandler(useHTTPProbe)
 
 	container.Ports = []corev1.ContainerPort{{
-		Name:          "metrics",
+		Name:          vegBFDDMetricsPort,
 		ContainerPort: 10669,
 		Protocol:      corev1.ProtocolTCP,
 	}}
