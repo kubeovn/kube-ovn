@@ -38,3 +38,12 @@ tests:
       - contains:
           path: spec.template.spec.initContainers[1].command
           content: --install-cni-plugins=false
+
+  - it: exposes the legacy MAC learning fallback setting
+    template: agent/agent-daemonset.yaml
+    set:
+      features.enableMacLearningFallback: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --mac-learning-fallback=true
