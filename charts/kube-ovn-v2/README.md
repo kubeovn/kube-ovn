@@ -1636,6 +1636,7 @@ false
   "enableLiveMigrationOptimization": true,
   "enableLoadbalancer": true,
   "enableLoadbalancerService": false,
+  "enableMacLearningFallback": false,
   "enableNatGateways": true,
   "enableNetworkPolicies": true,
   "enableOvnInterconnections": false,
@@ -1729,6 +1730,15 @@ false
 </pre>
 </td>
 			<td>Enable Kube-OVN loadbalancer services (one forwarding Pod per LoadBalancer Service). Mutually exclusive with enableGwNftableLoadbalancerService; it needs a ClusterIP data plane behind it, either enableLoadbalancer or enableGwNftableServiceClusterIp.</td>
+		</tr>
+		<tr>
+			<td>features.enableMacLearningFallback</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Enable fallback to the legacy MAC learning mode.</td>
 		</tr>
 		<tr>
 			<td>features.enableNatGateways</td>
