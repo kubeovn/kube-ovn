@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net"
 	"reflect"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,10 +47,6 @@ func (c *Controller) enqueueAddIP(obj any) {
 	}
 	klog.V(3).Infof("enqueue update status subnet %s", ipObj.Spec.Subnet)
 	c.enqueueSubnetStatus(ipObj.Spec.Subnet, "IP")
-	for _, as := range ipObj.Spec.AttachSubnets {
-		klog.V(3).Infof("enqueue update attach status for subnet %s", as)
-		c.enqueueSubnetStatus(as, "IP")
-	}
 
 	key := cache.MetaObjectToName(ipObj).String()
 	klog.V(3).Infof("enqueue add ip %s", key)
@@ -61,7 +56,8 @@ func (c *Controller) enqueueAddIP(obj any) {
 func (c *Controller) enqueueUpdateIP(oldObj, newObj any) {
 	oldIP := oldObj.(*kubeovnv1.IP)
 	newIP := newObj.(*kubeovnv1.IP)
-	// ip can not change these specs below
+	// The update is already stored when this handler runs, so a change of these specs
+	// can only be reported. The handler then returns without enqueuing the ip.
 	if oldIP.Spec.Subnet != "" && newIP.Spec.Subnet != oldIP.Spec.Subnet {
 		err := fmt.Errorf("ip %s subnet changed from %s to %s", newIP.Name, oldIP.Spec.Subnet, newIP.Spec.Subnet)
 		klog.Warning(err)
@@ -71,32 +67,32 @@ func (c *Controller) enqueueUpdateIP(oldObj, newObj any) {
 		return
 	}
 	if oldIP.Spec.Namespace != "" && newIP.Spec.Namespace != oldIP.Spec.Namespace {
-		err := fmt.Errorf("ip %s namespace can not change", newIP.Name)
-		klog.Error(err)
+		err := fmt.Errorf("ip %s namespace changed from %s to %s", newIP.Name, oldIP.Spec.Namespace, newIP.Spec.Namespace)
+		klog.Warning(err)
 		c.recordIPError(newIP, reasonUpdateIPFailed, err)
 		return
 	}
 	if oldIP.Spec.PodName != "" && newIP.Spec.PodName != oldIP.Spec.PodName {
-		err := fmt.Errorf("ip %s podName can not change", newIP.Name)
-		klog.Error(err)
+		err := fmt.Errorf("ip %s podName changed from %s to %s", newIP.Name, oldIP.Spec.PodName, newIP.Spec.PodName)
+		klog.Warning(err)
 		c.recordIPError(newIP, reasonUpdateIPFailed, err)
 		return
 	}
 	if oldIP.Spec.PodType != "" && newIP.Spec.PodType != oldIP.Spec.PodType {
-		err := fmt.Errorf("ip %s podType can not change", newIP.Name)
-		klog.Error(err)
+		err := fmt.Errorf("ip %s podType changed from %s to %s", newIP.Name, oldIP.Spec.PodType, newIP.Spec.PodType)
+		klog.Warning(err)
 		c.recordIPError(newIP, reasonUpdateIPFailed, err)
 		return
 	}
 	if oldIP.Spec.MacAddress != "" && newIP.Spec.MacAddress != oldIP.Spec.MacAddress {
-		err := fmt.Errorf("ip %s macAddress can not change", newIP.Name)
-		klog.Error(err)
+		err := fmt.Errorf("ip %s macAddress changed from %s to %s", newIP.Name, oldIP.Spec.MacAddress, newIP.Spec.MacAddress)
+		klog.Warning(err)
 		c.recordIPError(newIP, reasonUpdateIPFailed, err)
 		return
 	}
 	if oldIP.Spec.V4IPAddress != "" && newIP.Spec.V4IPAddress != oldIP.Spec.V4IPAddress {
-		err := fmt.Errorf("ip %s v4IPAddress can not change", newIP.Name)
-		klog.Error(err)
+		err := fmt.Errorf("ip %s v4IPAddress changed from %s to %s", newIP.Name, oldIP.Spec.V4IPAddress, newIP.Spec.V4IPAddress)
+		klog.Warning(err)
 		c.recordIPError(newIP, reasonUpdateIPFailed, err)
 		return
 	}
@@ -111,8 +107,8 @@ func (c *Controller) enqueueUpdateIP(oldObj, newObj any) {
 			return
 		}
 		if newIP.Spec.V6IPAddress != oldIP.Spec.V6IPAddress {
-			err := fmt.Errorf("ip %s v6IPAddress can not change", newIP.Name)
-			klog.Error(err)
+			err := fmt.Errorf("ip %s v6IPAddress changed from %s to %s", newIP.Name, oldIP.Spec.V6IPAddress, newIP.Spec.V6IPAddress)
+			klog.Warning(err)
 			c.recordIPError(newIP, reasonUpdateIPFailed, err)
 			return
 		}
@@ -122,13 +118,6 @@ func (c *Controller) enqueueUpdateIP(oldObj, newObj any) {
 		klog.V(3).Infof("enqueue update ip %s", key)
 		c.updateIPQueue.Add(key)
 		return
-	}
-	if !slices.Equal(oldIP.Spec.AttachSubnets, newIP.Spec.AttachSubnets) {
-		klog.V(3).Infof("enqueue update status subnet %s", newIP.Spec.Subnet)
-		for _, as := range newIP.Spec.AttachSubnets {
-			klog.V(3).Infof("enqueue update status for attach subnet %s", as)
-			c.enqueueSubnetStatus(as, "IP")
-		}
 	}
 }
 
@@ -351,10 +340,6 @@ func (c *Controller) handleUpdateIP(key string) (err error) {
 func (c *Controller) handleDelIP(ip *kubeovnv1.IP) error {
 	klog.Infof("deleting ip %s enqueue update status subnet %s", ip.Name, ip.Spec.Subnet)
 	c.enqueueSubnetStatus(ip.Spec.Subnet, "IP")
-	for _, as := range ip.Spec.AttachSubnets {
-		klog.V(3).Infof("enqueue update attach status for subnet %s", as)
-		c.enqueueSubnetStatus(as, "IP")
-	}
 	return nil
 }
 
@@ -522,18 +507,15 @@ func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName
 			},
 			Finalizers: []string{util.KubeOVNControllerFinalizer},
 			Spec: kubeovnv1.IPSpec{
-				PodName:       key,
-				Subnet:        subnetName,
-				NodeName:      nodeName,
-				Namespace:     ns,
-				IPAddress:     ip,
-				V4IPAddress:   v4IP,
-				V6IPAddress:   v6IP,
-				MacAddress:    mac,
-				AttachIPs:     []string{},
-				AttachMacs:    []string{},
-				AttachSubnets: []string{},
-				PodType:       podType,
+				PodName:     key,
+				Subnet:      subnetName,
+				NodeName:    nodeName,
+				Namespace:   ns,
+				IPAddress:   ip,
+				V4IPAddress: v4IP,
+				V6IPAddress: v6IP,
+				MacAddress:  mac,
+				PodType:     podType,
 			},
 		}
 		if owner != nil {
@@ -578,9 +560,6 @@ func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName
 		newIPCR.Spec.V4IPAddress = v4IP
 		newIPCR.Spec.V6IPAddress = v6IP
 		newIPCR.Spec.MacAddress = mac
-		newIPCR.Spec.AttachIPs = []string{}
-		newIPCR.Spec.AttachMacs = []string{}
-		newIPCR.Spec.AttachSubnets = []string{}
 		newIPCR.Spec.PodType = podType
 		if !maps.Equal(newIPCR.Labels, ipCR.Labels) || !reflect.DeepEqual(newIPCR.Spec, ipCR.Spec) ||
 			!reflect.DeepEqual(newIPCR.OwnerReferences, ipCR.OwnerReferences) {

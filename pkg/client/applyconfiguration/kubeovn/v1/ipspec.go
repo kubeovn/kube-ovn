@@ -27,8 +27,6 @@ type IPSpecApplyConfiguration struct {
 	Namespace *string `json:"namespace,omitempty"`
 	// Primary subnet name for the IP. This field is immutable after creation.
 	Subnet *string `json:"subnet,omitempty"`
-	// Additional attached subnets
-	AttachSubnets []string `json:"attachSubnets,omitempty"`
 	// Node name where the pod resides
 	NodeName *string `json:"nodeName,omitempty"`
 	// IP address (deprecated, use v4IpAddress or v6IpAddress)
@@ -37,14 +35,8 @@ type IPSpecApplyConfiguration struct {
 	V4IPAddress *string `json:"v4IpAddress,omitempty"`
 	// IPv6 address
 	V6IPAddress *string `json:"v6IpAddress,omitempty"`
-	// Additional IP addresses from attached subnets
-	AttachIPs []string `json:"attachIps,omitempty"`
 	// MAC address for the primary IP
 	MacAddress *string `json:"macAddress,omitempty"`
-	// MAC addresses for attached IPs
-	AttachMacs []string `json:"attachMacs,omitempty"`
-	// Container ID
-	ContainerID *string `json:"containerID,omitempty"`
 	// Pod type (e.g., pod, vm)
 	PodType *string `json:"podType,omitempty"`
 }
@@ -76,16 +68,6 @@ func (b *IPSpecApplyConfiguration) WithNamespace(value string) *IPSpecApplyConfi
 // If called multiple times, the Subnet field is set to the value of the last call.
 func (b *IPSpecApplyConfiguration) WithSubnet(value string) *IPSpecApplyConfiguration {
 	b.Subnet = &value
-	return b
-}
-
-// WithAttachSubnets adds the given value to the AttachSubnets field in the declarative configuration
-// and returns the receiver, so that objects can be build by chaining "With" function invocations.
-// If called multiple times, values provided by each call will be appended to the AttachSubnets field.
-func (b *IPSpecApplyConfiguration) WithAttachSubnets(values ...string) *IPSpecApplyConfiguration {
-	for i := range values {
-		b.AttachSubnets = append(b.AttachSubnets, values[i])
-	}
 	return b
 }
 
@@ -121,39 +103,11 @@ func (b *IPSpecApplyConfiguration) WithV6IPAddress(value string) *IPSpecApplyCon
 	return b
 }
 
-// WithAttachIPs adds the given value to the AttachIPs field in the declarative configuration
-// and returns the receiver, so that objects can be build by chaining "With" function invocations.
-// If called multiple times, values provided by each call will be appended to the AttachIPs field.
-func (b *IPSpecApplyConfiguration) WithAttachIPs(values ...string) *IPSpecApplyConfiguration {
-	for i := range values {
-		b.AttachIPs = append(b.AttachIPs, values[i])
-	}
-	return b
-}
-
 // WithMacAddress sets the MacAddress field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the MacAddress field is set to the value of the last call.
 func (b *IPSpecApplyConfiguration) WithMacAddress(value string) *IPSpecApplyConfiguration {
 	b.MacAddress = &value
-	return b
-}
-
-// WithAttachMacs adds the given value to the AttachMacs field in the declarative configuration
-// and returns the receiver, so that objects can be build by chaining "With" function invocations.
-// If called multiple times, values provided by each call will be appended to the AttachMacs field.
-func (b *IPSpecApplyConfiguration) WithAttachMacs(values ...string) *IPSpecApplyConfiguration {
-	for i := range values {
-		b.AttachMacs = append(b.AttachMacs, values[i])
-	}
-	return b
-}
-
-// WithContainerID sets the ContainerID field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the ContainerID field is set to the value of the last call.
-func (b *IPSpecApplyConfiguration) WithContainerID(value string) *IPSpecApplyConfiguration {
-	b.ContainerID = &value
 	return b
 }
 

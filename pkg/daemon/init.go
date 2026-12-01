@@ -140,7 +140,7 @@ func InitMirror(config *Configuration) error {
 func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []string, exchangeLinkName, macLearningFallback bool) (int, error) { // create and configure external bridge
 	brName := util.ExternalBridgeName(provider)
 	if exchangeLinkName {
-		exchanged, err := c.changeProviderNicName(nic, brName)
+		exchanged, err := c.changeProviderNicName(nic, brName, false)
 		if err != nil {
 			klog.Errorf("failed to change provider nic name from %s to %s: %v", nic, brName, err)
 			return 0, err
@@ -204,7 +204,7 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 		// Even if no OVS bridge exists, check if a NIC was renamed to br-<provider>
 		// and needs to be restored (e.g., exchangeLinkName was used but bridge setup failed).
 		if br := util.ExternalBridgeName(provider); br != brName {
-			if _, err = c.changeProviderNicName(br, brName); err != nil {
+			if _, err = c.changeProviderNicName(br, brName, true); err != nil {
 				klog.Errorf("failed to change provider nic name from %s to %s: %v", br, brName, err)
 				return err
 			}
@@ -212,7 +212,7 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 			// In exchangeLinkName mode, when mapping was never stored (setup failed before
 			// addOvnMapping), both br and brName equal ExternalBridgeName(provider). The NIC
 			// may have been renamed to br-<provider> and needs to be restored to its original name.
-			if _, err = c.changeProviderNicName(br, nic); err != nil {
+			if _, err = c.changeProviderNicName(br, nic, true); err != nil {
 				klog.Errorf("failed to restore provider nic name from %s to %s: %v", br, nic, err)
 				return err
 			}
@@ -246,7 +246,7 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 		klog.Infof("ovs bridge %s has been deleted", brName)
 
 		if br := util.ExternalBridgeName(provider); br != brName {
-			if _, err = c.changeProviderNicName(br, brName); err != nil {
+			if _, err = c.changeProviderNicName(br, brName, true); err != nil {
 				klog.Errorf("failed to change provider nic name from %s to %s: %v", br, brName, err)
 				return err
 			}

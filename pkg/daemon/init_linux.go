@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -50,7 +51,9 @@ func waitNetworkdConfiguration(linkIndex int) {
 	}
 }
 
-func (c *Controller) changeProviderNicName(current, target string) (bool, error) {
+// changeProviderNicName renames the provider NIC current to target. restore is
+// true when cleanup renames the NIC back.
+func (c *Controller) changeProviderNicName(current, target string, restore bool) (bool, error) {
 	link, err := netlink.LinkByName(current)
 	if err != nil {
 		if _, ok := err.(netlink.LinkNotFoundError); ok {
@@ -84,8 +87,13 @@ func (c *Controller) changeProviderNicName(current, target string) (bool, error)
 
 	// set link unmanaged by NetworkManager
 	if err = c.nmSyncer.SetManaged(current, false); err != nil {
-		klog.Errorf("failed to set device %s unmanaged by NetworkManager: %v", current, err)
-		return false, err
+		// The NIC goes back to the host, where NetworkManager may manage it again,
+		// so cleanup must not get stuck while cni-server cannot reach NetworkManager.
+		if !restore || !errors.Is(err, errNetworkManagerUnavailable) {
+			klog.Errorf("failed to set device %s unmanaged by NetworkManager: %v", current, err)
+			return false, err
+		}
+		klog.Warningf("renaming link %s back without NetworkManager: %v", current, err)
 	}
 
 	klog.Infof("renaming link %s as %s", current, target)

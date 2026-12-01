@@ -127,12 +127,15 @@ func:
   SECURE_SERVING: false
   U2O_INTERCONNECTION: false
   ENABLE_TPROXY: false
+  ENABLE_NM_HELPER: false
   ENABLE_RECOMPUTE: false
   ENABLE_IC: false
   ENABLE_NAT_GW: true
   ENABLE_OVN_IPSEC: false
   ENABLE_ANP: false
   ENABLE_DNS_NAME_RESOLVER: false
+  # Enable fallback to the legacy MAC learning mode.
+  MAC_LEARNING_FALLBACK: false
   SET_GENEVE_TX_OFF: false
   SET_VXLAN_TX_OFF: false
   HOST_TUNNEL_SRC: false
