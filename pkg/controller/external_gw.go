@@ -127,8 +127,8 @@ func (c *Controller) removeExternalGateway() error {
 
 	if !keepExternalSubnet {
 		klog.Infof("delete external gateway switch %s", c.config.ExternalGatewaySwitch)
-		if err := c.deleteLogicalGatewaySwitch(util.ExternalGatewaySwitch, c.config.ClusterRouter); err != nil {
-			klog.Errorf("delete external gateway switch %s: %v", util.ExternalGatewaySwitch, err)
+		if err := c.deleteLogicalGatewaySwitch(c.config.ExternalGatewaySwitch, c.config.ClusterRouter); err != nil {
+			klog.Errorf("delete external gateway switch %s: %v", c.config.ExternalGatewaySwitch, err)
 			return err
 		}
 	} else {

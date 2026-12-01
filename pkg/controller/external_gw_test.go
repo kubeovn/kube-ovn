@@ -116,3 +116,19 @@ func TestResyncExternalGatewayRepairsVpcStatus(t *testing.T) {
 		})
 	}
 }
+
+// removeExternalGateway must delete the switch under the configured name; the
+// legacy constant util.ExternalGatewaySwitch ("ovn-external") is not what
+// establishExternalGateway creates by default, so deleting it leaked the real switch.
+func TestRemoveExternalGatewayUsesConfiguredSwitchName(t *testing.T) {
+	t.Parallel()
+
+	fc, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	ctrl.config.ExternalGatewaySwitch = "external"
+
+	fc.mockOvnClient.EXPECT().DeleteLogicalGatewaySwitch("external", ctrl.config.ClusterRouter).Return(nil)
+
+	require.NoError(t, ctrl.removeExternalGateway())
+}
