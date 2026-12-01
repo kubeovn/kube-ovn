@@ -1178,6 +1178,7 @@ false
   "enableLiveMigrationOptimization": true,
   "enableLoadbalancer": true,
   "enableLoadbalancerService": false,
+  "enableMacLearningFallback": false,
   "enableNatGateways": true,
   "enableNetworkPolicies": true,
   "enableOvnInterconnections": false,
@@ -1244,6 +1245,15 @@ false
 </pre>
 </td>
 			<td>Enable Kube-OVN loadbalancer services</td>
+		</tr>
+		<tr>
+			<td>features.enableMacLearningFallback</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Enable fallback to the legacy MAC learning mode.</td>
 		</tr>
 		<tr>
 			<td>features.enableNatGateways</td>

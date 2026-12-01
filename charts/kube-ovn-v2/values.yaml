@@ -214,6 +214,9 @@ features:
   # -- Enable Kube-OVN loadbalancer services
   # @section -- Opt-in/out Features
   enableLoadbalancerService: false
+  # -- Enable fallback to the legacy MAC learning mode.
+  # @section -- Opt-in/out Features
+  enableMacLearningFallback: false
   # -- Enable persistent VM IPs
   # @section -- Opt-in/out Features
   enableKeepVmIps: true
