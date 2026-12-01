@@ -62,6 +62,7 @@ function start_database {
 
     local remote_leader=""
     local clustered=false
+    local initialize_globals=false
     if [[ -n "$NODE_IPS" && -e "$db_file" ]] && ovsdb-tool db-is-clustered "$db_file"; then
         clustered=true
     fi
@@ -86,6 +87,9 @@ function start_database {
         args+=" --db-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$remote_leader")"
         args+=" --db-${db_type}-cluster-remote-port=${cluster_port}"
     fi
+    if [[ -z "$NODE_IPS" || ( "$clustered" != true && "$DB_CLUSTER_ADDR" == "$(get_leader_addr)" ) ]]; then
+        initialize_globals=true
+    fi
 
     echo "starting ${db_name} with component-local lifecycle"
     # shellcheck disable=SC2086
@@ -107,14 +111,14 @@ function start_database {
             ovn-sbctl --no-leader-only $SSL_OPTIONS set Connection . inactivity_probe="$PROBE_INTERVAL"
         fi
     fi
-    if [[ "$db_type" == "nb" ]]; then
+    if [[ "$initialize_globals" == true && "$db_type" == "nb" ]]; then
         # shellcheck disable=SC2086
         ovn-nbctl --no-leader-only $SSL_OPTIONS set NB_Global . options:inactivity_probe="$PROBE_INTERVAL"
         # shellcheck disable=SC2086
         ovn-nbctl --no-leader-only $SSL_OPTIONS set NB_Global . options:northd_probe_interval="$OVN_NORTHD_PROBE_INTERVAL"
         # shellcheck disable=SC2086
         ovn-nbctl --no-leader-only $SSL_OPTIONS set NB_Global . options:use_logical_dp_groups=true
-    else
+    elif [[ "$initialize_globals" == true ]]; then
         # shellcheck disable=SC2086
         ovn-sbctl --no-leader-only $SSL_OPTIONS set SB_Global . options:inactivity_probe="$PROBE_INTERVAL"
     fi

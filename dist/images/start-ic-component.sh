@@ -168,6 +168,7 @@ manager)
     if [[ "$ENABLE_SSL" == "true" ]]; then
         ic_nbctl_args+=(--private-key=/var/run/tls/key --certificate=/var/run/tls/cert --ca-cert=/var/run/tls/cacert)
     fi
+    ts_ready=false
     for _ in {1..60}; do
         # A running ovsdb-server may still be initializing its Unix socket or
         # waiting for a Raft leader. Retry the transaction before treating the
