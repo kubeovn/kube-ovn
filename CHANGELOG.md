@@ -1,5 +1,53 @@
 # Changelog
 
+## v1.17.2 (2026-11-29)
+
+ * [d8827f41c](https://github.com/kubeovn/kube-ovn/commit/d8827f41c98fb2244fd88a7b42abbf6e8ac9a9d7) release v1.17.2
+ * [85d26dc1c](https://github.com/kubeovn/kube-ovn/commit/85d26dc1c61644ee9c6b9011608ca4738235e22e) [release-1.17] fix(security-group): validate single IP or CIDR addresses (#8165)
+ * [1cbc5d30b](https://github.com/kubeovn/kube-ovn/commit/1cbc5d30be1c402124a769a0a611feafd92cd936) [release-1.17] fix(ovsdb): preserve safe joins through snapshot recovery (#8160)
+ * [0589dc047](https://github.com/kubeovn/kube-ovn/commit/0589dc047ecff6bf05d2864ecc86a3bf2ef9b735) [release-1.17] fix(ovn): announce NAT addresses on gateway router ports (#8163)
+ * [1b752481b](https://github.com/kubeovn/kube-ovn/commit/1b752481b28cfb7b60b5d02787500d01e1d70832) [release-1.17] test: enable connectivity E2E diagnostics (#8157)
+ * [86cd93459](https://github.com/kubeovn/kube-ovn/commit/86cd934592397a8ae592fba4b5c969e47241dede) [release-1.17] fix(security-group): reject unknown rule protocols (#8155)
+ * [2d28a53d5](https://github.com/kubeovn/kube-ovn/commit/2d28a53d51a09848c86e83804957c58ddbee42bb) [release-1.17] fix(nat-gateway): restore underlay EIP ARP delivery (#8145)
+ * [433cb0043](https://github.com/kubeovn/kube-ovn/commit/433cb0043416dccc2802c4e45ca68dd01b6ded62) [release-1.17] fix: reject service VIPs when no ready endpoints exist (#8149)
+ * [7aaf90042](https://github.com/kubeovn/kube-ovn/commit/7aaf9004216926ade9f050701f7cc04ae6d68521) [release-1.17] fix(ovn): clean stale duplicate static Raft members (#8143)
+ * [df1af7aff](https://github.com/kubeovn/kube-ovn/commit/df1af7aff0a770c40c77387597788e7cb532a3cb) [release-1.17] feat(controller): add static scoped LBs for in-cluster NodePort access (#8028)
+ * [441c17cbf](https://github.com/kubeovn/kube-ovn/commit/441c17cbf1596fea7f481bfa73b78a35b594afa7) [release-1.17] test: fix bfdd process restart readiness race (#8142)
+ * [df2675d1b](https://github.com/kubeovn/kube-ovn/commit/df2675d1bc6ce7e4c7bef01f5bb610c2ebe3788a) [release-1.17] fix(daemon): SNAT host traffic to LoadBalancer VIPs (#8135)
+ * [fe12425a3](https://github.com/kubeovn/kube-ovn/commit/fe12425a36ed04bf5150955cf9e9cbffc1314452) [release-1.17] fix(controller): clean up vpc-dns when vpc-dns-config is deleted (#8134)
+ * [0a3bb36ff](https://github.com/kubeovn/kube-ovn/commit/0a3bb36ff2d724888694dcf18cfa733d2cf6e7d5) [release-1.17] fix(controller): avoid allocating unused health-check VIP (#8131)
+ * [99900d264](https://github.com/kubeovn/kube-ovn/commit/99900d264dc7b7969be8016c4d92b973bd5e3124) [release-1.17] fix(controller): support RouterLBRule IPv6 health checks (#8056)
+ * [e1917856a](https://github.com/kubeovn/kube-ovn/commit/e1917856ab4b81cb6f619fae069debe48ed8cef9) [release-1.17] fix(controller): canonicalize DNAT ports for conflicts (#8128)
+ * [2f4899568](https://github.com/kubeovn/kube-ovn/commit/2f489956868a61f653df629d10b5a359370630da) [release-1.17] fix(controller): keep NAT gateway replay status consistent (#8063)
+ * [57fd5d410](https://github.com/kubeovn/kube-ovn/commit/57fd5d410eb158432b8383202ca258b585103fb0) [release-1.17] fix(deps): update Kubernetes patch dependencies (#8123)
+ * [eef51543d](https://github.com/kubeovn/kube-ovn/commit/eef51543d6d7554b71cbe68187bfcbf8c51ba6c7) [release-1.17] fix(speaker): bind metrics server to Pod IP by default (#8120)
+ * [011efb68d](https://github.com/kubeovn/kube-ovn/commit/011efb68d7e7b24a610b128471223681fb1c743b) [release-1.17] fix(controller): detect duplicate OvnDnatRule EIP port (#8121)
+ * [654ba5c1f](https://github.com/kubeovn/kube-ovn/commit/654ba5c1f375f539e585a49682709a095974c877) [release-1.17] fix(controller): find the cluster CoreDNS image on RKE2 for vpc-dns (#8118)
+ * [9a2e6cd21](https://github.com/kubeovn/kube-ovn/commit/9a2e6cd2195f25db84877d431d726463e2a068db) [release-1.17] fix: allow zero-filled Raft tails during OVN startup (#8066)
+ * [03e488b31](https://github.com/kubeovn/kube-ovn/commit/03e488b319dfe51d074ad3192389f68b971fff57) [release-1.17] fix(daemon): get kube-ovn-cni pod from API for provider errors (#8115)
+ * [01fedcbb6](https://github.com/kubeovn/kube-ovn/commit/01fedcbb6521fdf8f96e8866146a1051c7b1a7ce) [release-1.17] fix: refresh OVN patch contexts (#8114)
+ * [5e693e842](https://github.com/kubeovn/kube-ovn/commit/5e693e842bdefc1081c80b94c5ea03ad6e5218c9) [release-1.17] perf: skip unrelated port group writes during subnet sync (#8111)
+ * [5fc8f2d7f](https://github.com/kubeovn/kube-ovn/commit/5fc8f2d7fa9cdc6d83a80686e4ffe11477c8a6db) [release-1.17] fix(util): pick one InternalIP per family (#8109)
+ * [3eaeeb668](https://github.com/kubeovn/kube-ovn/commit/3eaeeb6689afb6c916e3d2769f096f8c61981ea7) [release-1.17] fix(ovs): preserve localnet VLAN tag requests (#8108)
+ * [8b43654ee](https://github.com/kubeovn/kube-ovn/commit/8b43654ee18a931a002b05fa7d514442b35d26f3) [release-1.17] fix(controller): preserve applied status during NAT gateway replay (#8048)
+ * [ff6017d84](https://github.com/kubeovn/kube-ovn/commit/ff6017d847f2b0ee8a05ffce66f01719e829af7b) [release-1.17] fix(controller): preserve Vip virtual ports during subnet reconcile (#8054)
+ * [78268f609](https://github.com/kubeovn/kube-ovn/commit/78268f6096ae62268745e6f40ccfaa1ec9f605e4) [release-1.17] fix(controller): refresh subnet/ippool statistics after writing an ip CR (#8042)
+ * [70780c1fa](https://github.com/kubeovn/kube-ovn/commit/70780c1fa7b45569d807b20f813290fac7e432fe) [release-1.17] fix(tproxy): collect native sidecar probe ports (#8038)
+ * [a0c475284](https://github.com/kubeovn/kube-ovn/commit/a0c475284a4100f32c2d377aa0b5fabceb9c30f7) [release-1.17] test: add underlay U2O installation coverage (#8035)
+ * [1db9df893](https://github.com/kubeovn/kube-ovn/commit/1db9df893b9319e61cfffdd5f56e22043879a4dd) [release-1.17] fix: support host-network backends with internal traffic policy Local (#8029)
+ * [99bdc2230](https://github.com/kubeovn/kube-ovn/commit/99bdc223066ecae03acf028f887538f03079ec29) fix(deps): update golang (release-1.17) (#8016)
+ * [424748508](https://github.com/kubeovn/kube-ovn/commit/424748508ea2fec098e9835ea8b0ce6b06547621) [release-1.17] fix(gc): skip default-provider VM LSP in non-primary CNI mode (#8014)
+ * [20d47d401](https://github.com/kubeovn/kube-ovn/commit/20d47d40151743451df90925e73c74dadb3d19b4) [release-1.17] fix(tproxy): support startup probe ports (#8012)
+ * [1df8d174a](https://github.com/kubeovn/kube-ovn/commit/1df8d174a1bc8eca56e5dda81dc8df8c6a57392c) [release-1.17] fix(ovn): keep comma separated list values in ipv6RAConfigs (#8003)
+ * [b22507f8d](https://github.com/kubeovn/kube-ovn/commit/b22507f8d26f3360e1a26b25a11dac0a4e9cd512) test: widen process restart timing window (#7988)
+ * [c3fe2531a](https://github.com/kubeovn/kube-ovn/commit/c3fe2531a6ee60c38a6f4415c2af6dd2267e7af5) prepare for next release
+
+### Contributors
+
+ * renovate[bot]
+ * zhangzujian
+ * 张祖建
+
 ## v1.17.1 (2026-11-13)
 
  * [a1a7c812b](https://github.com/kubeovn/kube-ovn/commit/a1a7c812b70c1ad2402750f7edb3c6b55a1fb65d) release v1.17.1
@@ -842,6 +890,37 @@
  * zhaoxuan
  * 张祖建
 
+## v1.16.21 (2026-11-29)
+
+ * [b16ba3f46](https://github.com/kubeovn/kube-ovn/commit/b16ba3f46d85ece39e5d6aa8da69944dd5a8fe13) release v1.16.21
+ * [b1589bba0](https://github.com/kubeovn/kube-ovn/commit/b1589bba08f7a5e370b2f5f3b05d1608e22f4810) [release-1.16] fix(security-group): validate single IP or CIDR addresses (#8164)
+ * [aab1d2b61](https://github.com/kubeovn/kube-ovn/commit/aab1d2b61bef756214dbc089b19970e4b4bc6e87) [release-1.16] fix(ovsdb): preserve safe joins through snapshot recovery (#8159)
+ * [109a22542](https://github.com/kubeovn/kube-ovn/commit/109a22542da5248b4ccb12d0b37b3f141bd141d6) [release-1.16] fix(ovn): announce NAT addresses on gateway router ports (#8162)
+ * [fd6014ac2](https://github.com/kubeovn/kube-ovn/commit/fd6014ac29bde96b7d194eaa0472bc8a853f4d96) [release-1.16] fix(security-group): reject unknown rule protocols (#8156)
+ * [f779b1515](https://github.com/kubeovn/kube-ovn/commit/f779b15155f2a13cff9a7380f27364bec3b434f6) [release-1.16] fix(ovn): clean stale duplicate static Raft members (#8147)
+ * [d1b9c4445](https://github.com/kubeovn/kube-ovn/commit/d1b9c44455544cbb8d3787a8a06491981cec8ce9) [release-1.16] fix(nat-gateway): restore underlay EIP ARP delivery (#8146)
+ * [7810dc9c8](https://github.com/kubeovn/kube-ovn/commit/7810dc9c899e119b99faa9ebe564106ee9c620a9) [release-1.16] test: fix bfdd process restart readiness race (#8141)
+ * [e7422fd98](https://github.com/kubeovn/kube-ovn/commit/e7422fd98002a21533279bc2e391a45f873fda83) [release-1.16] fix(daemon): SNAT host traffic to LoadBalancer VIPs (#8136)
+ * [12d67b915](https://github.com/kubeovn/kube-ovn/commit/12d67b9154102de89a64a98f5094b2bdb388d157) [release-1.16] fix(controller): canonicalize DNAT ports for conflicts (#8129)
+ * [85edc9f2b](https://github.com/kubeovn/kube-ovn/commit/85edc9f2b345ea5e3b0efe4ac3c3dd1147f1e385) [release-1.16] fix(controller): keep NAT gateway replay status consistent (#8065)
+ * [44ea1a71d](https://github.com/kubeovn/kube-ovn/commit/44ea1a71d4bf940648f436b3478100bc45ab4a17) [release-1.16] fix(deps): update Kubernetes patch dependencies (#8124)
+ * [e0da0be78](https://github.com/kubeovn/kube-ovn/commit/e0da0be78ee997155db2c36b3e845fce407a0cee) [release-1.16] fix(controller): detect duplicate OvnDnatRule EIP port (#8122)
+ * [c98a1ccf0](https://github.com/kubeovn/kube-ovn/commit/c98a1ccf0d230a7915e3343e8b11da501797b33e) [release-1.16] fix(daemon): get kube-ovn-cni pod from API for provider errors (#8116)
+ * [395343cb7](https://github.com/kubeovn/kube-ovn/commit/395343cb7d056cf32eb200b3671c1353898029f0) [release-1.16] fix: allow zero-filled Raft tails during OVN startup (#8067)
+ * [755de669f](https://github.com/kubeovn/kube-ovn/commit/755de669f8aaa9fdf349cf9082f4a8aa15217e6c) [release-1.16] perf: skip unrelated port group writes during subnet sync (#8112)
+ * [6402dafac](https://github.com/kubeovn/kube-ovn/commit/6402dafac48e58a71e492157ce27abdcef6d9355) [release-1.16] fix(util): pick one InternalIP per family (#8110)
+ * [3b3e9a5d2](https://github.com/kubeovn/kube-ovn/commit/3b3e9a5d26e5e644e704cc1812ac2398a4c82d22) fix(deps): update containerd to v2.4.2 (release-1.16) (#8057)
+ * [a07e1cdd3](https://github.com/kubeovn/kube-ovn/commit/a07e1cdd387e873ce42b1cb539d691760de9a598) [release-1.16] fix(controller): preserve applied status during NAT gateway replay (#8049)
+ * [8bb446ed0](https://github.com/kubeovn/kube-ovn/commit/8bb446ed0368c0fe03e121d69ccab1d03bcc628a) [release-1.16] fix(controller): preserve Vip virtual ports during subnet reconcile (#8055)
+ * [d509317e2](https://github.com/kubeovn/kube-ovn/commit/d509317e24623a876976395a9a591657f80d5208) [release-1.16] fix(controller): refresh subnet/ippool statistics after writing an ip CR (#8043)
+ * [9c31e5f84](https://github.com/kubeovn/kube-ovn/commit/9c31e5f842a47504113dce4f75c1472c32aa8ee3) [release-1.16] fix(tproxy): collect native sidecar probe ports (#8039)
+ * [dccf704b7](https://github.com/kubeovn/kube-ovn/commit/dccf704b718913f2f65ed424d3286e4265e832f7) prepare for next release
+
+### Contributors
+
+ * zhangzujian
+ * 张祖建
+
 ## v1.16.20 (2026-11-18)
 
  * [fca3416ff](https://github.com/kubeovn/kube-ovn/commit/fca3416ffc311875f3872bd4eb098d4b9c3f6a19) release v1.16.20
@@ -1674,6 +1753,23 @@
  * jskrill
  * renovate[bot]
  * zbb88888
+ * zhangzujian
+ * 张祖建
+
+## v1.15.36 (2026-11-29)
+
+ * [55d9920e5](https://github.com/kubeovn/kube-ovn/commit/55d9920e568a183d5db4a23633a70a95e1212115) release v1.15.36
+ * [2ddb0c0ab](https://github.com/kubeovn/kube-ovn/commit/2ddb0c0abcd0ebef95a9bce02ff6653f239e0a73) [release-1.15] fix(ovsdb): preserve safe joins through snapshot recovery (#8158)
+ * [e311a164d](https://github.com/kubeovn/kube-ovn/commit/e311a164d9fd6d77075161462a77f58f82b689e3) [release-1.15] fix(ovn): clean stale duplicate static Raft members (#8148)
+ * [15b9d7e45](https://github.com/kubeovn/kube-ovn/commit/15b9d7e45fc95f9f4d347133f84570df5944d96d) [release-1.15] test: fix bfdd process restart readiness race (#8140)
+ * [2ba1661ef](https://github.com/kubeovn/kube-ovn/commit/2ba1661ef828d8ab8013c22d64b6a4c87faccbb5) [release-1.15] fix(deps): update Kubernetes patch dependencies (#8125)
+ * [488d28019](https://github.com/kubeovn/kube-ovn/commit/488d2801911b654cad543fe6ba0c184501cb187e) [release-1.15] fix(daemon): get kube-ovn-cni pod from API for provider errors (#8117)
+ * [c6514aa5d](https://github.com/kubeovn/kube-ovn/commit/c6514aa5dd64f917305514f46bbb556034c95f4e) [release-1.15] fix: allow zero-filled Raft tails during OVN startup (#8068)
+ * [e6badda32](https://github.com/kubeovn/kube-ovn/commit/e6badda32bdeee2cf59bc76dfdcf6751f6bed141) fix(deps): update containerd to v2.4.2 (release-1.15) (#8058)
+ * [2de81e0e0](https://github.com/kubeovn/kube-ovn/commit/2de81e0e0aeb785a15e3eb8dca32312e6b9cb6e9) prepare for next release
+
+### Contributors
+
  * zhangzujian
  * 张祖建
 
