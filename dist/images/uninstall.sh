@@ -36,12 +36,27 @@ delete_iptables_rule() {
   shift
   local out rules
   if ! out=$("${cmd}" -w 5 "$@" 2>&1); then
-    # Legacy xtables parses -m set even on an unused backend. If that match
-    # is unavailable, an empty raw chain still proves there is nothing to delete.
-    if [[ "${out}" == *"(legacy): Couldn't load match \`set':No such file or directory"* ]]; then
-      if rules=$("${cmd}" -w 5 -t raw -S "$4") && [[ "${rules}" == "-P $4 "* && "${rules}" != *$'\n'* ]]; then
-        return 0
-      fi
+    # Legacy deletion can fail before checking the rule. Use a read-only dump:
+    # legacy -S needs /run/xtables.lock, and save without -t reads the root-only
+    # /proc/net/{ip,ip6}_tables_names files.
+    if [[ "${out}" == *"(legacy): Couldn't load match \`set':No such file or directory"* ||
+          "${out}" == *"can't open lock file /run/xtables.lock: Permission denied"* ]]; then
+      case "${cmd}" in
+        iptables|ip6tables|iptables-legacy|ip6tables-legacy)
+          if rules=$("${cmd%-legacy}-legacy-save" -t raw 2>&1); then
+            if [[ $'\n'"${rules}" == *$'\n'":$4 "* && $'\n'"${rules}" != *$'\n'"-A $4 "* ]]; then
+              return 0
+            fi
+          else
+            case "${rules}" in
+              *"Cannot initialize: Table does not exist"*|*"Cannot initialize: Address family not supported"*|*"Cannot initialize: Protocol not supported"*)
+                return 0
+                ;;
+            esac
+            echo "failed to inspect the legacy raw table for ${cmd} $4: ${rules}" >&2
+          fi
+          ;;
+      esac
     fi
     if [[ "${out}" != *"does a matching rule exist"* && "${out}" != *"No chain/target/match by that name"* && "${out}" != *"does not exist"* && "${out}" != *"doesn't exist"* && "${out}" != *"Table does not exist"* && "${out}" != *"Address family not supported"* && "${out}" != *"Protocol not supported"* ]]; then
       echo "failed to delete rule via ${cmd} $*: ${out}" >&2
