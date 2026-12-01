@@ -252,6 +252,41 @@ ovn-central:
     cpu: "3"
     memory: "4Gi"
     ephemeral-storage: 1Gi
+  # Resources are split across the independent database, northd, and manager
+  # containers. The totals match the legacy single-container defaults.
+  componentResources:
+    manager:
+      requests:
+        cpu: "50m"
+        memory: "32Mi"
+      limits:
+        cpu: "200m"
+        memory: "256Mi"
+        ephemeral-storage: "256Mi"
+    nb:
+      requests:
+        cpu: "100m"
+        memory: "64Mi"
+      limits:
+        cpu: "1"
+        memory: "1536Mi"
+        ephemeral-storage: "256Mi"
+    sb:
+      requests:
+        cpu: "100m"
+        memory: "64Mi"
+      limits:
+        cpu: "1"
+        memory: "1024Mi"
+        ephemeral-storage: "256Mi"
+    northd:
+      requests:
+        cpu: "50m"
+        memory: "40Mi"
+      limits:
+        cpu: "800m"
+        memory: "1280Mi"
+        ephemeral-storage: "256Mi"
   # Persistent storage for the OVN DB files. Only used when OVN_CENTRAL_MODE=single.
   # The StorageClass should support cross-node attach (e.g. NFS, Ceph RBD, cloud
   # block storage with attach/detach) if you want ovn-central to drift between

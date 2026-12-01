@@ -236,6 +236,9 @@ function get_live_cluster_id {
 
 function quit {
     local status=$?
+    if [[ "${OVN_CENTRAL_COMPONENT:-all}" != "all" ]]; then
+        return "$status"
+    fi
     /usr/share/ovn/scripts/ovn-ctl stop_northd || echo "failed to stop northd during cleanup" >&2
     exit "$status"
 }
@@ -544,6 +547,7 @@ function ovn_db_pre_start() {
 }
 
 trap quit EXIT
+if [[ "${OVN_CENTRAL_COMPONENT:-all}" == "all" ]]; then
 if [[ "$ENABLE_SSL" == "false" ]]; then
     if [[ -z "$NODE_IPS" ]]; then
         # Standalone (single-replica) mode. The pod can drift between nodes when
@@ -806,3 +810,4 @@ chmod 600 /etc/ovn/*
     --probeInterval=${OVN_LEADER_PROBE_INTERVAL} \
     --enableCompact=${ENABLE_COMPACT} \
     --remoteAddresses="${NODE_IPS}"
+fi

@@ -1154,6 +1154,41 @@ central:
       cpu: "3"
       memory: "4Gi"
       ephemeral-storage: 1Gi
+  # Resources are split across the independent database, northd, and manager
+  # containers. The totals match the legacy single-container defaults.
+  componentResources:
+    manager:
+      requests:
+        cpu: "50m"
+        memory: "32Mi"
+      limits:
+        cpu: "200m"
+        memory: "256Mi"
+        ephemeral-storage: "256Mi"
+    nb:
+      requests:
+        cpu: "100m"
+        memory: "64Mi"
+      limits:
+        cpu: "1"
+        memory: "1536Mi"
+        ephemeral-storage: "256Mi"
+    sb:
+      requests:
+        cpu: "100m"
+        memory: "64Mi"
+      limits:
+        cpu: "1"
+        memory: "1024Mi"
+        ephemeral-storage: "256Mi"
+    northd:
+      requests:
+        cpu: "50m"
+        memory: "40Mi"
+      limits:
+        cpu: "800m"
+        memory: "1280Mi"
+        ephemeral-storage: "256Mi"
 
   # -- Node affinity configuration for ovn-central.
   # -- More information on formatting nodeAffinity can be found at https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#node-affinity

@@ -92,23 +92,27 @@ spec:
               name: {{ ternary "ovn-data" "host-config-ovn" .Values.central.hcp.enabled }}
             - mountPath: /var/log/ovn
               name: {{ ternary "log-ovn" "host-log-ovn" .Values.central.hcp.enabled }}
+      shareProcessNamespace: true
       containers:
-        - name: ovn-central
+        {{- range $component := list "manager" "nb" "sb" "northd" }}
+        - name: {{ if eq $component "manager" }}ovn-central{{ else }}ovn-{{ $component }}{{ end }}
           image: {{ $centralImage.prefix }}{{ $centralImage.repository }}:{{ $centralImage.tag }}
           imagePullPolicy: {{ $centralImage.pullPolicy }}
-          command: 
-          - bash
-          - /kube-ovn/start-db.sh
+          command:
+            - bash
+            - /kube-ovn/start-ovn-component.sh
           securityContext:
-            runAsUser: {{ include "kubeovn.runAsUser" . }}
+            runAsUser: {{ include "kubeovn.runAsUser" $ }}
             privileged: false
             capabilities:
               add:
                 - NET_BIND_SERVICE
                 - SYS_NICE
           env:
-{{- include "kubeovn.ovnCentralTLSEnv" . | nindent 12 }}
-            {{- if .Values.central.hcp.enabled }}
+{{- include "kubeovn.ovnCentralTLSEnv" $ | nindent 12 }}
+            - name: OVN_CENTRAL_COMPONENT
+              value: "{{ $component }}"
+            {{- if $.Values.central.hcp.enabled }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -119,20 +123,20 @@ spec:
                   fieldPath: metadata.namespace
             {{- end }}
             - name: NODE_IPS
-              value: "{{ ternary (include "kubeovn.centralRaftAddresses" .) (include "kubeovn.ovnDbAddresses" .) .Values.central.hcp.enabled }}"
-            {{- if .Values.central.hcp.enabled }}
+              value: "{{ ternary (include "kubeovn.centralRaftAddresses" $) (include "kubeovn.ovnDbAddresses" $) $.Values.central.hcp.enabled }}"
+            {{- if $.Values.central.hcp.enabled }}
             - name: DB_CLUSTER_ADDR
               value: "$(POD_NAME).ovn-central.$(POD_NAMESPACE).svc"
             {{- end }}
             - name: POD_IP
-              {{- if .Values.central.hcp.enabled }}
+              {{- if $.Values.central.hcp.enabled }}
               value: "$(DB_CLUSTER_ADDR)"
               {{- else }}
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
               {{- end }}
-            {{- if not .Values.central.hcp.enabled }}
+            {{- if not $.Values.central.hcp.enabled }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -147,38 +151,45 @@ spec:
                 fieldRef:
                   fieldPath: status.podIPs
             - name: ENABLE_BIND_LOCAL_IP
-              value: "{{ ternary false .Values.features.ENABLE_BIND_LOCAL_IP .Values.central.hcp.enabled }}"
+              value: "{{ ternary false $.Values.features.ENABLE_BIND_LOCAL_IP $.Values.central.hcp.enabled }}"
             - name: PROBE_INTERVAL
-              value: "{{ .Values.ovsOvn.probeInterval }}"
+              value: "{{ $.Values.ovsOvn.probeInterval }}"
             - name: OVN_NORTHD_PROBE_INTERVAL
-              value: "{{ .Values.central.ovnNorthdProbeInterval}}"
+              value: "{{ $.Values.central.ovnNorthdProbeInterval}}"
             - name: OVN_LEADER_PROBE_INTERVAL
-              value: "{{ .Values.central.ovnLeaderProbeInterval }}"
+              value: "{{ $.Values.central.ovnLeaderProbeInterval }}"
             - name: OVN_NORTHD_N_THREADS
-              value: "{{ .Values.central.ovnNorthdNThreads }}"
+              value: "{{ $.Values.central.ovnNorthdNThreads }}"
             - name: ENABLE_COMPACT
-              value: "{{ .Values.networking.enableCompact }}"
-            {{- with .Values.central.extraEnv }}
+              value: "{{ $.Values.networking.enableCompact }}"
+            {{- with $.Values.central.extraEnv }}
               {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- with .Values.central.resources }}
           resources:
-            {{- toYaml . | trim | nindent 12 }}
-          {{- end }}
+            {{- toYaml (index $.Values.central.componentResources $component) | trim | nindent 12 }}
           volumeMounts:
             - mountPath: /var/run/ovn
-              name: {{ ternary "run-ovn" "host-run-ovn" .Values.central.hcp.enabled }}
+              name: {{ ternary "run-ovn" "host-run-ovn" $.Values.central.hcp.enabled }}
             - mountPath: /etc/ovn
-              name: {{ ternary "ovn-data" "host-config-ovn" .Values.central.hcp.enabled }}
+              name: {{ ternary "ovn-data" "host-config-ovn" $.Values.central.hcp.enabled }}
             - mountPath: /var/log/ovn
-              name: {{ ternary "log-ovn" "host-log-ovn" .Values.central.hcp.enabled }}
-            {{- if not .Values.central.hcp.enabled }}
+              name: {{ ternary "log-ovn" "host-log-ovn" $.Values.central.hcp.enabled }}
+            {{- if not $.Values.central.hcp.enabled }}
             - mountPath: /etc/localtime
               name: localtime
               readOnly: true
             {{- end }}
             - mountPath: /var/run/tls
               name: kube-ovn-tls
+          {{- if ne $component "manager" }}
+          startupProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            timeoutSeconds: 45
+            failureThreshold: 40
           readinessProbe:
             exec:
               command:
@@ -191,10 +202,11 @@ spec:
               command:
                 - bash
                 - /kube-ovn/ovn-healthcheck.sh
-            initialDelaySeconds: 30
             periodSeconds: 15
             failureThreshold: 10
             timeoutSeconds: 45
+          {{- end }}
+        {{- end }}
       nodeSelector:
         kubernetes.io/os: "linux"
         {{- if not .Values.central.hcp.enabled }}

@@ -48,6 +48,21 @@ tests:
           path: spec.template.spec.hostNetwork
           value: false
       - equal:
+          path: spec.template.spec.shareProcessNamespace
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: ovn-central
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: ovn-nb
+      - equal:
+          path: spec.template.spec.containers[2].name
+          value: ovn-sb
+      - equal:
+          path: spec.template.spec.containers[3].name
+          value: ovn-northd
+      - equal:
           path: spec.template.spec.serviceAccountName
           value: ovn-central
       - equal:

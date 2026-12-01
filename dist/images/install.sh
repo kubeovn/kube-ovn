@@ -8318,6 +8318,163 @@ kubectl apply -f kube-ovn-sa.yaml
 kubectl apply -f kube-ovn-cni-sa.yaml
 kubectl apply -f kube-ovn-app-sa.yaml
 
+ovn_central_component_containers() {
+  local component name probes resources
+  for component in manager nb sb northd; do
+    if [[ "$component" == manager ]]; then
+      name=ovn-central
+      probes=
+      resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+    else
+      name=ovn-$component
+      case "$component" in
+      nb)
+        resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 1
+              memory: 1536Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+        ;;
+      sb)
+        resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 1
+              memory: 1024Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+        ;;
+      northd)
+        resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 50m
+              memory: 40Mi
+            limits:
+              cpu: 800m
+              memory: 1280Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+        ;;
+      esac
+      probes=$(cat <<'PROBES'
+          startupProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            timeoutSeconds: 45
+            failureThreshold: 40
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            timeoutSeconds: 45
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            failureThreshold: 10
+            timeoutSeconds: 45
+PROBES
+)
+    fi
+    cat <<EOF
+        - name: $name
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command:
+            - bash
+            - /kube-ovn/start-ovn-component.sh
+          securityContext:
+            runAsUser: ${RUN_AS_USER}
+            privileged: false
+            capabilities:
+              add:
+                - NET_BIND_SERVICE
+                - SYS_NICE
+          env:
+$(ovn_central_tls_env)
+            - name: OVN_CENTRAL_COMPONENT
+              value: "$component"
+            - name: NODE_IPS
+              value: "$addresses"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IPS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIPs
+            - name: ENABLE_BIND_LOCAL_IP
+              value: "$ENABLE_BIND_LOCAL_IP"
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+            - name: PROBE_INTERVAL
+              value: "180000"
+            - name: OVN_NORTHD_PROBE_INTERVAL
+              value: "5000"
+            - name: OVN_LEADER_PROBE_INTERVAL
+              value: "5"
+            - name: OVN_NORTHD_N_THREADS
+              value: "1"
+            - name: ENABLE_COMPACT
+              value: "$ENABLE_COMPACT"
+$resources
+          volumeMounts:
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
+            - mountPath: /etc/ovn
+              name: host-config-ovn
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
+$probes
+EOF
+  done
+}
+
+OVN_CENTRAL_COMPONENT_CONTAINERS=$(ovn_central_component_containers)
+
 cat <<EOF > ovn.yaml
 ${OVN_CENTRAL_PVC_BLOCK}
 ---
@@ -8444,90 +8601,9 @@ ${OVN_CENTRAL_AFFINITY_BLOCK}
               name: host-config-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
+      shareProcessNamespace: true
       containers:
-        - name: ovn-central
-          image: "$REGISTRY/kube-ovn:$VERSION"
-          imagePullPolicy: $IMAGE_PULL_POLICY
-          command:
-          - bash
-          - /kube-ovn/start-db.sh
-          securityContext:
-            runAsUser: ${RUN_AS_USER}
-            privileged: false
-            capabilities:
-              add:
-                - NET_BIND_SERVICE
-                - SYS_NICE
-          env:
-$(ovn_central_tls_env)
-            - name: NODE_IPS
-              value: "$addresses"
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: POD_IPS
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIPs
-            - name: ENABLE_BIND_LOCAL_IP
-              value: "$ENABLE_BIND_LOCAL_IP"
-            - name: DEBUG_WRAPPER
-              value: "$DEBUG_WRAPPER"
-            - name: PROBE_INTERVAL
-              value: "180000"
-            - name: OVN_NORTHD_PROBE_INTERVAL
-              value: "5000"
-            - name: OVN_LEADER_PROBE_INTERVAL
-              value: "5"
-            - name: OVN_NORTHD_N_THREADS
-              value: "1"
-            - name: ENABLE_COMPACT
-              value: "$ENABLE_COMPACT"
-          resources:
-            requests:
-              cpu: 300m
-              memory: 300Mi
-            limits:
-              cpu: 4
-              memory: 4Gi
-              ephemeral-storage: 1Gi
-          volumeMounts:
-            - mountPath: /var/run/ovn
-              name: host-run-ovn
-            - mountPath: /etc/ovn
-              name: host-config-ovn
-            - mountPath: /var/log/ovn
-              name: host-log-ovn
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
-            - mountPath: /var/run/tls
-              name: kube-ovn-tls
-          readinessProbe:
-            exec:
-              command:
-                - bash
-                - /kube-ovn/ovn-healthcheck.sh
-            periodSeconds: 15
-            timeoutSeconds: 45
-          livenessProbe:
-            exec:
-              command:
-                - bash
-                - /kube-ovn/ovn-healthcheck.sh
-            initialDelaySeconds: 30
-            periodSeconds: 15
-            failureThreshold: 10
-            timeoutSeconds: 45
+${OVN_CENTRAL_COMPONENT_CONTAINERS}
       nodeSelector:
         kubernetes.io/os: "linux"
         kube-ovn/role: "master"
