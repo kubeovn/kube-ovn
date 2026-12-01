@@ -576,24 +576,6 @@ spec:
             type: object
           spec:
             properties:
-              attachIps:
-                description: Additional IP addresses from attached subnets
-                items:
-                  type: string
-                type: array
-              attachMacs:
-                description: MAC addresses for attached IPs
-                items:
-                  type: string
-                type: array
-              attachSubnets:
-                description: Additional attached subnets
-                items:
-                  type: string
-                type: array
-              containerID:
-                description: Container ID
-                type: string
               ipAddress:
                 description: IP address (deprecated, use v4IpAddress or v6IpAddress)
                 type: string

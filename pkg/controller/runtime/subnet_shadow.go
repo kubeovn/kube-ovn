@@ -321,11 +321,6 @@ func (r *SubnetShadowReconciler) requestsForIP(objects ...client.Object) []ctrl.
 		if ip.Spec.Subnet != "" {
 			names[ip.Spec.Subnet] = struct{}{}
 		}
-		for _, subnet := range ip.Spec.AttachSubnets {
-			if subnet != "" {
-				names[subnet] = struct{}{}
-			}
-		}
 	}
 	return subnetRequestsForNames(names)
 }

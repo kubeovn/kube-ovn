@@ -107,24 +107,9 @@ func TestIndexIPBySubnet(t *testing.T) {
 			want: []string{"subnet-1"},
 		},
 		{
-			name: "ip with attach subnets",
-			obj:  &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{Subnet: "subnet-1", AttachSubnets: []string{"attach-1", "attach-2"}}},
-			want: []string{"subnet-1", "attach-1", "attach-2"},
-		},
-		{
-			name: "ip with duplicate and empty attach subnets",
-			obj:  &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{Subnet: "subnet-1", AttachSubnets: []string{"subnet-1", "", "attach-1"}}},
-			want: []string{"subnet-1", "attach-1"},
-		},
-		{
-			name: "ip without primary subnet",
-			obj:  &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{AttachSubnets: []string{"attach-1"}}},
-			want: []string{"attach-1"},
-		},
-		{
 			name: "ip without any subnet",
 			obj:  &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{}},
-			want: []string{},
+			want: nil,
 		},
 		{
 			name: "non-ip object",
@@ -189,7 +174,7 @@ func TestIndexersLookup(t *testing.T) {
 	for _, ip := range []*kubeovnv1.IP{
 		{Name: "ip1", Spec: kubeovnv1.IPSpec{Subnet: "subnet-a"}},
 		{Name: "ip2", Spec: kubeovnv1.IPSpec{Subnet: "subnet-a"}},
-		{Name: "ip3", Spec: kubeovnv1.IPSpec{Subnet: "subnet-b", AttachSubnets: []string{"subnet-a"}}},
+		{Name: "ip3", Spec: kubeovnv1.IPSpec{Subnet: "subnet-b"}},
 		{Name: "ip4", Spec: kubeovnv1.IPSpec{Subnet: "subnet-b"}},
 	} {
 		if err := ipIdx.Add(ip); err != nil {
@@ -200,8 +185,8 @@ func TestIndexersLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ByIndex: %v", err)
 	}
-	if len(got) != 3 {
-		t.Fatalf("expected 3 ips for subnet-a (incl. attach), got %d", len(got))
+	if len(got) != 2 {
+		t.Fatalf("expected 2 ips for subnet-a, got %d", len(got))
 	}
 
 	svcIdx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{

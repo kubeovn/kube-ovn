@@ -257,13 +257,13 @@ func (r *transientSubnetMapperReader) List(ctx context.Context, list client.Obje
 
 func TestSubnetShadowReconcilerMapsIPDependenciesAcrossUpdates(t *testing.T) {
 	reconciler := &SubnetShadowReconciler{}
-	oldIP := &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{Subnet: "subnet-a", AttachSubnets: []string{"subnet-b", "subnet-a", ""}}}
-	newIP := &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{Subnet: "subnet-c", AttachSubnets: []string{"subnet-b"}}}
+	oldIP := &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{Subnet: "subnet-a"}}
+	newIP := &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{Subnet: "subnet-c"}}
 
 	require.Equal(t,
-		[]ctrl.Request{{Name: "subnet-a"}, {Name: "subnet-b"}, {Name: "subnet-c"}},
+		[]ctrl.Request{{Name: "subnet-a"}, {Name: "subnet-c"}},
 		reconciler.requestsForIP(oldIP, newIP))
-	require.Equal(t, []ctrl.Request{{Name: "subnet-a"}, {Name: "subnet-b"}}, reconciler.requestsForIP(oldIP))
+	require.Equal(t, []ctrl.Request{{Name: "subnet-a"}}, reconciler.requestsForIP(oldIP))
 	require.Empty(t, reconciler.requestsForIP(&kubeovnv1.Vlan{}))
 }
 

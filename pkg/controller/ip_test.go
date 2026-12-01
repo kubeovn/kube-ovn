@@ -142,7 +142,6 @@ func TestCreateOrUpdateIPCRPersistsReplacementNodeOwner(t *testing.T) {
 		}},
 		Spec: kubeovnv1.IPSpec{
 			PodName: node.Name, NodeName: node.Name, Subnet: subnet, IPAddress: joinIP, V4IPAddress: joinIP, MacAddress: mac,
-			AttachIPs: []string{}, AttachMacs: []string{}, AttachSubnets: []string{},
 		},
 	}
 	_, err = ctrl.config.KubeOvnClient.KubeovnV1().IPs().Create(context.Background(), ip, metav1.CreateOptions{})
@@ -180,7 +179,6 @@ func TestCreateOrUpdateIPCREnqueuesSubnetStatus(t *testing.T) {
 				Spec: kubeovnv1.IPSpec{
 					PodName: "pod-a", Namespace: "default", NodeName: "node-a", Subnet: subnet,
 					IPAddress: podIP, V4IPAddress: podIP, MacAddress: tt.recordedMac,
-					AttachIPs: []string{}, AttachMacs: []string{}, AttachSubnets: []string{},
 				},
 			}
 			fakeCtrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
