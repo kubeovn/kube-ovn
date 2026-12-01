@@ -1639,6 +1639,7 @@ false
   "enableMacLearningFallback": false,
   "enableNatGateways": true,
   "enableNetworkPolicies": true,
+  "enableNmHelper": false,
   "enableOvnInterconnections": false,
   "enableOvnIpsec": false,
   "enableRecompute": false,
@@ -1757,6 +1758,15 @@ true
 </pre>
 </td>
 			<td>Enable Kube-OVN network policies</td>
+		</tr>
+		<tr>
+			<td>features.enableNmHelper</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Enable the NetworkManager helper, which sets ProviderNetwork NICs unmanaged as root. When disabled, cni-server does not use NetworkManager</td>
 		</tr>
 		<tr>
 			<td>features.enableOvnInterconnections</td>

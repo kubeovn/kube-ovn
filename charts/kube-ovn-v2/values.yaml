@@ -249,6 +249,9 @@ features:
   # -- Enable TProxy
   # @section -- Opt-in/out Features
   enableTproxy: false
+  # -- Enable the NetworkManager helper, which sets ProviderNetwork NICs unmanaged as root. When disabled, cni-server does not use NetworkManager
+  # @section -- Opt-in/out Features
+  enableNmHelper: false
   # -- Enable periodic ovn-controller recompute
   # @section -- Opt-in/out Features
   enableRecompute: false
