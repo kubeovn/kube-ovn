@@ -104,6 +104,7 @@ function start_ic_database {
 
 function wait_for_local_process {
     local status_command="$1"
+    ts_ready=false
     for _ in {1..60}; do
         if "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
             break
@@ -167,9 +168,21 @@ manager)
     if [[ "$ENABLE_SSL" == "true" ]]; then
         ic_nbctl_args+=(--private-key=/var/run/tls/key --certificate=/var/run/tls/cert --ca-cert=/var/run/tls/cacert)
     fi
-    # shellcheck disable=SC2086
-    ovn-ic-nbctl "${ic_nbctl_args[@]}" --may-exist ts-add "$TS_NAME" -- \
-        set Transit_Switch "$TS_NAME" external_ids:subnet="$TS_CIDR" external_ids:vendor=kube-ovn
+    for _ in {1..60}; do
+        # A running ovsdb-server may still be initializing its Unix socket or
+        # waiting for a Raft leader. Retry the transaction before treating the
+        # compatibility initialization as a permanent failure.
+        if ovn-ic-nbctl "${ic_nbctl_args[@]}" --may-exist ts-add "$TS_NAME" -- \
+            set Transit_Switch "$TS_NAME" external_ids:subnet="$TS_CIDR" external_ids:vendor=kube-ovn; then
+            ts_ready=true
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$ts_ready" != true ]]; then
+        echo "IC NB compatibility initialization did not become ready" >&2
+        exit 1
+    fi
     exec tail --follow=name --retry /var/log/ovn/ovsdb-server-ic-nb.log
     ;;
 esac
