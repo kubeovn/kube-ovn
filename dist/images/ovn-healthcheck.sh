@@ -30,7 +30,7 @@ check_cluster_status() {
 case "$component" in
 nb)
     ovn-ctl status_ovnnb
-    if [[ -z "${NODE_IPS:-}" ]]; then
+    if ovsdb-tool db-is-standalone /etc/ovn/ovnnb_db.db; then
         if ovn-appctl -t /var/run/ovn/ovnnb_db.ctl ovsdb-server/get-db-storage-status OVN_Northbound | grep -q inconsistent; then
             echo "nb health check failed: inconsistent storage"
             exit 1
@@ -42,7 +42,7 @@ nb)
     ;;
 sb)
     ovn-ctl status_ovnsb
-    if [[ -z "${NODE_IPS:-}" ]]; then
+    if ovsdb-tool db-is-standalone /etc/ovn/ovnsb_db.db; then
         if ovn-appctl -t /var/run/ovn/ovnsb_db.ctl ovsdb-server/get-db-storage-status OVN_Southbound | grep -q inconsistent; then
             echo "sb health check failed: inconsistent storage"
             exit 1
