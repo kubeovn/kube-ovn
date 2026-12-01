@@ -150,6 +150,7 @@ spec:
           {{- end }}
           - --enable-ovn-ipsec={{- .Values.features.enableOvnIpsec }}
           - --set-geneve-tx-off={{- .Values.features.SET_GENEVE_TX_OFF }}
+          - --mac-learning-fallback={{- .Values.features.enableMacLearningFallback }}
           - --non-primary-cni-mode={{- .Values.cni.nonPrimaryCNI }}
           {{- if .Values.aclSampling.enabled }}
           - --enable-acl-sampling=true

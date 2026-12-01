@@ -131,6 +131,7 @@ spec:
           {{- end }}
           - --enable-ovn-ipsec={{- .Values.func.ENABLE_OVN_IPSEC }}
           - --set-geneve-tx-off={{- .Values.func.SET_GENEVE_TX_OFF }}
+          - --mac-learning-fallback={{- .Values.func.MAC_LEARNING_FALLBACK }}
           - --set-vxlan-tx-off={{- .Values.func.SET_VXLAN_TX_OFF }}
           - --non-primary-cni-mode={{- .Values.cni_conf.NON_PRIMARY_CNI }}
           - --enable-acl-sampling={{- .Values.aclSampling.enabled }}
