@@ -97,6 +97,12 @@ function start_ic_database {
         fi
     fi
 
+    # Remove a previous instance before binding the shared client and cluster
+    # ports. This matters during a component-only restart because all pod
+    # containers share the process namespace.
+    local stop_command="stop_ic_${db_type}_ovsdb"
+    "$ovn_ctl" "$stop_command" >/dev/null 2>&1 || true
+
     echo "starting IC ${db_type} database with component-local lifecycle"
     # shellcheck disable=SC2086
     "$ovn_ctl" $args "start_ic_${db_type}_ovsdb"

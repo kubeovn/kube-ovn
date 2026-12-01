@@ -91,6 +91,13 @@ function start_database {
         initialize_globals=true
     fi
 
+    # A component container can be restarted while the shared process
+    # namespace still contains the previous ovsdb-server. Stop that instance
+    # before creating a new listener, otherwise a stale plaintext listener can
+    # occupy the client port and make the configured TLS listener fail.
+    local stop_command="stop_${db_type}_ovsdb"
+    "$ovn_ctl" "$stop_command" >/dev/null 2>&1 || true
+
     echo "starting ${db_name} with component-local lifecycle"
     # shellcheck disable=SC2086
     "$ovn_ctl" $args "start_${db_type}_ovsdb" -- \
