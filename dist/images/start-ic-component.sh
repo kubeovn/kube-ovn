@@ -1,5 +1,5 @@
 #!/bin/bash
-set -euo pipefail
+set -eo pipefail
 
 component=${OVN_IC_COMPONENT:?OVN_IC_COMPONENT must be set}
 case "$component" in

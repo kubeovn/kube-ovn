@@ -1,5 +1,5 @@
 #!/bin/bash
-set -euo pipefail
+set -eo pipefail
 
 # The shared startup helpers and database recovery policy live in start-db.sh.
 # Its legacy all-in-one entrypoint is guarded by OVN_CENTRAL_COMPONENT, so this
