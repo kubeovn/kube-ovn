@@ -8,6 +8,7 @@ IMAGE_PULL_POLICY="IfNotPresent"
 addresses=$(kubectl get no -lkube-ovn/role=master --no-headers -o wide | awk '{print $6}' | tr \\n ',' | sed 's/,$//')
 count=$(kubectl get no -lkube-ovn/role=master --no-headers | wc -l)
 OVN_LEADER_PROBE_INTERVAL=${OVN_LEADER_PROBE_INTERVAL:-5}
+ENABLE_SSL=${ENABLE_SSL:-false}
 
 cat <<EOF > ovn-ic-server.yaml
 ---
@@ -96,7 +97,7 @@ spec:
             - name: OVN_IC_COMPONENT
               value: "manager"
             - name: ENABLE_SSL
-              value: "false"
+              value: "$ENABLE_SSL"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS
@@ -150,7 +151,7 @@ spec:
             - name: OVN_IC_COMPONENT
               value: "nb"
             - name: ENABLE_SSL
-              value: "false"
+              value: "$ENABLE_SSL"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS
@@ -204,7 +205,7 @@ spec:
             - name: OVN_IC_COMPONENT
               value: "sb"
             - name: ENABLE_SSL
-              value: "false"
+              value: "$ENABLE_SSL"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS

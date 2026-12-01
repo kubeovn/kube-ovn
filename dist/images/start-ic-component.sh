@@ -59,12 +59,24 @@ function find_ic_leader {
 function start_ic_database {
     local db_type="$1"
     local args
+    local cluster_port
+    if [[ "$db_type" == "nb" ]]; then
+        cluster_port=6647
+    else
+        cluster_port=6648
+    fi
     args="--db-ic-nb-create-insecure-remote=yes --db-ic-sb-create-insecure-remote=yes"
     args+=" --db-ic-nb-addr=$(format_ovsdb_addr "$DB_ADDR")"
     args+=" --db-ic-sb-addr=$(format_ovsdb_addr "$DB_ADDR")"
     args+=" $(component_ssl_args)"
 
     if [[ -n "$NODE_IPS" ]]; then
+        if [[ "$ENABLE_SSL" == "true" ]]; then
+            args+=" --db-ic-nb-cluster-local-proto=ssl"
+            args+=" --db-ic-sb-cluster-local-proto=ssl"
+            args+=" --db-ic-nb-cluster-remote-proto=ssl"
+            args+=" --db-ic-sb-cluster-remote-proto=ssl"
+        fi
         args+=" --db-ic-nb-cluster-local-addr=$(format_ovsdb_addr "$LOCAL_IP")"
         args+=" --db-ic-sb-cluster-local-addr=$(format_ovsdb_addr "$LOCAL_IP")"
         args+=" --ovn-ic-nb-db=$(gen_conn_str 6647)"
@@ -79,8 +91,9 @@ function start_ic_database {
         if [[ -z "$leader" ]]; then
             leader=$(get_leader_addr)
         fi
-        if [[ -n "$leader" && "$leader" != "$POD_IP" ]]; then
+        if [[ -n "$leader" && "$leader" != "$POD_IP" && "$leader" != "$LOCAL_IP" ]]; then
             args+=" --db-ic-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$leader")"
+            args+=" --db-ic-${db_type}-cluster-remote-port=${cluster_port}"
         fi
     fi
 
@@ -130,6 +143,17 @@ manager)
             --isICDBServer=true
     fi
 
+    for _ in {1..60}; do
+        if "$ovn_ctl" status_ic_nb_ovsdb >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    "$ovn_ctl" status_ic_nb_ovsdb >/dev/null 2>&1 || {
+        echo "IC NB did not become ready for compatibility initialization" >&2
+        exit 1
+    }
+
     TS_NAME=${TS_NAME:-ts}
     PROTOCOL=${PROTOCOL:-ipv4}
     if [[ "$PROTOCOL" == "ipv4" ]]; then
@@ -139,7 +163,12 @@ manager)
     elif [[ "$PROTOCOL" == "dual" ]]; then
         TS_CIDR=${TS_CIDR:-169.254.100.0/24,fe80:a9fe:64::/112}
     fi
-    ovn-ic-nbctl --may-exist ts-add "$TS_NAME" -- \
+    ic_nbctl_args=()
+    if [[ "$ENABLE_SSL" == "true" ]]; then
+        ic_nbctl_args+=(--private-key=/var/run/tls/key --certificate=/var/run/tls/cert --ca-cert=/var/run/tls/cacert)
+    fi
+    # shellcheck disable=SC2086
+    ovn-ic-nbctl "${ic_nbctl_args[@]}" --may-exist ts-add "$TS_NAME" -- \
         set Transit_Switch "$TS_NAME" external_ids:subnet="$TS_CIDR" external_ids:vendor=kube-ovn
     exec tail --follow=name --retry /var/log/ovn/ovsdb-server-ic-nb.log
     ;;

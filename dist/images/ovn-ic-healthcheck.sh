@@ -27,16 +27,26 @@ check_cluster_status() {
 case "$component" in
 nb)
     /usr/share/ovn/scripts/ovn-ctl status_ic_nb_ovsdb
-    python3 /kube-ovn/ovn-db-check.py /etc/ovn/ovn_ic_nb_db.db
-    if [[ -n "${NODE_IPS:-}" ]]; then
+    if [[ -z "${NODE_IPS:-}" ]]; then
+        if ovn-appctl -t /var/run/ovn/ovn_ic_nb_db.ctl ovsdb-server/get-db-storage-status OVN_IC_Northbound | grep -q inconsistent; then
+            echo "IC NB health check failed: inconsistent storage"
+            exit 1
+        fi
+    else
+        python3 /kube-ovn/ovn-db-check.py /etc/ovn/ovn_ic_nb_db.db
         check_cluster_status OVN_IC_Northbound /var/run/ovn/ovn_ic_nb_db.ctl
     fi
     exit
     ;;
 sb)
     /usr/share/ovn/scripts/ovn-ctl status_ic_sb_ovsdb
-    python3 /kube-ovn/ovn-db-check.py /etc/ovn/ovn_ic_sb_db.db
-    if [[ -n "${NODE_IPS:-}" ]]; then
+    if [[ -z "${NODE_IPS:-}" ]]; then
+        if ovn-appctl -t /var/run/ovn/ovn_ic_sb_db.ctl ovsdb-server/get-db-storage-status OVN_IC_Southbound | grep -q inconsistent; then
+            echo "IC SB health check failed: inconsistent storage"
+            exit 1
+        fi
+    else
+        python3 /kube-ovn/ovn-db-check.py /etc/ovn/ovn_ic_sb_db.db
         check_cluster_status OVN_IC_Southbound /var/run/ovn/ovn_ic_sb_db.ctl
     fi
     exit
