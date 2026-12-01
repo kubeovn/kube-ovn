@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net"
 	"reflect"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,10 +47,6 @@ func (c *Controller) enqueueAddIP(obj any) {
 	}
 	klog.V(3).Infof("enqueue update status subnet %s", ipObj.Spec.Subnet)
 	c.enqueueSubnetStatus(ipObj.Spec.Subnet, "IP")
-	for _, as := range ipObj.Spec.AttachSubnets {
-		klog.V(3).Infof("enqueue update attach status for subnet %s", as)
-		c.enqueueSubnetStatus(as, "IP")
-	}
 
 	key := cache.MetaObjectToName(ipObj).String()
 	klog.V(3).Infof("enqueue add ip %s", key)
@@ -123,13 +118,6 @@ func (c *Controller) enqueueUpdateIP(oldObj, newObj any) {
 		klog.V(3).Infof("enqueue update ip %s", key)
 		c.updateIPQueue.Add(key)
 		return
-	}
-	if !slices.Equal(oldIP.Spec.AttachSubnets, newIP.Spec.AttachSubnets) {
-		klog.V(3).Infof("enqueue update status subnet %s", newIP.Spec.Subnet)
-		for _, as := range newIP.Spec.AttachSubnets {
-			klog.V(3).Infof("enqueue update status for attach subnet %s", as)
-			c.enqueueSubnetStatus(as, "IP")
-		}
 	}
 }
 
@@ -352,10 +340,6 @@ func (c *Controller) handleUpdateIP(key string) (err error) {
 func (c *Controller) handleDelIP(ip *kubeovnv1.IP) error {
 	klog.Infof("deleting ip %s enqueue update status subnet %s", ip.Name, ip.Spec.Subnet)
 	c.enqueueSubnetStatus(ip.Spec.Subnet, "IP")
-	for _, as := range ip.Spec.AttachSubnets {
-		klog.V(3).Infof("enqueue update attach status for subnet %s", as)
-		c.enqueueSubnetStatus(as, "IP")
-	}
 	return nil
 }
 
@@ -523,18 +507,15 @@ func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName
 			},
 			Finalizers: []string{util.KubeOVNControllerFinalizer},
 			Spec: kubeovnv1.IPSpec{
-				PodName:       key,
-				Subnet:        subnetName,
-				NodeName:      nodeName,
-				Namespace:     ns,
-				IPAddress:     ip,
-				V4IPAddress:   v4IP,
-				V6IPAddress:   v6IP,
-				MacAddress:    mac,
-				AttachIPs:     []string{},
-				AttachMacs:    []string{},
-				AttachSubnets: []string{},
-				PodType:       podType,
+				PodName:     key,
+				Subnet:      subnetName,
+				NodeName:    nodeName,
+				Namespace:   ns,
+				IPAddress:   ip,
+				V4IPAddress: v4IP,
+				V6IPAddress: v6IP,
+				MacAddress:  mac,
+				PodType:     podType,
 			},
 		}
 		if owner != nil {
@@ -579,9 +560,6 @@ func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName
 		newIPCR.Spec.V4IPAddress = v4IP
 		newIPCR.Spec.V6IPAddress = v6IP
 		newIPCR.Spec.MacAddress = mac
-		newIPCR.Spec.AttachIPs = []string{}
-		newIPCR.Spec.AttachMacs = []string{}
-		newIPCR.Spec.AttachSubnets = []string{}
 		newIPCR.Spec.PodType = podType
 		if !maps.Equal(newIPCR.Labels, ipCR.Labels) || !reflect.DeepEqual(newIPCR.Spec, ipCR.Spec) ||
 			!reflect.DeepEqual(newIPCR.OwnerReferences, ipCR.OwnerReferences) {

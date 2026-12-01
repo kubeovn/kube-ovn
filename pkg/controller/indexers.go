@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"slices"
-
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/client-go/tools/cache"
@@ -66,25 +64,15 @@ func indexVpcByBFDPort(obj any) ([]string, error) {
 	return []string{IndexVpcBFDPortEnabled}, nil
 }
 
-// indexIPBySubnet indexes an IP CR by its primary subnet plus any attach
-// subnets, mirroring the subnets enqueued to updateSubnetStatusQueue on IP
-// add/update/delete. This lets calcSubnetStatusIP look up the IPs of a single
-// subnet in O(matched) instead of scanning the whole IP store.
+// indexIPBySubnet indexes an IP CR by its subnet, mirroring the subnet enqueued
+// to updateSubnetStatusQueue on IP add/update/delete. This lets calcSubnetStatusIP
+// look up the IPs of a single subnet in O(matched) instead of scanning the whole IP store.
 func indexIPBySubnet(obj any) ([]string, error) {
 	ip, ok := obj.(*kubeovnv1.IP)
-	if !ok {
+	if !ok || ip.Spec.Subnet == "" {
 		return nil, nil
 	}
-	subnets := make([]string, 0, 1+len(ip.Spec.AttachSubnets))
-	if ip.Spec.Subnet != "" {
-		subnets = append(subnets, ip.Spec.Subnet)
-	}
-	for _, as := range ip.Spec.AttachSubnets {
-		if as != "" && !slices.Contains(subnets, as) {
-			subnets = append(subnets, as)
-		}
-	}
-	return subnets, nil
+	return []string{ip.Spec.Subnet}, nil
 }
 
 // indexGwNftableLbServiceByEip indexes a gateway nftable LB LoadBalancer Service by the EIP it
