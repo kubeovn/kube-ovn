@@ -497,10 +497,10 @@ func (c *Controller) updateVpcEgressGatewayStatus(gw *kubeovnv1.VpcEgressGateway
 	return updateGateway, nil
 }
 
-// resolveVpcEgressGatewayInternalProvider determines the provider used for the
-// internal network and, when EnableNonPrimaryCNI is set, resolves the
+// resolveInternalSubnetProvider determines the provider used for a gateway
+// pod's internal subnet and, when EnableNonPrimaryCNI is set, resolves the
 // net-attach-def name that should become the pod's default network (eth0).
-func (c *Controller) resolveVpcEgressGatewayInternalProvider(intSubnet *kubeovnv1.Subnet) (string, string, error) {
+func (c *Controller) resolveInternalSubnetProvider(intSubnet *kubeovnv1.Subnet) (string, string, error) {
 	intProvider := util.OvnProvider
 	var internalAttachmentNwName string
 
@@ -567,7 +567,7 @@ func validateVpcEgressGatewayExternalNetwork(gw *kubeovnv1.VpcEgressGateway, non
 }
 
 func (c *Controller) resolveVpcEgressGatewayNetworkPlan(gw *kubeovnv1.VpcEgressGateway, intSubnet *kubeovnv1.Subnet) (*vpcEgressGatewayNetworkPlan, error) {
-	provider, internalNetwork, err := c.resolveVpcEgressGatewayInternalProvider(intSubnet)
+	provider, internalNetwork, err := c.resolveInternalSubnetProvider(intSubnet)
 	if err != nil {
 		return nil, err
 	}

@@ -368,6 +368,21 @@ func (c *Controller) genVpcDNSDeployment(vpcDNS *kubeovnv1.VpcDns) (*v1.Deployme
 	setCoreDNSEnv(dep)
 	setVpcDNSInterface(dep, vpcDNS.Spec.Subnet, defaultSubnet)
 
+	// in non-primary CNI mode Kube-OVN does not manage eth0, so attach the VPC subnet through its NAD as eth0
+	if c.config.EnableNonPrimaryCNI {
+		subnet, err := c.subnetsLister.Get(vpcDNS.Spec.Subnet)
+		if err != nil {
+			klog.Errorf("failed to get subnet %s: %v", vpcDNS.Spec.Subnet, err)
+			return nil, err
+		}
+		provider, network, err := c.resolveInternalSubnetProvider(subnet)
+		if err != nil {
+			return nil, err
+		}
+		dep.Spec.Template.Annotations[util.DefaultNetworkAnnotation] = network
+		dep.Spec.Template.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] = subnet.Name
+	}
+
 	return dep, nil
 }
 
