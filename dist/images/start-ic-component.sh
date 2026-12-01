@@ -1,0 +1,146 @@
+#!/bin/bash
+set -euo pipefail
+
+component=${OVN_IC_COMPONENT:?OVN_IC_COMPONENT must be set}
+case "$component" in
+nb|sb|manager) ;;
+*) echo "unsupported OVN_IC_COMPONENT: $component" >&2; exit 2 ;;
+esac
+
+# Reuse IC recovery helpers without running the legacy all-in-one entrypoint.
+# shellcheck disable=SC1091
+source /kube-ovn/start-ic-db.sh
+
+ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
+
+function component_ssl_args {
+    if [[ "$ENABLE_SSL" == "true" ]]; then
+        printf '%s\n' \
+            "--ovn-ic-nb-db-ssl-key=/var/run/tls/key" \
+            "--ovn-ic-nb-db-ssl-cert=/var/run/tls/cert" \
+            "--ovn-ic-nb-db-ssl-ca-cert=/var/run/tls/cacert" \
+            "--ovn-ic-sb-db-ssl-key=/var/run/tls/key" \
+            "--ovn-ic-sb-db-ssl-cert=/var/run/tls/cert" \
+            "--ovn-ic-sb-db-ssl-ca-cert=/var/run/tls/cacert"
+    fi
+}
+
+function query_ic_leader {
+    local db_type="$1"
+    local address="$2"
+    local db port query
+    case "$db_type" in
+    nb) db=OVN_IC_Northbound; port=6645 ;;
+    sb) db=OVN_IC_Southbound; port=6646 ;;
+    *) echo "invalid IC database: $db_type" >&2; return 2 ;;
+    esac
+    query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["leader"],"op":"select"}]'
+    if [[ "$ENABLE_SSL" == "true" ]]; then
+        ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert \
+            query "$(gen_conn_addr "$address" "$port")" "$query"
+    else
+        ovsdb-client query "$(gen_conn_addr "$address" "$port")" "$query"
+    fi
+}
+
+function find_ic_leader {
+    local db_type="$1"
+    local node leader
+    for node in ${NODE_IPS//,/ }; do
+        leader=$(query_ic_leader "$db_type" "$node" 2>/dev/null || true)
+        if [[ "$leader" =~ true ]]; then
+            echo "$node"
+            return 0
+        fi
+    done
+    return 1
+}
+
+function start_ic_database {
+    local db_type="$1"
+    local args
+    args="--db-ic-nb-create-insecure-remote=yes --db-ic-sb-create-insecure-remote=yes"
+    args+=" --db-ic-nb-addr=$(format_ovsdb_addr "$DB_ADDR")"
+    args+=" --db-ic-sb-addr=$(format_ovsdb_addr "$DB_ADDR")"
+    args+=" $(component_ssl_args)"
+
+    if [[ -n "$NODE_IPS" ]]; then
+        args+=" --db-ic-nb-cluster-local-addr=$(format_ovsdb_addr "$LOCAL_IP")"
+        args+=" --db-ic-sb-cluster-local-addr=$(format_ovsdb_addr "$LOCAL_IP")"
+        args+=" --ovn-ic-nb-db=$(gen_conn_str 6647)"
+        args+=" --ovn-ic-sb-db=$(gen_conn_str 6648)"
+
+        local leader
+        if [[ "$db_type" == "nb" ]]; then
+            leader=$(find_ic_leader nb 2>/dev/null || true)
+        else
+            leader=$(find_ic_leader sb 2>/dev/null || true)
+        fi
+        if [[ -z "$leader" ]]; then
+            leader=$(get_leader_addr)
+        fi
+        if [[ -n "$leader" && "$leader" != "$POD_IP" ]]; then
+            args+=" --db-ic-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$leader")"
+        fi
+    fi
+
+    echo "starting IC ${db_type} database with component-local lifecycle"
+    # shellcheck disable=SC2086
+    "$ovn_ctl" $args "start_ic_${db_type}_ovsdb"
+}
+
+function wait_for_local_process {
+    local status_command="$1"
+    for _ in {1..60}; do
+        if "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    if ! "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
+        echo "${component} process did not become ready" >&2
+        exit 1
+    fi
+    while "$ovn_ctl" "$status_command" >/dev/null 2>&1; do
+        sleep 5
+    done
+    echo "${component} process exited" >&2
+    exit 1
+}
+
+case "$component" in
+nb)
+    ovn_db_pre_start ic_nb
+    start_ic_database nb
+    chmod 600 /etc/ovn/* 2>/dev/null || true
+    wait_for_local_process status_ic_nb_ovsdb
+    ;;
+sb)
+    ovn_db_pre_start ic_sb
+    start_ic_database sb
+    chmod 600 /etc/ovn/* 2>/dev/null || true
+    wait_for_local_process status_ic_sb_ovsdb
+    ;;
+manager)
+    chmod 600 /etc/ovn/* 2>/dev/null || true
+    if [[ "$ENABLE_OVN_LEADER_CHECK" == "true" ]]; then
+        exec /kube-ovn/kube-ovn-leader-checker \
+            --probeInterval="${OVN_LEADER_PROBE_INTERVAL}" \
+            --remoteAddresses="${NODE_IPS}" \
+            --isICDBServer=true
+    fi
+
+    TS_NAME=${TS_NAME:-ts}
+    PROTOCOL=${PROTOCOL:-ipv4}
+    if [[ "$PROTOCOL" == "ipv4" ]]; then
+        TS_CIDR=${TS_CIDR:-169.254.100.0/24}
+    elif [[ "$PROTOCOL" == "ipv6" ]]; then
+        TS_CIDR=${TS_CIDR:-fe80:a9fe:64::/112}
+    elif [[ "$PROTOCOL" == "dual" ]]; then
+        TS_CIDR=${TS_CIDR:-169.254.100.0/24,fe80:a9fe:64::/112}
+    fi
+    ovn-ic-nbctl --may-exist ts-add "$TS_NAME" -- \
+        set Transit_Switch "$TS_NAME" external_ids:subnet="$TS_CIDR" external_ids:vendor=kube-ovn
+    exec tail --follow=name --retry /var/log/ovn/ovsdb-server-ic-nb.log
+    ;;
+esac

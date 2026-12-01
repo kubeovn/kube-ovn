@@ -157,3 +157,8 @@ raft cluster:
 The implementation PR and its CI should include the exact recovery logs, final
 SID/CID and raft membership checks, probe transitions, and Service endpoint
 evidence.
+
+The same process-level split now applies to the interconnection server. Its pod
+contains `ovn-ic-server` as the manager plus independent `ovn-ic-nb` and
+`ovn-ic-sb` containers. IC has no northd process; the manager keeps the
+`--isICDBServer=true` leader checks and Transit Switch reconciliation.
