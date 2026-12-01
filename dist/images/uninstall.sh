@@ -48,8 +48,9 @@ delete_iptables_rule() {
               return 0
             fi
           else
+            # libiptc reports ENOPROTOOPT as "iptables who?" when the legacy kernel interface is unavailable.
             case "${rules}" in
-              *"Cannot initialize: Table does not exist"*|*"Cannot initialize: Address family not supported"*|*"Cannot initialize: Protocol not supported"*)
+              *"Cannot initialize: Table does not exist"*|*"Cannot initialize: Address family not supported"*|*"Cannot initialize: Protocol not supported"*|*"Cannot initialize: iptables who? (do you need to insmod?)"*)
                 return 0
                 ;;
             esac

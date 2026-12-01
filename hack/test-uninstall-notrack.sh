@@ -67,6 +67,10 @@ for cmd in iptables ip6tables iptables-legacy ip6tables-legacy; do
       expect_failure
       listing='ip6tables-save v1.8.11 (legacy): Cannot initialize: Table does not exist (do you need to insmod?)'
       cleanup
+      listing='ip6tables-save v1.8.11 (legacy): Cannot initialize: iptables who? (do you need to insmod?)'
+      cleanup
+      listing='ip6tables-save v1.8.11 (legacy): Cannot initialize: Module is wrong version'
+      expect_failure
       list_status=0
     done
   done
