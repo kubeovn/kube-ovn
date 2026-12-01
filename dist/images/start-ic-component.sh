@@ -65,7 +65,10 @@ function start_ic_database {
     else
         cluster_port=6648
     fi
-    args="--db-ic-nb-create-insecure-remote=yes --db-ic-sb-create-insecure-remote=yes"
+    args=""
+    if [[ "$ENABLE_SSL" == "false" ]]; then
+        args="--db-ic-nb-create-insecure-remote=yes --db-ic-sb-create-insecure-remote=yes"
+    fi
     args+=" --db-ic-nb-addr=$(format_ovsdb_addr "$DB_ADDR")"
     args+=" --db-ic-sb-addr=$(format_ovsdb_addr "$DB_ADDR")"
     args+=" $(component_ssl_args)"

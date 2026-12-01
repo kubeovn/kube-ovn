@@ -54,7 +54,9 @@ function start_database {
             args+=" --db-${db_type}-cluster-local-proto=ssl"
             args+=" --db-${db_type}-cluster-remote-proto=ssl"
         fi
-        args+=" --db-${db_type}-create-insecure-remote=yes"
+        if [[ "$ENABLE_SSL" == "false" ]]; then
+            args+=" --db-${db_type}-create-insecure-remote=yes"
+        fi
         args+=" --db-${db_type}-cluster-local-addr=$(format_ovsdb_addr "$DB_CLUSTER_ADDR")"
         args+=" --db-${db_type}-cluster-local-port=${cluster_port}"
         args+=" --db-${db_type}-use-remote-in-db=no"
