@@ -379,6 +379,12 @@ func (c *Controller) genVpcDNSDeployment(vpcDNS *kubeovnv1.VpcDns) (*v1.Deployme
 		if err != nil {
 			return nil, err
 		}
+		// both attachments are configured through provider-keyed annotations, so they must not share a provider
+		if provider == nadProvider {
+			err := fmt.Errorf("subnet %s uses provider %s, which is also the nad-provider in %s; use a different NAD for the vpc-dns default VPC attachment", subnet.Name, provider, util.VpcDNSConfig)
+			klog.Error(err)
+			return nil, err
+		}
 		dep.Spec.Template.Annotations[util.DefaultNetworkAnnotation] = network
 		dep.Spec.Template.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] = subnet.Name
 	}

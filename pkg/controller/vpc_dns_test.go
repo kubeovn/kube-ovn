@@ -204,13 +204,13 @@ func newVpcDNSDeploymentTestController(t *testing.T, vpcSubnet *kubeovnv1.Subnet
 	saveVpcDNSGlobals(t)
 	corednsImage, nadName, nadProvider, k8sServiceHost = "coredns:test", "ovn-nad", "ovn-nad.default.ovn", "10.53.0.1"
 	defaultSubnet := &kubeovnv1.Subnet{
-		ObjectMeta: metav1.ObjectMeta{Name: util.DefaultSubnet},
-		Spec:       kubeovnv1.SubnetSpec{CIDRBlock: "10.54.0.0/16", Gateway: "10.54.0.1", Protocol: kubeovnv1.ProtocolIPv4},
+		Name: util.DefaultSubnet,
+		Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.54.0.0/16", Gateway: "10.54.0.1", Protocol: kubeovnv1.ProtocolIPv4},
 	}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Subnets: []*kubeovnv1.Subnet{defaultSubnet, vpcSubnet},
 		NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{
-			{ObjectMeta: metav1.ObjectMeta{Name: "vpc-a1-nad", Namespace: "tenant"}},
+			{Name: "vpc-a1-nad", Namespace: "tenant"},
 		},
 	})
 	require.NoError(t, err)
@@ -220,12 +220,12 @@ func newVpcDNSDeploymentTestController(t *testing.T, vpcSubnet *kubeovnv1.Subnet
 
 func TestGenVpcDNSDeploymentNonPrimaryCNI(t *testing.T) {
 	vpcSubnet := &kubeovnv1.Subnet{
-		ObjectMeta: metav1.ObjectMeta{Name: "vpc-a1"},
-		Spec:       kubeovnv1.SubnetSpec{Vpc: "vpc-a", CIDRBlock: "10.211.1.0/24", Gateway: "10.211.1.1", Provider: "vpc-a1-nad.tenant.ovn"},
+		Name: "vpc-a1",
+		Spec: kubeovnv1.SubnetSpec{Vpc: "vpc-a", CIDRBlock: "10.211.1.0/24", Gateway: "10.211.1.1", Provider: "vpc-a1-nad.tenant.ovn"},
 	}
 	vpcDNS := &kubeovnv1.VpcDns{
-		ObjectMeta: metav1.ObjectMeta{Name: "dns-a"},
-		Spec:       kubeovnv1.VpcDNSSpec{Vpc: "vpc-a", Subnet: "vpc-a1"},
+		Name: "dns-a",
+		Spec: kubeovnv1.VpcDNSSpec{Vpc: "vpc-a", Subnet: "vpc-a1"},
 	}
 
 	t.Run("primary CNI keeps the VPC subnet on the default interface", func(t *testing.T) {
@@ -257,6 +257,13 @@ func TestGenVpcDNSDeploymentNonPrimaryCNI(t *testing.T) {
 		c := newVpcDNSDeploymentTestController(t, noNad, true)
 		_, err := c.genVpcDNSDeployment(vpcDNS)
 		require.ErrorContains(t, err, "expected <nad-name>.<nad-namespace>.ovn")
+	})
+
+	t.Run("non-primary CNI rejects a VPC subnet that shares the vpc-dns nad-provider", func(t *testing.T) {
+		c := newVpcDNSDeploymentTestController(t, vpcSubnet, true)
+		nadProvider = vpcSubnet.Spec.Provider
+		_, err := c.genVpcDNSDeployment(vpcDNS)
+		require.ErrorContains(t, err, "also the nad-provider")
 	})
 
 	t.Run("non-primary CNI fails when the VPC subnet NAD does not exist", func(t *testing.T) {
