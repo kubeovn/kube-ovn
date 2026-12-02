@@ -15,6 +15,7 @@ import (
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
 	kubeovninformerfactory "github.com/kubeovn/kube-ovn/pkg/client/informers/externalversions"
+	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -185,4 +186,83 @@ func TestGetTProxyConditionPodSkipsTerminating(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, filtered, 1)
 	require.Equal(t, "live", filtered[0].Name)
+}
+
+func TestGetEgressNatIPByNode(t *testing.T) {
+	t.Parallel()
+
+	newSubnet := func(gatewayNode string, enableEcmp bool, activateGateway string) *kubeovnv1.Subnet {
+		return &kubeovnv1.Subnet{
+			Name: "test-subnet",
+			Spec: kubeovnv1.SubnetSpec{
+				Vpc:         util.DefaultVpc,
+				CIDRBlock:   "10.16.0.0/16,fd00:10:16::/64",
+				NatOutgoing: true,
+				GatewayType: kubeovnv1.GWCentralizedType,
+				GatewayNode: gatewayNode,
+				EnableEcmp:  enableEcmp,
+			},
+			Status: kubeovnv1.SubnetStatus{ActivateGateway: activateGateway},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		subnets  []*kubeovnv1.Subnet
+		nodeName string
+		expected map[string]string
+	}{
+		{
+			name:     "dual stack egress ips with ecmp",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:172.18.0.2,worker:fd00::2", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{"10.16.0.0/16": "172.18.0.2", "fd00:10:16::/64": "fd00::2"},
+		},
+		{
+			name:     "ipv6 egress ip is not truncated at the first colon",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:fd00::2", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{"fd00:10:16::/64": "fd00::2"},
+		},
+		{
+			name:     "active gateway without ecmp",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:172.18.0.2,worker:fd00::2", false, "worker")},
+			nodeName: "worker",
+			expected: map[string]string{"10.16.0.0/16": "172.18.0.2", "fd00:10:16::/64": "fd00::2"},
+		},
+		{
+			name:     "inactive gateway without ecmp",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:172.18.0.2,worker:fd00::2", false, "other")},
+			nodeName: "worker",
+			expected: map[string]string{},
+		},
+		{
+			name:     "gateway node without an egress ip",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{},
+		},
+		{
+			name:     "egress ip belongs to another node",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("other:172.18.0.3,other:fd00::3", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+			for _, subnet := range tt.subnets {
+				require.NoError(t, indexer.Add(subnet))
+			}
+			c := &Controller{
+				config:        &Configuration{ClusterRouter: util.DefaultVpc},
+				subnetsLister: kubeovnlister.NewSubnetLister(indexer),
+			}
+			got, err := c.getEgressNatIPByNode(tt.nodeName)
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, got)
+		})
+	}
 }

@@ -237,14 +237,18 @@ func (c *Controller) getEgressNatIPByNode(nodeName string) (map[string]string, e
 		for cidr := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
 			// check format like 'kube-ovn-worker:172.18.0.2, kube-ovn-control-plane:172.18.0.3'
 			for gw := range strings.SplitSeq(subnet.Spec.GatewayNode, ",") {
-				if strings.Contains(gw, ":") && util.GatewayContains(gw, nodeName) && util.CheckProtocol(cidr) == util.CheckProtocol(strings.Split(gw, ":")[1]) {
-					if subnet.Spec.EnableEcmp {
-						subnetsNatIP[cidr] = strings.TrimSpace(strings.Split(gw, ":")[1])
-					} else if subnet.Status.ActivateGateway == nodeName {
-						subnetsNatIP[cidr] = strings.TrimSpace(strings.Split(gw, ":")[1])
-					}
-					break
+				node, address, ok := strings.Cut(strings.TrimSpace(gw), ":")
+				address = strings.TrimSpace(address)
+				if !ok || node != nodeName {
+					continue
 				}
+				if util.CheckProtocol(cidr) != util.CheckProtocol(address) {
+					continue
+				}
+				if subnet.Spec.EnableEcmp || subnet.Status.ActivateGateway == nodeName {
+					subnetsNatIP[cidr] = address
+				}
+				break
 			}
 		}
 	}
