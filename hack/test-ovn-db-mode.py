@@ -104,7 +104,7 @@ esac
                                     capture_output=True, text=True, timeout=10)
             return result, log.read_text()
 
-    def run_start(self, addresses, ssl=False, databases=None, component="all"):
+    def run_start(self, addresses, ssl=False, databases=None, component="all", leader=""):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -142,6 +142,10 @@ case "$name" in
             db-name) [[ "$2" == *ovnnb* ]] && echo OVN_Northbound || echo OVN_Southbound ;;
         esac ;;
     getent) printf '%s %s.cluster.local\\n' 192.0.2.1 "$2" ;;
+    ovsdb-client)
+        if [[ -n "$TEST_DB_LEADER" && "$*" == *":[$TEST_DB_LEADER]:"* ]]; then
+            echo '[{"rows":[{"leader":true}]}]'
+        fi ;;
     ovn-nbctl|ovn-sbctl)
         if [[ "${*: -1}" == show ]]; then
             db=${name#ovn-}
@@ -172,7 +176,7 @@ esac
             startup = bin_dir / ("start-db.sh" if component == "all" else "start-ovn-component.sh")
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                        COMMAND_LOG=str(log), TEST_DB_DIR=str(db_dir), NODE_IPS=addresses,
-                       TEST_RUN_DIR=str(run_dir), OVN_CENTRAL_COMPONENT=component,
+                       TEST_RUN_DIR=str(run_dir), TEST_DB_LEADER=leader, OVN_CENTRAL_COMPONENT=component,
                        POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        DEBUG_WRAPPER="valgrind",
@@ -222,6 +226,21 @@ esac
                 self.assertNotIn("restart_northd", commands)
                 self.assertIn("kube-ovn-leader-checker --probeInterval=5 --enableCompact=false "
                               "--remoteAddresses=192.0.2.1,192.0.2.2,192.0.2.3\n", commands)
+
+    def test_first_raft_member_joins_running_cluster_after_database_loss(self):
+        for component in ("nb", "sb"):
+            for leader in ("", "192.0.2.2"):
+                with self.subTest(component=component, leader=leader):
+                    result, commands, _ = self.run_start("192.0.2.1,192.0.2.2,192.0.2.3",
+                                                         component=component, leader=leader)
+                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                    self.assertIn(f"start_{component}_ovsdb", commands)
+                    if leader:
+                        self.assertIn(f"--db-{component}-cluster-remote-addr=[{leader}]", commands)
+                        self.assertNotIn("options:inactivity_probe=", commands)
+                    else:
+                        self.assertNotIn(f"--db-{component}-cluster-remote-addr=", commands)
+                        self.assertIn("options:inactivity_probe=", commands)
 
     def test_multiple_replicas_accept_standalone_files(self):
         databases = {"ovnnb_db.db": "standalone\n", "ovnsb_db.db": "standalone\n"}

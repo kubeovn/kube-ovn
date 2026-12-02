@@ -64,34 +64,27 @@ function start_database {
         args+=" --db-${db_type}-use-remote-in-db=no"
     fi
 
-    local remote_leader=""
-    local clustered=false
     local initialize_globals=false
-    if [[ -n "$NODE_IPS" && -e "$db_file" ]] && ovsdb-tool db-is-clustered "$db_file"; then
-        clustered=true
-    fi
-    if [[ -n "$NODE_IPS" && "$clustered" == true ]]; then
-        local node leader
+    if [[ -n "$NODE_IPS" ]]; then
+        local node leader remote_address=""
+        # The first configured node may be replacing a lost database. Look
+        # for the live leader before falling back to the bootstrap address.
         for node in ${NODE_IPS//,/ }; do
+            [[ "$node" == "$DB_CLUSTER_ADDR" ]] && continue
             leader=$(ovndb_query_leader "$db_type" "$node" 2>/dev/null || true)
             if [[ "$leader" =~ true ]]; then
-                remote_leader="$node"
+                remote_address="$node"
                 break
             fi
         done
-        remote_leader=${remote_leader:-$(get_leader_addr)}
-        if [[ "$remote_leader" != "$DB_CLUSTER_ADDR" ]]; then
-            args+=" --db-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$remote_leader")"
+        remote_address=${remote_address:-$(get_leader_addr)}
+        if [[ "$remote_address" != "$DB_CLUSTER_ADDR" ]]; then
+            args+=" --db-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$remote_address")"
             args+=" --db-${db_type}-cluster-remote-port=${cluster_port}"
+        elif [[ ! -e "$db_file" ]]; then
+            initialize_globals=true
         fi
-    elif [[ -n "$NODE_IPS" && "$DB_CLUSTER_ADDR" != "$(get_leader_addr)" ]]; then
-        # A new member must join the first configured node even when no peer is
-        # answering yet. The ovsdb-server will keep retrying the remote address.
-        remote_leader=$(get_leader_addr)
-        args+=" --db-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$remote_leader")"
-        args+=" --db-${db_type}-cluster-remote-port=${cluster_port}"
-    fi
-    if [[ -z "$NODE_IPS" || ( "$clustered" != true && "$DB_CLUSTER_ADDR" == "$(get_leader_addr)" ) ]]; then
+    else
         initialize_globals=true
     fi
 
