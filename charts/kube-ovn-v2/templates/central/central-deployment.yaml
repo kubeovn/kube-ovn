@@ -66,6 +66,8 @@ spec:
       securityContext:
         seccompProfile:
           type: RuntimeDefault
+      resources:
+        {{- toYaml .Values.central.resources | nindent 8 }}
       initContainers:
         - name: {{ ternary "volume-init" "hostpath-init" .Values.central.hcp.enabled }}
           image: {{ $centralImage.prefix }}{{ $centralImage.repository }}:{{ $centralImage.tag }}

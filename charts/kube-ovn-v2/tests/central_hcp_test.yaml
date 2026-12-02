@@ -21,6 +21,10 @@ tests:
       central.hcp.replicas: 3
       central.hcp.storage.size: 5Gi
       central.hcp.storage.storageClassName: topolvm
+      central.resources.requests.cpu: 500m
+      central.resources.requests.memory: 512Mi
+      central.resources.limits.cpu: "4"
+      central.resources.limits.memory: 6Gi
     asserts:
       - isKind:
           of: StatefulSet
@@ -45,6 +49,18 @@ tests:
       - equal:
           path: spec.template.spec.shareProcessNamespace
           value: true
+      - equal:
+          path: spec.template.spec.resources.requests.cpu
+          value: 500m
+      - equal:
+          path: spec.template.spec.resources.requests.memory
+          value: 512Mi
+      - equal:
+          path: spec.template.spec.resources.limits.cpu
+          value: "4"
+      - equal:
+          path: spec.template.spec.resources.limits.memory
+          value: 6Gi
       - equal:
           path: spec.template.spec.containers[0].name
           value: ovn-central
