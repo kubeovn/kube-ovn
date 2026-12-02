@@ -104,7 +104,7 @@ esac
                                     capture_output=True, text=True, timeout=10)
             return result, log.read_text()
 
-    def run_start(self, addresses, ssl=False, databases=None):
+    def run_start(self, addresses, ssl=False, databases=None, component="all"):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -141,17 +141,22 @@ case "$name" in
             db-is-standalone) [[ $(cat "$2") == standalone ]] ;;
             db-name) [[ "$2" == *ovnnb* ]] && echo OVN_Northbound || echo OVN_Southbound ;;
         esac ;;
-    getent) printf '%s %s.cluster.local\\n' 192.0.2.1 "$3" ;;
+    getent) printf '%s %s.cluster.local\\n' 192.0.2.1 "$2" ;;
+    ovn-nbctl|ovn-sbctl)
+        if [[ "${*: -1}" == show ]]; then
+            db=${name#ovn-}
+            [[ " $* " == *" --db=unix:$TEST_RUN_DIR/ovn${db%ctl}_db.sock "* ]]
+        fi ;;
+    sleep) exit 75 ;;
 esac
 '''
-            for name in ("ovn-ctl", "ovsdb-tool", "ovsdb-client", "ovn-nbctl", "ovn-sbctl", "ovn-appctl", "kube-ovn-leader-checker", "getent", "kube-ovn-tls-reload.sh"):
+            for name in ("ovn-ctl", "ovsdb-tool", "ovsdb-client", "ovn-nbctl", "ovn-sbctl", "ovn-appctl", "kube-ovn-leader-checker", "getent", "kube-ovn-tls-reload.sh", "sleep"):
                 executable = bin_dir / name
                 executable.write_text(stub)
                 executable.chmod(0o755)
             (bin_dir / "ovs-lib").touch()
             for name in ("ovn-db-mode.sh", "ovn-db-ssl-options.sh"):
                 (bin_dir / name).write_text((ROOT / "dist/images" / name).read_text())
-            script = (ROOT / "dist/images/start-db.sh").read_text()
             replacements = {
                 "/kube-ovn/": f"{bin_dir}/",
                 "/usr/share/ovn/scripts/ovn-ctl": f"{bin_dir}/ovn-ctl",
@@ -159,12 +164,15 @@ esac
                 "/etc/ovn": str(db_dir),
                 "/var/run/ovn": str(run_dir),
             }
-            for old, new in replacements.items():
-                script = script.replace(old, new)
-            startup = root / "start-db.sh"
-            startup.write_text(script)
+            for name in ("start-db.sh", "start-ovn-component.sh"):
+                script = (ROOT / "dist/images" / name).read_text()
+                for old, new in replacements.items():
+                    script = script.replace(old, new)
+                (bin_dir / name).write_text(script)
+            startup = bin_dir / ("start-db.sh" if component == "all" else "start-ovn-component.sh")
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                        COMMAND_LOG=str(log), TEST_DB_DIR=str(db_dir), NODE_IPS=addresses,
+                       TEST_RUN_DIR=str(run_dir), OVN_CENTRAL_COMPONENT=component,
                        POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        DEBUG_WRAPPER="valgrind",
@@ -184,6 +192,24 @@ esac
                     self.assertIn("--ovn-northd-wrapper=valgrind", commands)
                     self.assertNotIn("--db-nb-cluster-local-addr", commands)
                     self.assertIn("kube-ovn-leader-checker --probeInterval=5 --enableCompact=false --remoteAddresses=\n", commands)
+
+    def test_split_northd_starts_with_local_databases(self):
+        address = "ovn-central-0.ovn-central.hcp.svc"
+        for ssl in (False, True):
+            for clustered in (False, True):
+                with self.subTest(ssl=ssl, clustered=clustered):
+                    addresses = f"{address},ovn-central-1.ovn-central.hcp.svc" if clustered else address
+                    result, commands, _ = self.run_start(addresses, ssl, component="northd")
+                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                    self.assertIn("status_northd", commands)
+                    self.assertNotIn("waiting for local NB and SB", result.stdout)
+                    for db, port in (("nb", 6641), ("sb", 6642)):
+                        self.assertRegex(commands, rf"ovn-{db}ctl .*--db=unix:\S+/ovn{db}_db\.sock show")
+                        if clustered:
+                            scheme = "ssl" if ssl else "tcp"
+                            self.assertIn(f"--ovn-northd-{db}-db={scheme}:{address}.cluster.local:{port}", commands)
+                        else:
+                            self.assertRegex(commands, rf"--ovn-northd-{db}-db=unix:\S+/ovn{db}_db\.sock")
 
     def test_multiple_instances_keep_raft(self):
         for ssl in (False, True):

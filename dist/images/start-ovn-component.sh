@@ -15,6 +15,8 @@ esac
 source /kube-ovn/start-db.sh
 
 ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
+nb_unix_db=unix:/var/run/ovn/ovnnb_db.sock
+sb_unix_db=unix:/var/run/ovn/ovnsb_db.sock
 
 function component_ssl_args {
     if [[ "$ENABLE_SSL" == "true" ]]; then
@@ -154,12 +156,10 @@ function wait_for_local_process {
 }
 
 function wait_for_databases {
-    local nb_connection sb_connection
-    nb_connection=$(gen_conn_addr "$DB_CLUSTER_ADDR" "$NB_PORT")
-    sb_connection=$(gen_conn_addr "$DB_CLUSTER_ADDR" "$SB_PORT")
-    # shellcheck disable=SC2086
-    until ovn-nbctl --no-leader-only $SSL_OPTIONS --db="$nb_connection" show >/dev/null 2>&1 && \
-          ovn-sbctl --no-leader-only $SSL_OPTIONS --db="$sb_connection" show >/dev/null 2>&1; do
+    # The databases share the runtime directory with northd. Use their local
+    # sockets so startup does not depend on client listeners or DNS search paths.
+    until ovn-nbctl --no-leader-only --db="$nb_unix_db" show >/dev/null 2>&1 && \
+          ovn-sbctl --no-leader-only --db="$sb_unix_db" show >/dev/null 2>&1; do
         echo "waiting for local NB and SB before starting northd"
         sleep 5
     done
@@ -188,8 +188,8 @@ northd)
         northd_args+=" --ovn-northd-nb-db=$(gen_conn_str "$NB_PORT")"
         northd_args+=" --ovn-northd-sb-db=$(gen_conn_str "$SB_PORT")"
     else
-        northd_args+=" --ovn-northd-nb-db=$(gen_conn_addr "$DB_CLUSTER_ADDR" "$NB_PORT")"
-        northd_args+=" --ovn-northd-sb-db=$(gen_conn_addr "$DB_CLUSTER_ADDR" "$SB_PORT")"
+        northd_args+=" --ovn-northd-nb-db=$nb_unix_db"
+        northd_args+=" --ovn-northd-sb-db=$sb_unix_db"
     fi
     # shellcheck disable=SC2086
     "$ovn_ctl" $northd_args start_northd
