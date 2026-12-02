@@ -1153,7 +1153,6 @@ central:
     limits:
       cpu: "3"
       memory: "4Gi"
-      ephemeral-storage: 1Gi
   # Resources are split across the independent database, northd, and manager
   # containers. The totals match the legacy single-container defaults.
   componentResources:
