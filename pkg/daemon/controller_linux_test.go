@@ -60,72 +60,108 @@ func TestRouteDiffGateway(t *testing.T) {
 	t.Parallel()
 
 	const (
-		podCIDR  = "fd00:10:244::/56"
-		joinCIDR = "fd00:100:64::/64"
-		gateway  = "fd00:100:64::1"
+		podCIDR      = "fd00:10:244::/56"
+		joinCIDR     = "fd00:100:64::/64"
+		gateway      = "fd00:100:64::1"
+		nodeLink     = 2
+		conflictLink = 3
 	)
 	_, podNetwork, err := net.ParseCIDR(podCIDR)
 	require.NoError(t, err)
+	_, joinNetwork, err := net.ParseCIDR(joinCIDR)
+	require.NoError(t, err)
 	source := net.ParseIP("2001:db8::10")
+	podRoute := netlink.Route{
+		Dst:      podNetwork,
+		Src:      source,
+		Gw:       net.ParseIP(gateway),
+		Protocol: unix.RTPROT_STATIC,
+		Scope:    netlink.SCOPE_UNIVERSE,
+	}
+	nodeRoute := podRoute
+	nodeRoute.LinkIndex = nodeLink
+	gatewaylessRoute := nodeRoute
+	gatewaylessRoute.Gw = nil
+	staleNodeRoute := nodeRoute
+	staleNodeRoute.Gw = net.ParseIP("fd00:100:64::3")
+	conflictingRoute := nodeRoute
+	conflictingRoute.LinkIndex = conflictLink
+	staleConflictingRoute := conflictingRoute
+	staleConflictingRoute.Gw = net.ParseIP("fd00:100:64::4")
+	joinRoute := netlink.Route{
+		Dst:      joinNetwork,
+		Protocol: unix.RTPROT_KERNEL,
+		Scope:    netlink.SCOPE_LINK,
+		Priority: 256,
+	}
+	existingJoinRoute := joinRoute
+	existingJoinRoute.LinkIndex = nodeLink
 
 	for _, tc := range []struct {
-		name      string
-		cidr      string
-		gateway   string
-		current   []netlink.Route
-		wantRoute bool
-		wantLink  bool
+		name          string
+		cidrs         []string
+		gateway       string
+		nodeNicRoutes []netlink.Route
+		allRoutes     []netlink.Route
+		wantAdd       []netlink.Route
+		wantDel       []netlink.Route
 	}{
 		{
 			name:    "does not add a pod route while the IPv6 gateway is missing",
-			cidr:    podCIDR,
+			cidrs:   []string{podCIDR},
 			gateway: "100.64.0.1",
 		},
 		{
-			name:      "repairs an existing pod route without a gateway",
-			cidr:      podCIDR,
-			gateway:   gateway,
-			current:   []netlink.Route{{Dst: podNetwork, Src: source}},
-			wantRoute: true,
+			name:          "replaces a node NIC route without a gateway in place",
+			cidrs:         []string{podCIDR},
+			gateway:       gateway,
+			nodeNicRoutes: []netlink.Route{gatewaylessRoute, existingJoinRoute},
+			allRoutes:     []netlink.Route{existingJoinRoute, gatewaylessRoute},
+			wantAdd:       []netlink.Route{podRoute},
 		},
 		{
-			name:      "repairs an existing pod route with an outdated gateway",
-			cidr:      podCIDR,
-			gateway:   gateway,
-			current:   []netlink.Route{{Dst: podNetwork, Src: source, Gw: net.ParseIP("fd00:100:64::3")}},
-			wantRoute: true,
+			name:          "replaces a stale node NIC route in the presence of a conflicting route",
+			cidrs:         []string{podCIDR},
+			gateway:       gateway,
+			nodeNicRoutes: []netlink.Route{staleNodeRoute},
+			allRoutes:     []netlink.Route{staleConflictingRoute, staleNodeRoute},
+			wantAdd:       []netlink.Route{podRoute},
+			wantDel:       []netlink.Route{staleNodeRoute},
 		},
 		{
-			name:    "retains an existing pod route with the expected gateway",
-			cidr:    podCIDR,
-			gateway: gateway,
-			current: []netlink.Route{{Dst: podNetwork, Src: source, Gw: net.ParseIP(gateway)}},
+			name:          "uses a matching route on the other link and deletes the stale node NIC route",
+			cidrs:         []string{podCIDR},
+			gateway:       gateway,
+			nodeNicRoutes: []netlink.Route{staleNodeRoute},
+			allRoutes:     []netlink.Route{conflictingRoute, staleNodeRoute},
+			wantDel:       []netlink.Route{staleNodeRoute},
 		},
 		{
-			name:      "adds a join link route without an IPv6 gateway",
-			cidr:      joinCIDR,
-			gateway:   "100.64.0.1",
-			wantRoute: true,
-			wantLink:  true,
+			name:          "deletes the node NIC route after its subnet is removed",
+			gateway:       gateway,
+			nodeNicRoutes: []netlink.Route{staleNodeRoute, existingJoinRoute},
+			allRoutes:     []netlink.Route{existingJoinRoute, staleNodeRoute},
+			wantDel:       []netlink.Route{staleNodeRoute},
+		},
+		{
+			name:          "retains an existing pod route with the expected gateway",
+			cidrs:         []string{podCIDR},
+			gateway:       gateway,
+			nodeNicRoutes: []netlink.Route{nodeRoute, existingJoinRoute},
+			allRoutes:     []netlink.Route{existingJoinRoute, nodeRoute},
+		},
+		{
+			name:    "adds a join link route without an IPv6 gateway",
+			cidrs:   []string{joinCIDR},
+			gateway: "100.64.0.1",
+			wantAdd: []netlink.Route{joinRoute},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			toAdd, toDel := routeDiff(tc.current, tc.current, []string{tc.cidr}, []string{joinCIDR}, "", "", tc.gateway, nil, source)
-			require.Empty(t, toDel)
-			if !tc.wantRoute {
-				require.Empty(t, toAdd)
-				return
-			}
-			require.Len(t, toAdd, 1)
-			require.Equal(t, tc.cidr, toAdd[0].Dst.String())
-			if tc.wantLink {
-				require.Nil(t, toAdd[0].Gw)
-				require.Equal(t, netlink.SCOPE_LINK, toAdd[0].Scope)
-				return
-			}
-			require.Equal(t, net.ParseIP(gateway), toAdd[0].Gw)
-			require.Equal(t, source, toAdd[0].Src)
+			toAdd, toDel := routeDiff(tc.nodeNicRoutes, tc.allRoutes, tc.cidrs, []string{joinCIDR}, "", "", tc.gateway, nil, source)
+			require.ElementsMatch(t, tc.wantAdd, toAdd, "routes to add")
+			require.ElementsMatch(t, tc.wantDel, toDel, "routes to delete")
 		})
 	}
 }
