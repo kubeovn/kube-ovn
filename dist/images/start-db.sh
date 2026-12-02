@@ -165,6 +165,9 @@ function ovndb_query_database {
     cid)
         query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["cid"],"op":"select"}]'
         ;;
+    member)
+        query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["cid","leader"],"op":"select"}]'
+        ;;
     *)
         echo "invalid database query field: $3"
         return 2
@@ -529,6 +532,9 @@ function ovn_db_pre_start() {
         local rejoin_status=0
         rejoin_db_from_raft_header "$db_file" "$hdr_file" "$db" "$1" "$local_addr" "${remote_addr[@]}" || rejoin_status=$?
         if [[ $rejoin_status -eq 0 ]]; then
+            if [[ ! -e "/etc/ovn/ovn${1}_local_config.db" ]]; then
+                create_local_config "$1" "$db_eval" || return 1
+            fi
             return 0
         elif [[ $rejoin_status -ne 1 ]]; then
             return 1

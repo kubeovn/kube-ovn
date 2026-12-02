@@ -66,22 +66,31 @@ function start_database {
 
     local initialize_globals=false
     if [[ -n "$NODE_IPS" ]]; then
-        local node leader remote_address=""
-        # The first configured node may be replacing a lost database. Look
-        # for the live leader before falling back to the bootstrap address.
-        for node in ${NODE_IPS//,/ }; do
-            [[ "$node" == "$DB_CLUSTER_ADDR" ]] && continue
-            leader=$(ovndb_query_leader "$db_type" "$node" 2>/dev/null || true)
-            if [[ "$leader" =~ true ]]; then
-                remote_address="$node"
-                break
-            fi
-        done
-        remote_address=${remote_address:-$(get_leader_addr)}
+        local node member cid peer="" peer_cid="" remote_address=""
+        if [[ ! -e "$db_file" ]] || ovsdb-tool db-is-clustered "$db_file"; then
+            # A peer can report its cluster ID even while an election is in progress.
+            for node in ${NODE_IPS//,/ }; do
+                [[ "$node" == "$DB_CLUSTER_ADDR" ]] && continue
+                member=$(ovndb_query_database "$db_type" "$node" member 2>/dev/null) || continue
+                cid=$(grep -oEm1 "$UUID_RE" <<< "$member") || continue
+                is_valid_uuid "$cid" || continue
+                cid=${cid,,}
+                if [[ -n "$peer_cid" && "$peer_cid" != "$cid" && ! -e "$db_file" ]]; then
+                    echo "conflicting live cluster IDs $peer_cid and $cid for $db_type" >&2
+                    return 1
+                fi
+                peer=${peer:-$node}
+                peer_cid=${peer_cid:-$cid}
+                if [[ "$member" =~ \"leader\"[[:space:]]*:[[:space:]]*true ]]; then
+                    remote_address="$node"
+                fi
+            done
+        fi
+        remote_address=${remote_address:-${peer:-$(get_leader_addr)}}
         if [[ "$remote_address" != "$DB_CLUSTER_ADDR" ]]; then
             args+=" --db-${db_type}-cluster-remote-addr=$(format_ovsdb_addr "$remote_address")"
             args+=" --db-${db_type}-cluster-remote-port=${cluster_port}"
-        elif [[ ! -e "$db_file" ]]; then
+        elif ! ovsdb-tool db-is-clustered "$db_file" 2>/dev/null; then
             initialize_globals=true
         fi
     else

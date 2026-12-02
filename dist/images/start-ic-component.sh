@@ -59,15 +59,20 @@ function find_ic_leader {
 function start_ic_database {
     local db_type="$1"
     local args
-    local cluster_port
+    local client_port cluster_port
     if [[ "$db_type" == "nb" ]]; then
+        client_port=6645
         cluster_port=6647
     else
+        client_port=6646
         cluster_port=6648
     fi
     args=""
+    local extra_args=()
     if [[ "$ENABLE_SSL" == "false" ]]; then
         args="--db-ic-nb-create-insecure-remote=yes --db-ic-sb-create-insecure-remote=yes"
+    else
+        extra_args=(-- "--remote=pssl:${client_port}:$(format_ovsdb_addr "$DB_ADDR")")
     fi
     args+=" --db-ic-nb-addr=$(format_ovsdb_addr "$DB_ADDR")"
     args+=" --db-ic-sb-addr=$(format_ovsdb_addr "$DB_ADDR")"
@@ -108,7 +113,7 @@ function start_ic_database {
 
     echo "starting IC ${db_type} database with component-local lifecycle"
     # shellcheck disable=SC2086
-    "$ovn_ctl" $args "start_ic_${db_type}_ovsdb"
+    "$ovn_ctl" $args "start_ic_${db_type}_ovsdb" "${extra_args[@]}"
 }
 
 function ic_database_is_running {

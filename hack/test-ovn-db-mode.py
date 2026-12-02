@@ -47,6 +47,24 @@ ovn-appctl() {
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
 
+    def test_ic_database_uses_tls_listener_when_enabled(self):
+        script = (ROOT / "dist/images/start-ic-component.sh").read_text()
+        start_database = script[script.index("function start_ic_database"):script.index("function ic_database_is_running")]
+        stubs = '''
+ovn_ctl=stub_ovn_ctl
+stub_ovn_ctl() { printf '%s\\n' "$*"; }
+format_ovsdb_addr() { printf '[%s]' "$1"; }
+component_ssl_args() { :; }
+'''
+        for component, port in (("nb", 6645), ("sb", 6646)):
+            for ssl in (False, True):
+                with self.subTest(component=component, ssl=ssl):
+                    env = dict(os.environ, ENABLE_SSL=str(ssl).lower(), NODE_IPS="", DB_ADDR="2001:db8::1")
+                    result = subprocess.run(["bash", "-c", stubs + start_database + f"start_ic_database {component}"],
+                                            env=env, capture_output=True, text=True, timeout=10, check=True)
+                    self.assertEqual(f"--remote=pssl:{port}:[2001:db8::1]" in result.stdout, ssl)
+                    self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in result.stdout, not ssl)
+
     def run_healthcheck(self, addresses, databases):
         with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
             root = Path(tmp)
@@ -104,7 +122,7 @@ esac
                                     capture_output=True, text=True, timeout=10)
             return result, log.read_text()
 
-    def run_start(self, addresses, ssl=False, databases=None, component="all", leader=""):
+    def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -143,8 +161,8 @@ case "$name" in
         esac ;;
     getent) printf '%s %s.cluster.local\\n' 192.0.2.1 "$2" ;;
     ovsdb-client)
-        if [[ -n "$TEST_DB_LEADER" && "$*" == *":[$TEST_DB_LEADER]:"* ]]; then
-            echo '[{"rows":[{"leader":true}]}]'
+        if [[ -n "$TEST_DB_PEER" && "$*" == *":[$TEST_DB_PEER]:"* ]]; then
+            printf '[{"rows":[{"cid":["uuid","13323d94-ff07-40b3-a95e-84ace9f5204a"],"leader":%s}]}\n' "$TEST_DB_LEADER"
         fi ;;
     ovn-nbctl|ovn-sbctl)
         if [[ "${*: -1}" == show ]]; then
@@ -176,7 +194,8 @@ esac
             startup = bin_dir / ("start-db.sh" if component == "all" else "start-ovn-component.sh")
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                        COMMAND_LOG=str(log), TEST_DB_DIR=str(db_dir), NODE_IPS=addresses,
-                       TEST_RUN_DIR=str(run_dir), TEST_DB_LEADER=leader, OVN_CENTRAL_COMPONENT=component,
+                       TEST_RUN_DIR=str(run_dir), TEST_DB_PEER=peer,
+                       TEST_DB_LEADER=str(leader).lower(), OVN_CENTRAL_COMPONENT=component,
                        POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        DEBUG_WRAPPER="valgrind",
@@ -229,18 +248,29 @@ esac
 
     def test_first_raft_member_joins_running_cluster_after_database_loss(self):
         for component in ("nb", "sb"):
-            for leader in ("", "192.0.2.2"):
-                with self.subTest(component=component, leader=leader):
+            for peer, leader in (("", False), ("192.0.2.2", True), ("192.0.2.2", False)):
+                with self.subTest(component=component, peer=peer, leader=leader):
                     result, commands, _ = self.run_start("192.0.2.1,192.0.2.2,192.0.2.3",
-                                                         component=component, leader=leader)
+                                                         component=component, peer=peer, leader=leader)
                     self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
                     self.assertIn(f"start_{component}_ovsdb", commands)
-                    if leader:
-                        self.assertIn(f"--db-{component}-cluster-remote-addr=[{leader}]", commands)
+                    if peer:
+                        self.assertIn(f"--db-{component}-cluster-remote-addr=[{peer}]", commands)
                         self.assertNotIn("options:inactivity_probe=", commands)
                     else:
                         self.assertNotIn(f"--db-{component}-cluster-remote-addr=", commands)
                         self.assertIn("options:inactivity_probe=", commands)
+
+    def test_first_raft_member_preserves_existing_standalone_data(self):
+        for component in ("nb", "sb"):
+            with self.subTest(component=component):
+                databases = {f"ovn{component}_db.db": "standalone\n"}
+                result, commands, after = self.run_start("192.0.2.1,192.0.2.2", databases=databases,
+                                                         component=component, peer="192.0.2.2", leader=True)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertIn(f"start_{component}_ovsdb", commands)
+                self.assertNotIn(f"--db-{component}-cluster-remote-addr=", commands)
+                self.assertEqual(after, databases)
 
     def test_multiple_replicas_accept_standalone_files(self):
         databases = {"ovnnb_db.db": "standalone\n", "ovnsb_db.db": "standalone\n"}
