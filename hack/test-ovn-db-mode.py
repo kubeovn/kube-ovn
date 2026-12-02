@@ -11,6 +11,42 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatabaseModeTest(unittest.TestCase):
+    def test_ic_component_probe_checks_process_and_storage(self):
+        for component in ("nb", "sb"):
+            for process_status, storage, expected in (
+                ("running/active", "consistent", True),
+                ("running/", "consistent", True),
+                ("running", "consistent", True),
+                ("not-running", "consistent", False),
+                ("running/active", "inconsistent", False),
+                ("running/active", "", False),
+            ):
+                with self.subTest(component=component, status=process_status, storage=storage):
+                    script = (ROOT / "dist/images/ovn-ic-healthcheck.sh").read_text()
+                    script = script.replace("/usr/share/ovn/scripts/ovn-ctl", "ovn-ctl")
+                    stubs = '''ovn-ctl() {
+    [[ "$1" == "status_ic_$OVN_IC_COMPONENT" ]] || return 1
+    echo "$PROCESS_STATUS"
+}
+ovsdb-tool() {
+    [[ "$1" == db-is-standalone && "$2" == "/etc/ovn/ovn_ic_${OVN_IC_COMPONENT}_db.db" ]]
+}
+ovn-appctl() {
+    [[ "$1" == -t && "$2" == "/var/run/ovn/ovn_ic_${OVN_IC_COMPONENT}_db.ctl" &&
+        "$3" == ovsdb-server/get-db-storage-status && "$4" == "$DB_NAME" &&
+        -n "$STORAGE_STATUS" ]] || return 1
+    echo "$STORAGE_STATUS"
+}
+'''
+                    env = dict(os.environ, OVN_IC_COMPONENT=component,
+                               NODE_IPS="192.0.2.1", PROCESS_STATUS=process_status,
+                               STORAGE_STATUS=storage, DB_NAME={
+                                   "nb": "OVN_IC_Northbound", "sb": "OVN_IC_Southbound",
+                               }[component])
+                    result = subprocess.run(["bash", "-c", stubs + script], env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+
     def run_healthcheck(self, addresses, databases):
         with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
             root = Path(tmp)

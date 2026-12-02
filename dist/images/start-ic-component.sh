@@ -111,20 +111,23 @@ function start_ic_database {
     "$ovn_ctl" $args "start_ic_${db_type}_ovsdb"
 }
 
+function ic_database_is_running {
+    "$ovn_ctl" "status_ic_$1" | grep -Eq '^running(/|$)'
+}
+
 function wait_for_local_process {
-    local status_command="$1"
-    ts_ready=false
+    local db_type="$1"
     for _ in {1..60}; do
-        if "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
+        if ic_database_is_running "$db_type"; then
             break
         fi
         sleep 1
     done
-    if ! "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
+    if ! ic_database_is_running "$db_type"; then
         echo "${component} process did not become ready" >&2
         exit 1
     fi
-    while "$ovn_ctl" "$status_command" >/dev/null 2>&1; do
+    while ic_database_is_running "$db_type"; do
         sleep 5
     done
     echo "${component} process exited" >&2
@@ -136,13 +139,13 @@ nb)
     ovn_db_pre_start ic_nb
     start_ic_database nb
     chmod 600 /etc/ovn/* 2>/dev/null || true
-    wait_for_local_process status_ic_nb_ovsdb
+    wait_for_local_process nb
     ;;
 sb)
     ovn_db_pre_start ic_sb
     start_ic_database sb
     chmod 600 /etc/ovn/* 2>/dev/null || true
-    wait_for_local_process status_ic_sb_ovsdb
+    wait_for_local_process sb
     ;;
 manager)
     chmod 600 /etc/ovn/* 2>/dev/null || true
@@ -154,12 +157,12 @@ manager)
     fi
 
     for _ in {1..60}; do
-        if "$ovn_ctl" status_ic_nb_ovsdb >/dev/null 2>&1; then
+        if ic_database_is_running nb; then
             break
         fi
         sleep 1
     done
-    "$ovn_ctl" status_ic_nb_ovsdb >/dev/null 2>&1 || {
+    ic_database_is_running nb || {
         echo "IC NB did not become ready for compatibility initialization" >&2
         exit 1
     }
