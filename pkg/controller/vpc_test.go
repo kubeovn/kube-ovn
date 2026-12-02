@@ -484,6 +484,8 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 
 	const (
 		vpcName         = "test-vpc"
+		externalSubnet  = "external"
+		externalPort    = vpcName + "-" + externalSubnet
 		subnetCIDR      = "198.19.247.0/24"
 		clientCIDR      = "198.19.247.13/32"
 		ipv6CIDR        = "fd00::/64"
@@ -510,22 +512,27 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 					Vpc:        vpcName,
 					CIDRBlock:  subnetCIDR + "," + ipv6CIDR,
 					Gateway:    "198.19.247.1," + ipv6Gateway,
+					EnableEcmp: true,
 					RouteTable: tc.routeTable,
 				},
 			}
-			vpc := &kubeovnv1.Vpc{Name: vpcName}
+			vpc := &kubeovnv1.Vpc{
+				Name: vpcName,
+				Spec: kubeovnv1.VpcSpec{EnableExternal: true, EnableBfd: true},
+			}
 			nb := newInMemoryOVNNbClient(t)
 			require.NoError(t, nb.CreateLogicalRouter(vpcName))
+			require.NoError(t, nb.CreateLogicalRouterPort(vpcName, externalPort, "02:00:00:00:00:01", []string{"198.19.246.2/24"}))
 			expected := make(map[string]string)
 			for _, hop := range []string{"198.19.246.51", "198.19.246.52"} {
-				bfd, err := nb.CreateBFD("test-vpc-external", hop, 100, 100, 3, nil)
+				bfd, err := nb.CreateBFD(externalPort, hop, 100, 100, 3, nil)
 				require.NoError(t, err)
 				require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, tc.routeTable, srcPolicy, subnetCIDR, &bfd.UUID, vendor, hop))
 				if tc.reconcileVpc {
 					require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, tc.routeTable, srcPolicy, clientCIDR, &bfd.UUID, vendor, hop))
 				}
 				vpc.Spec.StaticRoutes = append(vpc.Spec.StaticRoutes, &kubeovnv1.StaticRoute{
-					Policy: kubeovnv1.PolicySrc, CIDR: subnetCIDR, NextHopIP: hop, BfdID: bfd.UUID, RouteTable: tc.routeTable,
+					Policy: kubeovnv1.PolicySrc, CIDR: subnetCIDR, NextHopIP: hop, ECMPMode: util.StaticRouteBfdEcmp, BfdID: bfd.UUID, RouteTable: tc.routeTable,
 				})
 				expected[hop] = bfd.UUID
 			}
@@ -539,10 +546,16 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 			ctrl := fixture.fakeController
 			ctrl.OVNNbClient = nb
 			ctrl.vpcKeyMutex = keymutex.NewHashed(500)
+			ctrl.config.EnableEipSnat = true
+			ctrl.config.ExternalGatewaySwitch = externalSubnet
 			vpc, err := ctrl.config.KubeOvnClient.KubeovnV1().Vpcs().Create(t.Context(), vpc, metav1.CreateOptions{})
 			require.NoError(t, err)
 			require.NoError(t, fixture.fakeInformers.vpcInformer.Informer().GetStore().Add(vpc))
 			require.NoError(t, fixture.fakeInformers.subnetInformer.Informer().GetStore().Add(subnet))
+			require.NoError(t, fixture.fakeInformers.subnetInformer.Informer().GetStore().Add(&kubeovnv1.Subnet{
+				Name: externalSubnet,
+				Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: "198.19.246.0/24", Gateway: "198.19.246.1"},
+			}))
 
 			if tc.reconcileVpc {
 				require.NoError(t, ctrl.handleAddOrUpdateVpc(vpcName))
@@ -550,7 +563,7 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 				require.NoError(t, err)
 				require.Empty(t, routes)
 			} else {
-				require.NoError(t, ctrl.addCustomVPCStaticRouteForSubnet(subnet))
+				require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(subnet))
 			}
 
 			routes, err := nb.ListLogicalRouterStaticRoutes(vpcName, &tc.routeTable, &srcPolicy, subnetCIDR, nil)
