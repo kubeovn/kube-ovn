@@ -43,16 +43,8 @@ func TestHandleAddOvnDnatRule_RecordsNatStatusBeforeReady(t *testing.T) {
 		},
 	}
 
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-		OvnEips:      []*kubeovnv1.OvnEip{eip},
-		OvnDnatRules: []*kubeovnv1.OvnDnatRule{dnat},
-	})
-	require.NoError(t, err)
-	ctrl := fc.fakeController
-
-	fc.mockOvnClient.EXPECT().CreateLoadBalancer(dnat.Name, dnat.Spec.Protocol).Return(nil)
-	fc.mockOvnClient.EXPECT().LoadBalancerAddVip(dnat.Name, eip.Status.V4Ip+":"+dnat.Spec.ExternalPort, dnat.Spec.V4Ip+":"+dnat.Spec.InternalPort).Return(nil)
-	fc.mockOvnClient.EXPECT().LogicalRouterUpdateLoadBalancers(dnat.Spec.Vpc, ovsdb.MutateOperationInsert, dnat.Name).Return(nil)
+	ctrl, nbClient := newDnatDeletionController(t, dnat, eip)
+	require.NoError(t, nbClient.CreateLogicalRouter(dnat.Spec.Vpc))
 
 	kubeovnClient, ok := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
 	require.True(t, ok)
@@ -65,8 +57,7 @@ func TestHandleAddOvnDnatRule_RecordsNatStatusBeforeReady(t *testing.T) {
 		return false, nil, nil
 	})
 
-	err = ctrl.handleAddOvnDnatRule(dnat.Name)
-	require.Error(t, err)
+	require.ErrorContains(t, ctrl.handleAddOvnDnatRule(dnat.Name), "injected failure after nat status recorded")
 
 	got, err := ctrl.config.KubeOvnClient.KubeovnV1().OvnDnatRules().Get(t.Context(), dnat.Name, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -137,17 +128,59 @@ func TestHandleUpdateOvnDnatRule_DeleteRemovesLBAndFinalizer(t *testing.T) {
 	require.NotContains(t, got.Finalizers, util.KubeOVNControllerFinalizer)
 }
 
+func TestDnatForeignLoadBalancer_CreateToDelete(t *testing.T) {
+	t.Parallel()
+
+	eip := &kubeovnv1.OvnEip{Name: "test-eip"}
+	eip.Status.V4Ip = "10.0.0.10"
+	dnat := &kubeovnv1.OvnDnatRule{
+		Name: "test-dnat",
+		Spec: kubeovnv1.OvnDnatRuleSpec{
+			OvnEip: eip.Name, Vpc: "test-vpc", Protocol: "udp", V4Ip: "10.0.1.5",
+			ExternalPort: "2222", InternalPort: "22",
+		},
+	}
+	ctrl, nbClient := newDnatDeletionController(t, dnat, eip)
+	require.NoError(t, nbClient.CreateLogicalRouter(dnat.Spec.Vpc))
+	require.NoError(t, nbClient.CreateLoadBalancer(dnat.Name, dnat.Spec.Protocol))
+	const unrelatedVIP, unrelatedBackend = "10.0.0.11:80", "10.0.1.6:8080"
+	require.NoError(t, nbClient.LoadBalancerAddVip(dnat.Name, unrelatedVIP, unrelatedBackend))
+	lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
+	require.NoError(t, err)
+	lb.ExternalIDs = map[string]string{"vendor": "other"}
+	require.NoError(t, nbClient.UpdateLoadBalancer(lb, &lb.ExternalIDs))
+
+	require.ErrorContains(t, ctrl.handleAddOvnDnatRule(dnat.Name), "vendor")
+	rule, err := ctrl.config.KubeOvnClient.KubeovnV1().OvnDnatRules().Get(t.Context(), dnat.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.False(t, rule.Status.Ready)
+	require.Empty(t, rule.Finalizers)
+
+	require.NoError(t, ctrl.handleDelOvnDnatRule(dnat.Name))
+	got, err := nbClient.GetLoadBalancer(dnat.Name, false)
+	require.NoError(t, err)
+	require.Equal(t, lb.UUID, got.UUID)
+	require.Equal(t, lb.ExternalIDs, got.ExternalIDs)
+	require.Equal(t, map[string]string{unrelatedVIP: unrelatedBackend}, got.Vips)
+	require.NotContains(t, got.Options, "ct_flush")
+	router, err := nbClient.GetLogicalRouter(dnat.Spec.Vpc, false)
+	require.NoError(t, err)
+	require.Empty(t, router.LoadBalancer)
+}
+
+type dnatLoadBalancerOwnershipCase struct {
+	name          string
+	externalIDs   map[string]string
+	missingStatus bool
+	detached      bool
+	vips          map[string]string
+	want          map[string]string
+}
+
 func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range []struct {
-		name          string
-		externalIDs   map[string]string
-		missingStatus bool
-		detached      bool
-		vips          map[string]string
-		want          map[string]string
-	}{
+	for _, tt := range []dnatLoadBalancerOwnershipCase{
 		{
 			name: "legacy", vips: map[string]string{"10.0.0.10:2222": "10.0.1.5:22"},
 		},
@@ -172,9 +205,19 @@ func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 			want:        map[string]string{"10.0.0.10:2222": "10.0.1.6:22"},
 		},
 		{
-			name: "another vendor", externalIDs: map[string]string{"vendor": "other"},
+			name: "another vendor without applied status", missingStatus: true, externalIDs: map[string]string{"vendor": "other"},
 			vips: map[string]string{"10.0.0.10:2222": "10.0.1.5:22"},
 			want: map[string]string{"10.0.0.10:2222": "10.0.1.5:22"},
+		},
+		{
+			name: "previously applied on another vendor", externalIDs: map[string]string{"vendor": "other", "metadata": "keep"},
+			vips: map[string]string{"10.0.0.10:2222": "10.0.1.5:22", "10.0.0.11:80": "10.0.1.6:8080"},
+			want: map[string]string{"10.0.0.11:80": "10.0.1.6:8080"},
+		},
+		{
+			name: "previously applied on another vendor with changed backend", externalIDs: map[string]string{"vendor": "other"},
+			vips: map[string]string{"10.0.0.10:2222": "10.0.1.6:22"},
+			want: map[string]string{"10.0.0.10:2222": "10.0.1.6:22"},
 		},
 		{
 			name: "unrelated untagged",
@@ -189,67 +232,73 @@ func TestHandleDelOvnDnatRule_LoadBalancerOwnership(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			dnat := &kubeovnv1.OvnDnatRule{
-				Name:              "test-dnat",
-				Finalizers:        []string{util.KubeOVNControllerFinalizer},
-				DeletionTimestamp: new(metav1.Now()),
-				Spec: kubeovnv1.OvnDnatRuleSpec{
-					OvnEip: "test-eip", Vpc: "test-vpc", Protocol: "tcp", V4Ip: "10.0.1.5",
-					ExternalPort: "2222", InternalPort: "22",
-				},
-			}
-			eip := &kubeovnv1.OvnEip{Name: dnat.Spec.OvnEip}
-			eip.Status.V4Ip = "10.0.0.10"
-			if !tt.missingStatus {
-				dnat.Status = kubeovnv1.OvnDnatRuleStatus{
-					Vpc: dnat.Spec.Vpc, Protocol: dnat.Spec.Protocol, V4Eip: eip.Status.V4Ip,
-					V4Ip: dnat.Spec.V4Ip, ExternalPort: dnat.Spec.ExternalPort, InternalPort: dnat.Spec.InternalPort,
-				}
-			}
-			ctrl, nbClient := newDnatDeletionController(t, dnat, eip)
-			require.NoError(t, nbClient.CreateLogicalRouter(dnat.Spec.Vpc))
-			require.NoError(t, nbClient.CreateLoadBalancer(dnat.Name, dnat.Spec.Protocol))
-			for vip, backend := range tt.vips {
-				require.NoError(t, nbClient.LoadBalancerAddVip(dnat.Name, vip, backend))
-			}
-			if len(tt.vips) == 0 {
-				// Model an older deletion that removed the VIP but left the row.
-				const vip = "10.0.0.10:2222"
-				require.NoError(t, nbClient.LoadBalancerAddVip(dnat.Name, vip, "10.0.1.5:22"))
-				require.NoError(t, nbClient.LoadBalancerDeleteVip(dnat.Name, vip, true))
-			}
-			lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
-			require.NoError(t, err)
-			lb.ExternalIDs = tt.externalIDs
-			require.NoError(t, nbClient.UpdateLoadBalancer(lb, &lb.ExternalIDs))
-			if !tt.detached {
-				require.NoError(t, nbClient.LogicalRouterUpdateLoadBalancers(dnat.Spec.Vpc, ovsdb.MutateOperationInsert, dnat.Name))
-			}
-
-			require.NoError(t, ctrl.handleDelOvnDnatRule(dnat.Name))
-
-			got, err := nbClient.GetLoadBalancer(dnat.Name, true)
-			require.NoError(t, err)
-			router, err := nbClient.GetLogicalRouter(dnat.Spec.Vpc, false)
-			require.NoError(t, err)
-			switch {
-			case tt.detached:
-				require.NotNil(t, got)
-				require.Equal(t, lb.UUID, got.UUID)
-				require.Empty(t, got.Vips)
-				require.Empty(t, router.LoadBalancer)
-			case tt.want == nil:
-				require.Nil(t, got)
-				require.Empty(t, router.LoadBalancer)
-			default:
-				require.NotNil(t, got)
-				require.Equal(t, tt.want, got.Vips)
-				require.Equal(t, []string{lb.UUID}, router.LoadBalancer)
-			}
-			getDnatAfterDeletion(t, ctrl, dnat.Name, false)
+			checkDnatLoadBalancerOwnership(t, tt)
 		})
 	}
+}
+
+func checkDnatLoadBalancerOwnership(t *testing.T, tt dnatLoadBalancerOwnershipCase) {
+	t.Helper()
+
+	dnat := &kubeovnv1.OvnDnatRule{
+		Name:              "test-dnat",
+		Finalizers:        []string{util.KubeOVNControllerFinalizer},
+		DeletionTimestamp: new(metav1.Now()),
+		Spec: kubeovnv1.OvnDnatRuleSpec{
+			OvnEip: "test-eip", Vpc: "test-vpc", Protocol: "tcp", V4Ip: "10.0.1.5",
+			ExternalPort: "2222", InternalPort: "22",
+		},
+	}
+	eip := &kubeovnv1.OvnEip{Name: dnat.Spec.OvnEip}
+	eip.Status.V4Ip = "10.0.0.10"
+	if !tt.missingStatus {
+		dnat.Status = kubeovnv1.OvnDnatRuleStatus{
+			Vpc: dnat.Spec.Vpc, Protocol: dnat.Spec.Protocol, V4Eip: eip.Status.V4Ip,
+			V4Ip: dnat.Spec.V4Ip, ExternalPort: dnat.Spec.ExternalPort, InternalPort: dnat.Spec.InternalPort,
+		}
+	}
+	ctrl, nbClient := newDnatDeletionController(t, dnat, eip)
+	require.NoError(t, nbClient.CreateLogicalRouter(dnat.Spec.Vpc))
+	require.NoError(t, nbClient.CreateLoadBalancer(dnat.Name, dnat.Spec.Protocol))
+	for vip, backend := range tt.vips {
+		require.NoError(t, nbClient.LoadBalancerAddVip(dnat.Name, vip, backend))
+	}
+	if len(tt.vips) == 0 {
+		// Model an older deletion that removed the VIP but left the row.
+		const vip = "10.0.0.10:2222"
+		require.NoError(t, nbClient.LoadBalancerAddVip(dnat.Name, vip, "10.0.1.5:22"))
+		require.NoError(t, nbClient.LoadBalancerDeleteVip(dnat.Name, vip, true))
+	}
+	lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
+	require.NoError(t, err)
+	lb.ExternalIDs = tt.externalIDs
+	require.NoError(t, nbClient.UpdateLoadBalancer(lb, &lb.ExternalIDs))
+	if !tt.detached {
+		require.NoError(t, nbClient.LogicalRouterUpdateLoadBalancers(dnat.Spec.Vpc, ovsdb.MutateOperationInsert, dnat.Name))
+	}
+
+	require.NoError(t, ctrl.handleDelOvnDnatRule(dnat.Name))
+
+	got, err := nbClient.GetLoadBalancer(dnat.Name, true)
+	require.NoError(t, err)
+	router, err := nbClient.GetLogicalRouter(dnat.Spec.Vpc, false)
+	require.NoError(t, err)
+	switch {
+	case tt.detached:
+		require.NotNil(t, got)
+		require.Equal(t, lb.UUID, got.UUID)
+		require.Empty(t, got.Vips)
+		require.Empty(t, router.LoadBalancer)
+	case tt.want == nil:
+		require.Nil(t, got)
+		require.Empty(t, router.LoadBalancer)
+	default:
+		require.NotNil(t, got)
+		require.Equal(t, lb.ExternalIDs, got.ExternalIDs)
+		require.Equal(t, tt.want, got.Vips)
+		require.Equal(t, []string{lb.UUID}, router.LoadBalancer)
+	}
+	getDnatAfterDeletion(t, ctrl, dnat.Name, false)
 }
 
 func TestDnatDelete_RouterAttachment(t *testing.T) {
