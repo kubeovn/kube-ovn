@@ -711,3 +711,74 @@ func TestControllerTunnelProtocolsWhenDisabled(t *testing.T) {
 	}
 	require.Equal(t, []string{kubeovnv1.ProtocolIPv4, kubeovnv1.ProtocolIPv6}, cGeneve.getActiveNetfilterProtocols([]string{"2001:db8::10"}))
 }
+
+func TestGetEgressNatIPByNode(t *testing.T) {
+	t.Parallel()
+
+	c := &Controller{config: &Configuration{ClusterRouter: util.DefaultVpc}}
+
+	newSubnet := func(gatewayNode string, enableEcmp bool, activateGateway string) *kubeovnv1.Subnet {
+		return &kubeovnv1.Subnet{
+			Name: "test-subnet",
+			Spec: kubeovnv1.SubnetSpec{
+				Vpc:         util.DefaultVpc,
+				CIDRBlock:   "10.16.0.0/16,fd00:10:16::/64",
+				NatOutgoing: true,
+				GatewayType: kubeovnv1.GWCentralizedType,
+				GatewayNode: gatewayNode,
+				EnableEcmp:  enableEcmp,
+			},
+			Status: kubeovnv1.SubnetStatus{ActivateGateway: activateGateway},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		subnets  []*kubeovnv1.Subnet
+		nodeName string
+		expected map[string]string
+	}{
+		{
+			name:     "dual stack egress ips with ecmp",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:172.18.0.2,worker:fd00::2", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{"10.16.0.0/16": "172.18.0.2", "fd00:10:16::/64": "fd00::2"},
+		},
+		{
+			name:     "ipv6 egress ip is not truncated at the first colon",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:fd00::2", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{"fd00:10:16::/64": "fd00::2"},
+		},
+		{
+			name:     "active gateway without ecmp",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:172.18.0.2,worker:fd00::2", false, "worker")},
+			nodeName: "worker",
+			expected: map[string]string{"10.16.0.0/16": "172.18.0.2", "fd00:10:16::/64": "fd00::2"},
+		},
+		{
+			name:     "inactive gateway without ecmp",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker:172.18.0.2,worker:fd00::2", false, "other")},
+			nodeName: "worker",
+			expected: map[string]string{},
+		},
+		{
+			name:     "gateway node without an egress ip",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("worker", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{},
+		},
+		{
+			name:     "egress ip belongs to another node",
+			subnets:  []*kubeovnv1.Subnet{newSubnet("other:172.18.0.3,other:fd00::3", true, "")},
+			nodeName: "worker",
+			expected: map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.expected, c.getEgressNatIPByNode(tt.subnets, tt.nodeName))
+		})
+	}
+}
