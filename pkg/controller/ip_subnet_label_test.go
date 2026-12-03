@@ -29,7 +29,7 @@ func TestNormalizeIPSubnetLabelsRemovesStaleSubnetLabel(t *testing.T) {
 
 	ip := &kubeovnv1.IP{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod-a.default",
+			Name:   "pod-a.default",
 			Labels: staleSubnetLabels(),
 		},
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet2", AttachSubnets: []string{"attach-a"}},
@@ -172,7 +172,7 @@ func TestCreateOrUpdateIPCRRemovesOldSubnetLabel(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "pod-a.default",
 			ResourceVersion: "1",
-			Labels: staleSubnetLabels(),
+			Labels:          staleSubnetLabels(),
 		},
 		Spec: kubeovnv1.IPSpec{
 			PodName:     "pod-a",
@@ -205,4 +205,11 @@ func TestCreateOrUpdateIPCRRemovesOldSubnetLabel(t *testing.T) {
 	require.Equal(t, "false", updated.Labels[util.IPReservedLabel])
 	require.Equal(t, "keep", updated.Labels["custom"])
 	require.Equal(t, "subnet2", updated.Spec.Subnet)
+}
+
+func TestReconcileIPSubnetLabelsRequiresIndexer(t *testing.T) {
+	t.Parallel()
+
+	err := (&Controller{}).reconcileIPSubnetLabels(t.Context())
+	require.EqualError(t, err, "ip indexer is not initialized")
 }
