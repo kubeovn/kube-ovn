@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
@@ -67,6 +68,106 @@ func TestSubnetRuntimeHelpersHonorCanceledContext(t *testing.T) {
 	fenced := &Controller{subnetRuntimeFence: func(context.Context) error { return fenceErr }}
 	err = fenced.reconcileOvnDefaultVpcRouteWithContext(context.Background(), subnet)
 	require.ErrorIs(t, err, fenceErr)
+}
+
+type observedVpcKeyMutex struct {
+	keymutex.KeyMutex
+	waiting chan<- struct{}
+}
+
+func (m observedVpcKeyMutex) LockKey(key string) {
+	close(m.waiting)
+	m.KeyMutex.LockKey(key)
+}
+
+func TestCustomVpcSubnetStaticRoutesRecheckRuntimeFenceAfterLock(t *testing.T) {
+	t.Parallel()
+
+	fenceErr := errors.New("subnet fence lost")
+	for _, wantErr := range []error{context.Canceled, fenceErr} {
+		t.Run(wantErr.Error(), func(t *testing.T) {
+			const vpcName = "test-vpc"
+			// A missing VPC lets us verify the post-lock check runs before
+			// even looking up the VPC.
+			ctrl := newFakeController(t).fakeController
+			subnet := &kubeovnv1.Subnet{
+				Name: "test-subnet",
+				Spec: kubeovnv1.SubnetSpec{
+					Vpc:       vpcName,
+					CIDRBlock: "198.19.247.0/24",
+					Gateway:   "198.19.247.1",
+				},
+			}
+			var lostOwnership atomic.Bool
+			require.NoError(t, ctrl.SetSubnetRuntimeFence(func(context.Context) error {
+				if lostOwnership.Load() {
+					return fenceErr
+				}
+				return nil
+			}))
+
+			mutex := ctrl.vpcKeyMutex
+			mutex.LockKey(vpcName)
+			waiting := make(chan struct{})
+			ctrl.vpcKeyMutex = observedVpcKeyMutex{KeyMutex: mutex, waiting: waiting}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				result <- ctrl.reconcileCustomVpcStaticRoute(ctx, subnet)
+			}()
+
+			select {
+			case <-waiting:
+			case err := <-result:
+				require.NoError(t, mutex.UnlockKey(vpcName))
+				t.Fatalf("route reconciliation returned before waiting for the VPC lock: %v", err)
+			}
+			if errors.Is(wantErr, context.Canceled) {
+				cancel()
+			} else {
+				lostOwnership.Store(true)
+			}
+			require.NoError(t, mutex.UnlockKey(vpcName))
+			require.ErrorIs(t, <-result, wantErr)
+		})
+	}
+}
+
+func TestCustomVpcSubnetStaticRoutesRecheckRuntimeFenceBeforeEachWrite(t *testing.T) {
+	t.Parallel()
+
+	const vpcName = "test-vpc"
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{{Name: vpcName}},
+	})
+	require.NoError(t, err)
+	ctrl := fixture.fakeController
+	subnet := &kubeovnv1.Subnet{
+		Name: "test-subnet",
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:       vpcName,
+			CIDRBlock: "198.19.247.0/24,fd00::/64",
+			Gateway:   "198.19.247.1,fd00::1",
+		},
+	}
+	fenceErr := errors.New("subnet fence lost")
+	lostOwnership := false
+	require.NoError(t, ctrl.SetSubnetRuntimeFence(func(context.Context) error {
+		if lostOwnership {
+			return fenceErr
+		}
+		return nil
+	}))
+	fixture.mockOvnClient.EXPECT().AddLogicalRouterStaticRoute(
+		vpcName, "", ovnnb.LogicalRouterStaticRoutePolicySrcIP, "198.19.247.0/24",
+		nil, map[string]string{"vendor": util.CniTypeName}, "198.19.247.1",
+	).DoAndReturn(func(_, _, _, _ string, _ *string, _ map[string]string, _ ...string) error {
+		lostOwnership = true
+		return nil
+	})
+
+	require.ErrorIs(t, ctrl.addCustomVPCStaticRouteForSubnet(t.Context(), subnet), fenceErr)
 }
 
 func TestEnqueueDeleteSubnetRuntimeWriterOwnership(t *testing.T) {
