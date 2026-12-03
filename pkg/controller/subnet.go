@@ -11,9 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

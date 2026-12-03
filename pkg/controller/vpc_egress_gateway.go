@@ -11,10 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"golang.org/x/exp/collection/sorted"
-
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -109,7 +108,7 @@ func insertNodeNexthop(nodeNexthops map[string]set.Set[string], nodeName, nextho
 func flattenVpcEgressGatewayNexthops(nodeNexthops map[string]set.Set[string]) set.Set[string] {
 	nextHops := set.Of[string]()
 	for _, nodeNextHops := range nodeNexthops {
-		nextHops.UnionWith(set.Of(slices.Collect(nodeNextHops.All())...))
+		nextHops.UnionWith(nodeNextHops)
 	}
 	return nextHops
 }
@@ -677,11 +676,11 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	for _, policy := range gw.Spec.Policies {
 		ipv4, ipv6 := util.SplitIpsByProtocol(policy.IPBlocks)
 		if policy.SNAT {
-			ipv4SNATSrc = func() set.Set[string] { ipv4SNATSrc.UnionWith(set.Of(ipv4...)); return ipv4SNATSrc }()
-			ipv6SNATSrc = func() set.Set[string] { ipv6SNATSrc.UnionWith(set.Of(ipv6...)); return ipv6SNATSrc }()
+			ipv4SNATSrc.UnionWith(set.Of(ipv4...))
+			ipv6SNATSrc.UnionWith(set.Of(ipv6...))
 		} else {
-			ipv4ForwardSrc = func() set.Set[string] { ipv4ForwardSrc.UnionWith(set.Of(ipv4...)); return ipv4ForwardSrc }()
-			ipv6ForwardSrc = func() set.Set[string] { ipv6ForwardSrc.UnionWith(set.Of(ipv6...)); return ipv6ForwardSrc }()
+			ipv4ForwardSrc.UnionWith(set.Of(ipv4...))
+			ipv6ForwardSrc.UnionWith(set.Of(ipv6...))
 		}
 		for _, subnetName := range policy.Subnets {
 			subnet, err := c.subnetsLister.Get(subnetName)

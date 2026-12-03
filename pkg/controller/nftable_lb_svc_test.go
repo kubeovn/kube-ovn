@@ -9,9 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/exp/collection/set"
-
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"

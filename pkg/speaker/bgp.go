@@ -6,13 +6,12 @@ import (
 	"net"
 	"slices"
 
-	"golang.org/x/exp/collection/sorted"
-
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"

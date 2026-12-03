@@ -510,7 +510,7 @@ func reconcileNatGatewayPolicies(
 		matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
 	}
 
-	bfdIPs := set.Of(slices.Collect(maps.Values(nextHops))...)
+	bfdIPs := set.Collect(maps.Values(nextHops))
 	bfdSessions := slices.Collect(bfdIDs.All())
 
 	// Update existing policies or mark for deletion

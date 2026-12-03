@@ -2445,7 +2445,7 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 	// Reconcile BFD sessions for this address family
 	bfdIDs, err := c.reconcileGatewayBFDWithCleanupBackend(
 		bfdIP, bfdLrp,
-		set.Of(slices.Collect(maps.Values(nextHopsAF))...),
+		set.Collect(maps.Values(nextHopsAF)),
 		gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier, externalIDs,
 	)
 	if err != nil {

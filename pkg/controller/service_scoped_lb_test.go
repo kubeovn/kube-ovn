@@ -7,10 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

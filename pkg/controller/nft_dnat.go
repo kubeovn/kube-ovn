@@ -9,13 +9,12 @@ import (
 	"strconv"
 	"strings"
 
-	"golang.org/x/exp/collection/sorted"
-
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 
 	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"

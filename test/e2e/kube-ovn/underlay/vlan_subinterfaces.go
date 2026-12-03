@@ -7,11 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/exp/collection/set"
-
 	dockernetwork "github.com/moby/moby/api/types/network"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"golang.org/x/exp/collection/set"
 
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 

@@ -374,7 +374,7 @@ func getDbSidsFromClusterStatusWithTimeout(f *framework.Framework, deploy *appsv
 
 	dbSids := make(map[string]set.Set[string], len(dbServers))
 	for db, servers := range dbServers {
-		dbSids[db] = set.Of(slices.Collect(maps.Keys(servers))...)
+		dbSids[db] = set.Collect(maps.Keys(servers))
 	}
 	framework.Logf("ovn db server ids from cluster status:\n%s", format.Object(dbSids, 2))
 	return dbSids

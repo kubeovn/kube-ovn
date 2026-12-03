@@ -5,9 +5,8 @@ import (
 	"fmt"
 	"maps"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/aclsampling"
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
