@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/collection/set"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestExpandIPPoolAddresses(t *testing.T) {

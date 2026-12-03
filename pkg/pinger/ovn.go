@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"golang.org/x/exp/collection/sorted"
+
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 

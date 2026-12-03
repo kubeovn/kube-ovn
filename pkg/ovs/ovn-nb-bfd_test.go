@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/collection/set"
+
 	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"

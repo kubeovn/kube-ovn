@@ -6,9 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/moby/moby/api/types/network"
 	"github.com/onsi/ginkgo/v2"
-	"golang.org/x/exp/collection/set"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"

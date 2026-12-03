@@ -9,9 +9,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/onsi/ginkgo/v2"
 	"golang.org/x/exp/collection/set"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/onsi/ginkgo/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/util"

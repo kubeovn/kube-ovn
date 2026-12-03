@@ -7,8 +7,9 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"golang.org/x/exp/collection/set"
+
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"

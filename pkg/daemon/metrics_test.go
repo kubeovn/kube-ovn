@@ -3,9 +3,10 @@ package daemon
 import (
 	"testing"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/collection/set"
 )
 
 func TestGatewayNetfilterMetrics(t *testing.T) {

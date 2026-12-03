@@ -3,11 +3,13 @@ package controller
 import (
 	"errors"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"golang.org/x/exp/collection/set"
 	netv1 "k8s.io/api/networking/v1"
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 	v1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
+
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
+	"golang.org/x/exp/collection/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"

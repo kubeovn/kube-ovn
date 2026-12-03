@@ -11,8 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/vishvananda/netlink"
 	"golang.org/x/exp/collection/set"
+
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
