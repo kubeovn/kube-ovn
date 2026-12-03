@@ -2475,7 +2475,7 @@ func (suite *OvnClientTestSuite) testGetLogicalSwitchPortSgs() {
 			},
 		}
 
-		sgs := slices.AppendSeq(make([]string, 0, getLogicalSwitchPortSgs(lsp).Len()), getLogicalSwitchPortSgs(lsp).All())
+		sgs := slices.Sorted(getLogicalSwitchPortSgs(lsp).All())
 		require.ElementsMatch(t, []string{"sg1", "sg2"}, sgs)
 	})
 
@@ -2487,7 +2487,7 @@ func (suite *OvnClientTestSuite) testGetLogicalSwitchPortSgs() {
 			},
 		}
 
-		sgs := slices.AppendSeq(make([]string, 0, getLogicalSwitchPortSgs(lsp).Len()), getLogicalSwitchPortSgs(lsp).All())
+		sgs := slices.Sorted(getLogicalSwitchPortSgs(lsp).All())
 		require.Empty(t, sgs)
 	})
 
@@ -2495,7 +2495,7 @@ func (suite *OvnClientTestSuite) testGetLogicalSwitchPortSgs() {
 		t.Parallel()
 		lsp := &ovnnb.LogicalSwitchPort{}
 
-		sgs := slices.AppendSeq(make([]string, 0, getLogicalSwitchPortSgs(lsp).Len()), getLogicalSwitchPortSgs(lsp).All())
+		sgs := slices.Sorted(getLogicalSwitchPortSgs(lsp).All())
 		require.Empty(t, sgs)
 	})
 }

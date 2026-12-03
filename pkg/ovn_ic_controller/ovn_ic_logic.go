@@ -89,11 +89,7 @@ func mergeConflictCIDRs(localCIDRs, learnedPrefixes, sticky []string) []string {
 			}
 		}
 	}
-	list := make([]string, 0, out.Len())
-	for item := range out.All() {
-		list = append(list, item)
-	}
-	return list
+	return slices.Collect(out.All())
 }
 
 func parseGwNodes(gwNodes string) []string {

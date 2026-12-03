@@ -485,13 +485,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	ginkgo.By("Getting the node where ovn-central pod is removed")
 	diffNodes := nodes.Difference(newNodes)
 	framework.ExpectHaveLen(diffNodes, 1)
-	nodeName := func() []string {
-		items := make([]string, 0, diffNodes.Len())
-		for item := range diffNodes.All() {
-			items = append(items, item)
-		}
-		return items
-	}()[0]
+	nodeName := slices.Collect(diffNodes.All())[0]
 	framework.Logf("node with ovn-central pod removed: %s", nodeName)
 
 	ginkgo.By("Getting file info of db file " + dbFileHost + " on node " + nodeName + " before corruption")

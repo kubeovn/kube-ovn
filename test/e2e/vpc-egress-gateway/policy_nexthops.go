@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/exp/collection/set"
@@ -32,13 +33,7 @@ func validateVpcEgressGatewayPolicyNexthops(output string, expected []string, ex
 			}
 		}
 		if !want.Equal(got) {
-			return fmt.Errorf("got policy nexthops %v, expected %v", func() []string {
-				items := make([]string, 0, got.Len())
-				for item := range got.All() {
-					items = append(items, item)
-				}
-				return items
-			}(), expected)
+			return fmt.Errorf("got policy nexthops %v, expected %v", slices.Collect(got.All()), expected)
 		}
 	}
 	return nil

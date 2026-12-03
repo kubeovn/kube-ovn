@@ -503,13 +503,7 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 			}
 		}
 		if atomicLB {
-			if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, func() []string {
-				items := make([]string, 0, lbhcUUIDsToDelete.Len())
-				for item := range lbhcUUIDsToDelete.All() {
-					items = append(items, item)
-				}
-				return items
-			}()); err != nil {
+			if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, slices.Collect(lbhcUUIDsToDelete.All())); err != nil {
 				return err
 			}
 		}
@@ -532,13 +526,7 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 		}
 	}
 	if atomicLB && len(vips) == 0 {
-		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, func() []string {
-			items := make([]string, 0, lbhcUUIDsToDelete.Len())
-			for item := range lbhcUUIDsToDelete.All() {
-				items = append(items, item)
-			}
-			return items
-		}()); err != nil {
+		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, slices.Collect(lbhcUUIDsToDelete.All())); err != nil {
 			return err
 		}
 	}

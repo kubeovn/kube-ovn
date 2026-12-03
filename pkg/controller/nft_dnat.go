@@ -187,13 +187,7 @@ func nftableLbSvcVipsOf(records map[string]*kubeovnv1.IptablesDnatRule, eipIP st
 			state.eipIP = eipIP
 		}
 	}
-	state.clusterIPs = func() []string {
-		items := make([]string, 0, clusterIPs.Len())
-		for item := range clusterIPs.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	state.clusterIPs = slices.Sorted(clusterIPs.All())
 	return state
 }
 
@@ -319,13 +313,7 @@ func (c *Controller) desiredNatGwVipStateForService(gwName, owner string,
 		klog.V(3).Infof("nat gw %s: service %s is not in the dnat cache yet, keeping the vips it last programmed", gwName, other)
 		addState(state)
 	}
-	return vips, func() []string {
-		items := make([]string, 0, clusterIPs.Len())
-		for item := range clusterIPs.All() {
-			items = append(items, item)
-		}
-		return items
-	}(), nil
+	return vips, slices.Sorted(clusterIPs.All()), nil
 }
 
 // natGwVipRouteNextHops returns the sorted LAN addresses of the gateway instances that can serve

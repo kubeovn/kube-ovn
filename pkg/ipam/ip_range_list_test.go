@@ -758,7 +758,7 @@ func TestNewIPRangeListFrom(t *testing.T) {
 	require.Equal(t, n, extra.Len())
 	extra.UnionWith(cidrSet)
 
-	ints := slices.AppendSeq(make([]uint32, 0, extra.Len()), extra.All())
+	ints := slices.Sorted(extra.All())
 	slices.Sort(ints)
 
 	ips := make([]string, 0, len(cidrList)+extra.Len())
@@ -816,7 +816,7 @@ func TestNewIPRangeListFrom(t *testing.T) {
 		}
 	}
 
-	ipList, err := NewIPRangeListFrom(slices.AppendSeq(make([]string, 0, set.Of[string](ips...).Len()), set.Of[string](ips...).All())...)
+	ipList, err := NewIPRangeListFrom(slices.Sorted(set.Of[string](ips...).All())...)
 	require.NoError(t, err)
 	require.Equal(t, ipList.Len(), len(mergedIPs))
 	require.Equal(t, ipList.String(), strings.Join(mergedIPs, ","))

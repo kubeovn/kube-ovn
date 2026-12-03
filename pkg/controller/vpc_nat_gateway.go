@@ -2153,13 +2153,7 @@ func (c *Controller) getNatGwObservedLanIPs(gw *kubeovnv1.VpcNatGateway, pods []
 			}
 		}
 	}
-	lanIPs := func() []string {
-		items := make([]string, 0, lanIPSet.Len())
-		for item := range lanIPSet.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	lanIPs := slices.Collect(lanIPSet.All())
 	slices.Sort(lanIPs)
 	if !util.IsNatGwHAMode(gw) && len(lanIPs) > 1 {
 		return nil, fmt.Errorf("non-HA vpc nat gateway %s has multiple observed LAN IPs: %s", gw.Name, strings.Join(lanIPs, ","))

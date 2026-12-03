@@ -185,14 +185,14 @@ func (c *Controller) reconcileDNSNameResolversForNP(npName string, desiredDomain
 	domainsToCreate := desiredDomainSet.Difference(existingDomainSet)
 
 	// Delete obsolete DNSNameResolvers
-	for _, domainName := range slices.AppendSeq(make([]string, 0, domainsToDelete.Len()), domainsToDelete.All()) {
+	for _, domainName := range slices.Sorted(domainsToDelete.All()) {
 		if err := c.deleteDNSNameResolver(npName, domainName); err != nil {
 			return fmt.Errorf("failed to delete DNSNameResolver for domain %s: %w", domainName, err)
 		}
 	}
 
 	// Create new DNSNameResolvers
-	for _, domainName := range slices.AppendSeq(make([]string, 0, domainsToCreate.Len()), domainsToCreate.All()) {
+	for _, domainName := range slices.Sorted(domainsToCreate.All()) {
 		if err := c.createOrUpdateDNSNameResolver(npName, domainName); err != nil {
 			return fmt.Errorf("failed to create DNSNameResolver for domain %s: %w", domainName, err)
 		}

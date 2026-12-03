@@ -608,21 +608,15 @@ func (c *Controller) markAndCleanLSP() error {
 	c.enqueueMissingNodeLSPs(nodeLspMap, lspMap)
 	lastNoPodLSP = noPodLSP
 
-	func() {
-		for item := range ipMap {
-			if !func(ipName string) bool {
-				if !lspMap.Contains(ipName) {
-					if _, ok := nodeLspMap[ipName]; ok {
-						return true
-					}
-					klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
-				}
-				return true
-			}(item) {
-				break
-			}
+	for ipName := range ipMap {
+		if lspMap.Contains(ipName) {
+			continue
 		}
-	}()
+		if _, ok := nodeLspMap[ipName]; ok {
+			continue
+		}
+		klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
+	}
 
 	klog.V(4).Infof("finish to gc logical switch ports")
 	return nil
@@ -953,13 +947,14 @@ func (c *Controller) gcNetworkPolicy() error {
 	// the pgName in the network policy is generated differently from the node/subnet pgName
 	// so processes port group gc separately
 	// ensure that the port group can be correctly gc
-	if err := c.OVNNbClient.DeletePortGroup(slices.AppendSeq(make([]string, 0, delPgNames.Len()), delPgNames.All())...); err != nil {
-		klog.Errorf("failed to gc port group %v: %v", slices.AppendSeq(make([]string, 0, delPgNames.Len()), delPgNames.All()), err)
+	delNames := slices.Sorted(delPgNames.All())
+	if err := c.OVNNbClient.DeletePortGroup(delNames...); err != nil {
+		klog.Errorf("failed to gc port group %v: %v", delNames, err)
 		return err
 	}
 
 	if !c.config.EnableNP {
-		if err := c.gcDisabledNetworkPolicyResources(slices.AppendSeq(make([]string, 0, delPgNames.Len()), delPgNames.All())); err != nil {
+		if err := c.gcDisabledNetworkPolicyResources(delNames); err != nil {
 			return err
 		}
 	}
@@ -982,7 +977,7 @@ func (c *Controller) gcDisabledNetworkPolicyResources(pgNames []string) error {
 		}
 		meterPGs.Insert(npPortGroupName(parts[0], parts[1]))
 	}
-	for _, pgName := range slices.AppendSeq(make([]string, 0, meterPGs.Len()), meterPGs.All()) {
+	for _, pgName := range slices.Sorted(meterPGs.All()) {
 		for _, meterName := range networkPolicyMeterNames(pgName) {
 			if err := c.OVNNbClient.DeleteMeter(meterName); err != nil {
 				klog.Errorf("failed to gc network policy meter %s: %v", meterName, err)

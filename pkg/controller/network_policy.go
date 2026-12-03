@@ -358,7 +358,7 @@ func (c *Controller) reconcileNetworkPolicyIngress(ctx *networkPolicyReconcileCo
 			ops = append(ops, exceptionOps...)
 		}
 	}
-	for _, protocol := range slices.AppendSeq(make([]string, 0, ctx.protocolSet.Len()), ctx.protocolSet.All()) {
+	for _, protocol := range slices.Sorted(ctx.protocolSet.All()) {
 		protocolOps, err := c.networkPolicyIngressProtocol(ctx, np, protocol, logEnable, logActions, logRate)
 		if err != nil {
 			return false, err
@@ -529,7 +529,7 @@ func (c *Controller) reconcileNetworkPolicyEgress(ctx *networkPolicyReconcileCon
 			ops = append(ops, exceptionOps...)
 		}
 	}
-	for _, protocol := range slices.AppendSeq(make([]string, 0, ctx.protocolSet.Len()), ctx.protocolSet.All()) {
+	for _, protocol := range slices.Sorted(ctx.protocolSet.All()) {
 		protocolOps, err := c.networkPolicyEgressProtocol(ctx, np, protocol, logEnable, logActions, logRate)
 		if err != nil {
 			return false, err

@@ -78,35 +78,17 @@ func checkPortBindings(config *Configuration, setMetrics bool) error {
 		klog.Error(err)
 		return err
 	}
-	klog.Infof("ports in ovs: %v", strings.Join(func() []string {
-		items := make([]string, 0, ovsBindings.Len())
-		for item := range ovsBindings.All() {
-			items = append(items, item)
-		}
-		return items
-	}(), ", "))
+	klog.Infof("ports in ovs: %v", strings.Join(slices.Sorted(ovsBindings.All()), ", "))
 
 	sbBindings, err := checkSBBindings(config)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	klog.Infof("ports in sb: %v", strings.Join(func() []string {
-		items := make([]string, 0, sbBindings.Len())
-		for item := range sbBindings.All() {
-			items = append(items, item)
-		}
-		return items
-	}(), ", "))
+	klog.Infof("ports in sb: %v", strings.Join(slices.Sorted(sbBindings.All()), ", "))
 
 	if misMatch := ovsBindings.Difference(sbBindings); misMatch.Len() > 0 {
-		err = fmt.Errorf("%d ports not exist in ovn-sb-bindings: %s", misMatch.Len(), strings.Join(func() []string {
-			items := make([]string, 0, misMatch.Len())
-			for item := range misMatch.All() {
-				items = append(items, item)
-			}
-			return items
-		}(), ", "))
+		err = fmt.Errorf("%d ports not exist in ovn-sb-bindings: %s", misMatch.Len(), strings.Join(slices.Sorted(misMatch.All()), ", "))
 		klog.Error(err)
 		if setMetrics {
 			inconsistentPortBindingGauge.WithLabelValues(config.NodeName).Set(float64(misMatch.Len()))

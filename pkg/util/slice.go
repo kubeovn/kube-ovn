@@ -32,13 +32,7 @@ func UnionStringSlice(parts ...[]string) []string {
 	for _, s := range parts {
 		union.UnionWith(set.Of(s...))
 	}
-	return func() []string {
-		items := make([]string, 0, union.Len())
-		for item := range union.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	return slices.Collect(union.All())
 }
 
 // IsStringsOverlap check if two string slices are overlapped

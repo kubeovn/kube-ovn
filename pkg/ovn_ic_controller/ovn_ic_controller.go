@@ -609,28 +609,19 @@ func (c *Controller) syncOneRouteToPolicy(key, value string) {
 		networks.Insert(lrRoute.IPPrefix)
 	}
 
-	func() {
-		for item := range networks {
-			if !func(prefix string) bool {
-				if _, ok := policyMap[prefix]; ok {
-					delete(policyMap, prefix)
-					return true
-				}
-				match := util.MatchV4Dst + " == " + prefix
-				if util.CheckProtocol(prefix) == kubeovnv1.ProtocolIPv6 {
-					match = util.MatchV6Dst + " == " + prefix
-				}
-
-				if err = c.addICPolicy(lr, &ovnnb.LogicalRouterPolicy{Priority: util.OvnICPolicyPriority, Match: match, Action: ovnnb.LogicalRouterPolicyActionAllow, ExternalIDs: map[string]string{key: value, "vendor": util.CniTypeName}}); err != nil {
-					klog.Errorf("failed to add router policy: %v", err)
-				}
-
-				return true
-			}(item) {
-				break
-			}
+	for prefix := range networks {
+		if _, ok := policyMap[prefix]; ok {
+			delete(policyMap, prefix)
+			continue
 		}
-	}()
+		match := util.MatchV4Dst + " == " + prefix
+		if util.CheckProtocol(prefix) == kubeovnv1.ProtocolIPv6 {
+			match = util.MatchV6Dst + " == " + prefix
+		}
+		if err = c.addICPolicy(lr, &ovnnb.LogicalRouterPolicy{Priority: util.OvnICPolicyPriority, Match: match, Action: ovnnb.LogicalRouterPolicyActionAllow, ExternalIDs: map[string]string{key: value, "vendor": util.CniTypeName}}); err != nil {
+			klog.Errorf("failed to add router policy: %v", err)
+		}
+	}
 	for _, uuid := range policyMap {
 		if err := c.deleteICPolicyUUID(lr, uuid); err != nil {
 			klog.Errorf("deleting router policy failed %v", err)
@@ -677,11 +668,7 @@ func (c *Controller) conflictCIDRList() []string {
 	if c == nil || c.icConflictCIDRs == nil {
 		return nil
 	}
-	list := make([]string, 0, c.icConflictCIDRs.Len())
-	for item := range c.icConflictCIDRs.All() {
-		list = append(list, item)
-	}
-	return list
+	return slices.Sorted(c.icConflictCIDRs.All())
 }
 
 func (c *Controller) refreshConflictCIDRs() error {

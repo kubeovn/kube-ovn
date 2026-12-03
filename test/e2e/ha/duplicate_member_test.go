@@ -3,6 +3,7 @@ package ha
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -108,13 +109,7 @@ func registerDuplicateMemberHA(f *framework.Framework, nodes map[string]*kind.No
 		}
 		removed := originalNodes.Difference(currentNodes)
 		framework.ExpectHaveLen(removed, 1, "exactly one central node must be removed")
-		removedNode := func() []string {
-			items := make([]string, 0, removed.Len())
-			for item := range removed.All() {
-				items = append(items, item)
-			}
-			return items
-		}()[0]
+		removedNode := slices.Collect(removed.All())[0]
 		removeCentralDatabaseFiles(nodes[removedNode])
 
 		ginkgo.By("Starting the member with an empty database directory")

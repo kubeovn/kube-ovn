@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -69,13 +70,7 @@ func (c *Controller) reconcileIPFamily(afi api.Family_Afi, expectedPrefixes pref
 		return fmt.Errorf("failed to list existing %s routes: %w", afi, err)
 	}
 
-	klog.V(5).Infof("currently announcing %s routes: %v", afi, func() []string {
-		items := make([]string, 0, existingPrefixes.Len())
-		for item := range existingPrefixes.All() {
-			items = append(items, item)
-		}
-		return items
-	}())
+	klog.V(5).Infof("currently announcing %s routes: %v", afi, slices.Sorted(existingPrefixes.All()))
 
 	// Announce routes we should be announcing and withdraw the ones that are no longer valid
 	c.announceAndWithdraw(expectedPrefixes[afi], set.Collect(existingPrefixes.All()))
@@ -101,13 +96,7 @@ func (c *Controller) currentNextHops(afi api.Family_Afi) set.Set[string] {
 func (c *Controller) announceAndWithdraw(expected, existing set.Set[string]) {
 	// Announce routes that need to be added
 	toAdd := expected.Difference(existing)
-	klog.V(5).Infof("new routes we will announce: %v", func() []string {
-		items := make([]string, 0, toAdd.Len())
-		for item := range toAdd.All() {
-			items = append(items, item)
-		}
-		return items
-	}())
+	klog.V(5).Infof("new routes we will announce: %v", slices.Sorted(toAdd.All()))
 	for route := range toAdd.All() {
 		if err := c.addRoute(route); err != nil {
 			klog.Error(err)
@@ -116,13 +105,7 @@ func (c *Controller) announceAndWithdraw(expected, existing set.Set[string]) {
 
 	// Withdraw routes that should be deleted
 	toDel := existing.Difference(expected)
-	klog.V(5).Infof("announced routes we will withdraw: %v", func() []string {
-		items := make([]string, 0, toDel.Len())
-		for item := range toDel.All() {
-			items = append(items, item)
-		}
-		return items
-	}())
+	klog.V(5).Infof("announced routes we will withdraw: %v", slices.Sorted(toDel.All()))
 	for route := range toDel.All() {
 		if err := c.delRoute(route); err != nil {
 			klog.Error(err)

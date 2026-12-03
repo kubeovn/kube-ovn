@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -162,13 +163,7 @@ func randomSortedIPs(cidr string, count int, sort bool) []string {
 		s.Insert(r.Random().String())
 	}
 
-	ips := func() []string {
-		items := make([]string, 0, s.Len())
-		for item := range s.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	ips := slices.Collect(s.All())
 	if sort {
 		sortIPs(ips)
 	}
@@ -270,13 +265,7 @@ func randomPool(cidr string, count int) []string {
 		}
 	}
 
-	return func() []string {
-		items := make([]string, 0, s.Len())
-		for item := range s.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	return slices.Collect(s.All())
 }
 
 // RandomIPPool generates random IP addresses from the given CIDR.
@@ -291,13 +280,7 @@ func RandomIPPool(cidr string, count int) []string {
 	s := set.Of[string]()
 	s.UnionWith(set.Of(ipsV4...))
 	s.UnionWith(set.Of(ipsV6...))
-	return func() []string {
-		items := make([]string, 0, s.Len())
-		for item := range s.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	return slices.Collect(s.All())
 }
 
 func PrevIP(ip string) string {

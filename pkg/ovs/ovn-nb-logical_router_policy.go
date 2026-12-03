@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
@@ -272,13 +273,7 @@ func (c *OVNNbClient) BatchDeleteLogicalRouterPolicyByUUID(lrName string, uuidLi
 		return nil
 	}
 	start := time.Now()
-	uuidList = func() []string {
-		items := make([]string, 0, set.Of(uuidList...).Len())
-		for item := range set.Of(uuidList...).All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	uuidList = slices.Collect(set.Of(uuidList...).All())
 	if err := c.detachRouterUUIDs(lrName, uuidList, "lr-policy-del", fmt.Sprintf("policies '%v'", uuidList), c.LogicalRouterUpdatePolicyOp); err != nil {
 		return err
 	}

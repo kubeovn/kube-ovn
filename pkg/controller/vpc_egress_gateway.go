@@ -108,13 +108,7 @@ func insertNodeNexthop(nodeNexthops map[string]set.Set[string], nodeName, nextho
 func flattenVpcEgressGatewayNexthops(nodeNexthops map[string]set.Set[string]) set.Set[string] {
 	nextHops := set.Of[string]()
 	for _, nodeNextHops := range nodeNexthops {
-		nextHops.UnionWith(set.Of(func() []string {
-			items := make([]string, 0, nodeNextHops.Len())
-			for item := range nodeNextHops.All() {
-				items = append(items, item)
-			}
-			return items
-		}()...))
+		nextHops.UnionWith(set.Of(slices.Collect(nodeNextHops.All())...))
 	}
 	return nextHops
 }
@@ -123,20 +117,8 @@ func updateVpcEgressGatewayPolicyNexthops(policy *ovnnb.LogicalRouterPolicy, nex
 	if nextHops.Equal(set.Of(policy.Nexthops...)) && bfdSessions.Equal(set.Of(policy.BFDSessions...)) {
 		return false
 	}
-	policy.Nexthops = func() []string {
-		items := make([]string, 0, nextHops.Len())
-		for item := range nextHops.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
-	policy.BFDSessions = func() []string {
-		items := make([]string, 0, bfdSessions.Len())
-		for item := range bfdSessions.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	policy.Nexthops = slices.Collect(nextHops.All())
+	policy.BFDSessions = slices.Collect(bfdSessions.All())
 	return true
 }
 
@@ -194,13 +176,7 @@ func collectVpcEgressGatewayWorkloadStatus(gw *kubeovnv1.VpcEgressGateway, pods 
 		gw.Status.ExternalIPs = append(gw.Status.ExternalIPs, strings.Join(extIPs, ","))
 		workloadNodes.Insert(pod.Spec.NodeName)
 	}
-	gw.Status.Workload.Nodes = func() []string {
-		items := make([]string, 0, workloadNodes.Len())
-		for item := range workloadNodes.All() {
-			items = append(items, item)
-		}
-		return items
-	}()
+	gw.Status.Workload.Nodes = slices.Sorted(workloadNodes.All())
 
 	if len(gw.Status.ExternalIPs) != int(gw.Spec.Replicas) {
 		notReadyMessages = append(notReadyMessages, fmt.Sprintf("expected %d networked workload pods with network %s, got %d", gw.Spec.Replicas, attachmentNetworkName, len(gw.Status.ExternalIPs)))
@@ -765,22 +741,10 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	routes.Add(intProvider, bfdIPv4, intGatewayIPv4)
 	routes.Add(intProvider, bfdIPv6, intGatewayIPv6)
 	// add routes for the internal networks
-	for _, dst := range func() []string {
-		items := make([]string, 0, intRouteDstIPv4.Len())
-		for item := range intRouteDstIPv4.All() {
-			items = append(items, item)
-		}
-		return items
-	}() {
+	for _, dst := range slices.Collect(intRouteDstIPv4.All()) {
 		routes.Add(intProvider, dst, intGatewayIPv4)
 	}
-	for _, dst := range func() []string {
-		items := make([]string, 0, intRouteDstIPv6.Len())
-		for item := range intRouteDstIPv6.All() {
-			items = append(items, item)
-		}
-		return items
-	}() {
+	for _, dst := range slices.Collect(intRouteDstIPv6.All()) {
 		routes.Add(intProvider, dst, intGatewayIPv6)
 	}
 	// add default routes to forward traffic to the external network
@@ -1190,13 +1154,7 @@ func (c *Controller) reconcileVpcEgressGatewayOVNRoutes(gw *kubeovnv1.VpcEgressG
 			klog.Error(err)
 			return err
 		}
-		if err = c.setPortGroupPorts(pgName, func() []string {
-			items := make([]string, 0, ports.Len())
-			for item := range ports.All() {
-				items = append(items, item)
-			}
-			return items
-		}()); err != nil {
+		if err = c.setPortGroupPorts(pgName, slices.Collect(ports.All())); err != nil {
 			err = fmt.Errorf("failed to set ports of port group %s: %w", pgName, err)
 			klog.Error(err)
 			return err
@@ -1265,13 +1223,7 @@ func (c *Controller) reconcileVpcEgressGatewayOVNRoutes(gw *kubeovnv1.VpcEgressG
 				return err
 			}
 			localPgName := strings.ReplaceAll(portName, "-", ".")
-			for _, match := range func() []string {
-				items := make([]string, 0, vpcEgressGatewayLocalPolicyMatches(af, localPgName, pgName, asName, includePortGroup).Len())
-				for item := range vpcEgressGatewayLocalPolicyMatches(af, localPgName, pgName, asName, includePortGroup).All() {
-					items = append(items, item)
-				}
-				return items
-			}() {
+			for _, match := range slices.Collect(vpcEgressGatewayLocalPolicyMatches(af, localPgName, pgName, asName, includePortGroup).All()) {
 				rules[match] = nodeNextHops
 			}
 		}
@@ -1304,19 +1256,7 @@ func (c *Controller) reconcileVpcEgressGatewayOVNRoutes(gw *kubeovnv1.VpcEgressG
 		// create new policies
 		for match, nextHops := range rules {
 			if err = c.addLogicalRouterPolicy(lrName, util.EgressGatewayLocalPolicyPriority, match,
-				ovnnb.LogicalRouterPolicyActionReroute, func() []string {
-					items := make([]string, 0, nextHops.Len())
-					for item := range nextHops.All() {
-						items = append(items, item)
-					}
-					return items
-				}(), func() []string {
-					items := make([]string, 0, localGatewayPolicyBFDSessions(bfdMap, nextHops).Len())
-					for item := range localGatewayPolicyBFDSessions(bfdMap, nextHops).All() {
-						items = append(items, item)
-					}
-					return items
-				}(), externalIDs); err != nil {
+				ovnnb.LogicalRouterPolicyActionReroute, slices.Collect(nextHops.All()), slices.Collect(localGatewayPolicyBFDSessions(bfdMap, nextHops).All()), externalIDs); err != nil {
 				klog.Error(err)
 				return err
 			}
@@ -1354,27 +1294,9 @@ func (c *Controller) reconcileVpcEgressGatewayOVNRoutes(gw *kubeovnv1.VpcEgressG
 			return err
 		}
 	}
-	for _, match := range func() []string {
-		items := make([]string, 0, matches.Len())
-		for item := range matches.All() {
-			items = append(items, item)
-		}
-		return items
-	}() {
+	for _, match := range slices.Collect(matches.All()) {
 		if err = c.addLogicalRouterPolicy(lrName, util.EgressGatewayPolicyPriority, match,
-			ovnnb.LogicalRouterPolicyActionReroute, func() []string {
-				items := make([]string, 0, nextHops.Len())
-				for item := range nextHops.All() {
-					items = append(items, item)
-				}
-				return items
-			}(), func() []string {
-				items := make([]string, 0, bfdIDs.Len())
-				for item := range bfdIDs.All() {
-					items = append(items, item)
-				}
-				return items
-			}(), externalIDs); err != nil {
+			ovnnb.LogicalRouterPolicyActionReroute, slices.Collect(nextHops.All()), slices.Collect(bfdIDs.All()), externalIDs); err != nil {
 			klog.Error(err)
 			return err
 		}
@@ -1398,13 +1320,7 @@ func (c *Controller) reconcileVpcEgressGatewayOVNRoutes(gw *kubeovnv1.VpcEgressG
 				return err
 			}
 		}
-		for _, match := range func() []string {
-			items := make([]string, 0, matches.Len())
-			for item := range matches.All() {
-				items = append(items, item)
-			}
-			return items
-		}() {
+		for _, match := range slices.Collect(matches.All()) {
 			if err = c.addLogicalRouterPolicy(lrName, util.EgressGatewayDropPolicyPriority, match,
 				ovnnb.LogicalRouterPolicyActionDrop, nil, nil, externalIDs); err != nil {
 				klog.Error(err)

@@ -1774,13 +1774,7 @@ func (c *Controller) reconcileTProxyIPTableRules(allPods []*v1.Pod, protocol str
 			continue
 		}
 
-		for _, probePort := range func() []int32 {
-			items := make([]int32, 0, ports.Len())
-			for item := range ports.All() {
-				items = append(items, item)
-			}
-			return items
-		}() {
+		for _, probePort := range slices.Sorted(ports.All()) {
 			hostIP := c.config.NodeIPv4
 			prefixLen := 32
 			if protocol == kubeovnv1.ProtocolIPv6 {

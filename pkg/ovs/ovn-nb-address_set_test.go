@@ -18,14 +18,14 @@ func Test_normalizeAddresses(t *testing.T) {
 		t.Parallel()
 
 		result := normalizeAddresses([]string{"192.168.1.5/24", "2001:db8::1/64", "192.168.1.1", "192.168.1.1/xx"})
-		require.ElementsMatch(t, []string{"192.168.1.0/24", "2001:db8::/64", "192.168.1.1", "192.168.1.1/xx"}, slices.AppendSeq(make([]string, 0, result.Len()), result.All()))
+		require.ElementsMatch(t, []string{"192.168.1.0/24", "2001:db8::/64", "192.168.1.1", "192.168.1.1/xx"}, slices.Sorted(result.All()))
 	})
 
 	t.Run("drop duplicate elements after formatting", func(t *testing.T) {
 		t.Parallel()
 
 		result := normalizeAddresses([]string{"192.168.1.1", "192.168.1.1", "192.168.1.5/24", "192.168.1.9/24"})
-		require.ElementsMatch(t, []string{"192.168.1.1", "192.168.1.0/24"}, slices.AppendSeq(make([]string, 0, result.Len()), result.All()))
+		require.ElementsMatch(t, []string{"192.168.1.1", "192.168.1.0/24"}, slices.Sorted(result.All()))
 	})
 
 	// the result is used to decide whether the address set needs to be updated,
@@ -50,7 +50,7 @@ func Test_normalizeAddresses(t *testing.T) {
 	t.Run("empty addresses", func(t *testing.T) {
 		t.Parallel()
 
-		require.Empty(t, slices.AppendSeq(make([]string, 0, normalizeAddresses(nil).Len()), normalizeAddresses(nil).All()))
+		require.Empty(t, slices.Collect(normalizeAddresses(nil).All()))
 	})
 }
 

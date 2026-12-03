@@ -397,13 +397,7 @@ func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 		}
 	}
 	if atomicLB {
-		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForSlr, info.Vips, func() []string {
-			items := make([]string, 0, lbhcUUIDsToDelete.Len())
-			for item := range lbhcUUIDsToDelete.All() {
-				items = append(items, item)
-			}
-			return items
-		}()); err != nil {
+		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForSlr, info.Vips, slices.Collect(lbhcUUIDsToDelete.All())); err != nil {
 			return err
 		}
 	}
@@ -657,11 +651,5 @@ func getIPFamilies(vip string) (families []corev1.IPFamily, policy corev1.IPFami
 	if ipFamilies.Len() > 1 {
 		policy = corev1.IPFamilyPolicyPreferDualStack
 	}
-	return func() []corev1.IPFamily {
-		items := make([]corev1.IPFamily, 0, ipFamilies.Len())
-		for item := range ipFamilies.All() {
-			items = append(items, item)
-		}
-		return items
-	}(), policy
+	return slices.Sorted(ipFamilies.All()), policy
 }

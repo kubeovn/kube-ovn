@@ -78,8 +78,10 @@ func (c *OVNNbClient) PortGroupSetPorts(pgName string, ports []string) error {
 	}
 
 	existing := set.Of[string](pg.Ports...)
-	toAdd := slices.AppendSeq(make([]string, 0, expected.Difference(existing).Len()), expected.Difference(existing).All())
-	toDel := slices.AppendSeq(make([]string, 0, existing.Difference(expected).Len()), existing.Difference(expected).All())
+	toAddSet := expected.Difference(existing)
+	toDelSet := existing.Difference(expected)
+	toAdd := slices.Sorted(toAddSet.All())
+	toDel := slices.Sorted(toDelSet.All())
 
 	insertOps, err := c.portGroupUpdatePortOp(pgName, toAdd, ovsdb.MutateOperationInsert)
 	if err != nil {

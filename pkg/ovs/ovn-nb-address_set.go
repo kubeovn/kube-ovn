@@ -64,7 +64,11 @@ func (c *OVNNbClient) AddressSetUpdateAddress(asName string, addresses ...string
 	}
 
 	// clear addresses when addresses is empty
-	as.Addresses = slices.AppendSeq(make([]string, 0, expected.Len()), expected.All())
+	normalized := slices.Sorted(expected.All())
+	if normalized == nil {
+		normalized = []string{}
+	}
+	as.Addresses = normalized
 
 	if err := c.UpdateAddressSet(as, &as.Addresses); err != nil {
 		return logWrap(err, wrapErr("set address set %s addresses %v: %w", asName, as.Addresses))

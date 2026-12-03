@@ -985,7 +985,7 @@ func (c *Controller) getCurrentAddrSetByName(anpName string, isBanp bool) (set.S
 }
 
 func (c *Controller) deleteUnusedAddrSetForAnp(curAddrSet, desiredAddrSet set.Set[string]) error {
-	toDel := slices.AppendSeq(make([]string, 0, curAddrSet.Difference(desiredAddrSet).Len()), curAddrSet.Difference(desiredAddrSet).All())
+	toDel := slices.Sorted(curAddrSet.Difference(desiredAddrSet).All())
 
 	for _, asName := range toDel {
 		if err := c.deleteAddressSets(asName); err != nil {

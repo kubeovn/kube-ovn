@@ -669,27 +669,8 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 		if err != nil {
 			return err
 		}
-		desiredSwitches := func() *sorted.Set[string] {
-			s := sorted.NewSet[string](cmp.Compare)
-			for _, item := range []string{logicalSwitch} {
-				s.Insert(item)
-			}
-			return s
-		}()
-		desiredSwitches.UnionWith(func() *sorted.Set[string] {
-			s := sorted.NewSet[string](cmp.Compare)
-			for _, item := range attachSubnets {
-				s.Insert(item)
-			}
-			return s
-		}())
-		for _, switchName := range func() []string {
-			items := make([]string, 0, desiredSwitches.Len())
-			for item := range desiredSwitches.All() {
-				items = append(items, item)
-			}
-			return items
-		}() {
+		desiredSwitches := sortedStringSet(append([]string{logicalSwitch}, attachSubnets...)...)
+		for switchName := range desiredSwitches.All() {
 			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(switchName, ovsdb.MutateOperationInsert, lbNames...); err != nil {
 				return fmt.Errorf("attach resource-scoped load balancers to logical switch %s: %w", switchName, err)
 			}
@@ -1090,4 +1071,12 @@ func serviceScopedLBNames(svc *v1.Service) []string {
 		}
 	}
 	return names
+}
+
+func sortedStringSet(items ...string) *sorted.Set[string] {
+	values := sorted.NewSet[string](cmp.Compare)
+	for _, item := range items {
+		values.Insert(item)
+	}
+	return values
 }

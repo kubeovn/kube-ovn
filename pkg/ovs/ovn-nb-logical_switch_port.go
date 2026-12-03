@@ -681,7 +681,7 @@ func (c *OVNNbClient) SetLogicalSwitchPortSecurityGroup(lsp *ovnnb.LogicalSwitch
 		}
 	}
 
-	newSgs := strings.Join(slices.AppendSeq(make([]string, 0, oldSgs.Len()), oldSgs.All()), "/")
+	newSgs := strings.Join(slices.Sorted(oldSgs.All()), "/")
 	lsp.ExternalIDs[sgsKey] = newSgs
 	if len(newSgs) == 0 { // when all sgs had been removed, delete sgsKey
 		delete(lsp.ExternalIDs, sgsKey)

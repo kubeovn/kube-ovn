@@ -875,7 +875,7 @@ func (c *Controller) checkSubnetGatewayNode() error {
 									nextHops.Delete(ip)
 									delete(nameIPMap, node.Name)
 									klog.Infof("update policy route for centralized subnet %s, nextHops %s", subnet.Name, nextHops)
-									if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.AppendSeq(make([]string, 0, nextHops.Len()), nextHops.All()), nameIPMap); err != nil {
+									if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.Sorted(nextHops.All()), nameIPMap); err != nil {
 										klog.Errorf("failed to delete ecmp policy route for subnet %s on node %s, %v", subnet.Name, node.Name, err)
 										return err
 									}
@@ -887,7 +887,7 @@ func (c *Controller) checkSubnetGatewayNode() error {
 								}
 								nameIPMap[node.Name] = ip
 								klog.Infof("update policy route for centralized subnet %s, nextHops %s", subnet.Name, nextHops)
-								if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.AppendSeq(make([]string, 0, nextHops.Len()), nextHops.All()), nameIPMap); err != nil {
+								if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.Sorted(nextHops.All()), nameIPMap); err != nil {
 									klog.Errorf("failed to add ecmp policy route for subnet %s on node %s, %v", subnet.Name, node.Name, err)
 									return err
 								}
@@ -897,7 +897,7 @@ func (c *Controller) checkSubnetGatewayNode() error {
 							nextHops.Delete(ip)
 							delete(nameIPMap, node.Name)
 							klog.Infof("update policy route for centralized subnet %s, nextHops %s", subnet.Name, nextHops)
-							if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.AppendSeq(make([]string, 0, nextHops.Len()), nextHops.All()), nameIPMap); err != nil {
+							if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.Sorted(nextHops.All()), nameIPMap); err != nil {
 								klog.Errorf("failed to delete ecmp policy route for subnet %s on node %s, %v", subnet.Name, node.Name, err)
 								return err
 							}
@@ -1195,7 +1195,7 @@ func (c *Controller) deletePolicyRouteForCentralizedSubnetOnNode(subnet *kubeovn
 			}
 		} else {
 			klog.Infof("update policy route for centralized subnet %s, nextHops %s", subnet.Name, nextHops)
-			if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.AppendSeq(make([]string, 0, nextHops.Len()), nextHops.All()), nameIPMap); err != nil {
+			if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.Sorted(nextHops.All()), nameIPMap); err != nil {
 				klog.Errorf("failed to update policy route for subnet %s on node %s, %v", subnet.Name, nodeName, err)
 				return err
 			}
@@ -1246,7 +1246,7 @@ func (c *Controller) addPolicyRouteForCentralizedSubnetOnNode(node *v1.Node, nod
 						}
 						nameIPMap[nodeName] = nextHop
 						klog.Infof("update policy route for centralized subnet %s, nextHops %s", subnet.Name, nextHops)
-						if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.AppendSeq(make([]string, 0, nextHops.Len()), nextHops.All()), nameIPMap); err != nil {
+						if err = c.updatePolicyRouteForCentralizedSubnet(subnet.Name, cidrBlock, slices.Sorted(nextHops.All()), nameIPMap); err != nil {
 							klog.Errorf("failed to update policy route for subnet %s on node %s, %v", subnet.Name, nodeName, err)
 							return err
 						}
@@ -1311,7 +1311,7 @@ func (c *Controller) addPolicyRouteForLocalDNSCacheOnNode(dnsIPs []string, nodeP
 		}
 	}
 
-	for _, match := range slices.AppendSeq(make([]string, 0, matches.Len()), matches.All()) {
+	for _, match := range slices.Sorted(matches.All()) {
 		klog.Infof("add node local dns cache policy route for router %s: match %q, action %q, nexthop %q, externalID %v", c.config.ClusterRouter, match, action, nodeIP, externalIDs)
 		if err := c.addPolicyRouteToVpc(
 			c.config.ClusterRouter,

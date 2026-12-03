@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 
@@ -40,13 +41,7 @@ func TestVpcEgressGatewayPolicyMatches(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := vpcEgressGatewayPolicyMatches(4, "VEG.example", "VEG.example.ipv4", tt.includePortGroup)
-			require.Equal(t, tt.want, func() []string {
-				items := make([]string, 0, got.Len())
-				for item := range got.All() {
-					items = append(items, item)
-				}
-				return items
-			}())
+			require.Equal(t, tt.want, slices.Sorted(got.All()))
 		})
 	}
 }
@@ -55,25 +50,13 @@ func TestVpcEgressGatewayLocalPolicyMatches(t *testing.T) {
 	got := vpcEgressGatewayLocalPolicyMatches(6, "node.example", "VEG.example", "VEG.example.ipv6", false)
 	require.Equal(t, []string{
 		"ip6.src == $node.example_ip6 && ip6.src == $VEG.example.ipv6",
-	}, func() []string {
-		items := make([]string, 0, got.Len())
-		for item := range got.All() {
-			items = append(items, item)
-		}
-		return items
-	}())
+	}, slices.Sorted(got.All()))
 
 	got = vpcEgressGatewayLocalPolicyMatches(6, "node.example", "VEG.example", "VEG.example.ipv6", true)
 	require.Equal(t, []string{
 		"ip6.src == $node.example_ip6 && ip6.src == $VEG.example.ipv6",
 		"ip6.src == $node.example_ip6 && ip6.src == $VEG.example_ip6",
-	}, func() []string {
-		items := make([]string, 0, got.Len())
-		for item := range got.All() {
-			items = append(items, item)
-		}
-		return items
-	}())
+	}, slices.Sorted(got.All()))
 }
 
 func TestReconcileVpcEgressGatewayOVNRoutesKeepsCompatibilityMatchWithoutSelectors(t *testing.T) {

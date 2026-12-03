@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -142,13 +143,7 @@ func getProbePorts(pod *corev1.Pod) (*sorted.Set[int32], *sorted.Set[int32]) {
 			addContainerPorts(container)
 		}
 	}
-	klog.V(3).Infof("probe ports for pod %s/%s: %v", pod.Namespace, pod.Name, func() []int32 {
-		items := make([]int32, 0, ports.Len())
-		for item := range ports.All() {
-			items = append(items, item)
-		}
-		return items
-	}())
+	klog.V(3).Infof("probe ports for pod %s/%s: %v", pod.Namespace, pod.Name, slices.Sorted(ports.All()))
 	return ports, tcpPorts
 }
 
@@ -193,13 +188,7 @@ func (c *Controller) StartTProxyTCPPortProbe() {
 						customVPCPodIPToNs.Delete(podIP)
 					}
 				}
-				for _, port := range func() []int32 {
-					items := make([]int32, 0, tcpPorts.Len())
-					for item := range tcpPorts.All() {
-						items = append(items, item)
-					}
-					return items
-				}() {
+				for _, port := range slices.Collect(tcpPorts.All()) {
 					customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, port), tcpProbeResult{podUID: pod.UID})
 				}
 			}
@@ -208,13 +197,7 @@ func (c *Controller) StartTProxyTCPPortProbe() {
 
 		for _, podIP := range util.PodIPs(*pod) {
 			customVPCPodIPToNs.Store(podIP, podNetworkNamespace{podUID: pod.UID, namespace: nsName})
-			for _, port := range func() []int32 {
-				items := make([]int32, 0, tcpPorts.Len())
-				for item := range tcpPorts.All() {
-					items = append(items, item)
-				}
-				return items
-			}() {
+			for _, port := range slices.Collect(tcpPorts.All()) {
 				key := util.JoinHostPort(podIP, port)
 				reachable := probePortInNs(podIP, port, true, nil)
 				customVPCPodTCPProbeIPPort.Store(key, tcpProbeResult{podUID: pod.UID, reachable: reachable})
