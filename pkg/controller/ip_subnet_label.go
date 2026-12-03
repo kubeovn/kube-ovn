@@ -13,6 +13,19 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+func setCurrentIPSubnetLabels(ipLabels map[string]string, subnetName string) bool {
+	changed := false
+	if ipLabels[util.SubnetNameLabel] != subnetName {
+		ipLabels[util.SubnetNameLabel] = subnetName
+		changed = true
+	}
+	if value, ok := ipLabels[subnetName]; !ok || value != "" {
+		ipLabels[subnetName] = ""
+		changed = true
+	}
+	return changed
+}
+
 func ipDynamicSubnetNames(ip *kubeovnv1.IP) map[string]struct{} {
 	names := make(map[string]struct{}, 1)
 	if ip.Spec.Subnet != "" {
@@ -43,22 +56,10 @@ func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{})
 		delete(ip.Labels, key)
 		changed = true
 	}
-	if ip.Labels[util.SubnetNameLabel] != ip.Spec.Subnet {
-		ip.Labels[util.SubnetNameLabel] = ip.Spec.Subnet
-		changed = true
-	}
-	if value, ok := ip.Labels[ip.Spec.Subnet]; !ok || value != "" {
-		ip.Labels[ip.Spec.Subnet] = ""
+	if setCurrentIPSubnetLabels(ip.Labels, ip.Spec.Subnet) {
 		changed = true
 	}
 	return changed
-}
-
-func (c *Controller) enqueueIPSubnetLabelStatus(name string) {
-	if c == nil || name == "" {
-		return
-	}
-	c.enqueueSubnetStatus(name, "IP")
 }
 
 // reconcileIPSubnetLabels removes subnet labels left behind by older releases
@@ -66,9 +67,6 @@ func (c *Controller) enqueueIPSubnetLabelStatus(name string) {
 // status is recalculated so an upgraded controller does not keep counting an IP
 // against a subnet it no longer uses.
 func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("list subnets for IP label reconciliation: %w", err)
@@ -104,14 +102,14 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 			}
 			if c.ipIndexer != nil {
 				if err := c.ipIndexer.Update(result); err != nil {
-					klog.Errorf("failed to update IP indexer for %s: %v", result.Name, err)
+					return fmt.Errorf("update IP indexer for %s: %w", result.Name, err)
 				}
 			}
-			c.enqueueIPSubnetLabelStatus(cached.Spec.Subnet)
-			c.enqueueIPSubnetLabelStatus(result.Spec.Subnet)
+			c.enqueueSubnetStatus(cached.Spec.Subnet, "IP")
+			c.enqueueSubnetStatus(result.Spec.Subnet, "IP")
 			for key := range cached.Labels {
 				if _, ok := knownSubnets[key]; ok {
-					c.enqueueIPSubnetLabelStatus(key)
+					c.enqueueSubnetStatus(key, "IP")
 				}
 			}
 			klog.Infof("reconciled subnet labels for IP %s", result.Name)
