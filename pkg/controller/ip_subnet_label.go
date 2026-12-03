@@ -93,22 +93,31 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 			continue
 		}
 		current := cached.DeepCopy()
+		reconciled := false
 		for attempt := range 3 {
 			updated := current.DeepCopy()
 			if !normalizeIPSubnetLabels(updated, knownSubnets) {
+				if err = c.ipIndexer.Update(current); err != nil {
+					return fmt.Errorf("update IP indexer for %s: %w", current.Name, err)
+				}
+				reconciled = true
 				break
 			}
 			result, err := c.config.KubeOvnClient.KubeovnV1().IPs().Update(ctx, updated, metav1.UpdateOptions{})
 			if err != nil {
-				if k8serrors.IsConflict(err) && attempt < 2 {
-					current, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, cached.Name, metav1.GetOptions{})
-					if err != nil {
-						return fmt.Errorf("get IP %s after label update conflict: %w", cached.Name, err)
-					}
-					continue
+				if !k8serrors.IsConflict(err) {
+					return fmt.Errorf("update IP %s subnet labels: %w", cached.Name, err)
 				}
-				return fmt.Errorf("update IP %s subnet labels: %w", cached.Name, err)
+				if attempt == 2 {
+					break
+				}
+				current, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, cached.Name, metav1.GetOptions{})
+				if err != nil {
+					return fmt.Errorf("get IP %s after label update conflict: %w", cached.Name, err)
+				}
+				continue
 			}
+			reconciled = true
 			if err := c.ipIndexer.Update(result); err != nil {
 				return fmt.Errorf("update IP indexer for %s: %w", result.Name, err)
 			}
@@ -124,6 +133,9 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 			}
 			klog.Infof("reconciled subnet labels for IP %s", result.Name)
 			break
+		}
+		if !reconciled {
+			return fmt.Errorf("reconcile subnet labels for IP %s after repeated conflicts", cached.Name)
 		}
 	}
 	return nil
