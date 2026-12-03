@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -26,14 +27,6 @@ func setCurrentIPSubnetLabels(ipLabels map[string]string, subnetName string) boo
 	return changed
 }
 
-func ipDynamicSubnetNames(ip *kubeovnv1.IP) map[string]struct{} {
-	names := make(map[string]struct{}, 1)
-	if ip.Spec.Subnet != "" {
-		names[ip.Spec.Subnet] = struct{}{}
-	}
-	return names
-}
-
 // normalizeIPSubnetLabels aligns an IP CR's subnet labels with its spec.
 // knownSubnets identifies dynamic {subnetName: ""} labels. Other labels are preserved.
 // It returns true when labels were changed.
@@ -45,12 +38,8 @@ func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{})
 		ip.Labels = map[string]string{}
 	}
 	changed := false
-	desired := ipDynamicSubnetNames(ip)
 	for key := range ip.Labels {
-		if _, known := knownSubnets[key]; !known {
-			continue
-		}
-		if _, keep := desired[key]; keep {
+		if _, known := knownSubnets[key]; !known || key == ip.Spec.Subnet {
 			continue
 		}
 		delete(ip.Labels, key)
@@ -67,6 +56,9 @@ func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{})
 // status is recalculated so an upgraded controller does not keep counting an IP
 // against a subnet it no longer uses.
 func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
+	if c.ipIndexer == nil {
+		return errors.New("ip indexer is not initialized")
+	}
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("list subnets for IP label reconciliation: %w", err)
@@ -100,10 +92,8 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 				}
 				return fmt.Errorf("update IP %s subnet labels: %w", cached.Name, err)
 			}
-			if c.ipIndexer != nil {
-				if err := c.ipIndexer.Update(result); err != nil {
-					return fmt.Errorf("update IP indexer for %s: %w", result.Name, err)
-				}
+			if err := c.ipIndexer.Update(result); err != nil {
+				return fmt.Errorf("update IP indexer for %s: %w", result.Name, err)
 			}
 			c.enqueueSubnetStatus(cached.Spec.Subnet, "IP")
 			c.enqueueSubnetStatus(result.Spec.Subnet, "IP")
