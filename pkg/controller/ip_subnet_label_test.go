@@ -14,19 +14,23 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+func staleSubnetLabels() map[string]string {
+	return map[string]string{
+		util.SubnetNameLabel: "subnet1",
+		util.NodeNameLabel:   "node-a",
+		util.IPReservedLabel: "false",
+		"subnet1":            "",
+		"custom":             "keep",
+	}
+}
+
 func TestNormalizeIPSubnetLabelsRemovesStaleSubnetLabel(t *testing.T) {
 	t.Parallel()
 
 	ip := &kubeovnv1.IP{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod-a.default",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet1",
-				util.NodeNameLabel:   "node-a",
-				util.IPReservedLabel: "false",
-				"subnet1":            "",
-				"custom":             "keep",
-			},
+			Labels: staleSubnetLabels(),
 		},
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet2", AttachSubnets: []string{"attach-a"}},
 	}
@@ -168,13 +172,7 @@ func TestCreateOrUpdateIPCRRemovesOldSubnetLabel(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "pod-a.default",
 			ResourceVersion: "1",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet1",
-				util.NodeNameLabel:   "node-a",
-				util.IPReservedLabel: "false",
-				"subnet1":            "",
-				"custom":             "keep",
-			},
+			Labels: staleSubnetLabels(),
 		},
 		Spec: kubeovnv1.IPSpec{
 			PodName:     "pod-a",
