@@ -3,6 +3,8 @@ package daemon
 import (
 	"errors"
 	"net"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -56,6 +59,246 @@ func requireNoPodEvent(t *testing.T, recorder *record.FakeRecorder) {
 	}
 }
 
+func TestReconcileSubnetRoutes(t *testing.T) {
+	const child = "KUBE_OVN_TEST_RECONCILE_SUBNET_ROUTES"
+	if os.Getenv(child) != "1" {
+		args := []string{"-Urn"}
+		if output, err := exec.Command("unshare", append(args, "true")...).CombinedOutput(); err != nil {
+			t.Skipf("a private network namespace is unavailable: %v: %s", err, output)
+		}
+		binary, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.Command("unshare", append(args, binary, "-test.run=^TestReconcileSubnetRoutes$", "-test.v")...)
+		cmd.Env = append(os.Environ(), child+"=1")
+		output, err := cmd.CombinedOutput()
+		t.Logf("%s", output)
+		require.NoError(t, err)
+		return
+	}
+
+	const (
+		podCIDR         = "fd00:10:244::/56"
+		gateway         = "fd00:100:64::1"
+		nodeSource      = "2001:db8::10"
+		alternateSource = "2001:db8::20"
+	)
+	_, err := netlink.LinkByName(util.NodeNic)
+	require.ErrorAs(t, err, new(netlink.LinkNotFoundError), "use a fresh network namespace")
+	require.NoError(t, netlink.LinkAdd(&netlink.Veth{
+		Name:     util.NodeNic,
+		PeerName: "ovnpeer",
+	}))
+	ovn := addSubnetRouteTestAddress(t, util.NodeNic, "fd00:100:64::2/64")
+	peer := addSubnetRouteTestAddress(t, "ovnpeer", "fd00:100:65::2/64")
+	addSubnetRouteTestAddress(t, "lo", nodeSource+"/128")
+	addSubnetRouteTestAddress(t, "lo", alternateSource+"/128")
+
+	_, dst, err := net.ParseCIDR(podCIDR)
+	require.NoError(t, err)
+	wantNode := netlink.Route{LinkIndex: ovn, Dst: dst, Src: net.ParseIP(nodeSource), Gw: net.ParseIP(gateway), Priority: 100, Protocol: unix.RTPROT_STATIC}
+	stale := wantNode
+	stale.Gw = net.ParseIP("fd00:100:64::3")
+	gatewayless := wantNode
+	gatewayless.Gw = nil
+	foreign := wantNode
+	foreign.LinkIndex = peer
+	foreign.Gw = net.ParseIP("fd00:100:65::1")
+	foreign.Src = net.ParseIP(alternateSource)
+	foreign.Protocol = unix.RTPROT_BOOT
+	wrongSource := wantNode
+	wrongSource.Src = foreign.Src
+	preferredForeign := foreign
+	preferredForeign.Priority = 50
+	for _, tc := range []struct {
+		name       string
+		removed    bool
+		routes     []netlink.Route
+		wantRoutes []netlink.Route
+	}{
+		{"keeps a correct ovn0 route alongside a different interface", false, []netlink.Route{preferredForeign, wantNode}, []netlink.Route{preferredForeign, wantNode}},
+		{"removes only the ovn0 route for a removed subnet", true, []netlink.Route{preferredForeign, stale}, []netlink.Route{preferredForeign}},
+		{"inherits the metric of a stale route", false, []netlink.Route{stale}, []netlink.Route{wantNode}},
+		{"replaces a gatewayless route after the gateway returns", false, []netlink.Route{gatewayless}, []netlink.Route{wantNode}},
+		{"keeps a same-metric route on a different interface", false, []netlink.Route{foreign, stale}, []netlink.Route{foreign, wantNode}},
+		{"matches the IPv6 next hop's own preferred source", false, []netlink.Route{foreign, wrongSource}, []netlink.Route{foreign, wantNode}},
+		{"removes a gatewayless route without deleting the correct gateway", false, []netlink.Route{wantNode, gatewayless}, []netlink.Route{wantNode}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := newSubnetRouteTestController(t, podCIDR, "fd00:100:64::/64", gateway, nodeSource, tc.removed)
+			listRoutes := func(t *testing.T) []netlink.Route {
+				t.Helper()
+				routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Dst: dst}, netlink.RT_FILTER_DST)
+				require.NoError(t, err)
+				return routes
+			}
+			t.Cleanup(func() {
+				deleteSubnetRouteTestFixtures(t, listRoutes(t))
+			})
+			for _, route := range tc.routes {
+				require.NoError(t, netlink.RouteAppend(&route))
+			}
+			for range 2 {
+				require.NoError(t, controller.reconcileRouters(nil))
+				require.ElementsMatch(t, subnetRouteTestKeys(tc.wantRoutes), subnetRouteTestKeys(listRoutes(t)))
+				for _, want := range tc.wantRoutes {
+					requireSubnetRouteSource(t, net.ParseIP("fd00:10:244::1"), want)
+				}
+			}
+		})
+	}
+	t.Run("IPv4 routes", testReconcileIPv4SubnetRoutes)
+}
+
+func deleteSubnetRouteTestFixtures(t *testing.T, routes []netlink.Route) {
+	t.Helper()
+	for _, route := range routes {
+		if len(route.MultiPath) == 0 {
+			require.NoError(t, netlink.RouteDel(&route))
+			continue
+		}
+		for _, hop := range route.MultiPath {
+			// Group members may have different protocols, which the route dump omits.
+			target := netlink.Route{Dst: route.Dst, LinkIndex: hop.LinkIndex, Gw: hop.Gw, Priority: route.Priority, Table: route.Table}
+			require.NoError(t, netlink.RouteDel(&target))
+		}
+	}
+}
+
+func testReconcileIPv4SubnetRoutes(t *testing.T) {
+	const (
+		podCIDR    = "10.244.0.0/16"
+		joinCIDR   = "100.64.0.0/24"
+		gateway    = "100.64.0.1"
+		nodeSource = "192.0.2.10"
+	)
+	ovn := addSubnetRouteTestAddress(t, util.NodeNic, "100.64.0.2/24")
+	peer := addSubnetRouteTestAddress(t, "ovnpeer", "100.65.0.2/24")
+	addSubnetRouteTestAddress(t, "lo", nodeSource+"/32")
+	controller := newSubnetRouteTestController(t, podCIDR, joinCIDR, gateway, nodeSource, false)
+	dst := subnetRouteTestNetwork(t, podCIDR)
+	listRoutes := func(t *testing.T) []netlink.Route {
+		t.Helper()
+		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Dst: dst}, netlink.RT_FILTER_DST)
+		require.NoError(t, err)
+		return routes
+	}
+
+	require.NoError(t, controller.reconcileRouters(nil))
+	fresh := listRoutes(t)
+	require.ElementsMatch(t, []subnetRouteTestKey{{ovn, gateway, 0}}, subnetRouteTestKeys(fresh))
+	require.NoError(t, netlink.RouteDel(&fresh[0]))
+
+	wanted := netlink.Route{LinkIndex: ovn, Dst: dst, Src: net.ParseIP(nodeSource), Gw: net.ParseIP(gateway), Priority: 100, Protocol: unix.RTPROT_STATIC}
+	stale := wanted
+	stale.Gw = net.ParseIP("100.64.0.3")
+	foreign := wanted
+	foreign.LinkIndex = peer
+	foreign.Gw = net.ParseIP("100.65.0.1")
+	require.NoError(t, netlink.RouteAppend(&foreign))
+	require.NoError(t, netlink.RouteAppend(&stale))
+	for range 2 {
+		require.NoError(t, controller.reconcileRouters(nil))
+		require.ElementsMatch(t, subnetRouteTestKeys([]netlink.Route{foreign, wanted}), subnetRouteTestKeys(listRoutes(t)))
+	}
+
+	gatewayless := wanted
+	gatewayless.Gw = nil
+	require.NoError(t, netlink.RouteAppend(&gatewayless))
+	require.NoError(t, controller.reconcileRouters(nil))
+	require.ElementsMatch(t, subnetRouteTestKeys([]netlink.Route{foreign, wanted, gatewayless}), subnetRouteTestKeys(listRoutes(t)))
+	routes, err := netlink.RouteGetWithOptions(net.ParseIP("10.244.0.1"), &netlink.RouteGetOptions{OifIndex: ovn})
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, gateway, routes[0].Gw.String())
+}
+
+func requireSubnetRouteSource(t *testing.T, dst net.IP, want netlink.Route) {
+	t.Helper()
+	routes, err := netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{OifIndex: want.LinkIndex})
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, want.Src.String(), routes[0].Src.String())
+}
+
+func newSubnetRouteTestController(t *testing.T, cidr, joinCIDR, gateway, nodeSource string, removed bool) *Controller {
+	t.Helper()
+	node := &v1.Node{
+		Name: "node-a", Annotations: map[string]string{util.GatewayAnnotation: gateway},
+		Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: nodeSource}}},
+	}
+	const vpc = "ovn-cluster"
+	nodes := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	subnets := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, nodes.Add(node))
+	join := &kubeovnv1.Subnet{
+		Name: "join",
+		Spec: kubeovnv1.SubnetSpec{Vpc: vpc, CIDRBlock: joinCIDR},
+	}
+	join.Status.Validated("Test", "Test join subnet")
+	require.NoError(t, subnets.Add(join))
+	if !removed {
+		subnet := &kubeovnv1.Subnet{
+			Name: "pod-subnet",
+			Spec: kubeovnv1.SubnetSpec{Vpc: vpc, CIDRBlock: cidr},
+		}
+		subnet.Status.Validated("Test", "Test subnet")
+		require.NoError(t, subnets.Add(subnet))
+	}
+	return &Controller{
+		config:        &Configuration{NodeName: node.Name, ClusterRouter: vpc, NodeSwitch: join.Name},
+		nodesLister:   listerv1.NewNodeLister(nodes),
+		subnetsLister: kubeovnlister.NewSubnetLister(subnets),
+	}
+}
+
+func addSubnetRouteTestAddress(t *testing.T, name, cidr string) int {
+	t.Helper()
+	link, err := netlink.LinkByName(name)
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(link))
+	addr, err := netlink.ParseAddr(cidr)
+	require.NoError(t, err)
+	if addr.IP.To4() == nil {
+		addr.Flags = unix.IFA_F_NODAD
+	}
+	require.NoError(t, netlink.AddrAdd(link, addr))
+	return link.Attrs().Index
+}
+
+type subnetRouteTestKey struct {
+	linkIndex int
+	gateway   string
+	priority  int
+}
+
+func subnetRouteTestKeys(routes []netlink.Route) []subnetRouteTestKey {
+	keys := make([]subnetRouteTestKey, 0, len(routes))
+	for _, route := range routes {
+		if len(route.MultiPath) == 0 {
+			keys = append(keys, subnetRouteTestKey{route.LinkIndex, route.Gw.String(), route.Priority})
+		}
+		for _, hop := range route.MultiPath {
+			keys = append(keys, subnetRouteTestKey{hop.LinkIndex, hop.Gw.String(), route.Priority})
+		}
+	}
+	return keys
+}
+
+func subnetRouteTestNetwork(t *testing.T, cidr string) *net.IPNet {
+	t.Helper()
+	_, network, err := net.ParseCIDR(cidr)
+	require.NoError(t, err)
+	return network
+}
+
+func subnetRouteTestObservations(routes []netlink.Route) []subnetRoute {
+	observed := make([]subnetRoute, 0, len(routes))
+	for _, route := range routes {
+		observed = append(observed, subnetRoute{Route: route})
+	}
+	return observed
+}
+
 func TestRouteDiffGateway(t *testing.T) {
 	t.Parallel()
 
@@ -66,13 +309,9 @@ func TestRouteDiffGateway(t *testing.T) {
 		nodeLink     = 2
 		conflictLink = 3
 	)
-	_, podNetwork, err := net.ParseCIDR(podCIDR)
-	require.NoError(t, err)
-	_, joinNetwork, err := net.ParseCIDR(joinCIDR)
-	require.NoError(t, err)
 	source := net.ParseIP("2001:db8::10")
 	podRoute := netlink.Route{
-		Dst:      podNetwork,
+		Dst:      subnetRouteTestNetwork(t, podCIDR),
 		Src:      source,
 		Gw:       net.ParseIP(gateway),
 		Protocol: unix.RTPROT_STATIC,
@@ -89,7 +328,7 @@ func TestRouteDiffGateway(t *testing.T) {
 	staleConflictingRoute := conflictingRoute
 	staleConflictingRoute.Gw = net.ParseIP("fd00:100:64::4")
 	joinRoute := netlink.Route{
-		Dst:      joinNetwork,
+		Dst:      subnetRouteTestNetwork(t, joinCIDR),
 		Protocol: unix.RTPROT_KERNEL,
 		Scope:    netlink.SCOPE_LINK,
 		Priority: 256,
@@ -107,17 +346,13 @@ func TestRouteDiffGateway(t *testing.T) {
 		wantDel       []netlink.Route
 	}{
 		{
-			name:    "does not add a pod route while the IPv6 gateway is missing",
-			cidrs:   []string{podCIDR},
-			gateway: "100.64.0.1",
-		},
-		{
 			name:          "replaces a node NIC route without a gateway in place",
 			cidrs:         []string{podCIDR},
 			gateway:       gateway,
 			nodeNicRoutes: []netlink.Route{gatewaylessRoute, existingJoinRoute},
 			allRoutes:     []netlink.Route{existingJoinRoute, gatewaylessRoute},
 			wantAdd:       []netlink.Route{podRoute},
+			wantDel:       []netlink.Route{gatewaylessRoute},
 		},
 		{
 			name:          "replaces a stale node NIC route in the presence of a conflicting route",
@@ -137,33 +372,38 @@ func TestRouteDiffGateway(t *testing.T) {
 			wantDel:       []netlink.Route{staleNodeRoute},
 		},
 		{
-			name:          "deletes the node NIC route after its subnet is removed",
+			name:          "deletes a removed subnet's node NIC route only once",
+			cidrs:         []string{joinCIDR},
 			gateway:       gateway,
-			nodeNicRoutes: []netlink.Route{staleNodeRoute, existingJoinRoute},
-			allRoutes:     []netlink.Route{existingJoinRoute, staleNodeRoute},
+			nodeNicRoutes: []netlink.Route{staleNodeRoute, existingJoinRoute, staleNodeRoute},
+			allRoutes:     []netlink.Route{existingJoinRoute, staleNodeRoute, conflictingRoute},
 			wantDel:       []netlink.Route{staleNodeRoute},
-		},
-		{
-			name:          "retains an existing pod route with the expected gateway",
-			cidrs:         []string{podCIDR},
-			gateway:       gateway,
-			nodeNicRoutes: []netlink.Route{nodeRoute, existingJoinRoute},
-			allRoutes:     []netlink.Route{existingJoinRoute, nodeRoute},
-		},
-		{
-			name:    "adds a join link route without an IPv6 gateway",
-			cidrs:   []string{joinCIDR},
-			gateway: "100.64.0.1",
-			wantAdd: []netlink.Route{joinRoute},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			toAdd, toDel := routeDiff(tc.nodeNicRoutes, tc.allRoutes, tc.cidrs, []string{joinCIDR}, "", "", tc.gateway, nil, source)
+			toAdd, toDel := routeDiff(
+				subnetRouteTestObservations(tc.nodeNicRoutes), subnetRouteTestObservations(tc.allRoutes),
+				tc.cidrs, []string{joinCIDR}, "", "", tc.gateway, nil, source,
+			)
 			require.ElementsMatch(t, tc.wantAdd, toAdd, "routes to add")
 			require.ElementsMatch(t, tc.wantDel, toDel, "routes to delete")
 		})
 	}
+}
+
+func TestRouteDiffMissingGateway(t *testing.T) {
+	t.Parallel()
+
+	const joinCIDR = "fd00:100:64::/64"
+	toAdd, toDel := routeDiff(nil, nil, []string{"fd00:10:244::/56", joinCIDR}, []string{joinCIDR}, "", "", "100.64.0.1", nil, net.ParseIP("2001:db8::10"))
+	require.Equal(t, []netlink.Route{{
+		Dst:      subnetRouteTestNetwork(t, joinCIDR),
+		Protocol: unix.RTPROT_KERNEL,
+		Scope:    netlink.SCOPE_LINK,
+		Priority: 256,
+	}}, toAdd)
+	require.Empty(t, toDel)
 }
 
 func TestHandleUpdatePodValidationFailureEmitsOnlyValidationEvent(t *testing.T) {
