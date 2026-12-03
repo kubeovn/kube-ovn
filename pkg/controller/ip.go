@@ -496,15 +496,13 @@ func (c *Controller) createOrUpdateIPCR(ipCRName, podName, ip, mac, subnetName, 
 			if oldSubnet != "" && oldSubnet != subnetName {
 				delete(newIPCR.Labels, oldSubnet)
 			}
-			newIPCR.Labels[util.SubnetNameLabel] = subnetName
 			newIPCR.Labels[util.NodeNameLabel] = nodeName
-			newIPCR.Labels[subnetName] = ""
+			setCurrentIPSubnetLabels(newIPCR.Labels, subnetName)
 		} else {
 			newIPCR.Labels = map[string]string{
-				util.SubnetNameLabel: subnetName,
-				util.NodeNameLabel:   nodeName,
-				subnetName:           "",
+				util.NodeNameLabel: nodeName,
 			}
+			setCurrentIPSubnetLabels(newIPCR.Labels, subnetName)
 		}
 		if owner != nil {
 			// currently we only set owner for node IP, u2o IP and mcast querier ip,
