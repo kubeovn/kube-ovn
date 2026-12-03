@@ -4,8 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -169,29 +170,29 @@ func (c *Controller) reconcileDNSNameResolversForNP(npName string, desiredDomain
 	}
 
 	// Create sets for comparison
-	desiredDomainSet := strset.New(desiredDomainNames...)
-	existingDomainSet := strset.New()
+	desiredDomainSet := set.Of[string](desiredDomainNames...)
+	existingDomainSet := set.Of[string]()
 
 	// Build set of existing domains from DNSNameResolvers
 	for _, dnsResolver := range existingDNSResolvers {
-		existingDomainSet.Add(string(dnsResolver.Spec.Name))
+		existingDomainSet.Insert(string(dnsResolver.Spec.Name))
 	}
 
 	// Find domains to delete (exist in DNSNameResolvers but not in desired list)
-	domainsToDelete := strset.Difference(existingDomainSet, desiredDomainSet)
+	domainsToDelete := existingDomainSet.Difference(desiredDomainSet)
 
 	// Find domains to create (exist in desired list but not in DNSNameResolvers)
-	domainsToCreate := strset.Difference(desiredDomainSet, existingDomainSet)
+	domainsToCreate := desiredDomainSet.Difference(existingDomainSet)
 
 	// Delete obsolete DNSNameResolvers
-	for _, domainName := range domainsToDelete.List() {
+	for _, domainName := range slices.AppendSeq(make([]string, 0, domainsToDelete.Len()), domainsToDelete.All()) {
 		if err := c.deleteDNSNameResolver(npName, domainName); err != nil {
 			return fmt.Errorf("failed to delete DNSNameResolver for domain %s: %w", domainName, err)
 		}
 	}
 
 	// Create new DNSNameResolvers
-	for _, domainName := range domainsToCreate.List() {
+	for _, domainName := range slices.AppendSeq(make([]string, 0, domainsToCreate.Len()), domainsToCreate.All()) {
 		if err := c.createOrUpdateDNSNameResolver(npName, domainName); err != nil {
 			return fmt.Errorf("failed to create DNSNameResolver for domain %s: %w", domainName, err)
 		}

@@ -1123,15 +1123,15 @@ func TestGetNamedPortVariantsByNsReturnsAllVariants(t *testing.T) {
 	if len(variants["http"]) != 2 {
 		t.Fatalf("expected two named port variants, got %#v", variants)
 	}
-	if !variants["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 80}].Has("first") {
+	if !variants["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 80}].Contains("first") {
 		t.Fatalf("expected port 80 variant to contain first pod")
 	}
-	if !variants["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 8080}].Has("second") {
+	if !variants["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 8080}].Contains("second") {
 		t.Fatalf("expected port 8080 variant to contain second pod")
 	}
 
-	variants["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 80}].Remove("first")
-	if !np.getNamedPortVariantsByNs("test-ns")["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 80}].Has("first") {
+	variants["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 80}].Delete("first")
+	if !np.getNamedPortVariantsByNs("test-ns")["http"][namedPortKey{protocol: corev1.ProtocolTCP, port: 80}].Contains("first") {
 		t.Fatalf("named port variant snapshot was not independent")
 	}
 }
@@ -1217,7 +1217,7 @@ func TestNamedPortConflictFailsClosedAndRecovers(t *testing.T) {
 	result := np.GetNamedPortByNs("test-ns")
 	require.Equal(t, int32(8080), result["http"].PortID)
 	require.Equal(t, "TCP", result["http"].Protocol)
-	require.True(t, result["http"].Pods.Has("second"))
+	require.True(t, result["http"].Pods.Contains("second"))
 
 	third := newPod("third", 8080, corev1.ProtocolUDP)
 	np.AddNamedPortByPod(third)

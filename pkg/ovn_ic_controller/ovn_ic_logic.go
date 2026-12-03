@@ -1,12 +1,12 @@
 package ovn_ic_controller
 
 import (
+	"cmp"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/sorted"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -71,11 +71,11 @@ func classifyICConfig(enabled string, last, cur map[string]string) int {
 }
 
 func mergeConflictCIDRs(localCIDRs, learnedPrefixes, sticky []string) []string {
-	out := strset.New()
+	out := sorted.NewSet[string](cmp.Compare)
 	for _, cidr := range sticky {
 		for _, local := range localCIDRs {
 			if util.CIDROverlap(local, cidr) {
-				out.Add(cidr)
+				out.Insert(cidr)
 				break
 			}
 		}
@@ -83,14 +83,16 @@ func mergeConflictCIDRs(localCIDRs, learnedPrefixes, sticky []string) []string {
 	for _, local := range localCIDRs {
 		for _, learned := range learnedPrefixes {
 			if util.CIDROverlap(local, learned) {
-				out.Add(local)
-				out.Add(learned)
+				out.Insert(local)
+				out.Insert(learned)
 				break
 			}
 		}
 	}
-	list := out.List()
-	sort.Strings(list)
+	list := make([]string, 0, out.Len())
+	for item := range out.All() {
+		list = append(list, item)
+	}
 	return list
 }
 

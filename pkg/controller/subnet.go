@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -18,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1423,7 +1424,7 @@ func (c *Controller) reconcileVips(subnet *kubeovnv1.Subnet) error {
 
 	/* filter all invalid virtual port */
 	existVips := make(map[string]string) // key is vip, value is port name
-	validVips := make(map[string]struct{})
+	validVips := make(set.Set[string])
 	virtualPortPrefix := subnet.Name + "-vip-"
 	for _, lsp := range lsps {
 		// only the ports CreateVirtualLogicalSwitchPorts made for subnet.Spec.Vips; a Vip CR's
@@ -1670,12 +1671,12 @@ func (c *Controller) syncDistributedSubnetPortGroupMembers(subnet string) error 
 	if err != nil {
 		return fmt.Errorf("list port groups for subnet %s: %w", subnet, err)
 	}
-	groupsByPort := make(map[string]sets.Set[string])
+	groupsByPort := make(map[string]set.Set[string])
 	for _, group := range portGroups {
 		for _, uuid := range group.Ports {
 			groups := groupsByPort[uuid]
 			if groups == nil {
-				groups = sets.New[string]()
+				groups = set.Of[string]()
 				groupsByPort[uuid] = groups
 			}
 			groups.Insert(group.Name)
@@ -1730,8 +1731,8 @@ func (c *Controller) syncDistributedSubnetPortGroupMembers(subnet string) error 
 			ports = append(ports, port)
 			// The add below must succeed before the next Pod can use this
 			// index. VM launchers can share an LSP across Pods.
-			if len(groups) != 1 || !groups.Has(target) {
-				groupsByPort[lsp.UUID] = sets.New(target)
+			if len(groups) != 1 || !groups.Contains(target) {
+				groupsByPort[lsp.UUID] = set.Of(target)
 			}
 		}
 		for group, oldPorts := range portsByOldGroup {
@@ -2524,7 +2525,7 @@ func (c *Controller) getGatewayNodes(subnet *kubeovnv1.Subnet) ([]string, error)
 }
 
 func (c *Controller) getNodesBySelectors(selectors []metav1.LabelSelector) ([]string, error) {
-	nodeSet := make(map[string]struct{})
+	nodeSet := make(set.Set[string])
 	for _, selector := range selectors {
 		labelSelector, err := metav1.LabelSelectorAsSelector(&selector)
 		if err != nil {
@@ -2897,7 +2898,7 @@ func (c *Controller) addPolicyRouteForU2OInterconn(subnet *kubeovnv1.Subnet) err
 		"isU2ORoutePolicy":            "true",
 		"isU2OOverlayOnlyRoutePolicy": "true",
 	})
-	desiredPolicies := make(map[string]struct{})
+	desiredPolicies := make(set.Set[string])
 
 	for cidrBlock := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
 		ipSuffix := getIPSuffix(util.CheckProtocol(cidrBlock))
@@ -3128,7 +3129,7 @@ func (c *Controller) buildU2OOverlayCIDRs(vpcName, excludeSubnet string) (v4CIDR
 	return v4CIDRs, v6CIDRs, nil
 }
 
-func (c *Controller) deleteStaleU2ORoutePolicies(subnet *kubeovnv1.Subnet, desiredPolicies map[string]struct{}) error {
+func (c *Controller) deleteStaleU2ORoutePolicies(subnet *kubeovnv1.Subnet, desiredPolicies set.Set[string]) error {
 	lr := subnet.Status.U2OInterconnectionVPC
 	if lr == "" {
 		lr = subnet.Spec.Vpc

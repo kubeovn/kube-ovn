@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -78,7 +78,7 @@ func registerDuplicateMemberHA(f *framework.Framework, nodes map[string]*kind.No
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(pods.Items, int(replicas))
 		oldSIDs := make(map[string]map[string]string, len(pods.Items))
-		originalNodes := set.New[string]()
+		originalNodes := set.Of[string]()
 		for _, pod := range pods.Items {
 			framework.ExpectHaveKey(nodes, pod.Spec.NodeName)
 			originalNodes.Insert(pod.Spec.NodeName)
@@ -103,13 +103,19 @@ func registerDuplicateMemberHA(f *framework.Framework, nodes map[string]*kind.No
 		client.RolloutStatus(deploy.Name)
 		remaining, err := getCentralPods(client, deploy)
 		framework.ExpectNoError(err)
-		currentNodes := set.New[string]()
+		currentNodes := set.Of[string]()
 		for _, pod := range remaining.Items {
 			currentNodes.Insert(pod.Spec.NodeName)
 		}
 		removed := originalNodes.Difference(currentNodes)
 		framework.ExpectHaveLen(removed, 1, "exactly one central node must be removed")
-		removedNode := removed.UnsortedList()[0]
+		removedNode := func() []string {
+			items := make([]string, 0, removed.Len())
+			for item := range removed.All() {
+				items = append(items, item)
+			}
+			return items
+		}()[0]
 		removeCentralDatabaseFiles(nodes[removedNode])
 
 		ginkgo.By("Starting the member with an empty database directory")
@@ -124,7 +130,7 @@ func registerDuplicateMemberHA(f *framework.Framework, nodes map[string]*kind.No
 		// leader-checker observations before committing the membership change.
 		clusterSIDs := getDbSidsFromClusterStatusWithTimeout(f, deploy, 4*time.Minute)
 		for _, db := range []string{"nb", "sb"} {
-			if clusterSIDs[db].Has(oldSIDs[removedNode][db]) {
+			if clusterSIDs[db].Contains(oldSIDs[removedNode][db]) {
 				framework.Failf("stale %s SID %s on removed node %s was not kicked", db, oldSIDs[removedNode][db], removedNode)
 			}
 		}

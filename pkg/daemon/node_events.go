@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,7 +35,7 @@ const nodeEventWriteTimeout = 3 * time.Second
 // Keep changing failure messages from growing the in-memory deduplication set without bound.
 const maxNodeFailureSignatures = 16
 
-func trimNodeFailureSignatures(failures map[nodeFailureKey]struct{}, key nodeFailureKey) {
+func trimNodeFailureSignatures(failures set.Set[nodeFailureKey], key nodeFailureKey) {
 	count := 0
 	for existingKey := range failures {
 		if existingKey.nodeName == key.nodeName && existingKey.nodeUID == key.nodeUID && existingKey.reason == key.reason && existingKey.stage == key.stage {
@@ -62,7 +64,7 @@ func (c *Controller) recordNodeFailure(node *corev1.Node, reason, stage string, 
 	key := nodeFailureKey{nodeName: node.Name, nodeUID: node.UID, reason: reason, stage: stage, message: message}
 	c.nodeFailuresMutex.Lock()
 	if c.nodeFailures == nil {
-		c.nodeFailures = make(map[nodeFailureKey]struct{})
+		c.nodeFailures = make(set.Set[nodeFailureKey])
 	}
 	for existingKey := range c.nodeFailures {
 		if existingKey.nodeName == node.Name && existingKey.nodeUID != node.UID {

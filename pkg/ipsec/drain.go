@@ -10,6 +10,8 @@ import (
 	"time"
 	"uuid"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/vishvananda/netlink"
 
 	"github.com/kubeovn/kube-ovn/pkg/fileutil"
@@ -88,7 +90,7 @@ func drainedInventory(reservation protectionReservation, bootID string, ledgers 
 	if reservation.Version != 1 || reservation.NodeUID == "" || reservation.Lease == "" || !reservation.Required || reservation.Mark == 0 || reservation.Reqid == 0 || reservation.Reqid > 1<<31-1 || bootID == "" {
 		return errors.New("drain inventory requires an armed protection owner")
 	}
-	known := make(map[saLookup]struct{})
+	known := make(set.Set[saLookup])
 	for _, ledger := range ledgers {
 		if ledger.NodeUID != reservation.NodeUID || ledger.Lease != reservation.Lease || ledger.Mark != reservation.Mark || ledger.Reqid != reservation.Reqid {
 			return errors.New("drain ledger belongs to a different protection owner")

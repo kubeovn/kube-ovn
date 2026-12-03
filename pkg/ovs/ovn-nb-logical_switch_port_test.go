@@ -3,6 +3,7 @@ package ovs
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2474,7 +2475,7 @@ func (suite *OvnClientTestSuite) testGetLogicalSwitchPortSgs() {
 			},
 		}
 
-		sgs := getLogicalSwitchPortSgs(lsp).List()
+		sgs := slices.AppendSeq(make([]string, 0, getLogicalSwitchPortSgs(lsp).Len()), getLogicalSwitchPortSgs(lsp).All())
 		require.ElementsMatch(t, []string{"sg1", "sg2"}, sgs)
 	})
 
@@ -2486,7 +2487,7 @@ func (suite *OvnClientTestSuite) testGetLogicalSwitchPortSgs() {
 			},
 		}
 
-		sgs := getLogicalSwitchPortSgs(lsp).List()
+		sgs := slices.AppendSeq(make([]string, 0, getLogicalSwitchPortSgs(lsp).Len()), getLogicalSwitchPortSgs(lsp).All())
 		require.Empty(t, sgs)
 	})
 
@@ -2494,7 +2495,7 @@ func (suite *OvnClientTestSuite) testGetLogicalSwitchPortSgs() {
 		t.Parallel()
 		lsp := &ovnnb.LogicalSwitchPort{}
 
-		sgs := getLogicalSwitchPortSgs(lsp).List()
+		sgs := slices.AppendSeq(make([]string, 0, getLogicalSwitchPortSgs(lsp).Len()), getLogicalSwitchPortSgs(lsp).All())
 		require.Empty(t, sgs)
 	})
 }

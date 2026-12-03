@@ -12,7 +12,7 @@ import (
 	"time"
 
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -82,7 +82,7 @@ type Controller struct {
 	recorder               record.EventRecorder
 	exGatewayConfigMissing atomic.Bool
 	nodeFailuresMutex      sync.Mutex
-	nodeFailures           map[nodeFailureKey]struct{}
+	nodeFailures           set.Set[nodeFailureKey]
 
 	protocol              string
 	gatewayBackendManager *gatewayBackendManager
@@ -504,7 +504,7 @@ func (c *Controller) initProviderNetwork(pn *kubeovnv1.ProviderNetwork, node *v1
 		fmt.Sprintf(util.ProviderNetworkExcludeTemplate, pn.Name):   nil,
 	}
 
-	vlans := strset.NewWithSize(len(pn.Status.Vlans) + 1)
+	vlans := make(set.Set[string], len(pn.Status.Vlans)+1)
 	for _, vlanName := range pn.Status.Vlans {
 		vlan, err := c.vlansLister.Get(vlanName)
 		if err != nil {
@@ -515,10 +515,10 @@ func (c *Controller) initProviderNetwork(pn *kubeovnv1.ProviderNetwork, node *v1
 			klog.Errorf("failed to get vlan %q: %v", vlanName, err)
 			return err
 		}
-		vlans.Add(strconv.Itoa(vlan.Spec.ID))
+		vlans.Insert(strconv.Itoa(vlan.Spec.ID))
 	}
 	// always add trunk 0 so that the ovs bridge can communicate with the external network
-	vlans.Add("0")
+	vlans.Insert("0")
 
 	// Auto-create VLAN subinterface if enabled and nic contains VLAN ID
 	if pn.Spec.AutoCreateVlanSubinterfaces && strings.Contains(nic, ".") {
@@ -544,7 +544,7 @@ func (c *Controller) initProviderNetwork(pn *kubeovnv1.ProviderNetwork, node *v1
 	var err error
 	klog.V(3).Infof("ovs init provider network %s", pn.Name)
 	// Configure the provider interface with all associated VLANs in trunk.
-	if mtu, err = c.ovsInitProviderNetwork(pn.Name, nic, vlans.List(), pn.Spec.ExchangeLinkName, c.config.MacLearningFallback); err != nil {
+	if mtu, err = c.ovsInitProviderNetwork(pn.Name, nic, slices.AppendSeq(make([]string, 0, vlans.Len()), vlans.All()), pn.Spec.ExchangeLinkName, c.config.MacLearningFallback); err != nil {
 		delete(patch, fmt.Sprintf(util.ProviderNetworkExcludeTemplate, pn.Name))
 		if err1 := util.PatchLabels(c.config.KubeClient.CoreV1().Nodes(), node.Name, patch); err1 != nil {
 			klog.Errorf("failed to patch annotations of node %s: %v", node.Name, err1)

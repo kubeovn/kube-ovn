@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 
@@ -425,7 +425,7 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 		}
 	}
 
-	lbhcUUIDsToDelete := set.New[string]()
+	lbhcUUIDsToDelete := set.Of[string]()
 	if len(vips) > 0 {
 		if !atomicLB {
 			if err := c.deleteLegacyVpcVIPs(vpcForRlr, vips); err != nil {
@@ -443,7 +443,7 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 			return err
 		}
 
-		vipSubnets := make(map[string]struct{})
+		vipSubnets := make(set.Set[string])
 		for _, lbhc := range lbhcs {
 			lbs, e := c.OVNNbClient.ListLoadBalancers(
 				func(lb *ovnnb.LoadBalancer) bool {
@@ -496,7 +496,7 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 		if !atomicLB && lbhcUUIDsToDelete.Len() > 0 {
 			if err = c.OVNNbClient.DeleteLoadBalancerHealthChecks(
 				func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-					return lbhcUUIDsToDelete.Has(lbhc.UUID)
+					return lbhcUUIDsToDelete.Contains(lbhc.UUID)
 				},
 			); err != nil && !k8serrors.IsNotFound(err) {
 				klog.Errorf("failed to delete LBHCs for RLR %s: %v", info.Name, err)
@@ -504,7 +504,13 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 			}
 		}
 		if atomicLB {
-			if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, lbhcUUIDsToDelete.UnsortedList()); err != nil {
+			if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, func() []string {
+				items := make([]string, 0, lbhcUUIDsToDelete.Len())
+				for item := range lbhcUUIDsToDelete.All() {
+					items = append(items, item)
+				}
+				return items
+			}()); err != nil {
 				return err
 			}
 		}
@@ -527,7 +533,13 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 		}
 	}
 	if atomicLB && len(vips) == 0 {
-		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, lbhcUUIDsToDelete.UnsortedList()); err != nil {
+		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForRlr, vips, func() []string {
+			items := make([]string, 0, lbhcUUIDsToDelete.Len())
+			for item := range lbhcUUIDsToDelete.All() {
+				items = append(items, item)
+			}
+			return items
+		}()); err != nil {
 			return err
 		}
 	}

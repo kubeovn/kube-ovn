@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -550,7 +552,7 @@ func (c *Controller) ensureVirtualVipPort(vip *kubeovnv1.Vip, virtualPort virtua
 	return nil
 }
 
-func (c *Controller) virtualVipParents(vip *kubeovnv1.Vip) ([]string, map[string]struct{}, error) {
+func (c *Controller) virtualVipParents(vip *kubeovnv1.Vip) ([]string, set.Set[string], error) {
 	// vip cloud use selector to select pods as its virtual parents
 	matchLabels := make(map[string]string)
 	for _, v := range vip.Spec.Selector {
@@ -572,7 +574,7 @@ func (c *Controller) virtualVipParents(vip *kubeovnv1.Vip) ([]string, map[string
 	}
 
 	var virtualParents []string
-	parentNodes := make(map[string]struct{})
+	parentNodes := make(set.Set[string])
 	for _, pod := range pods {
 		if pod.Annotations == nil {
 			// pod has no annotations
@@ -609,7 +611,7 @@ func (c *Controller) virtualVipParents(vip *kubeovnv1.Vip) ([]string, map[string
 	return virtualParents, parentNodes, nil
 }
 
-func (c *Controller) syncVirtualVipPortGroups(vip *kubeovnv1.Vip, virtualPorts []virtualVipPort, parentNodes map[string]struct{}) error {
+func (c *Controller) syncVirtualVipPortGroups(vip *kubeovnv1.Vip, virtualPorts []virtualVipPort, parentNodes set.Set[string]) error {
 	subnet, err := c.subnetsLister.Get(vip.Spec.Subnet)
 	if err != nil {
 		return fmt.Errorf("get subnet %s: %w", vip.Spec.Subnet, err)
@@ -662,7 +664,7 @@ func (c *Controller) syncVirtualVipPortGroups(vip *kubeovnv1.Vip, virtualPorts [
 }
 
 func (c *Controller) deleteVirtualVipPorts(vip *kubeovnv1.Vip) error {
-	portNames := make(map[string]struct{})
+	portNames := make(set.Set[string])
 	for _, virtualPort := range virtualVipPorts(vip) {
 		portNames[virtualPort.name] = struct{}{}
 	}
@@ -853,7 +855,7 @@ func (c *Controller) handleDelVipFinalizer(key string) error {
 }
 
 func normalizeVipAttachSubnets(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
+	seen := make(set.Set[string], len(values))
 	result := make([]string, 0, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
@@ -965,7 +967,7 @@ func (c *Controller) serviceScopedVipLoadBalancerNames(vip *kubeovnv1.Vip) ([]st
 	if len(addresses) == 0 {
 		return nil, nil
 	}
-	seen := make(map[string]struct{})
+	seen := make(set.Set[string])
 	names := make([]string, 0)
 	for _, svc := range services {
 		for _, port := range svc.Spec.Ports {

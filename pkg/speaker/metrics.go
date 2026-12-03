@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/klog/v2"
@@ -269,7 +271,7 @@ func deleteStaleBGPPeerSeries(node string, last, current map[string]string) {
 // Like the BGP variant this is normally a no-op because BFD peers are created
 // once at startup and never removed at runtime; it only deletes when a peer
 // stops appearing in ListBfdPeer (future reconfiguration, or a nil-state skip).
-func deleteStaleBFDPeerSeries(node string, last, current map[string]struct{}) {
+func deleteStaleBFDPeerSeries(node string, last, current set.Set[string]) {
 	for addr := range last {
 		if _, ok := current[addr]; ok {
 			continue
@@ -352,7 +354,7 @@ func (c *Controller) collectBFDMetrics() {
 		metricBFDServerUnknownPeer.WithLabelValues(node).Set(float64(stats.UnknownPeer))
 	}
 
-	currentPeers := make(map[string]struct{})
+	currentPeers := make(set.Set[string])
 	ctx, cancel := context.WithTimeout(context.Background(), metricsCollectTimeout)
 	defer cancel()
 

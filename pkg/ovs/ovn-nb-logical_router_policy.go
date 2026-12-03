@@ -9,9 +9,8 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -31,12 +30,12 @@ func (c *OVNNbClient) AddLogicalRouterPolicy(lrName string, priority int, match,
 	duplicate := make([]string, 0, len(policyList))
 	var policyFound *ovnnb.LogicalRouterPolicy
 	// nextHopSet is only consulted for reroute policies; skip the allocation otherwise
-	var nextHopSet *strset.Set
+	var nextHopSet set.Set[string]
 	if action == ovnnb.LogicalRouterPolicyActionReroute {
-		nextHopSet = strset.New(nextHops...)
+		nextHopSet = set.Of[string](nextHops...)
 	}
 	for _, policy := range policyList {
-		if policy.Action != action || (policy.Action == ovnnb.LogicalRouterPolicyActionReroute && !nextHopSet.IsEqual(strset.New(policy.Nexthops...))) {
+		if policy.Action != action || (policy.Action == ovnnb.LogicalRouterPolicyActionReroute && !nextHopSet.Equal(set.Of[string](policy.Nexthops...))) {
 			duplicate = append(duplicate, policy.UUID)
 			continue
 		}
@@ -273,7 +272,13 @@ func (c *OVNNbClient) BatchDeleteLogicalRouterPolicyByUUID(lrName string, uuidLi
 		return nil
 	}
 	start := time.Now()
-	uuidList = set.New(uuidList...).UnsortedList()
+	uuidList = func() []string {
+		items := make([]string, 0, set.Of(uuidList...).Len())
+		for item := range set.Of(uuidList...).All() {
+			items = append(items, item)
+		}
+		return items
+	}()
 	if err := c.detachRouterUUIDs(lrName, uuidList, "lr-policy-del", fmt.Sprintf("policies '%v'", uuidList), c.LogicalRouterUpdatePolicyOp); err != nil {
 		return err
 	}
@@ -398,7 +403,7 @@ func (c *OVNNbClient) batchListLogicalRouterPoliciesByFilter(lrName string, poli
 	if err != nil {
 		return nil, logErr(err)
 	}
-	lrPolicySet := set.New(lr.Policies...)
+	lrPolicySet := set.Of(lr.Policies...)
 
 	policyIndex := make([]model.Model, 0, len(policies))
 	for _, p := range policies {
@@ -420,7 +425,7 @@ func (c *OVNNbClient) batchListLogicalRouterPoliciesByFilter(lrName string, poli
 
 	policyMapByUUID := make(map[string][]*ovnnb.LogicalRouterPolicy)
 	for _, policy := range policyList {
-		if lrPolicySet.Has(policy.UUID) {
+		if lrPolicySet.Contains(policy.UUID) {
 			key := createPolicyKey(policy.Priority, policy.Match)
 			policyMapByUUID[key] = append(policyMapByUUID[key], policy)
 		}
@@ -449,12 +454,12 @@ func (c *OVNNbClient) matchLogicalRouterPolicies(policy *ovnnb.LogicalRouterPoli
 	)
 
 	// nextHopSet is only consulted for reroute policies; skip the allocation otherwise
-	var nextHopSet *strset.Set
+	var nextHopSet set.Set[string]
 	if policy.Action == ovnnb.LogicalRouterPolicyActionReroute {
-		nextHopSet = strset.New(policy.Nexthops...)
+		nextHopSet = set.Of[string](policy.Nexthops...)
 	}
 	for _, policyOld := range policyList {
-		if policyOld.Action != policy.Action || (policyOld.Action == ovnnb.LogicalRouterPolicyActionReroute && !nextHopSet.IsEqual(strset.New(policyOld.Nexthops...))) {
+		if policyOld.Action != policy.Action || (policyOld.Action == ovnnb.LogicalRouterPolicyActionReroute && !nextHopSet.Equal(set.Of[string](policyOld.Nexthops...))) {
 			duplicate = append(duplicate, policyOld.UUID)
 			continue
 		}

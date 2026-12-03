@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -8,15 +9,17 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/exp/collection/sorted"
+
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 )
 
 // nft share DNAT architecture (follows kube-proxy nftables pattern):
@@ -121,7 +124,7 @@ func dedupSortedBackends(backends []string) []string {
 	if len(backends) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(backends))
+	seen := make(set.Set[string], len(backends))
 	uniq := make([]string, 0, len(backends))
 	for _, b := range backends {
 		if b == "" {
@@ -176,7 +179,7 @@ type nftableLbSvcVips struct {
 // nftableLbSvcVipsOf derives that state from a Service's desired accounting records.
 func nftableLbSvcVipsOf(records map[string]*kubeovnv1.IptablesDnatRule, eipIP string) nftableLbSvcVips {
 	state := nftableLbSvcVips{}
-	clusterIPs := set.New[string]()
+	clusterIPs := sorted.NewSet[string](cmp.Compare)
 	for _, rule := range records {
 		if util.CheckProtocol(rule.Spec.ClusterIP) == kubeovnv1.ProtocolIPv4 {
 			clusterIPs.Insert(rule.Spec.ClusterIP)
@@ -185,7 +188,13 @@ func nftableLbSvcVipsOf(records map[string]*kubeovnv1.IptablesDnatRule, eipIP st
 			state.eipIP = eipIP
 		}
 	}
-	state.clusterIPs = clusterIPs.SortedList()
+	state.clusterIPs = func() []string {
+		items := make([]string, 0, clusterIPs.Len())
+		for item := range clusterIPs.All() {
+			items = append(items, item)
+		}
+		return items
+	}()
 	return state
 }
 
@@ -240,9 +249,9 @@ func (c *Controller) desiredNatGwVipStateForService(gwName, owner string,
 	}
 
 	vips := make(map[string]string)
-	clusterIPs := set.New[string]()
+	clusterIPs := sorted.NewSet[string](cmp.Compare)
 	eipIPs := make(map[string]string)
-	observed := set.New[string]()
+	observed := set.Of[string]()
 	for _, rule := range rules {
 		// Only Service accounting records contribute share VIP state. A manually created share CR
 		// has no forwarding semantics even if admission is bypassed.
@@ -305,13 +314,19 @@ func (c *Controller) desiredNatGwVipStateForService(gwName, owner string,
 	}
 	addState(nftableLbSvcVipsOf(desired, eipIP))
 	for other, state := range c.nftableLbVipSnapshot[gwName] {
-		if other == owner || observed.Has(other) {
+		if other == owner || observed.Contains(other) {
 			continue
 		}
 		klog.V(3).Infof("nat gw %s: service %s is not in the dnat cache yet, keeping the vips it last programmed", gwName, other)
 		addState(state)
 	}
-	return vips, clusterIPs.SortedList(), nil
+	return vips, func() []string {
+		items := make([]string, 0, clusterIPs.Len())
+		for item := range clusterIPs.All() {
+			items = append(items, item)
+		}
+		return items
+	}(), nil
 }
 
 // natGwVipRouteNextHops returns the sorted LAN addresses of the gateway instances that can serve

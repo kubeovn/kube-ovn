@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -14,7 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnv1lister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
@@ -249,19 +249,19 @@ func reconcileGatewayBFD(
 		return nil, nil, nil, err
 	}
 
-	bfdIDs = set.New[string]()
-	staleBFDIDs = set.New[string]()
+	bfdIDs = set.Of[string]()
+	staleBFDIDs = set.Of[string]()
 	bfdDstIPs := nextHops.Clone()
 	bfdMap = make(map[string]string, bfdDstIPs.Len())
 
 	// Process existing BFD sessions
 	for i := range bfdList {
 		bfd := &bfdList[i]
-		if bfdIP == "" || bfd.LogicalPort != lrpName || !bfdDstIPs.Has(bfd.DstIP) {
+		if bfdIP == "" || bfd.LogicalPort != lrpName || !bfdDstIPs.Contains(bfd.DstIP) {
 			// Mark stale: either BFD disabled, wrong port, or nexthop no longer exists
 			staleBFDIDs.Insert(bfd.UUID)
 		}
-		if bfdIP == "" || (bfd.LogicalPort == lrpName && bfdDstIPs.Has(bfd.DstIP)) {
+		if bfdIP == "" || (bfd.LogicalPort == lrpName && bfdDstIPs.Contains(bfd.DstIP)) {
 			// TODO: update min_rx, min_tx and multiplier if changed
 			if bfdIP != "" {
 				bfdIDs.Insert(bfd.UUID)
@@ -273,7 +273,13 @@ func reconcileGatewayBFD(
 
 	// Create BFD sessions for new nexthops
 	if bfdIP != "" {
-		for _, dstIP := range bfdDstIPs.UnsortedList() {
+		for _, dstIP := range func() []string {
+			items := make([]string, 0, bfdDstIPs.Len())
+			for item := range bfdDstIPs.All() {
+				items = append(items, item)
+			}
+			return items
+		}() {
 			// Note: minRX/minTX values are swapped intentionally - the BFD daemon in the pod
 			// uses opposite values (what we TX, the daemon RX, and vice versa)
 			bfd, err := ovnClient.CreateBFD(lrpName, dstIP, int(minTX), int(minRX), int(multiplier), externalIDs)
@@ -292,7 +298,13 @@ func reconcileGatewayBFD(
 
 // cleanupStaleBFD deletes stale BFD sessions that are no longer needed.
 func cleanupStaleBFD(ovnClient gatewayBFDClient, staleBFDIDs set.Set[string]) error {
-	for _, bfdID := range staleBFDIDs.UnsortedList() {
+	for _, bfdID := range func() []string {
+		items := make([]string, 0, staleBFDIDs.Len())
+		for item := range staleBFDIDs.All() {
+			items = append(items, item)
+		}
+		return items
+	}() {
 		if err := ovnClient.DeleteBFD(bfdID); err != nil {
 			klog.Errorf("failed to delete bfd %s: %v", bfdID, err)
 			return err
@@ -505,20 +517,32 @@ func reconcileNatGatewayPolicies(
 	}
 
 	// Build match expressions for each internal CIDR
-	matches := set.New[string]()
+	matches := set.Of[string]()
 	for _, cidr := range internalCIDRs {
 		matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
 	}
 
-	bfdIPs := set.New(slices.Collect(maps.Values(nextHops))...)
-	bfdSessions := bfdIDs.UnsortedList()
+	bfdIPs := set.Of(slices.Collect(maps.Values(nextHops))...)
+	bfdSessions := func() []string {
+		items := make([]string, 0, bfdIDs.Len())
+		for item := range bfdIDs.All() {
+			items = append(items, item)
+		}
+		return items
+	}()
 
 	// Update existing policies or mark for deletion
 	for _, policy := range policies {
-		if matches.Has(policy.Match) {
+		if matches.Contains(policy.Match) {
 			// Policy exists, check if nexthops or BFD sessions need updating
-			if !bfdIPs.Equal(set.New(policy.Nexthops...)) || !bfdIDs.Equal(set.New(policy.BFDSessions...)) {
-				policy.Nexthops, policy.BFDSessions = bfdIPs.UnsortedList(), bfdSessions
+			if !bfdIPs.Equal(set.Of(policy.Nexthops...)) || !bfdIDs.Equal(set.Of(policy.BFDSessions...)) {
+				policy.Nexthops, policy.BFDSessions = func() []string {
+					items := make([]string, 0, bfdIPs.Len())
+					for item := range bfdIPs.All() {
+						items = append(items, item)
+					}
+					return items
+				}(), bfdSessions
 				if err = ovnClient.UpdateLogicalRouterPolicy(policy, &policy.Nexthops, &policy.BFDSessions); err != nil {
 					err = fmt.Errorf("failed to update bfd sessions of logical router policy %s: %w", policy.UUID, err)
 					klog.Error(err)
@@ -539,13 +563,31 @@ func reconcileNatGatewayPolicies(
 	}
 
 	// Create missing policies
-	for _, match := range matches.UnsortedList() {
+	for _, match := range func() []string {
+		items := make([]string, 0, matches.Len())
+		for item := range matches.All() {
+			items = append(items, item)
+		}
+		return items
+	}() {
 		if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayPolicyPriority, match,
-			ovnnb.LogicalRouterPolicyActionReroute, bfdIPs.UnsortedList(), bfdSessions, externalIDs); err != nil {
+			ovnnb.LogicalRouterPolicyActionReroute, func() []string {
+				items := make([]string, 0, bfdIPs.Len())
+				for item := range bfdIPs.All() {
+					items = append(items, item)
+				}
+				return items
+			}(), bfdSessions, externalIDs); err != nil {
 			klog.Error(err)
 			return err
 		}
-		klog.V(3).Infof("added policy for NAT gateway %s: match %s, nexthops %v, bfdSessions %v", gwName, match, bfdIPs.UnsortedList(), bfdSessions)
+		klog.V(3).Infof("added policy for NAT gateway %s: match %s, nexthops %v, bfdSessions %v", gwName, match, func() []string {
+			items := make([]string, 0, bfdIPs.Len())
+			for item := range bfdIPs.All() {
+				items = append(items, item)
+			}
+			return items
+		}(), bfdSessions)
 	}
 
 	// Handle drop policies (only when BFD is enabled)
@@ -555,12 +597,12 @@ func reconcileNatGatewayPolicies(
 			klog.Error(err)
 			return err
 		}
-		matches = set.New[string]()
+		matches = set.Of[string]()
 		for _, cidr := range internalCIDRs {
 			matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
 		}
 		for _, policy := range policies {
-			if matches.Has(policy.Match) {
+			if matches.Contains(policy.Match) {
 				matches.Delete(policy.Match)
 				continue
 			}
@@ -571,7 +613,13 @@ func reconcileNatGatewayPolicies(
 			}
 			klog.V(3).Infof("deleted drop policy for NAT gateway %s: match %s", gwName, policy.Match)
 		}
-		for _, match := range matches.UnsortedList() {
+		for _, match := range func() []string {
+			items := make([]string, 0, matches.Len())
+			for item := range matches.All() {
+				items = append(items, item)
+			}
+			return items
+		}() {
 			if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayDropPolicyPriority, match,
 				ovnnb.LogicalRouterPolicyActionDrop, nil, nil, externalIDs); err != nil {
 				klog.Error(err)

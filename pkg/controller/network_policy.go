@@ -13,7 +13,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/puzpuzpuz/xsync/v4"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,7 +24,6 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -165,10 +164,10 @@ type networkPolicyReconcileContext struct {
 	egressAllowAsNamePrefix   string
 	egressExceptAsNamePrefix  string
 	providers                 set.Set[string]
-	protocolSet               *strset.Set
+	protocolSet               set.Set[string]
 	namedPortMap              map[string]*util.NamedPortInfo
 	namedVariantsByRef        map[string][]networkPolicyNamedPortVariant
-	desiredEgressAddrSets     map[string]struct{}
+	desiredEgressAddrSets     set.Set[string]
 }
 
 func (c *Controller) handleUpdateNp(key string) (err error) {
@@ -233,7 +232,7 @@ func (c *Controller) reconcileNetworkPolicy(key string, np *netv1.NetworkPolicy)
 	}
 
 	enforcementLax := c.isNetworkPolicyEnforcementLax(np)
-	if !enforcementLax && ctx.protocolSet.Has(kubeovnv1.ProtocolIPv6) {
+	if !enforcementLax && ctx.protocolSet.Contains(kubeovnv1.ProtocolIPv6) {
 		if err = c.createGatewayACL("", ctx.pgName); err != nil {
 			return fmt.Errorf("create gateway acl: %w", err)
 		}
@@ -259,16 +258,16 @@ func (c *Controller) prepareNetworkPolicyContext(key string, np *netv1.NetworkPo
 	if err != nil {
 		return nil, err
 	}
-	ctx.protocolSet = strset.NewWithSize(2)
+	ctx.protocolSet = make(set.Set[string], 2)
 	for _, subnetName := range subnetNames {
 		subnet, err := c.subnetsLister.Get(subnetName)
 		if err != nil {
 			return nil, err
 		}
 		if subnet.Spec.Protocol == kubeovnv1.ProtocolDual {
-			ctx.protocolSet.Add(kubeovnv1.ProtocolIPv4, kubeovnv1.ProtocolIPv6)
+			ctx.protocolSet.UnionWith(set.Of(kubeovnv1.ProtocolIPv4, kubeovnv1.ProtocolIPv6))
 		} else {
-			ctx.protocolSet.Add(subnet.Spec.Protocol)
+			ctx.protocolSet.Insert(subnet.Spec.Protocol)
 		}
 	}
 	if err := c.setPortGroupPorts(ctx.pgName, ports); err != nil {
@@ -291,7 +290,7 @@ func (c *Controller) prepareNetworkPolicyNamedPortGroups(ctx *networkPolicyRecon
 	if err != nil {
 		return err
 	}
-	desired := make(map[string]struct{}, len(namedVariants))
+	desired := make(set.Set[string], len(namedVariants))
 	ctx.namedVariantsByRef = make(map[string][]networkPolicyNamedPortVariant, len(namedVariants))
 	for _, variant := range namedVariants {
 		desired[variant.pgName] = struct{}{}
@@ -345,7 +344,7 @@ func (c *Controller) reconcileNetworkPolicyIngress(ctx *networkPolicyReconcileCo
 		return false, nil
 	}
 	enforcementLax := c.isNetworkPolicyEnforcementLax(np)
-	if ctx.protocolSet.Size() > 0 {
+	if ctx.protocolSet.Len() > 0 {
 		blockOps, err := ctx.aclBuilder.UpdateDefaultBlockACLOps(ctx.key, ctx.pgName, ovnnb.ACLDirectionToLport, logEnable, enforcementLax, logRate)
 		if err != nil {
 			return false, err
@@ -359,7 +358,7 @@ func (c *Controller) reconcileNetworkPolicyIngress(ctx *networkPolicyReconcileCo
 			ops = append(ops, exceptionOps...)
 		}
 	}
-	for _, protocol := range ctx.protocolSet.List() {
+	for _, protocol := range slices.AppendSeq(make([]string, 0, ctx.protocolSet.Len()), ctx.protocolSet.All()) {
 		protocolOps, err := c.networkPolicyIngressProtocol(ctx, np, protocol, logEnable, logActions, logRate)
 		if err != nil {
 			return false, err
@@ -514,9 +513,9 @@ func (c *Controller) reconcileNetworkPolicyEgress(ctx *networkPolicyReconcileCon
 		}
 		return false, nil
 	}
-	ctx.desiredEgressAddrSets = make(map[string]struct{}, len(np.Spec.Egress)*2)
+	ctx.desiredEgressAddrSets = make(set.Set[string], len(np.Spec.Egress)*2)
 	enforcementLax := c.isNetworkPolicyEnforcementLax(np)
-	if ctx.protocolSet.Size() > 0 {
+	if ctx.protocolSet.Len() > 0 {
 		blockOps, err := ctx.aclBuilder.UpdateDefaultBlockACLOps(ctx.key, ctx.pgName, ovnnb.ACLDirectionFromLport, logEnable, enforcementLax, logRate)
 		if err != nil {
 			return false, err
@@ -530,7 +529,7 @@ func (c *Controller) reconcileNetworkPolicyEgress(ctx *networkPolicyReconcileCon
 			ops = append(ops, exceptionOps...)
 		}
 	}
-	for _, protocol := range ctx.protocolSet.List() {
+	for _, protocol := range slices.AppendSeq(make([]string, 0, ctx.protocolSet.Len()), ctx.protocolSet.All()) {
 		protocolOps, err := c.networkPolicyEgressProtocol(ctx, np, protocol, logEnable, logActions, logRate)
 		if err != nil {
 			return false, err
@@ -885,7 +884,7 @@ func parsePolicyFor(np *netv1.NetworkPolicy) set.Set[string] {
 		return nil
 	}
 
-	providers := set.New[string]()
+	providers := set.Of[string]()
 	invalidMsg := `ignore invalid network_policy_for annotation %q for netpol %s/%s, expect "ovn" or "<namespace>/<net-attach-def>"`
 
 	for token := range strings.SplitSeq(raw, ",") {
@@ -922,7 +921,7 @@ func netpolAppliesToProvider(provider string, providers set.Set[string]) bool {
 	if providers == nil {
 		return true
 	}
-	return providers.Has(provider)
+	return providers.Contains(provider)
 }
 
 func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.LabelSelector, providers set.Set[string]) ([]string, []string, error) {
@@ -971,7 +970,7 @@ func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.Label
 	return ports, subnets, nil
 }
 
-func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *metav1.LabelSelector, providers set.Set[string], podNames *strset.Set) ([]string, error) {
+func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *metav1.LabelSelector, providers set.Set[string], podNames set.Set[string]) ([]string, error) {
 	sel, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return nil, fmt.Errorf("error creating label selector, %w", err)
@@ -981,9 +980,9 @@ func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *meta
 		return nil, fmt.Errorf("failed to list pods, %w", err)
 	}
 
-	ports := make([]string, 0, podNames.Size())
+	ports := make([]string, 0, podNames.Len())
 	for _, pod := range pods {
-		if pod.Spec.HostNetwork || !podNames.Has(pod.Name) {
+		if pod.Spec.HostNetwork || !podNames.Contains(pod.Name) {
 			continue
 		}
 		podName := c.getNameByPod(pod)
@@ -1010,7 +1009,7 @@ func (c *Controller) networkPolicyNamedPortVariants(np *netv1.NetworkPolicy, pro
 		return nil, nil
 	}
 
-	requested := make(map[string]struct{})
+	requested := make(set.Set[string])
 	for _, rule := range np.Spec.Ingress {
 		for _, port := range rule.Ports {
 			if port.Port == nil || port.Port.Type != intstr.String || port.EndPort != nil {
@@ -1121,7 +1120,7 @@ func (c *Controller) fetchPolicySelectedAddresses(namespace, protocol string, np
 func (c *Controller) fetchPolicySelectedAddressesOnce(namespace, protocol string, npp netv1.NetworkPolicyPeer, providers set.Set[string], generation uint64) ([]string, []string, error) {
 	providerKey := "all"
 	if providers != nil {
-		providerKey = strings.Join(providers.SortedList(), ",")
+		providerKey = strings.Join(slices.Sorted(providers.All()), ",")
 	}
 	peerKey, err := policyNetworkPolicyPeerCacheKey(npp)
 	if err != nil {
@@ -1253,7 +1252,7 @@ func (c *Controller) fetchPolicySelectedNamedPortAddresses(namespace, ipProtocol
 			}
 
 			for variant, podNames := range variants {
-				if variant.protocol != transportProtocol || !podNames.Has(pod.Name) {
+				if variant.protocol != transportProtocol || !podNames.Contains(pod.Name) {
 					continue
 				}
 				for _, podNet := range podNets {

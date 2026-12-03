@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -752,7 +752,7 @@ func (c *Controller) syncIPCR() error {
 		klog.Errorf("failed to get vm lsps, %v", err)
 		return err
 	}
-	ipMap := strset.New(vmLsps...)
+	ipMap := set.Of[string](vmLsps...)
 	for _, ip := range ips {
 		if !ip.DeletionTimestamp.IsZero() {
 			klog.Infof("enqueue update for removing finalizer to delete ip %s", ip.Name)
@@ -761,7 +761,7 @@ func (c *Controller) syncIPCR() error {
 		}
 		changed := false
 		ip = ip.DeepCopy()
-		if ipMap.Has(ip.Name) && ip.Spec.PodType == "" {
+		if ipMap.Contains(ip.Name) && ip.Spec.PodType == "" {
 			ip.Spec.PodType = util.KindVirtualMachine
 			changed = true
 		}

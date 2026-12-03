@@ -1,18 +1,20 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -244,7 +246,7 @@ func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 	var (
 		name  string
 		lbhcs []ovnnb.LoadBalancerHealthCheck
-		vips  map[string]struct{}
+		vips  set.Set[string]
 		err   error
 	)
 
@@ -315,8 +317,8 @@ func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 		return err
 	}
 
-	vips = make(map[string]struct{})
-	lbhcUUIDsToDelete := set.New[string]()
+	vips = make(set.Set[string])
+	lbhcUUIDsToDelete := set.Of[string]()
 
 	for _, lbhc := range lbhcs {
 		var lbs []ovnnb.LoadBalancer
@@ -387,7 +389,7 @@ func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 	if !atomicLB && lbhcUUIDsToDelete.Len() > 0 {
 		if err = c.deleteLoadBalancerHealthChecks(
 			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhcUUIDsToDelete.Has(lbhc.UUID)
+				return lbhcUUIDsToDelete.Contains(lbhc.UUID)
 			},
 		); err != nil && !k8serrors.IsNotFound(err) {
 			klog.Errorf("delete load balancer health checks matched vip %s, err: %v", info.Vips, err)
@@ -395,7 +397,13 @@ func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 		}
 	}
 	if atomicLB {
-		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForSlr, info.Vips, lbhcUUIDsToDelete.UnsortedList()); err != nil {
+		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForSlr, info.Vips, func() []string {
+			items := make([]string, 0, lbhcUUIDsToDelete.Len())
+			for item := range lbhcUUIDsToDelete.All() {
+				items = append(items, item)
+			}
+			return items
+		}()); err != nil {
 			return err
 		}
 	}
@@ -635,7 +643,7 @@ func generateEndpoints(slr *kubeovnv1.SwitchLBRule, oldEps *corev1.Endpoints) *c
 // It also returns the corresponding IPFamilyPolicy to set in the Service
 func getIPFamilies(vip string) (families []corev1.IPFamily, policy corev1.IPFamilyPolicy) {
 	// Check every IP in the VIP, assess if it is an IPv6 or an IPv4
-	ipFamilies := set.New[corev1.IPFamily]()
+	ipFamilies := sorted.NewSet[corev1.IPFamily](cmp.Compare)
 	for ip := range strings.SplitSeq(vip, ",") {
 		switch util.CheckProtocol(ip) {
 		case kubeovnv1.ProtocolIPv6:
@@ -649,5 +657,11 @@ func getIPFamilies(vip string) (families []corev1.IPFamily, policy corev1.IPFami
 	if ipFamilies.Len() > 1 {
 		policy = corev1.IPFamilyPolicyPreferDualStack
 	}
-	return ipFamilies.SortedList(), policy
+	return func() []corev1.IPFamily {
+		items := make([]corev1.IPFamily, 0, ipFamilies.Len())
+		for item := range ipFamilies.All() {
+			items = append(items, item)
+		}
+		return items
+	}(), policy
 }

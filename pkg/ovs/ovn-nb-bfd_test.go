@@ -3,8 +3,8 @@ package ovs
 import (
 	"testing"
 
-	"github.com/scylladb/go-set/strset"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 
 	"k8s.io/apimachinery/pkg/util/uuid"
 
@@ -94,11 +94,11 @@ func (suite *OvnClientTestSuite) testListBFD() {
 		bfdList, err = nbClient.ListBFDs(lrpName, "")
 		require.NoError(t, err)
 		require.Len(t, bfdList, 2)
-		uuids := strset.NewWithSize(len(bfdList))
+		uuids := make(set.Set[string], len(bfdList))
 		for _, bfd := range bfdList {
-			uuids.Add(bfd.UUID)
+			uuids.Insert(bfd.UUID)
 		}
-		require.True(t, uuids.IsEqual(strset.New(bfd1.UUID, bfd2.UUID)))
+		require.True(t, uuids.Equal(set.Of[string](bfd1.UUID, bfd2.UUID)))
 	})
 
 	t.Run("closed server list failed BFDs", func(t *testing.T) {

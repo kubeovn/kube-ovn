@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
@@ -237,7 +239,7 @@ func (c *Controller) deleteICLogicalSwitchPorts(filter func(*ovnnb.LogicalSwitch
 	if err := c.OVNNbTables.Table(&ovnnb.LogicalSwitch{}).List(context.Background(), &switches); err != nil {
 		return fmt.Errorf("list logical switches: %w", err)
 	}
-	portIDs := make(map[string]struct{}, len(ports))
+	portIDs := make(set.Set[string], len(ports))
 	for _, port := range ports {
 		portIDs[port.UUID] = struct{}{}
 	}
@@ -289,7 +291,7 @@ func (c *Controller) deleteICLogicalRouterPorts(filter func(*ovnnb.LogicalRouter
 	if err := c.OVNNbTables.Table(&ovnnb.LogicalRouter{}).List(context.Background(), &routers); err != nil {
 		return fmt.Errorf("list logical routers: %w", err)
 	}
-	portIDs := make(map[string]struct{}, len(ports))
+	portIDs := make(set.Set[string], len(ports))
 	for _, port := range ports {
 		portIDs[port.UUID] = struct{}{}
 	}
@@ -382,7 +384,7 @@ func (c *Controller) getICLogicalRouter(name string) (*ovnnb.LogicalRouter, erro
 }
 
 func (c *Controller) listICRoutes(lr *ovnnb.LogicalRouter, filter func(*ovnnb.LogicalRouterStaticRoute) bool) ([]*ovnnb.LogicalRouterStaticRoute, error) {
-	allowed := make(map[string]struct{}, len(lr.StaticRoutes))
+	allowed := make(set.Set[string], len(lr.StaticRoutes))
 	for _, uuid := range lr.StaticRoutes {
 		allowed[uuid] = struct{}{}
 	}
@@ -414,7 +416,7 @@ func (c *Controller) deleteICRoutes(lr *ovnnb.LogicalRouter, routes []*ovnnb.Log
 }
 
 func (c *Controller) listICPolicies(lr *ovnnb.LogicalRouter, filter func(*ovnnb.LogicalRouterPolicy) bool) ([]*ovnnb.LogicalRouterPolicy, error) {
-	allowed := make(map[string]struct{}, len(lr.Policies))
+	allowed := make(set.Set[string], len(lr.Policies))
 	for _, uuid := range lr.Policies {
 		allowed[uuid] = struct{}{}
 	}

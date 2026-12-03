@@ -13,7 +13,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/keymutex"
 
-	"k8s.io/utils/set"
+	"golang.org/x/exp/collection/set"
 
 	"github.com/stretchr/testify/require"
 
@@ -76,14 +76,14 @@ func TestNetworkPolicyNamedPortVariantsUseSelectedPodsAndProviders(t *testing.T)
 		},
 	}
 
-	variants, err := controller.networkPolicyNamedPortVariants(np, set.New(util.OvnProvider))
+	variants, err := controller.networkPolicyNamedPortVariants(np, set.Of(util.OvnProvider))
 	require.NoError(t, err)
 	require.Len(t, variants, 1)
 	require.Equal(t, "http", variants[0].name)
 	require.Equal(t, port, variants[0].port)
 	require.Equal(t, []string{ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)}, variants[0].ports)
 
-	variants, err = controller.networkPolicyNamedPortVariants(np, set.New("other.default.ovn"))
+	variants, err = controller.networkPolicyNamedPortVariants(np, set.Of("other.default.ovn"))
 	require.NoError(t, err)
 	require.Empty(t, variants)
 
@@ -219,60 +219,49 @@ func TestParsePolicyFor(t *testing.T) {
 			wantProviders: nil,
 		},
 		{
-			name:       "ovn only",
-			annotation: new("ovn"),
-			wantProviders: set.New(
-				util.OvnProvider,
-			),
+			name:          "ovn only",
+			annotation:    new("ovn"),
+			wantProviders: set.Of(util.OvnProvider),
 		},
 		{
-			name:       "duplicate ovn",
-			annotation: new("ovn, ovn"),
-			wantProviders: set.New(
-				util.OvnProvider,
-			),
+			name:          "duplicate ovn",
+			annotation:    new("ovn, ovn"),
+			wantProviders: set.Of(util.OvnProvider),
 		},
 		{
-			name:       "secondary only",
-			annotation: new("ns1/net1"),
-			wantProviders: set.New(
-				"net1.ns1." + util.OvnProvider,
-			),
+			name:          "secondary only",
+			annotation:    new("ns1/net1"),
+			wantProviders: set.Of("net1.ns1." + util.OvnProvider),
 		},
 		{
-			name:       "ovn and secondary",
-			annotation: new(" ovn , ns1/net1 "),
-			wantProviders: set.New(
-				util.OvnProvider,
-				"net1.ns1."+util.OvnProvider,
-			),
+			name:          "ovn and secondary",
+			annotation:    new(" ovn , ns1/net1 "),
+			wantProviders: set.Of(util.OvnProvider, "net1.ns1."+util.OvnProvider),
 		},
 		{
-			name:       "ovn and invalid",
-			annotation: new("ovn, foo"),
-			wantProviders: set.New(
-				util.OvnProvider,
-			),
+			name:          "ovn and invalid",
+			annotation:    new("ovn, foo"),
+			wantProviders: set.Of(util.OvnProvider),
 		},
 		{
 			name:          "invalid all",
 			annotation:    new("all"),
-			wantProviders: set.New[string](),
+			wantProviders: set.Of[string](),
 		},
 		{
 			name:          "invalid default",
 			annotation:    new("default"),
-			wantProviders: set.New[string](),
+			wantProviders: set.Of[string](),
 		},
 		{
 			name:          "invalid no entries",
 			annotation:    new(","),
-			wantProviders: set.New[string](),
+			wantProviders: set.Of[string](),
 		},
 		{
 			name:          "invalid token",
 			annotation:    new("foo"),
-			wantProviders: set.New[string](),
+			wantProviders: set.Of[string](),
 		},
 	}
 
@@ -300,9 +289,9 @@ func TestParsePolicyFor(t *testing.T) {
 
 func TestNetpolAppliesToProvider(t *testing.T) {
 	t.Parallel()
-	providers := set.New("ovn", "net1.ns1.ovn")
+	providers := set.Of("ovn", "net1.ns1.ovn")
 	require.True(t, netpolAppliesToProvider("ovn", providers))
 	require.False(t, netpolAppliesToProvider("net2.ns2.ovn", providers))
 	require.True(t, netpolAppliesToProvider("ovn", nil))
-	require.False(t, netpolAppliesToProvider("ovn", set.New[string]()))
+	require.False(t, netpolAppliesToProvider("ovn", set.Of[string]()))
 }

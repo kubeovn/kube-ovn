@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sync"
 
+	"golang.org/x/exp/collection/set"
+
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,11 +51,11 @@ type policyEventIndex struct {
 	ready bool
 
 	entries         map[policyEventRef]policyEventIndexEntry
-	namespace       map[string]map[policyEventRef]struct{}
-	pod             map[string]map[policyEventRef]struct{}
-	namespaceAll    map[policyEventRef]struct{}
-	podAll          map[policyEventRef]struct{}
-	podNamespaceAll map[string]map[policyEventRef]struct{}
+	namespace       map[string]set.Set[policyEventRef]
+	pod             map[string]set.Set[policyEventRef]
+	namespaceAll    set.Set[policyEventRef]
+	podAll          set.Set[policyEventRef]
+	podNamespaceAll map[string]set.Set[policyEventRef]
 }
 
 func (index *policyEventIndex) markReady() {
@@ -173,13 +175,13 @@ func (index *policyEventIndex) removeLocked(ref policyEventRef) {
 func (index *policyEventIndex) addEntryLocked(ref policyEventRef, entry policyEventIndexEntry) {
 	if entry.namespaceAll {
 		if index.namespaceAll == nil {
-			index.namespaceAll = make(map[policyEventRef]struct{})
+			index.namespaceAll = make(set.Set[policyEventRef])
 		}
 		index.namespaceAll[ref] = struct{}{}
 	}
 	if entry.podAll {
 		if index.podAll == nil {
-			index.podAll = make(map[policyEventRef]struct{})
+			index.podAll = make(set.Set[policyEventRef])
 		}
 		index.podAll[ref] = struct{}{}
 	}
@@ -187,33 +189,33 @@ func (index *policyEventIndex) addEntryLocked(ref policyEventRef, entry policyEv
 	index.addTokensLocked(&index.pod, entry.podTokens, ref)
 	if len(entry.podNamespaceAll) > 0 {
 		if index.podNamespaceAll == nil {
-			index.podNamespaceAll = make(map[string]map[policyEventRef]struct{})
+			index.podNamespaceAll = make(map[string]set.Set[policyEventRef])
 		}
 		for _, namespace := range entry.podNamespaceAll {
 			if index.podNamespaceAll[namespace] == nil {
-				index.podNamespaceAll[namespace] = make(map[policyEventRef]struct{})
+				index.podNamespaceAll[namespace] = make(set.Set[policyEventRef])
 			}
 			index.podNamespaceAll[namespace][ref] = struct{}{}
 		}
 	}
 }
 
-func (index *policyEventIndex) addTokensLocked(target *map[string]map[policyEventRef]struct{}, tokens []string, ref policyEventRef) {
+func (index *policyEventIndex) addTokensLocked(target *map[string]set.Set[policyEventRef], tokens []string, ref policyEventRef) {
 	if len(tokens) == 0 {
 		return
 	}
 	if *target == nil {
-		*target = make(map[string]map[policyEventRef]struct{})
+		*target = make(map[string]set.Set[policyEventRef])
 	}
 	for _, token := range tokens {
 		if (*target)[token] == nil {
-			(*target)[token] = make(map[policyEventRef]struct{})
+			(*target)[token] = make(set.Set[policyEventRef])
 		}
 		(*target)[token][ref] = struct{}{}
 	}
 }
 
-func (index *policyEventIndex) removeTokensLocked(target map[string]map[policyEventRef]struct{}, tokens []string, ref policyEventRef) {
+func (index *policyEventIndex) removeTokensLocked(target map[string]set.Set[policyEventRef], tokens []string, ref policyEventRef) {
 	for _, token := range tokens {
 		refs := target[token]
 		delete(refs, ref)
@@ -224,7 +226,7 @@ func (index *policyEventIndex) removeTokensLocked(target map[string]map[policyEv
 }
 
 func policyEventLabelTokens(labelSets ...map[string]string) []string {
-	seen := make(map[string]struct{})
+	seen := make(set.Set[string])
 	for _, set := range labelSets {
 		for key, value := range set {
 			seen[policyEventLabelToken(key, value)] = struct{}{}
@@ -238,13 +240,13 @@ func (index *policyEventIndex) candidates(kind policyEventKind, namespaceName st
 	index.mu.RLock()
 	defer index.mu.RUnlock()
 
-	refs := make(map[policyEventRef]struct{})
+	refs := make(set.Set[policyEventRef])
 	add := func(ref policyEventRef) {
 		if ref.kind == kind {
 			refs[ref] = struct{}{}
 		}
 	}
-	query := func(table map[string]map[policyEventRef]struct{}, all map[policyEventRef]struct{}, labelSets ...map[string]string) {
+	query := func(table map[string]set.Set[policyEventRef], all set.Set[policyEventRef], labelSets ...map[string]string) {
 		for ref := range all {
 			add(ref)
 		}

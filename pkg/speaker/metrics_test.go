@@ -3,6 +3,8 @@ package speaker
 import (
 	"testing"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -209,8 +211,8 @@ func TestDeleteStaleBFDPeerSeries(t *testing.T) {
 		setBFD("10.0.0.1")
 
 		deleteStaleBFDPeerSeries(node,
-			map[string]struct{}{"10.0.0.1": {}},
-			map[string]struct{}{"10.0.0.1": {}})
+			set.Set[string]{"10.0.0.1": {}},
+			set.Set[string]{"10.0.0.1": {}})
 
 		require.Equal(t, 1, countSeries(metricBFDPeerUp))
 	})
@@ -220,8 +222,8 @@ func TestDeleteStaleBFDPeerSeries(t *testing.T) {
 		setBFD("10.0.0.1")
 
 		deleteStaleBFDPeerSeries(node,
-			map[string]struct{}{"10.0.0.1": {}},
-			map[string]struct{}{})
+			set.Set[string]{"10.0.0.1": {}},
+			set.Set[string]{})
 
 		require.Zero(t, countSeries(metricBFDPeerUp))
 		require.Zero(t, countSeries(metricBFDPeerState))

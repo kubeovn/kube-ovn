@@ -5,6 +5,8 @@ import (
 	"maps"
 	"slices"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
@@ -28,12 +30,12 @@ func (c *OVNNbClient) resourceLoadBalancerIngressGuardOps(plan LoadBalancerRecon
 	if err != nil {
 		return nil, err
 	}
-	managed := make(map[string]struct{}, len(existing))
+	managed := make(set.Set[string], len(existing))
 	for _, acl := range existing {
 		managed[acl.UUID] = struct{}{}
 	}
 	var ops []ovsdb.Operation
-	retained := make(map[string]struct{})
+	retained := make(set.Set[string])
 	for _, ls := range switches {
 		uuids := slices.DeleteFunc(slices.Clone(ls.ACLs), func(uuid string) bool { _, ok := managed[uuid]; return ok })
 		for _, guard := range plan.IngressGuards {

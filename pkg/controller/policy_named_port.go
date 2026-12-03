@@ -5,11 +5,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/utils/set"
 
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 	v1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
@@ -79,8 +78,8 @@ func namedPortSelectorsForCnpEgressPeer(peer *v1beta1.ClusterNetworkPolicyEgress
 	return &peer.Pods.NamespaceSelector, &peer.Pods.PodSelector
 }
 
-func requestedNamedPortNamesAnpIngress(rules []v1alpha1.AdminNetworkPolicyIngressRule) map[string]struct{} {
-	requested := make(map[string]struct{})
+func requestedNamedPortNamesAnpIngress(rules []v1alpha1.AdminNetworkPolicyIngressRule) set.Set[string] {
+	requested := make(set.Set[string])
 	for _, rule := range rules {
 		if rule.Ports == nil {
 			continue
@@ -94,8 +93,8 @@ func requestedNamedPortNamesAnpIngress(rules []v1alpha1.AdminNetworkPolicyIngres
 	return requested
 }
 
-func requestedNamedPortNamesAnpEgress(rules []v1alpha1.AdminNetworkPolicyEgressRule) map[string]struct{} {
-	requested := make(map[string]struct{})
+func requestedNamedPortNamesAnpEgress(rules []v1alpha1.AdminNetworkPolicyEgressRule) set.Set[string] {
+	requested := make(set.Set[string])
 	for _, rule := range rules {
 		if rule.Ports == nil {
 			continue
@@ -109,8 +108,8 @@ func requestedNamedPortNamesAnpEgress(rules []v1alpha1.AdminNetworkPolicyEgressR
 	return requested
 }
 
-func requestedNamedPortNamesBanpIngress(rules []v1alpha1.BaselineAdminNetworkPolicyIngressRule) map[string]struct{} {
-	requested := make(map[string]struct{})
+func requestedNamedPortNamesBanpIngress(rules []v1alpha1.BaselineAdminNetworkPolicyIngressRule) set.Set[string] {
+	requested := make(set.Set[string])
 	for _, rule := range rules {
 		if rule.Ports == nil {
 			continue
@@ -124,8 +123,8 @@ func requestedNamedPortNamesBanpIngress(rules []v1alpha1.BaselineAdminNetworkPol
 	return requested
 }
 
-func requestedNamedPortNamesBanpEgress(rules []v1alpha1.BaselineAdminNetworkPolicyEgressRule) map[string]struct{} {
-	requested := make(map[string]struct{})
+func requestedNamedPortNamesBanpEgress(rules []v1alpha1.BaselineAdminNetworkPolicyEgressRule) set.Set[string] {
+	requested := make(set.Set[string])
 	for _, rule := range rules {
 		if rule.Ports == nil {
 			continue
@@ -139,8 +138,8 @@ func requestedNamedPortNamesBanpEgress(rules []v1alpha1.BaselineAdminNetworkPoli
 	return requested
 }
 
-func requestedNamedPortNamesCnp(rules []v1beta1.ClusterNetworkPolicyIngressRule) map[string]struct{} {
-	requested := make(map[string]struct{})
+func requestedNamedPortNamesCnp(rules []v1beta1.ClusterNetworkPolicyIngressRule) set.Set[string] {
+	requested := make(set.Set[string])
 	for _, rule := range rules {
 		for _, protocol := range rule.Protocols {
 			if protocol.DestinationNamedPort != "" {
@@ -151,8 +150,8 @@ func requestedNamedPortNamesCnp(rules []v1beta1.ClusterNetworkPolicyIngressRule)
 	return requested
 }
 
-func requestedNamedPortNamesCnpEgress(rules []v1beta1.ClusterNetworkPolicyEgressRule) map[string]struct{} {
-	requested := make(map[string]struct{})
+func requestedNamedPortNamesCnpEgress(rules []v1beta1.ClusterNetworkPolicyEgressRule) set.Set[string] {
+	requested := make(set.Set[string])
 	for _, rule := range rules {
 		for _, protocol := range rule.Protocols {
 			if protocol.DestinationNamedPort != "" {
@@ -332,7 +331,7 @@ func (c *Controller) namedPortAddressesForBanpEgressPeers(peers []v1alpha1.Basel
 	return result, nil
 }
 
-func (c *Controller) namedPortVariantsForSelectors(selectors policyNamedPortSelectors, requested map[string]struct{}, baseName string) ([]networkPolicyNamedPortVariant, error) {
+func (c *Controller) namedPortVariantsForSelectors(selectors policyNamedPortSelectors, requested set.Set[string], baseName string) ([]networkPolicyNamedPortVariant, error) {
 	namespaces, err := c.namespacesLister.List(selectors.namespaces)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list selected namespaces: %w", err)
@@ -371,7 +370,7 @@ func (c *Controller) namedPortVariantsForSelectors(selectors policyNamedPortSele
 }
 
 func (c *Controller) ensurePolicyNamedPortGroups(externalID, externalValue string, variants []networkPolicyNamedPortVariant) error {
-	desired := make(map[string]struct{}, len(variants))
+	desired := make(set.Set[string], len(variants))
 	for _, variant := range variants {
 		desired[variant.pgName] = struct{}{}
 		if err := c.createPortGroup(variant.pgName, map[string]string{
@@ -419,14 +418,14 @@ func namedPortNumber(protocol corev1.Protocol, port int32) v1alpha1.AdminNetwork
 	return v1alpha1.AdminNetworkPolicyPort{PortNumber: &v1alpha1.Port{Protocol: protocol, Port: port}}
 }
 
-func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Selector, providers set.Set[string], podNames *strset.Set) ([]string, error) {
+func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Selector, providers set.Set[string], podNames set.Set[string]) ([]string, error) {
 	pods, err := c.podsLister.Pods(namespace).List(selector)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pods: %w", err)
 	}
 	ports := make([]string, 0)
 	for _, pod := range pods {
-		if pod.Spec.HostNetwork || !podNames.Has(pod.Name) {
+		if pod.Spec.HostNetwork || !podNames.Contains(pod.Name) {
 			continue
 		}
 		podName := c.getNameByPod(pod)
@@ -476,7 +475,7 @@ func (c *Controller) namedPortAddressesForSelectors(selectors policyNamedPortSel
 				return nil, fmt.Errorf("failed to get pod networks: %w", err)
 			}
 			for variant, podNames := range variants {
-				if (transport != "" && variant.protocol != transport) || !podNames.Has(pod.Name) {
+				if (transport != "" && variant.protocol != transport) || !podNames.Contains(pod.Name) {
 					continue
 				}
 				addresses := result[variant]

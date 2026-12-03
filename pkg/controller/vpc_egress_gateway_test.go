@@ -9,6 +9,7 @@ import (
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -21,7 +22,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/keymutex"
-	"k8s.io/utils/set"
 
 	mockovs "github.com/kubeovn/kube-ovn/mocks/pkg/ovs"
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -327,10 +327,10 @@ func TestConfigureVpcEgressGatewayBFDWorkload(t *testing.T) {
 
 func TestFlattenVpcEgressGatewayNexthops(t *testing.T) {
 	nextHops := flattenVpcEgressGatewayNexthops(map[string]set.Set[string]{
-		"node-1": set.New("10.16.1.10", "10.16.1.11"),
-		"node-2": set.New("10.16.2.10"),
+		"node-1": set.Of("10.16.1.10", "10.16.1.11"),
+		"node-2": set.Of("10.16.2.10"),
 	})
-	require.Equal(t, set.New("10.16.1.10", "10.16.1.11", "10.16.2.10"), nextHops)
+	require.Equal(t, set.Of("10.16.1.10", "10.16.1.11", "10.16.2.10"), nextHops)
 }
 
 func TestUpdateVpcEgressGatewayPolicyNexthops(t *testing.T) {
@@ -339,20 +339,20 @@ func TestUpdateVpcEgressGatewayPolicyNexthops(t *testing.T) {
 		BFDSessions: []string{"bfd-1", "bfd-2"},
 	}
 
-	changed := updateVpcEgressGatewayPolicyNexthops(policy, set.New("10.16.1.10"), set.New("bfd-1"))
+	changed := updateVpcEgressGatewayPolicyNexthops(policy, set.Of("10.16.1.10"), set.Of("bfd-1"))
 	require.True(t, changed)
-	require.Equal(t, set.New("10.16.1.10"), set.New(policy.Nexthops...))
-	require.Equal(t, set.New("bfd-1"), set.New(policy.BFDSessions...))
+	require.Equal(t, set.Of("10.16.1.10"), set.Of(policy.Nexthops...))
+	require.Equal(t, set.Of("bfd-1"), set.Of(policy.BFDSessions...))
 
-	changed = updateVpcEgressGatewayPolicyNexthops(policy, set.New("10.16.1.10", "10.16.1.11"), set.New[string]())
+	changed = updateVpcEgressGatewayPolicyNexthops(policy, set.Of("10.16.1.10", "10.16.1.11"), set.Of[string]())
 	require.True(t, changed)
-	require.Equal(t, set.New("10.16.1.10", "10.16.1.11"), set.New(policy.Nexthops...))
+	require.Equal(t, set.Of("10.16.1.10", "10.16.1.11"), set.Of(policy.Nexthops...))
 	require.Empty(t, policy.BFDSessions)
 
 	require.False(t, updateVpcEgressGatewayPolicyNexthops(
 		policy,
-		set.New("10.16.1.11", "10.16.1.10"),
-		set.New[string](),
+		set.Of("10.16.1.11", "10.16.1.10"),
+		set.Of[string](),
 	))
 }
 
@@ -364,10 +364,10 @@ func TestLocalGatewayPolicyBFDSessions(t *testing.T) {
 	}
 	require.Equal(
 		t,
-		set.New("bfd-1", "bfd-2"),
-		localGatewayPolicyBFDSessions(bfdMap, set.New("10.16.1.10", "10.16.1.11")),
+		set.Of("bfd-1", "bfd-2"),
+		localGatewayPolicyBFDSessions(bfdMap, set.Of("10.16.1.10", "10.16.1.11")),
 	)
-	require.Empty(t, localGatewayPolicyBFDSessions(nil, set.New("10.16.1.10")))
+	require.Empty(t, localGatewayPolicyBFDSessions(nil, set.Of("10.16.1.10")))
 }
 
 type vegOVNRouteFixture struct {
@@ -465,8 +465,8 @@ func (f *vegOVNRouteFixture) expectPolicyUpdates(bfdEnabled bool) {
 
 func (f *vegOVNRouteFixture) requirePolicyState(t *testing.T, nextHops, bfdSessions set.Set[string]) {
 	for _, policy := range f.allPolicies {
-		require.Equal(t, nextHops, set.New(policy.Nexthops...))
-		require.Equal(t, bfdSessions, set.New(policy.BFDSessions...))
+		require.Equal(t, nextHops, set.Of(policy.Nexthops...))
+		require.Equal(t, bfdSessions, set.Of(policy.BFDSessions...))
 	}
 }
 
@@ -511,10 +511,10 @@ func TestReconcileVpcEgressGatewayOVNRoutesConvergesLocalBFDNexthops(t *testing.
 	f.expectPolicyUpdates(true)
 	f.fc.mockOvnClient.EXPECT().DeleteBFD("bfd-2").Return(nil)
 	err := f.fc.fakeController.reconcileVpcEgressGatewayOVNRoutes(f.gw, 4, f.lrName, f.lrpName, f.bfdIP, map[string]set.Set[string]{
-		f.nodeName: set.New("10.16.1.10"),
+		f.nodeName: set.Of("10.16.1.10"),
 	}, nil)
 	require.NoError(t, err)
-	f.requirePolicyState(t, set.New("10.16.1.10"), set.New("bfd-1"))
+	f.requirePolicyState(t, set.Of("10.16.1.10"), set.Of("bfd-1"))
 
 	// Restore the second nexthop and its BFD row.
 	f.expectResources()
@@ -525,10 +525,10 @@ func TestReconcileVpcEgressGatewayOVNRoutesConvergesLocalBFDNexthops(t *testing.
 		Return(&ovnnb.BFD{UUID: "bfd-2", DstIP: "10.16.1.11"}, nil)
 	f.expectPolicyUpdates(true)
 	err = f.fc.fakeController.reconcileVpcEgressGatewayOVNRoutes(f.gw, 4, f.lrName, f.lrpName, f.bfdIP, map[string]set.Set[string]{
-		f.nodeName: set.New("10.16.1.10", "10.16.1.11"),
+		f.nodeName: set.Of("10.16.1.10", "10.16.1.11"),
 	}, nil)
 	require.NoError(t, err)
-	f.requirePolicyState(t, set.New("10.16.1.10", "10.16.1.11"), set.New("bfd-1", "bfd-2"))
+	f.requirePolicyState(t, set.Of("10.16.1.10", "10.16.1.11"), set.Of("bfd-1", "bfd-2"))
 
 	// Disabling BFD keeps ECMP nexthops and removes policy sessions and BFD rows.
 	f.gw.Spec.BFD.Enabled = false
@@ -541,10 +541,10 @@ func TestReconcileVpcEgressGatewayOVNRoutesConvergesLocalBFDNexthops(t *testing.
 	f.fc.mockOvnClient.EXPECT().DeleteBFD("bfd-1").Return(nil)
 	f.fc.mockOvnClient.EXPECT().DeleteBFD("bfd-2").Return(nil)
 	err = f.fc.fakeController.reconcileVpcEgressGatewayOVNRoutes(f.gw, 4, f.lrName, f.lrpName, "", map[string]set.Set[string]{
-		f.nodeName: set.New("10.16.1.10", "10.16.1.11"),
+		f.nodeName: set.Of("10.16.1.10", "10.16.1.11"),
 	}, nil)
 	require.NoError(t, err)
-	f.requirePolicyState(t, set.New("10.16.1.10", "10.16.1.11"), set.New[string]())
+	f.requirePolicyState(t, set.Of("10.16.1.10", "10.16.1.11"), set.Of[string]())
 }
 
 func newVegWorkloadPod(name, node, podIP, attachment string) *corev1.Pod {
@@ -600,7 +600,7 @@ func TestCollectVpcEgressGatewayWorkloadStatus(t *testing.T) {
 			wantInternalIPs:     []string{"10.16.1.10", "10.16.1.11"},
 			wantExternalIPs:     []string{"172.17.1.10", "172.17.1.11"},
 			wantNodes:           []string{"node-1", "node-2"},
-			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.New("10.16.1.10"), "node-2": set.New("10.16.1.11")},
+			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.Of("10.16.1.10"), "node-2": set.Of("10.16.1.11")},
 			wantNodeNexthopIPv6: map[string]set.Set[string]{},
 		},
 		{
@@ -609,8 +609,8 @@ func TestCollectVpcEgressGatewayWorkloadStatus(t *testing.T) {
 			wantInternalIPs:     []string{"10.16.1.10,fd00:10::10", "10.16.1.11,fd00:10::11"},
 			wantExternalIPs:     []string{"172.17.1.10", "172.17.1.11"},
 			wantNodes:           []string{"node-1"},
-			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.New("10.16.1.10", "10.16.1.11")},
-			wantNodeNexthopIPv6: map[string]set.Set[string]{"node-1": set.New("fd00:10::10", "fd00:10::11")},
+			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.Of("10.16.1.10", "10.16.1.11")},
+			wantNodeNexthopIPv6: map[string]set.Set[string]{"node-1": set.Of("fd00:10::10", "fd00:10::11")},
 		},
 		{
 			name: "one workload pod misses attachment network",
@@ -621,7 +621,7 @@ func TestCollectVpcEgressGatewayWorkloadStatus(t *testing.T) {
 			wantInternalIPs:     []string{"10.16.1.10"},
 			wantExternalIPs:     []string{"172.17.1.10"},
 			wantNodes:           []string{"node-1"},
-			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.New("10.16.1.10")},
+			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.Of("10.16.1.10")},
 			wantNodeNexthopIPv6: map[string]set.Set[string]{},
 			wantNotReadyCount:   2,
 		},
@@ -634,7 +634,7 @@ func TestCollectVpcEgressGatewayWorkloadStatus(t *testing.T) {
 			wantInternalIPs:     []string{"10.16.1.10"},
 			wantExternalIPs:     []string{"172.17.1.10"},
 			wantNodes:           []string{"node-1"},
-			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.New("10.16.1.10")},
+			wantNodeNexthopIPv4: map[string]set.Set[string]{"node-1": set.Of("10.16.1.10")},
 			wantNodeNexthopIPv6: map[string]set.Set[string]{},
 			wantNotReadyCount:   2,
 		},
@@ -672,7 +672,7 @@ func TestCollectVpcEgressGatewayWorkloadStatusRetainsNetworkedNotReadyPod(t *tes
 	require.Equal(t, []string{"10.16.1.10", "10.16.1.11"}, gw.Status.InternalIPs)
 	require.Equal(t, []string{"172.17.1.10", "172.17.1.11"}, gw.Status.ExternalIPs)
 	require.Equal(t, []string{"node-1", "node-2"}, gw.Status.Workload.Nodes)
-	require.Equal(t, map[string]set.Set[string]{"node-1": set.New("10.16.1.10"), "node-2": set.New("10.16.1.11")}, ipv4)
+	require.Equal(t, map[string]set.Set[string]{"node-1": set.Of("10.16.1.10"), "node-2": set.Of("10.16.1.11")}, ipv4)
 	require.Empty(t, ipv6)
 	require.Len(t, messages, 1)
 }
@@ -685,7 +685,7 @@ func TestCollectVpcEgressGatewayWorkloadStatusPrimaryCNI(t *testing.T) {
 	ipv4, ipv6, messages := collectVpcEgressGatewayWorkloadStatus(gw, []*corev1.Pod{pod}, "default/internal")
 	require.Empty(t, messages)
 	require.Empty(t, ipv4)
-	require.Equal(t, map[string]set.Set[string]{"node-1": set.New("fd00:10::10")}, ipv6)
+	require.Equal(t, map[string]set.Set[string]{"node-1": set.Of("fd00:10::10")}, ipv6)
 	require.Equal(t, []string{"fd00:10::10"}, gw.Status.InternalIPs)
 	require.Equal(t, []string{"2001:db8:1::10"}, gw.Status.ExternalIPs)
 

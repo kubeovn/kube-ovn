@@ -9,7 +9,7 @@ import (
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -26,7 +25,7 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-var lastNoPodLSP = strset.New()
+var lastNoPodLSP = set.Of[string]()
 
 func (c *Controller) gc() error {
 	if c.config.GCInterval == 0 {
@@ -87,10 +86,10 @@ func (c *Controller) gcLogicalRouterPort() error {
 		return err
 	}
 
-	exceptPeerPorts := strset.New()
+	exceptPeerPorts := set.Of[string]()
 	for _, vpc := range vpcs {
 		for _, peer := range vpc.Status.VpcPeerings {
-			exceptPeerPorts.Add(fmt.Sprintf("%s-%s", vpc.Name, peer))
+			exceptPeerPorts.Insert(fmt.Sprintf("%s-%s", vpc.Name, peer))
 		}
 	}
 
@@ -163,7 +162,7 @@ func (c *Controller) gcLogicalSwitch() error {
 		return err
 	}
 
-	subnetNames := set.New[string]()
+	subnetNames := set.Of[string]()
 	subnetMap := make(map[string]*kubeovnv1.Subnet, len(subnets))
 	for _, s := range subnets {
 		subnetMap[s.Name] = s
@@ -207,7 +206,7 @@ func (c *Controller) gcCustomLogicalRouter() error {
 		return err
 	}
 
-	vpcNames := set.New[string]()
+	vpcNames := set.Of[string]()
 	for _, v := range vpcs {
 		vpcNames.Insert(v.Name)
 	}
@@ -216,7 +215,7 @@ func (c *Controller) gcCustomLogicalRouter() error {
 	klog.Infof("vpc in kubernetes: %v", vpcNames)
 
 	for _, lr := range lrs {
-		if lr == c.config.ClusterRouter || vpcNames.Has(lr) {
+		if lr == c.config.ClusterRouter || vpcNames.Contains(lr) {
 			continue
 		}
 
@@ -433,21 +432,21 @@ func (c *Controller) gcIP() error {
 	return nil
 }
 
-func (c *Controller) keepNodeLSPs(nodes []*corev1.Node, ipMap *strset.Set) map[string]string {
+func (c *Controller) keepNodeLSPs(nodes []*corev1.Node, ipMap set.Set[string]) map[string]string {
 	result := make(map[string]string, len(nodes))
 	for _, node := range nodes {
 		if node.Annotations[util.AllocatedAnnotation] == "true" {
 			portName := util.NodeLspName(node.Name)
 			result[portName] = node.Name
-			ipMap.Add(portName)
+			ipMap.Insert(portName)
 		}
 	}
 	return result
 }
 
-func (c *Controller) enqueueMissingNodeLSPs(nodes map[string]string, existing *strset.Set) {
+func (c *Controller) enqueueMissingNodeLSPs(nodes map[string]string, existing set.Set[string]) {
 	for portName, nodeName := range nodes {
-		if existing.Has(portName) {
+		if existing.Contains(portName) {
 			continue
 		}
 
@@ -468,7 +467,7 @@ func (c *Controller) markAndCleanLSP() error {
 		klog.Errorf("failed to list node, %v", err)
 		return err
 	}
-	ipMap := strset.NewWithSize(len(pods) + len(nodes))
+	ipMap := make(set.Set[string], len(pods)+len(nodes))
 	for _, pod := range pods {
 		if pod.Spec.HostNetwork {
 			continue
@@ -495,7 +494,7 @@ func (c *Controller) markAndCleanLSP() error {
 			if !isProviderOvn {
 				continue
 			}
-			ipMap.Add(ovs.PodNameToPortName(podName, pod.Namespace, providerName))
+			ipMap.Insert(ovs.PodNameToPortName(podName, pod.Namespace, providerName))
 		}
 	}
 	nodeLspMap := c.keepNodeLSPs(nodes, ipMap)
@@ -507,14 +506,14 @@ func (c *Controller) markAndCleanLSP() error {
 		klog.Errorf("failed to get vm lsps, %v", err)
 		return err
 	}
-	ipMap.Add(vmLsps...)
+	ipMap.UnionWith(set.Of(vmLsps...))
 
 	vips, err := c.virtualIpsLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list virtual ip, %v", err)
 		return err
 	}
-	vipsMap := strset.NewWithSize(len(vips))
+	vipsMap := make(set.Set[string], len(vips))
 	// lsps of vip types kube-ovn no longer manages, reclaimed with an explicit warning
 	unmanagedVipLsps := make(map[string]string, len(vips))
 	for _, vip := range vips {
@@ -538,7 +537,7 @@ func (c *Controller) markAndCleanLSP() error {
 			// removed kube_host_vm_vip handling: nothing creates or reconciles that lsp
 			// anymore, so gc reclaims it.
 			if vip.Spec.Type == util.SwitchLBRuleVip {
-				vipsMap.Add(portName)
+				vipsMap.Insert(portName)
 			} else {
 				unmanagedVipLsps[portName] = vip.Name
 			}
@@ -550,19 +549,19 @@ func (c *Controller) markAndCleanLSP() error {
 		return err
 	}
 
-	noPodLSP := strset.New()
-	lspMap := strset.NewWithSize(len(lsps))
+	noPodLSP := set.Of[string]()
+	lspMap := make(set.Set[string], len(lsps))
 	for _, lsp := range lsps {
-		lspMap.Add(lsp.Name)
-		if ipMap.Has(lsp.Name) {
+		lspMap.Insert(lsp.Name)
+		if ipMap.Contains(lsp.Name) {
 			continue
 		}
-		if vipsMap.Has(lsp.Name) {
+		if vipsMap.Contains(lsp.Name) {
 			// skip gc lsp for switch lb rule
 			continue
 		}
-		if !lastNoPodLSP.Has(lsp.Name) {
-			noPodLSP.Add(lsp.Name)
+		if !lastNoPodLSP.Contains(lsp.Name) {
+			noPodLSP.Insert(lsp.Name)
 			continue
 		}
 
@@ -609,15 +608,21 @@ func (c *Controller) markAndCleanLSP() error {
 	c.enqueueMissingNodeLSPs(nodeLspMap, lspMap)
 	lastNoPodLSP = noPodLSP
 
-	ipMap.Each(func(ipName string) bool {
-		if !lspMap.Has(ipName) {
-			if _, ok := nodeLspMap[ipName]; ok {
+	func() {
+		for item := range ipMap {
+			if !func(ipName string) bool {
+				if !lspMap.Contains(ipName) {
+					if _, ok := nodeLspMap[ipName]; ok {
+						return true
+					}
+					klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
+				}
 				return true
+			}(item) {
+				break
 			}
-			klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
 		}
-		return true
-	})
+	}()
 
 	klog.V(4).Infof("finish to gc logical switch ports")
 	return nil
@@ -632,9 +637,9 @@ func (c *Controller) gcLoadBalancer() error {
 		return err
 	}
 
-	vpcLbs := strset.NewWithSize(len(dnats))
+	vpcLbs := make(set.Set[string], len(dnats))
 	for _, dnat := range dnats {
-		vpcLbs.Add(dnat.Name)
+		vpcLbs.Insert(dnat.Name)
 	}
 
 	if !c.config.EnableOvnLB {
@@ -689,7 +694,7 @@ func (c *Controller) gcLoadBalancer() error {
 			if lb.ExternalIDs["vendor"] != util.CniTypeName {
 				return false
 			}
-			return !vpcLbs.Has(lb.Name)
+			return !vpcLbs.Contains(lb.Name)
 		}); err != nil {
 			klog.Errorf("delete all load balancers: %v", err)
 			return err
@@ -718,7 +723,7 @@ func (c *Controller) gcLoadBalancer() error {
 
 	for _, svc := range svcs {
 		if serviceUsesScopedLB(svc) {
-			vpcLbs.Add(serviceScopedLBNames(svc)...)
+			vpcLbs.UnionWith(set.Of(serviceScopedLBNames(svc)...))
 		}
 	}
 
@@ -733,7 +738,7 @@ func (c *Controller) gcLoadBalancer() error {
 		for _, loadBalancers := range []map[corev1.Protocol]string{regular, session} {
 			for _, name := range loadBalancers {
 				if name != "" {
-					vpcLbs.Add(name)
+					vpcLbs.Insert(name)
 				}
 			}
 		}
@@ -745,7 +750,7 @@ func (c *Controller) gcLoadBalancer() error {
 	// delete lbs
 	if err = c.OVNNbClient.DeleteLoadBalancers(
 		func(lb *ovnnb.LoadBalancer) bool {
-			return lb.ExternalIDs["vendor"] == util.CniTypeName && !vpcLbs.Has(lb.Name)
+			return lb.ExternalIDs["vendor"] == util.CniTypeName && !vpcLbs.Contains(lb.Name)
 		},
 	); err != nil {
 		klog.Errorf("delete load balancers: %v", err)
@@ -829,9 +834,9 @@ func (c *Controller) gcSecurityGroup() error {
 		klog.Errorf("failed to list security group,%v", err)
 		return err
 	}
-	sgSet := strset.NewWithSize(len(sgs.Items))
+	sgSet := make(set.Set[string], len(sgs.Items))
 	for _, sg := range sgs.Items {
-		sgSet.Add(sg.Name)
+		sgSet.Insert(sg.Name)
 	}
 
 	// Only list port groups that belong to kube-ovn (vendor=kube-ovn)
@@ -854,7 +859,7 @@ func (c *Controller) gcSecurityGroup() error {
 			continue
 		}
 		// if port group not exist in security group, delete it
-		if !sgSet.Has(sg) {
+		if !sgSet.Contains(sg) {
 			klog.Infof("ready to gc port group %s", pg.Name)
 			needToDelPgs = append(needToDelPgs, pg.Name)
 		}
@@ -874,8 +879,8 @@ func (c *Controller) gcSecurityGroup() error {
 func (c *Controller) gcNetworkPolicy() error {
 	klog.Infof("start to gc network policy")
 
-	npNames := strset.New()
-	delPgNames := strset.New()
+	npNames := set.Of[string]()
+	delPgNames := set.Of[string]()
 
 	if c.config.EnableNP {
 		nps, err := c.npsLister.List(labels.Everything())
@@ -885,10 +890,10 @@ func (c *Controller) gcNetworkPolicy() error {
 		}
 
 		for _, np := range nps {
-			npNames.Add(cache.MetaObjectToName(np).String())
+			npNames.Insert(cache.MetaObjectToName(np).String())
 			// Keep port groups written by older controllers, which stored the
 			// normalized OVN resource name instead of the Kubernetes object name.
-			npNames.Add(fmt.Sprintf("%s/%s", np.Namespace, networkPolicyResourceName(np.Name)))
+			npNames.Insert(fmt.Sprintf("%s/%s", np.Namespace, networkPolicyResourceName(np.Name)))
 		}
 	}
 
@@ -900,7 +905,7 @@ func (c *Controller) gcNetworkPolicy() error {
 	}
 
 	for _, node := range nodes {
-		npNames.Add(fmt.Sprintf("%s/%s", "node", node.Name))
+		npNames.Insert(fmt.Sprintf("%s/%s", "node", node.Name))
 	}
 
 	// append overlay subnets port group to npNames to avoid gc distributed subnets port group
@@ -915,7 +920,7 @@ func (c *Controller) gcNetworkPolicy() error {
 		}
 
 		for _, node := range nodes {
-			npNames.Add(fmt.Sprintf("%s/%s", subnet.Name, node.Name))
+			npNames.Insert(fmt.Sprintf("%s/%s", subnet.Name, node.Name))
 		}
 	}
 
@@ -932,7 +937,7 @@ func (c *Controller) gcNetworkPolicy() error {
 			// not np port group
 			continue
 		}
-		if !npNames.Has(pg.ExternalIDs[networkPolicyKey]) {
+		if !npNames.Contains(pg.ExternalIDs[networkPolicyKey]) {
 			klog.Infof("gc port group '%s' network policy '%s'", pg.Name, pg.ExternalIDs[networkPolicyKey])
 			if c.config.EnableNP {
 				c.deleteNpQueue.Add(networkPolicyDeleteRequest{
@@ -940,7 +945,7 @@ func (c *Controller) gcNetworkPolicy() error {
 					portGroupName: pg.Name,
 				})
 			} else {
-				delPgNames.Add(pg.Name)
+				delPgNames.Insert(pg.Name)
 			}
 		}
 	}
@@ -948,13 +953,13 @@ func (c *Controller) gcNetworkPolicy() error {
 	// the pgName in the network policy is generated differently from the node/subnet pgName
 	// so processes port group gc separately
 	// ensure that the port group can be correctly gc
-	if err := c.OVNNbClient.DeletePortGroup(delPgNames.List()...); err != nil {
-		klog.Errorf("failed to gc port group %v: %v", delPgNames.List(), err)
+	if err := c.OVNNbClient.DeletePortGroup(slices.AppendSeq(make([]string, 0, delPgNames.Len()), delPgNames.All())...); err != nil {
+		klog.Errorf("failed to gc port group %v: %v", slices.AppendSeq(make([]string, 0, delPgNames.Len()), delPgNames.All()), err)
 		return err
 	}
 
 	if !c.config.EnableNP {
-		if err := c.gcDisabledNetworkPolicyResources(delPgNames.List()); err != nil {
+		if err := c.gcDisabledNetworkPolicyResources(slices.AppendSeq(make([]string, 0, delPgNames.Len()), delPgNames.All())); err != nil {
 			return err
 		}
 	}
@@ -964,7 +969,7 @@ func (c *Controller) gcNetworkPolicy() error {
 }
 
 func (c *Controller) gcDisabledNetworkPolicyResources(pgNames []string) error {
-	meterPGs := strset.New(pgNames...)
+	meterPGs := set.Of[string](pgNames...)
 	addressSets, err := c.OVNNbClient.ListAddressSets(map[string]string{networkPolicyKey: ""})
 	if err != nil {
 		klog.Errorf("failed to list network policy address sets: %v", err)
@@ -975,9 +980,9 @@ func (c *Controller) gcDisabledNetworkPolicyResources(pgNames []string) error {
 		if len(parts) != 3 {
 			continue
 		}
-		meterPGs.Add(npPortGroupName(parts[0], parts[1]))
+		meterPGs.Insert(npPortGroupName(parts[0], parts[1]))
 	}
-	for _, pgName := range meterPGs.List() {
+	for _, pgName := range slices.AppendSeq(make([]string, 0, meterPGs.Len()), meterPGs.All()) {
 		for _, meterName := range networkPolicyMeterNames(pgName) {
 			if err := c.OVNNbClient.DeleteMeter(meterName); err != nil {
 				klog.Errorf("failed to gc network policy meter %s: %v", meterName, err)
@@ -1041,11 +1046,11 @@ func (c *Controller) gcDisabledDNSNameResolvers() error {
 }
 
 func (c *Controller) gcPoliciesWithDisabledDNSNameResolver() error {
-	activePortGroupIDs := map[string]map[string]struct{}{
+	activePortGroupIDs := map[string]set.Set[string]{
 		adminNetworkPolicyKey:   {},
 		clusterNetworkPolicyKey: {},
 	}
-	activeAddressSetIDs := map[string]map[string]struct{}{
+	activeAddressSetIDs := map[string]set.Set[string]{
 		adminNetworkPolicyKey:   {},
 		clusterNetworkPolicyKey: {},
 	}
@@ -1094,7 +1099,7 @@ func (c *Controller) gcPoliciesWithDisabledDNSNameResolver() error {
 
 func (c *Controller) gcOrphanedPolicyOVNResources(
 	externalIDKey string,
-	activePortGroupIDs, activeAddressSetIDs map[string]struct{},
+	activePortGroupIDs, activeAddressSetIDs set.Set[string],
 ) error {
 	pgs, err := c.OVNNbClient.ListPortGroups(map[string]string{externalIDKey: ""})
 	if err != nil {
@@ -1113,7 +1118,7 @@ func (c *Controller) gcOrphanedPolicyOVNResources(
 	if err != nil {
 		return fmt.Errorf("list orphaned address sets for %s: %w", externalIDKey, err)
 	}
-	addressSetExternalIDs := map[string]struct{}{}
+	addressSetExternalIDs := set.Set[string]{}
 	for _, addressSet := range addressSets {
 		policyID, direction, ok := strings.Cut(addressSet.ExternalIDs[externalIDKey], "/")
 		if !ok || (direction != "ingress" && direction != "egress") {
@@ -1187,7 +1192,7 @@ func (c *Controller) gcRoutePolicy() error {
 		klog.Errorf("failed to list pods, %v", err)
 		return err
 	}
-	podIPs := make(map[string]struct{})
+	podIPs := make(set.Set[string])
 	for _, pod := range pods {
 		if pod.Annotations != nil && pod.Annotations[util.NorthGatewayAnnotation] != "" {
 			for ip := range strings.SplitSeq(pod.Annotations[util.IPAddressAnnotation], ",") {
@@ -1287,7 +1292,7 @@ func (c *Controller) gcStaticRoute() error {
 // hostname is left completely untouched (no tag, no deletion) rather than
 // assumed to be a stale kube-ovn duplicate.
 func (c *Controller) gcChassisCandidates(chassises []ovnsb.Chassis, nodes []*corev1.Node) (map[string]string, error) {
-	nodeNames := make(map[string]struct{}, len(nodes))
+	nodeNames := make(set.Set[string], len(nodes))
 	for _, node := range nodes {
 		nodeNames[node.Name] = struct{}{}
 	}
@@ -1372,10 +1377,10 @@ func (c *Controller) gcChassis() error {
 	if err != nil {
 		return err
 	}
-	liveNodeNames := make(map[string]struct{}, len(nodes))
+	liveNodeNames := make(set.Set[string], len(nodes))
 	// claimedNodes holds live nodes whose ChassisAnnotation already resolves
 	// to an existing chassis with a matching hostname.
-	claimedNodes := make(map[string]struct{}, len(nodes))
+	claimedNodes := make(set.Set[string], len(nodes))
 	for _, node := range nodes {
 		liveNodeNames[node.Name] = struct{}{}
 		chassisName := node.Annotations[util.ChassisAnnotation]
@@ -1633,7 +1638,7 @@ func (c *Controller) gcRouterLBRules() error {
 		return err
 	}
 
-	expectedSvcs := make(map[string]struct{}, len(rlrs))
+	expectedSvcs := make(set.Set[string], len(rlrs))
 	if c.config.EnableOvnLB {
 		for _, rlr := range rlrs {
 			namespace := rlr.Spec.Namespace
@@ -1678,7 +1683,7 @@ func (c *Controller) gcRouterLBRules() error {
 	return nil
 }
 
-func logicalRouterPortFilter(exceptPeerPorts *strset.Set) func(lrp *ovnnb.LogicalRouterPort) bool {
+func logicalRouterPortFilter(exceptPeerPorts set.Set[string]) func(lrp *ovnnb.LogicalRouterPort) bool {
 	return func(lrp *ovnnb.LogicalRouterPort) bool {
 		// Only delete logical router ports that belong to kube-ovn (vendor=kube-ovn)
 		// This prevents deleting LRPs managed by external systems like OpenStack Neutron
@@ -1686,7 +1691,7 @@ func logicalRouterPortFilter(exceptPeerPorts *strset.Set) func(lrp *ovnnb.Logica
 			return false
 		}
 
-		if exceptPeerPorts.Has(lrp.Name) {
+		if exceptPeerPorts.Contains(lrp.Name) {
 			return false // ignore except lrp
 		}
 

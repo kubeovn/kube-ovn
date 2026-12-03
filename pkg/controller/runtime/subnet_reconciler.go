@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 
+	"golang.org/x/exp/collection/set"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
@@ -52,7 +54,7 @@ type SubnetReconciler struct {
 	// status, finalizer, OVN, or IPAM side effect.
 	Fence      SubnetWriterFence
 	recoveryMu sync.Mutex
-	recovered  map[subnetRecoveryKey]struct{}
+	recovered  set.Set[subnetRecoveryKey]
 }
 
 type subnetRecoveryKey struct {
@@ -164,7 +166,7 @@ func (r *SubnetReconciler) recoverSubnet(ctx context.Context, snapshot SubnetWri
 	r.recoveryMu.Lock()
 	defer r.recoveryMu.Unlock()
 	if r.recovered == nil {
-		r.recovered = make(map[subnetRecoveryKey]struct{})
+		r.recovered = make(set.Set[subnetRecoveryKey])
 	}
 	if _, ok := r.recovered[key]; ok {
 		return nil

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,7 +24,6 @@ import (
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -45,12 +45,12 @@ func APIResourceExists(discoveryClient discovery.DiscoveryInterface, gv string, 
 		return false, fmt.Errorf("failed to discover api resources for %s: %w", gv, err)
 	}
 
-	existingKinds := set.New[string]()
+	existingKinds := set.Of[string]()
 	for _, apiResource := range apiResourceLists.APIResources {
 		existingKinds.Insert(apiResource.Kind)
 	}
 
-	return existingKinds.HasAll(kinds...), nil
+	return set.Of(kinds...).Difference(existingKinds).Len() == 0, nil
 }
 
 // ObjectMatchesLabelSelector checks if the given object matches the provided label selector.

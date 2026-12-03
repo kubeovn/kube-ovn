@@ -6,9 +6,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -40,7 +40,13 @@ func TestVpcEgressGatewayPolicyMatches(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := vpcEgressGatewayPolicyMatches(4, "VEG.example", "VEG.example.ipv4", tt.includePortGroup)
-			require.Equal(t, tt.want, got.SortedList())
+			require.Equal(t, tt.want, func() []string {
+				items := make([]string, 0, got.Len())
+				for item := range got.All() {
+					items = append(items, item)
+				}
+				return items
+			}())
 		})
 	}
 }
@@ -49,13 +55,25 @@ func TestVpcEgressGatewayLocalPolicyMatches(t *testing.T) {
 	got := vpcEgressGatewayLocalPolicyMatches(6, "node.example", "VEG.example", "VEG.example.ipv6", false)
 	require.Equal(t, []string{
 		"ip6.src == $node.example_ip6 && ip6.src == $VEG.example.ipv6",
-	}, got.SortedList())
+	}, func() []string {
+		items := make([]string, 0, got.Len())
+		for item := range got.All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 
 	got = vpcEgressGatewayLocalPolicyMatches(6, "node.example", "VEG.example", "VEG.example.ipv6", true)
 	require.Equal(t, []string{
 		"ip6.src == $node.example_ip6 && ip6.src == $VEG.example.ipv6",
 		"ip6.src == $node.example_ip6 && ip6.src == $VEG.example_ip6",
-	}, got.SortedList())
+	}, func() []string {
+		items := make([]string, 0, got.Len())
+		for item := range got.All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 }
 
 func TestReconcileVpcEgressGatewayOVNRoutesKeepsCompatibilityMatchWithoutSelectors(t *testing.T) {
@@ -107,7 +125,7 @@ func TestReconcileVpcEgressGatewayOVNRoutesKeepsCompatibilityMatchWithoutSelecto
 
 	err := controller.reconcileVpcEgressGatewayOVNRoutes(
 		gw, 4, "tenant", "tenant-public", "",
-		map[string]set.Set[string]{"node-a": set.New("192.0.2.2")}, set.New("10.0.0.0/24"),
+		map[string]set.Set[string]{"node-a": set.Of("192.0.2.2")}, set.Of("10.0.0.0/24"),
 	)
 	require.NoError(t, err)
 }
@@ -145,7 +163,7 @@ func TestReconcileVpcEgressGatewayOVNRoutesCleansStalePolicyWithoutNextHops(t *t
 	mockOvnClient.EXPECT().DeleteLogicalRouterPolicies("tenant", util.EgressGatewayDropPolicyPriority, externalIDs).Return(nil)
 
 	err := controller.reconcileVpcEgressGatewayOVNRoutes(
-		gw, 4, "tenant", "tenant-public", "", nil, set.New("10.0.0.0/24"),
+		gw, 4, "tenant", "tenant-public", "", nil, set.Of("10.0.0.0/24"),
 	)
 	require.NoError(t, err)
 }
@@ -214,7 +232,7 @@ func TestReconcileVpcEgressGatewayOVNRoutesNonPrimaryCNIRejectsSelectors(t *test
 	// gateway's state right after the subnet was dropped from
 	// spec.policies in the same update that introduced the selectors.
 	err := controller.reconcileVpcEgressGatewayOVNRoutes(
-		gw, 4, "tenant", "tenant-public", "", nil, set.New[string](),
+		gw, 4, "tenant", "tenant-public", "", nil, set.Of[string](),
 	)
 
 	// The unsupported-selectors error must still surface...
@@ -291,8 +309,8 @@ func TestReconcileVpcEgressGatewayRoutesConvergesBothAFsOnUnsupportedSelectors(t
 		},
 	}
 	state := &vpcEgressGatewayWorkloadState{
-		ipv4Src: set.New[string](),
-		ipv6Src: set.New[string](),
+		ipv4Src: set.Of[string](),
+		ipv6Src: set.Of[string](),
 	}
 
 	err := controller.reconcileVpcEgressGatewayRoutes(ctx, state)

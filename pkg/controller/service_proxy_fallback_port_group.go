@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -41,22 +41,22 @@ func (c *Controller) syncServiceProxyFallbackPortGroup(subnet *kubeovnv1.Subnet,
 	if err != nil {
 		return err
 	}
-	portsOnNode := strset.New()
+	portsOnNode := set.Of[string]()
 	if nodePG != nil {
-		portsOnNode.Add(nodePG.Ports...)
+		portsOnNode.UnionWith(set.Of(nodePG.Ports...))
 	}
 	ports, err := c.listLogicalSwitchPorts(true, map[string]string{logicalSwitchKey: subnet.Name},
-		func(port *ovnnb.LogicalSwitchPort) bool { return portsOnNode.Has(port.UUID) })
+		func(port *ovnnb.LogicalSwitchPort) bool { return portsOnNode.Contains(port.UUID) })
 	if err != nil {
 		return err
 	}
-	portIDs := strset.New()
+	portIDs := set.Of[string]()
 	portNames := make([]string, 0, len(ports))
 	for _, port := range ports {
-		portIDs.Add(port.UUID)
+		portIDs.Insert(port.UUID)
 		portNames = append(portNames, port.Name)
 	}
-	if portIDs.IsEqual(strset.New(pg.Ports...)) {
+	if portIDs.Equal(set.Of[string](pg.Ports...)) {
 		return nil
 	}
 	if err := c.setPortGroupPorts(pgName, portNames); err != nil {
@@ -89,7 +89,7 @@ func (c *Controller) syncServiceProxyFallbackPodPort(subnet *kubeovnv1.Subnet, n
 	return c.syncServiceProxyFallbackPortGroup(subnet, nodeName)
 }
 
-func (c *Controller) deleteStaleServiceProxyFallbackPortGroups(subnet *kubeovnv1.Subnet, desired map[string]struct{}) error {
+func (c *Controller) deleteStaleServiceProxyFallbackPortGroups(subnet *kubeovnv1.Subnet, desired set.Set[string]) error {
 	groups, err := c.listPortGroups(buildPolicyRouteExternalIDs(subnet.Name,
 		map[string]string{serviceProxyFallbackPortGroupKey: "true"}))
 	if err != nil {

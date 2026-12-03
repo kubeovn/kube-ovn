@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	dockernetwork "github.com/moby/moby/api/types/network"
 	"github.com/onsi/ginkgo/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -125,7 +127,7 @@ func underlayExcludeIPs(f *framework.Framework, network *dockernetwork.Inspect, 
 	ginkgo.GinkgoHelper()
 
 	excludeIPs := make([]string, 0, len(network.Containers)*2+len(nodes)*2)
-	seen := make(map[string]struct{}, cap(excludeIPs))
+	seen := make(set.Set[string], cap(excludeIPs))
 	appendIP := func(ip string) {
 		if ip == "" {
 			return

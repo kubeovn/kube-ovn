@@ -3,6 +3,8 @@ package daemon
 import (
 	"testing"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -13,7 +15,7 @@ func TestGatewayNetfilterMetrics(t *testing.T) {
 
 	metricFamilies, err := registry.Gather()
 	require.NoError(t, err)
-	names := make(map[string]struct{}, len(metricFamilies))
+	names := make(set.Set[string], len(metricFamilies))
 	for _, family := range metricFamilies {
 		names[family.GetName()] = struct{}{}
 	}

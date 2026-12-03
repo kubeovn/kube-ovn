@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"go.uber.org/mock/gomock"
 
 	"github.com/stretchr/testify/require"
@@ -665,11 +667,11 @@ func Test_chooseNftableLbOwner(t *testing.T) {
 	t.Parallel()
 
 	// The lexicographically smallest Service key wins.
-	require.Equal(t, "ns/a", chooseNftableLbOwner(map[string]struct{}{"ns/a": {}, "ns/b": {}}))
-	require.Equal(t, "ns/a", chooseNftableLbOwner(map[string]struct{}{"ns/b": {}, "ns/a": {}}))
+	require.Equal(t, "ns/a", chooseNftableLbOwner(set.Set[string]{"ns/a": {}, "ns/b": {}}))
+	require.Equal(t, "ns/a", chooseNftableLbOwner(set.Set[string]{"ns/b": {}, "ns/a": {}}))
 
 	// single owner wins trivially
-	require.Equal(t, "ns/only", chooseNftableLbOwner(map[string]struct{}{"ns/only": {}}))
+	require.Equal(t, "ns/only", chooseNftableLbOwner(set.Set[string]{"ns/only": {}}))
 }
 
 func Test_desiredNatGwVipStateForService(t *testing.T) {
@@ -1932,8 +1934,8 @@ func Test_nftableLbForeignEipIdentities(t *testing.T) {
 	require.NoError(t, indexer.Add(newService("z-other", 81)))
 
 	controller := &Controller{svcIndexer: indexer}
-	declared := func(port string) map[string]struct{} {
-		return map[string]struct{}{nftableLbDnatIdentity("eip0", port, "tcp"): {}}
+	declared := func(port string) set.Set[string] {
+		return set.Set[string]{nftableLbDnatIdentity("eip0", port, "tcp"): {}}
 	}
 
 	// The loser still holds a stale record for the contested EIP:port.
@@ -2045,7 +2047,7 @@ func Test_nftableLbDeclaredEipIdentities(t *testing.T) {
 			},
 		},
 	}
-	require.Equal(t, map[string]struct{}{
+	require.Equal(t, set.Set[string]{
 		nftableLbDnatIdentity("eip0", "80", "tcp"): {},
 		nftableLbDnatIdentity("eip0", "53", "udp"): {},
 	}, nftableLbDeclaredEipIdentities(svc), "only the current EIP and tcp/udp ports are declared")
@@ -2151,7 +2153,7 @@ func Test_nftableLbStaleIdentities(t *testing.T) {
 		nftableLbPeerRecord("own-80", "web", "eip0", eipIP, "10.96.1.5", "80"),
 		nftableLbPeerRecord("own-81", "web", "eip0", eipIP, "10.96.1.5", "81"),
 	}
-	wanted := map[string]struct{}{
+	wanted := set.Set[string]{
 		nftableLbDnatIdentity(eipIP, "80", "tcp"):       {},
 		nftableLbDnatIdentity("10.96.1.5", "80", "tcp"): {},
 	}
@@ -2182,7 +2184,7 @@ func Test_nftableLbStaleIdentities(t *testing.T) {
 
 	// The contested case: this Service still holds the record, but the identity belongs to the
 	// Service that won it.
-	protected := map[string]struct{}{nftableLbDnatIdentity(eipIP, "81", "tcp"): {}}
+	protected := set.Set[string]{nftableLbDnatIdentity(eipIP, "81", "tcp"): {}}
 	remaining := nftableLbStaleIdentities(wanted, own, protected)
 	require.Len(t, remaining, 1)
 	require.Equal(t, nftableLbDnatIdentity("10.96.1.5", "81", "tcp"), nftableLbIdentityKey(remaining[0]),

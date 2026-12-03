@@ -12,9 +12,9 @@ import (
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"github.com/scylladb/go-set/strset"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -59,10 +59,7 @@ func newLogicalRouterPort(lrName, lrpName, mac string, networks []string) *ovnnb
 func Test_logicalRouterPortFilter(t *testing.T) {
 	t.Parallel()
 
-	exceptPeerPorts := strset.New(
-		"except-lrp-0",
-		"except-lrp-1",
-	)
+	exceptPeerPorts := set.Of[string]("except-lrp-0", "except-lrp-1")
 
 	lrpNames := []string{"other-0", "other-1", "other-2", "except-lrp-0", "except-lrp-1"}
 	lrps := make([]*ovnnb.LogicalRouterPort, 0)
@@ -76,7 +73,7 @@ func Test_logicalRouterPortFilter(t *testing.T) {
 	filterFunc := logicalRouterPortFilter(exceptPeerPorts)
 
 	for _, lrp := range lrps {
-		if exceptPeerPorts.Has(lrp.Name) {
+		if exceptPeerPorts.Contains(lrp.Name) {
 			require.False(t, filterFunc(lrp))
 		} else {
 			require.True(t, filterFunc(lrp))
@@ -438,7 +435,7 @@ func TestMarkAndCleanLSPKeepsExistingNodeLSP(t *testing.T) {
 	ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = strset.New()
+	lastNoPodLSP = set.Of[string]()
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 
 	mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
@@ -448,7 +445,7 @@ func TestMarkAndCleanLSPKeepsExistingNodeLSP(t *testing.T) {
 
 	require.NoError(t, ctrl.markAndCleanLSP())
 	require.Equal(t, 0, ctrl.addNodeQueue.Len())
-	require.True(t, lastNoPodLSP.Has("orphan"))
+	require.True(t, lastNoPodLSP.Contains("orphan"))
 }
 
 func TestEnqueueMissingNodeLSPsSkipsExistingLSP(t *testing.T) {
@@ -461,7 +458,7 @@ func TestEnqueueMissingNodeLSPsSkipsExistingLSP(t *testing.T) {
 			util.NodeLspName("node-1"): "node-1",
 			util.NodeLspName("node-2"): "node-2",
 		},
-		strset.New(util.NodeLspName("node-1")),
+		set.Of[string](util.NodeLspName("node-1")),
 	)
 
 	require.Equal(t, 1, ctrl.addNodeQueue.Len())
@@ -1014,7 +1011,7 @@ func TestMarkAndCleanLSPReclaimsOnlyUnmanagedVipLSPs(t *testing.T) {
 
 	// second gc round: both lsps were already seen without a pod
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = strset.New(slrLsp, legacyLsp)
+	lastNoPodLSP = set.Of[string](slrLsp, legacyLsp)
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 
 	fakeController.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
@@ -1037,7 +1034,7 @@ func newMarkAndCleanLSPTestController(t *testing.T, opts *FakeControllerOptions)
 	ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = strset.New()
+	lastNoPodLSP = set.Of[string]()
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 	return ctrl, fakeController.mockOvnClient
 }
@@ -1077,7 +1074,7 @@ func TestMarkAndCleanLSPSweepsOrphanOnSecondCycle(t *testing.T) {
 
 			// First cycle only marks the orphan; no delete is expected yet.
 			require.NoError(t, ctrl.markAndCleanLSP())
-			require.True(t, lastNoPodLSP.Has("orphan"))
+			require.True(t, lastNoPodLSP.Contains("orphan"))
 
 			mockOvnClient.EXPECT().DeleteLogicalSwitchPort("orphan").Return(nil)
 			require.NoError(t, ctrl.markAndCleanLSP())
@@ -1158,7 +1155,7 @@ func TestMarkAndCleanLSPSweepErrors(t *testing.T) {
 			kubeOvnClient, ok := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
 			require.True(t, ok)
 			// Pre-mark the orphan so the sweep runs on this single cycle.
-			lastNoPodLSP = strset.New("orphan")
+			lastNoPodLSP = set.Of[string]("orphan")
 			tt.setup(kubeOvnClient, mockOvnClient)
 
 			err := ctrl.markAndCleanLSP()
@@ -1633,7 +1630,7 @@ func TestPeriodicGC(t *testing.T) {
 			ctrl.addNodeQueue = newTypedRateLimitingQueue[string]("AddNode", nil)
 			ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 			previousLastNoPodLSP := lastNoPodLSP
-			lastNoPodLSP = strset.New()
+			lastNoPodLSP = set.Of[string]()
 			t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 			tt.setup(fakeController.mockOvnClient, fakeController.mockOvnSbClient)
 
@@ -1671,7 +1668,7 @@ func TestMarkAndCleanLSPKeepsSwitchLBVipLSPWhileMigrationFails(t *testing.T) {
 	require.Error(t, ctrl.reconcileSwitchLBVipPort(slr))
 
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = strset.New()
+	lastNoPodLSP = set.Of[string]()
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 
 	fakeController.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).

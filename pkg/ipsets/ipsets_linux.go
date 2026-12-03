@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -50,7 +52,7 @@ type IPSets struct {
 	family    uint8
 	prefix    string
 	desired   map[string]ipSet
-	deletions map[string]struct{}
+	deletions set.Set[string]
 	netlink   NetlinkIPSets
 }
 
@@ -70,7 +72,7 @@ func NewIPSetsWithNetlink(family int, prefix string, nl NetlinkIPSets) *IPSets {
 	}
 	return &IPSets{
 		family: ipFamily, prefix: prefix + version,
-		desired: make(map[string]ipSet), deletions: make(map[string]struct{}),
+		desired: make(map[string]ipSet), deletions: make(set.Set[string]),
 		netlink: nl,
 	}
 }
@@ -204,7 +206,7 @@ func (s *IPSets) entries(desired ipSet) ([]netlink.IPSetEntry, error) {
 	if desired.metadata.Type != IPSetTypeHashIP && desired.metadata.Type != IPSetTypeHashNet {
 		return nil, fmt.Errorf("unsupported set type %q", desired.metadata.Type)
 	}
-	unique := make(map[netip.Prefix]struct{}, len(desired.members))
+	unique := make(set.Set[netip.Prefix], len(desired.members))
 	for _, member := range desired.members {
 		var prefix netip.Prefix
 		var err error
@@ -255,7 +257,7 @@ func equalEntries(a, b []netlink.IPSetEntry) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	members := make(map[string]struct{}, len(a))
+	members := make(set.Set[string], len(a))
 	for _, entry := range a {
 		members[entryKey(entry)] = struct{}{}
 	}

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
@@ -295,7 +297,7 @@ func clearPortQosBindingTable(provider table.Provider, ifaceID string) error {
 	if err != nil {
 		return fmt.Errorf("list interfaces for QoS cleanup %s: %w", ifaceID, err)
 	}
-	interfaceIDs := make(map[string]struct{}, len(interfaces))
+	interfaceIDs := make(set.Set[string], len(interfaces))
 	for _, row := range interfaces {
 		interfaceIDs[row.UUID] = struct{}{}
 	}
@@ -341,7 +343,7 @@ func clearPodBandwidthTable(provider table.Provider, podName, podNamespace, ifac
 	}, &ports); err != nil {
 		return fmt.Errorf("list ports with QoS bindings: %w", err)
 	}
-	used := make(map[string]struct{}, len(ports))
+	used := make(set.Set[string], len(ports))
 	for _, port := range ports {
 		used[*port.QOS] = struct{}{}
 	}
@@ -366,7 +368,7 @@ func clearHtbQosQueueTable(provider table.Provider, podName, podNamespace, iface
 	if err := provider.Table(&vswitch.QoS{}).List(ctx, &qosRows); err != nil {
 		return fmt.Errorf("list QoS queue references: %w", err)
 	}
-	used := make(map[string]struct{}, len(qosRows))
+	used := make(set.Set[string], len(qosRows))
 	for _, qos := range qosRows {
 		for _, queueID := range qos.Queues {
 			used[queueID] = struct{}{}

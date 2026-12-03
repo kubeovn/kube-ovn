@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -253,14 +254,14 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 		klog.Errorf("failed to list address sets for anp %s: %v", key, err)
 		return err
 	}
-	desiredIngressAddrSet := strset.NewWithSize(len(anp.Spec.Ingress) * 2)
-	desiredEgressAddrSet := strset.NewWithSize(len(anp.Spec.Egress) * 2)
+	desiredIngressAddrSet := make(set.Set[string], len(anp.Spec.Ingress)*2)
+	desiredEgressAddrSet := make(set.Set[string], len(anp.Spec.Egress)*2)
 
 	// create ingress acl
 	for index, anpr := range anp.Spec.Ingress {
 		// A single address set must contain addresses of the same type and the name must be unique within table, so IPv4 and IPv6 address set should be different
 		ingressAsV4Name, ingressAsV6Name := getAnpAddressSetName(pgName, anpr.Name, index, true)
-		desiredIngressAddrSet.Add(ingressAsV4Name, ingressAsV6Name)
+		desiredIngressAddrSet.UnionWith(set.Of(ingressAsV4Name, ingressAsV6Name))
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
 		// This field must be defined and contain at least one item.
@@ -369,7 +370,7 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 	for index, anpr := range anp.Spec.Egress {
 		// A single address set must contain addresses of the same type and the name must be unique within table, so IPv4 and IPv6 address set should be different
 		egressAsV4Name, egressAsV6Name := getAnpAddressSetName(pgName, anpr.Name, index, false)
-		desiredEgressAddrSet.Add(egressAsV4Name, egressAsV6Name)
+		desiredEgressAddrSet.UnionWith(set.Of(egressAsV4Name, egressAsV6Name))
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
 		hasDomainNames := false
@@ -446,7 +447,7 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 					if err := c.createAsForAnpRule(anpName, anpr.Name, "egress", v4Name, selected.v4, false); err != nil {
 						return err
 					}
-					desiredEgressAddrSet.Add(v4Name)
+					desiredEgressAddrSet.Insert(v4Name)
 					aclName := fmt.Sprintf("anp/%s/egress/%s/%d/named/%s/%s/%d", anpName, kubeovnv1.ProtocolIPv4, index, *port.NamedPort, variant.protocol, variant.port)
 					ops, err := aclBuilder.UpdateAnpRuleACLOps(pgName, v4Name, kubeovnv1.ProtocolIPv4, aclName, aclPriority, aclAction, logActions, []v1alpha1.AdminNetworkPolicyPort{variantPort}, false, false)
 					if err != nil {
@@ -458,7 +459,7 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 					if err := c.createAsForAnpRule(anpName, anpr.Name, "egress", v6Name, selected.v6, false); err != nil {
 						return err
 					}
-					desiredEgressAddrSet.Add(v6Name)
+					desiredEgressAddrSet.Insert(v6Name)
 					aclName := fmt.Sprintf("anp/%s/egress/%s/%d/named/%s/%s/%d", anpName, kubeovnv1.ProtocolIPv6, index, *port.NamedPort, variant.protocol, variant.port)
 					ops, err := aclBuilder.UpdateAnpRuleACLOps(pgName, v6Name, kubeovnv1.ProtocolIPv6, aclName, aclPriority, aclAction, logActions, []v1alpha1.AdminNetworkPolicyPort{variantPort}, false, false)
 					if err != nil {
@@ -939,9 +940,9 @@ func (c *Controller) createAsForAnpRule(anpName, ruleName, direction, asName str
 	return nil
 }
 
-func (c *Controller) getCurrentAddrSetByName(anpName string, isBanp bool) (*strset.Set, *strset.Set, error) {
-	curIngressAddrSet := strset.New()
-	curEgressAddrSet := strset.New()
+func (c *Controller) getCurrentAddrSetByName(anpName string, isBanp bool) (set.Set[string], set.Set[string], error) {
+	curIngressAddrSet := set.Of[string]()
+	curEgressAddrSet := set.Of[string]()
 	var ass []ovnnb.AddressSet
 	var err error
 
@@ -960,7 +961,7 @@ func (c *Controller) getCurrentAddrSetByName(anpName string, isBanp bool) (*strs
 		return curIngressAddrSet, curEgressAddrSet, err
 	}
 	for _, as := range ass {
-		curIngressAddrSet.Add(as.Name)
+		curIngressAddrSet.Insert(as.Name)
 	}
 
 	if isBanp {
@@ -977,14 +978,14 @@ func (c *Controller) getCurrentAddrSetByName(anpName string, isBanp bool) (*strs
 		return curIngressAddrSet, curEgressAddrSet, err
 	}
 	for _, as := range ass {
-		curEgressAddrSet.Add(as.Name)
+		curEgressAddrSet.Insert(as.Name)
 	}
 
 	return curIngressAddrSet, curEgressAddrSet, nil
 }
 
-func (c *Controller) deleteUnusedAddrSetForAnp(curAddrSet, desiredAddrSet *strset.Set) error {
-	toDel := strset.Difference(curAddrSet, desiredAddrSet).List()
+func (c *Controller) deleteUnusedAddrSetForAnp(curAddrSet, desiredAddrSet set.Set[string]) error {
+	toDel := slices.AppendSeq(make([]string, 0, curAddrSet.Difference(desiredAddrSet).Len()), curAddrSet.Difference(desiredAddrSet).All())
 
 	for _, asName := range toDel {
 		if err := c.deleteAddressSets(asName); err != nil {

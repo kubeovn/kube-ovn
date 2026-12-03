@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -389,26 +389,30 @@ func getRandomInt() int {
 }
 
 type stringSet struct {
-	*strset.Set
+	set.Set[string]
 	mutex sync.RWMutex
 }
 
 func newStringSet() *stringSet {
 	return &stringSet{
-		Set: strset.New(),
+		Set: set.Of[string](),
 	}
 }
 
 func (s *stringSet) Add(item string) {
-	s.Set.Add(item)
+	s.Set.Insert(item)
 }
 
 func (s *stringSet) Pop() (string, bool) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return s.Pop2()
+	for item := range s.Set {
+		s.Set.Delete(item)
+		return item, true
+	}
+	return "", false
 }
 
 func (s *stringSet) Len() int {
-	return s.Size()
+	return s.Set.Len()
 }

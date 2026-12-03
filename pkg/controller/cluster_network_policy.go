@@ -10,7 +10,7 @@ import (
 
 	"k8s.io/client-go/tools/cache"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -196,8 +196,8 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 	}
 
 	// Multiplied by 2 to handle both IPv4 and IPv6 address sets
-	desiredIngressAddrSet := strset.NewWithSize(len(cnp.Spec.Ingress) * 2)
-	desiredEgressAddrSet := strset.NewWithSize(len(cnp.Spec.Egress) * 2)
+	desiredIngressAddrSet := make(set.Set[string], len(cnp.Spec.Ingress)*2)
+	desiredEgressAddrSet := make(set.Set[string], len(cnp.Spec.Egress)*2)
 
 	ingressACLOps, err := c.deletePortGroupACLOps(pgName, "to-lport", nil)
 	if err != nil {
@@ -214,7 +214,7 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 			return err
 		}
 
-		desiredIngressAddrSet.Add(v4AddressSetName, v6AddressSetName)
+		desiredIngressAddrSet.UnionWith(set.Of(v4AddressSetName, v6AddressSetName))
 
 		aclPriority := getCnpACLPriority(cnp, index)
 		rulePorts := rule.Protocols
@@ -307,7 +307,7 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 			return err
 		}
 
-		desiredEgressAddrSet.Add(v4AddressSetName, v6AddressSetName)
+		desiredEgressAddrSet.UnionWith(set.Of(v4AddressSetName, v6AddressSetName))
 
 		aclPriority := getCnpACLPriority(cnp, index)
 		rulePorts := rule.Protocols
@@ -356,7 +356,7 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 					if err := c.createCnpAddressSet(cnpName, rule.Name, "egress", v4Name, selected.v4); err != nil {
 						return err
 					}
-					desiredEgressAddrSet.Add(v4Name)
+					desiredEgressAddrSet.Insert(v4Name)
 					aclName := getCnpACLName(cnpName, kubeovnv1.ProtocolIPv4, "egress", index) + fmt.Sprintf("/named/%s/%s/%d", protocol.DestinationNamedPort, variant.protocol, variant.port)
 					ops, err := aclBuilder.UpdateCnpRuleACLOps(pgName, v4Name, kubeovnv1.ProtocolIPv4, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, []v1beta1.ClusterNetworkPolicyProtocol{cnpNamedPortProtocol(variant)}, false, cnpACLTier)
 					if err != nil {
@@ -368,7 +368,7 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 					if err := c.createCnpAddressSet(cnpName, rule.Name, "egress", v6Name, selected.v6); err != nil {
 						return err
 					}
-					desiredEgressAddrSet.Add(v6Name)
+					desiredEgressAddrSet.Insert(v6Name)
 					aclName := getCnpACLName(cnpName, kubeovnv1.ProtocolIPv6, "egress", index) + fmt.Sprintf("/named/%s/%s/%d", protocol.DestinationNamedPort, variant.protocol, variant.port)
 					ops, err := aclBuilder.UpdateCnpRuleACLOps(pgName, v6Name, kubeovnv1.ProtocolIPv6, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, []v1beta1.ClusterNetworkPolicyProtocol{cnpNamedPortProtocol(variant)}, false, cnpACLTier)
 					if err != nil {
@@ -527,9 +527,9 @@ func (c *Controller) handleDeleteCnp(cnp *v1beta1.ClusterNetworkPolicy) error {
 }
 
 // getCnpCurrentAddrSetByName returns the address sets present in OVN databases for a given ClusterNetworkPolicy
-func (c *Controller) getCnpCurrentAddrSetByName(cnpName string) (*strset.Set, *strset.Set, error) {
-	curIngressAddrSet := strset.New()
-	curEgressAddrSet := strset.New()
+func (c *Controller) getCnpCurrentAddrSetByName(cnpName string) (set.Set[string], set.Set[string], error) {
+	curIngressAddrSet := set.Of[string]()
+	curEgressAddrSet := set.Of[string]()
 
 	operations := []string{"ingress", "egress"}
 	for _, operation := range operations {
@@ -543,11 +543,11 @@ func (c *Controller) getCnpCurrentAddrSetByName(cnpName string) (*strset.Set, *s
 
 		for _, addressSet := range addressSets {
 			if operation == "ingress" {
-				curIngressAddrSet.Add(addressSet.Name)
+				curIngressAddrSet.Insert(addressSet.Name)
 				continue
 			}
 
-			curEgressAddrSet.Add(addressSet.Name)
+			curEgressAddrSet.Insert(addressSet.Name)
 		}
 	}
 

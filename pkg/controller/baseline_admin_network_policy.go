@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -205,14 +205,14 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 		klog.Errorf("failed to list address sets for banp %s: %v", key, err)
 		return err
 	}
-	desiredIngressAddrSet := strset.NewWithSize(len(banp.Spec.Ingress) * 2)
-	desiredEgressAddrSet := strset.NewWithSize(len(banp.Spec.Egress) * 2)
+	desiredIngressAddrSet := make(set.Set[string], len(banp.Spec.Ingress)*2)
+	desiredEgressAddrSet := make(set.Set[string], len(banp.Spec.Egress)*2)
 
 	// create ingress acl
 	for index, banpr := range banp.Spec.Ingress {
 		// A single address set must contain addresses of the same type and the name must be unique within table, so IPv4 and IPv6 address set should be different
 		ingressAsV4Name, ingressAsV6Name := getAnpAddressSetName(pgName, banpr.Name, index, true)
-		desiredIngressAddrSet.Add(ingressAsV4Name, ingressAsV6Name)
+		desiredIngressAddrSet.UnionWith(set.Of(ingressAsV4Name, ingressAsV6Name))
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
 		// This field must be defined and contain at least one item.
@@ -313,7 +313,7 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 	for index, banpr := range banp.Spec.Egress {
 		// A single address set must contain addresses of the same type and the name must be unique within table, so IPv4 and IPv6 address set should be different
 		egressAsV4Name, egressAsV6Name := getAnpAddressSetName(pgName, banpr.Name, index, false)
-		desiredEgressAddrSet.Add(egressAsV4Name, egressAsV6Name)
+		desiredEgressAddrSet.UnionWith(set.Of(egressAsV4Name, egressAsV6Name))
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
 		// This field must be defined and contain at least one item.
@@ -384,7 +384,7 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 					if err := c.createAsForAnpRule(banpName, banpr.Name, "egress", v4Name, selected.v4, true); err != nil {
 						return err
 					}
-					desiredEgressAddrSet.Add(v4Name)
+					desiredEgressAddrSet.Insert(v4Name)
 					aclName := fmt.Sprintf("banp/%s/egress/%s/%d/named/%s/%s/%d", banpName, kubeovnv1.ProtocolIPv4, index, *port.NamedPort, variant.protocol, variant.port)
 					ops, err := aclBuilder.UpdateAnpRuleACLOps(pgName, v4Name, kubeovnv1.ProtocolIPv4, aclName, aclPriority, aclAction, logActions, []v1alpha1.AdminNetworkPolicyPort{variantPort}, false, true)
 					if err != nil {
@@ -396,7 +396,7 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 					if err := c.createAsForAnpRule(banpName, banpr.Name, "egress", v6Name, selected.v6, true); err != nil {
 						return err
 					}
-					desiredEgressAddrSet.Add(v6Name)
+					desiredEgressAddrSet.Insert(v6Name)
 					aclName := fmt.Sprintf("banp/%s/egress/%s/%d/named/%s/%s/%d", banpName, kubeovnv1.ProtocolIPv6, index, *port.NamedPort, variant.protocol, variant.port)
 					ops, err := aclBuilder.UpdateAnpRuleACLOps(pgName, v6Name, kubeovnv1.ProtocolIPv6, aclName, aclPriority, aclAction, logActions, []v1alpha1.AdminNetworkPolicyPort{variantPort}, false, true)
 					if err != nil {

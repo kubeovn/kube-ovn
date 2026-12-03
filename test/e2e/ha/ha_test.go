@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,7 +25,6 @@ import (
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/config"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega/format"
@@ -374,7 +374,7 @@ func getDbSidsFromClusterStatusWithTimeout(f *framework.Framework, deploy *appsv
 
 	dbSids := make(map[string]set.Set[string], len(dbServers))
 	for db, servers := range dbServers {
-		dbSids[db] = set.New(slices.Collect(maps.Keys(servers))...)
+		dbSids[db] = set.Of(slices.Collect(maps.Keys(servers))...)
 	}
 	framework.Logf("ovn db server ids from cluster status:\n%s", format.Object(dbSids, 2))
 	return dbSids
@@ -396,7 +396,7 @@ func getDbSids(f *framework.Framework, deploy *appsv1.Deployment) map[string]set
 
 	dbSids := make(map[string]set.Set[string])
 	for _, db := range [...]string{"nb", "sb"} {
-		dbSids[db] = set.New[string]()
+		dbSids[db] = set.Of[string]()
 		cmd := fmt.Sprintf(`ovsdb-tool db-sid %q`, dbFilePath(db))
 		for pod := range slices.Values(pods.Items) {
 			ginkgo.By("Getting ovn" + db + " db server id from pod " + pod.Name)
@@ -453,7 +453,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 		}
 	}
 
-	nodes := set.New[string]()
+	nodes := set.Of[string]()
 	for _, pod := range pods.Items {
 		nodes.Insert(pod.Spec.NodeName)
 	}
@@ -478,7 +478,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.ExpectNoError(err)
 	framework.ExpectHaveLen(pods.Items, int(replicas-1))
 
-	newNodes := set.New[string]()
+	newNodes := set.Of[string]()
 	for _, pod := range pods.Items {
 		newNodes.Insert(pod.Spec.NodeName)
 	}
@@ -486,7 +486,13 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	ginkgo.By("Getting the node where ovn-central pod is removed")
 	diffNodes := nodes.Difference(newNodes)
 	framework.ExpectHaveLen(diffNodes, 1)
-	nodeName := diffNodes.UnsortedList()[0]
+	nodeName := func() []string {
+		items := make([]string, 0, diffNodes.Len())
+		for item := range diffNodes.All() {
+			items = append(items, item)
+		}
+		return items
+	}()[0]
 	framework.Logf("node with ovn-central pod removed: %s", nodeName)
 
 	ginkgo.By("Getting file info of db file " + dbFileHost + " on node " + nodeName + " before corruption")

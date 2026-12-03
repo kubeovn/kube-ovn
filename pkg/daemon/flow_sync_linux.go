@@ -4,8 +4,9 @@ import (
 	"errors"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	openvswitch "github.com/digitalocean/go-openvswitch/ovs"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -14,10 +15,7 @@ import (
 
 const flowSyncPeriod = 15 * time.Second
 
-var managedFlowCookieSet = sets.New[uint64](
-	util.UnderlaySvcLocalOpenFlowCookieV4,
-	util.UnderlaySvcLocalOpenFlowCookieV6,
-)
+var managedFlowCookieSet = set.Of[uint64](util.UnderlaySvcLocalOpenFlowCookieV4, util.UnderlaySvcLocalOpenFlowCookieV6)
 
 func (c *Controller) requestFlowSync() {
 	if c.flowChan == nil {
@@ -132,7 +130,7 @@ func isManagedFlow(flow string) bool {
 	if err := f.UnmarshalText([]byte(flow)); err != nil {
 		return false
 	}
-	return managedFlowCookieSet.Has(f.Cookie)
+	return managedFlowCookieSet.Contains(f.Cookie)
 }
 
 func (c *Controller) runFlowSync(stopCh <-chan struct{}) {

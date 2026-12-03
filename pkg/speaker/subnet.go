@@ -6,10 +6,10 @@ import (
 	"net/netip"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -79,7 +79,7 @@ func (c *Controller) syncSubnetRoutes() {
 				}
 
 				if afi := prefixToAFI(prefix); bgpExpected[afi] == nil {
-					bgpExpected[afi] = set.New(prefix.String())
+					bgpExpected[afi] = set.Of(prefix.String())
 				} else {
 					bgpExpected[afi].Insert(prefix.String())
 				}

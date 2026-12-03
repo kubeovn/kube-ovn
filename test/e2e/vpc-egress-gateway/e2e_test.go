@@ -18,6 +18,7 @@ import (
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	dockernetwork "github.com/moby/moby/api/types/network"
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,7 +34,6 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework/config"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -1380,7 +1380,7 @@ func bfddStatusHasAllExpectedPeersUp(output string, peerIPs []string) bool {
 	if _, err := fmt.Sscanf(lines[0], "There are %d sessions:", &reported); err != nil || reported == 0 {
 		return false
 	}
-	observed := make(map[string]struct{}, reported)
+	observed := make(set.Set[string], reported)
 	sessionCount := 0
 	for _, line := range lines[1:] {
 		var remote, state string
@@ -1928,13 +1928,13 @@ func waitVpcEgressObserverFlowLog(f *framework.Framework, veg *apiv1.VpcEgressGa
 	err := wait.PollUntilContextTimeout(context.Background(), time.Second, time.Minute, false, func(ctx context.Context) (bool, error) {
 		observations := vpcEgressObserverFlowObservations(ctx, f, veg, pods)
 		for key, observation := range observations {
-			if observation.events.HasAll(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd) {
+			if set.Of(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd).Difference(observation.events).Len() == 0 {
 				selectedKey = key
 				return true, nil
 			}
 		}
 		for key, observation := range observations {
-			if observation.start == nil || observation.events.Has(apiv1.ObservabilityEventEnd) {
+			if observation.start == nil || observation.events.Contains(apiv1.ObservabilityEventEnd) {
 				continue
 			}
 			stdout, stderr, err := deleteVpcEgressObserverConntrackFlow(f, veg.Namespace, key.pod, *observation.start)
@@ -1952,7 +1952,7 @@ func waitVpcEgressObserverFlowLog(f *framework.Framework, veg *apiv1.VpcEgressGa
 	err = wait.PollUntilContextTimeout(context.Background(), time.Second, time.Minute, false, func(ctx context.Context) (bool, error) {
 		observations := vpcEgressObserverFlowObservations(ctx, f, veg, pods)
 		observation := observations[selectedKey]
-		return observation != nil && observation.events.HasAll(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd), nil
+		return observation != nil && set.Of(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd).Difference(observation.events).Len() == 0, nil
 	})
 	if err != nil {
 		for _, pod := range pods {
@@ -1978,7 +1978,7 @@ func vpcEgressObserverFlowObservations(ctx context.Context, f *framework.Framewo
 			}
 			key := vpcEgressObserverFlowKey{pod: pod.Name, zone: *record.Zone, id: *record.ConntrackID}
 			if observations[key] == nil {
-				observations[key] = &vpcEgressObserverFlowObservation{events: set.New[string]()}
+				observations[key] = &vpcEgressObserverFlowObservation{events: set.Of[string]()}
 			}
 			observations[key].events.Insert(record.Event)
 			if record.Event == apiv1.ObservabilityEventStart {

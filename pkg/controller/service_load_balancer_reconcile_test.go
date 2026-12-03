@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/exp/collection/set"
+
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
@@ -884,7 +886,7 @@ func TestServiceLoadBalancerCompatibilityPathDisablesHealthCheck(t *testing.T) {
 	mapping := IPPortMapping{"10.0.0.2": "backend.default"}
 	ctx := &endpointSliceReconcileContext{
 		service: svc, vpc: &kubeovnv1.Vpc{Name: "vpc"},
-		desiredScopedVIPs: make(map[string]map[string]struct{}),
+		desiredScopedVIPs: make(map[string]set.Set[string]),
 	}
 	state := &serviceEndpointVIPState{
 		lb: lbName, vip: vip, port: svc.Spec.Ports[0],

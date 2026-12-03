@@ -61,27 +61,69 @@ func TestGetTProxyRulePorts(t *testing.T) {
 	}
 
 	allPorts, tcpPorts := getProbePorts(pod)
-	require.Equal(t, []int32{8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087}, allPorts.SortedList())
-	require.Equal(t, []int32{8080, 8081, 8083, 8086}, tcpPorts.SortedList())
-	require.Equal(t, []int32{8082, 8084, 8085, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087}, func() []int32 {
+		items := make([]int32, 0, allPorts.Len())
+		for item := range allPorts.All() {
+			items = append(items, item)
+		}
+		return items
+	}())
+	require.Equal(t, []int32{8080, 8081, 8083, 8086}, func() []int32 {
+		items := make([]int32, 0, tcpPorts.Len())
+		for item := range tcpPorts.All() {
+			items = append(items, item)
+		}
+		return items
+	}())
+	require.Equal(t, []int32{8082, 8084, 8085, 8087}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, podIP).Len())
+		for item := range getTProxyRulePorts(pod, podIP).All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 
 	customVPCPodIPToNs.Store(podIP, podNetworkNamespace{podUID: "uid-old", namespace: "old-ns"})
 	require.Empty(t, getTProxyRulePorts(pod, podIP))
 	customVPCPodIPToNs.Store(podIP, podNetworkNamespace{podUID: pod.UID, namespace: "pod-ns"})
-	require.Equal(t, []int32{8082, 8084, 8085, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8082, 8084, 8085, 8087}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, podIP).Len())
+		for item := range getTProxyRulePorts(pod, podIP).All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8080), tcpProbeResult{podUID: pod.UID, reachable: true})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8081), tcpProbeResult{podUID: pod.UID, reachable: true})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8083), tcpProbeResult{podUID: pod.UID})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8086), tcpProbeResult{podUID: pod.UID, reachable: true})
-	require.Equal(t, []int32{8080, 8081, 8082, 8084, 8085, 8086, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8080, 8081, 8082, 8084, 8085, 8086, 8087}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, podIP).Len())
+		for item := range getTProxyRulePorts(pod, podIP).All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8080), tcpProbeResult{podUID: pod.UID})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8081), tcpProbeResult{podUID: pod.UID})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8083), tcpProbeResult{podUID: pod.UID, reachable: true})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8086), tcpProbeResult{podUID: pod.UID, reachable: true})
-	require.Equal(t, []int32{8082, 8083, 8084, 8085, 8086, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
-	require.Equal(t, []int32{8082, 8084, 8085, 8087}, getTProxyRulePorts(pod, "10.30.0.3").SortedList())
+	require.Equal(t, []int32{8082, 8083, 8084, 8085, 8086, 8087}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, podIP).Len())
+		for item := range getTProxyRulePorts(pod, podIP).All() {
+			items = append(items, item)
+		}
+		return items
+	}())
+	require.Equal(t, []int32{8082, 8084, 8085, 8087}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, "10.30.0.3").Len())
+		for item := range getTProxyRulePorts(pod, "10.30.0.3").All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 
 	oldUID := pod.UID
 	pod.UID = "uid-recreated"
@@ -126,11 +168,35 @@ func TestGetTProxyRulePortsForNativeSidecar(t *testing.T) {
 		},
 	}
 
-	require.Equal(t, []int32{8080, 9100, 9102}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8080, 9100, 9102}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, podIP).Len())
+		for item := range getTProxyRulePorts(pod, podIP).All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 	_, tcpPorts := getProbePorts(pod)
-	require.Equal(t, []int32{9101}, tcpPorts.SortedList())
+	require.Equal(t, []int32{9101}, func() []int32 {
+		items := make([]int32, 0, tcpPorts.Len())
+		for item := range tcpPorts.All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 
 	customVPCPodTCPProbeIPPort.Store(sidecarTCP, tcpProbeResult{podUID: pod.UID, reachable: true})
-	require.Equal(t, []int32{8080, 9100, 9101, 9102}, getTProxyRulePorts(pod, podIP).SortedList())
-	require.Equal(t, []int32{8080, 9100, 9102}, getTProxyRulePorts(pod, "fd00::42").SortedList())
+	require.Equal(t, []int32{8080, 9100, 9101, 9102}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, podIP).Len())
+		for item := range getTProxyRulePorts(pod, podIP).All() {
+			items = append(items, item)
+		}
+		return items
+	}())
+	require.Equal(t, []int32{8080, 9100, 9102}, func() []int32 {
+		items := make([]int32, 0, getTProxyRulePorts(pod, "fd00::42").Len())
+		for item := range getTProxyRulePorts(pod, "fd00::42").All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 }

@@ -7,6 +7,8 @@ import (
 	"math"
 	"strconv"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
@@ -123,7 +125,7 @@ func loadNetemQosState(ctx context.Context, provider table.Provider, podName, po
 		return nil, fmt.Errorf("list QoS rows for netem %s: %w", iface, err)
 	}
 
-	interfaceIDs := make(map[string]struct{}, len(interfaces))
+	interfaceIDs := make(set.Set[string], len(interfaces))
 	for i := range interfaces {
 		interfaceIDs[interfaces[i].UUID] = struct{}{}
 	}
@@ -143,7 +145,7 @@ func loadNetemQosState(ctx context.Context, provider table.Provider, podName, po
 	return state, nil
 }
 
-func classifyNetemQos(qosRows []vswitch.QoS, desiredConfig map[string]string) (*vswitch.QoS, map[string]struct{}) {
+func classifyNetemQos(qosRows []vswitch.QoS, desiredConfig map[string]string) (*vswitch.QoS, set.Set[string]) {
 	var matchingQoS *vswitch.QoS
 	if len(desiredConfig) != 0 {
 		for i := range qosRows {
@@ -154,7 +156,7 @@ func classifyNetemQos(qosRows []vswitch.QoS, desiredConfig map[string]string) (*
 		}
 	}
 
-	removeQoS := make(map[string]struct{}, len(qosRows))
+	removeQoS := make(set.Set[string], len(qosRows))
 	for i := range qosRows {
 		qos := &qosRows[i]
 		if qos.Type == util.NetemQos && (matchingQoS == nil || qos.UUID != matchingQoS.UUID) {
@@ -165,7 +167,7 @@ func classifyNetemQos(qosRows []vswitch.QoS, desiredConfig map[string]string) (*
 }
 
 func netemQosUsedByOtherPorts(targetPorts, allPorts []vswitch.Port) map[string]bool {
-	targetPortIDs := make(map[string]struct{}, len(targetPorts))
+	targetPortIDs := make(set.Set[string], len(targetPorts))
 	for _, port := range targetPorts {
 		targetPortIDs[port.UUID] = struct{}{}
 	}

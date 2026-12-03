@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 
+	"golang.org/x/exp/collection/sorted"
+
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
@@ -16,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -71,16 +73,16 @@ func (c *Controller) StartTProxyForwarding() {
 	}
 }
 
-func getTProxyRulePorts(pod *corev1.Pod, podIP string) set.Set[int32] {
+func getTProxyRulePorts(pod *corev1.Pod, podIP string) *sorted.Set[int32] {
 	if value, ok := customVPCPodIPToNs.Load(podIP); ok {
 		mapping, valid := value.(podNetworkNamespace)
 		if !valid || mapping.podUID != pod.UID {
-			return set.New[int32]()
+			return sorted.NewSet[int32](cmp.Compare)
 		}
 	}
 
 	ports, tcpPorts := getProbePorts(pod)
-	for port := range tcpPorts {
+	for port := range tcpPorts.All() {
 		value, ok := customVPCPodTCPProbeIPPort.Load(util.JoinHostPort(podIP, port))
 		if !ok {
 			ports.Delete(port)
@@ -94,9 +96,9 @@ func getTProxyRulePorts(pod *corev1.Pod, podIP string) set.Set[int32] {
 	return ports
 }
 
-func getProbePorts(pod *corev1.Pod) (set.Set[int32], set.Set[int32]) {
-	ports := set.New[int32]()
-	tcpPorts := set.New[int32]()
+func getProbePorts(pod *corev1.Pod) (*sorted.Set[int32], *sorted.Set[int32]) {
+	ports := sorted.NewSet[int32](cmp.Compare)
+	tcpPorts := sorted.NewSet[int32](cmp.Compare)
 	addContainerPorts := func(container *corev1.Container) {
 		for _, probe := range [...]*corev1.Probe{container.StartupProbe, container.LivenessProbe, container.ReadinessProbe} {
 			if probe == nil {
@@ -141,7 +143,13 @@ func getProbePorts(pod *corev1.Pod) (set.Set[int32], set.Set[int32]) {
 			addContainerPorts(container)
 		}
 	}
-	klog.V(3).Infof("probe ports for pod %s/%s: %v", pod.Namespace, pod.Name, ports.SortedList())
+	klog.V(3).Infof("probe ports for pod %s/%s: %v", pod.Namespace, pod.Name, func() []int32 {
+		items := make([]int32, 0, ports.Len())
+		for item := range ports.All() {
+			items = append(items, item)
+		}
+		return items
+	}())
 	return ports, tcpPorts
 }
 
@@ -186,7 +194,13 @@ func (c *Controller) StartTProxyTCPPortProbe() {
 						customVPCPodIPToNs.Delete(podIP)
 					}
 				}
-				for _, port := range tcpPorts.UnsortedList() {
+				for _, port := range func() []int32 {
+					items := make([]int32, 0, tcpPorts.Len())
+					for item := range tcpPorts.All() {
+						items = append(items, item)
+					}
+					return items
+				}() {
 					customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, port), tcpProbeResult{podUID: pod.UID})
 				}
 			}
@@ -195,7 +209,13 @@ func (c *Controller) StartTProxyTCPPortProbe() {
 
 		for _, podIP := range util.PodIPs(*pod) {
 			customVPCPodIPToNs.Store(podIP, podNetworkNamespace{podUID: pod.UID, namespace: nsName})
-			for _, port := range tcpPorts.UnsortedList() {
+			for _, port := range func() []int32 {
+				items := make([]int32, 0, tcpPorts.Len())
+				for item := range tcpPorts.All() {
+					items = append(items, item)
+				}
+				return items
+			}() {
 				key := util.JoinHostPort(podIP, port)
 				reachable := probePortInNs(podIP, port, true, nil)
 				customVPCPodTCPProbeIPPort.Store(key, tcpProbeResult{podUID: pod.UID, reachable: reachable})

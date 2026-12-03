@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -78,7 +80,7 @@ func (c *Controller) gcServiceNodePortIngressGuards(services []*v1.Service) erro
 	if !ok {
 		return nil
 	}
-	active := make(map[string]struct{}, len(services))
+	active := make(set.Set[string], len(services))
 	for _, svc := range services {
 		if serviceUsesScopedLB(svc) {
 			active[string(svc.UID)] = struct{}{}

@@ -8,9 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/scylladb/go-set/strset"
-	"github.com/scylladb/go-set/u32set"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -716,7 +715,7 @@ func TestNewIPRangeList(t *testing.T) {
 func TestNewIPRangeListFrom(t *testing.T) {
 	n := 40 + rand.IntN(20)
 	cidrList := make([]*net.IPNet, 0, n)
-	cidrSet := u32set.NewWithSize(n * 2)
+	cidrSet := make(set.Set[uint32], n*2)
 	for attempts := 0; len(cidrList) != cap(cidrList) && attempts < cap(cidrList)*1000; attempts++ {
 		_, cidr, err := net.ParseCIDR(fmt.Sprintf("%s/%d", util.Uint32ToIPv4(rand.Uint32()), 16+rand.IntN(16)))
 		require.NoError(t, err)
@@ -730,19 +729,19 @@ func TestNewIPRangeListFrom(t *testing.T) {
 		}
 		if !invalid {
 			cidrList = append(cidrList, cidr)
-			cidrSet.Add(util.IPv4ToUint32(cidr.IP))
+			cidrSet.Insert(util.IPv4ToUint32(cidr.IP))
 			bcast := make(net.IP, len(cidr.IP))
 			for i := range bcast {
 				bcast[i] = cidr.IP[i] | ^cidr.Mask[i]
 			}
-			cidrSet.Add(util.IPv4ToUint32(bcast))
+			cidrSet.Insert(util.IPv4ToUint32(bcast))
 		}
 	}
 	require.Equal(t, cap(cidrList), len(cidrList))
 
 	n = 80 + rand.IntN(40)
-	set := u32set.NewWithSize(cidrSet.Size() + n)
-	for attempts := 0; set.Size() != n && attempts < n*1000; attempts++ {
+	extra := make(set.Set[uint32], cidrSet.Len()+n)
+	for attempts := 0; extra.Len() != n && attempts < n*1000; attempts++ {
 		v := rand.Uint32()
 		ip := net.ParseIP(util.Uint32ToIPv4(v))
 		var invalid bool
@@ -753,20 +752,20 @@ func TestNewIPRangeListFrom(t *testing.T) {
 			}
 		}
 		if !invalid {
-			set.Add(v)
+			extra.Insert(v)
 		}
 	}
-	require.Equal(t, n, set.Size())
-	set.Merge(cidrSet)
+	require.Equal(t, n, extra.Len())
+	extra.UnionWith(cidrSet)
 
-	ints := set.List()
+	ints := slices.AppendSeq(make([]uint32, 0, extra.Len()), extra.All())
 	slices.Sort(ints)
 
-	ips := make([]string, 0, len(cidrList)+set.Size())
-	mergedInts := make([]uint32, 0, set.Size()*2)
+	ips := make([]string, 0, len(cidrList)+extra.Len())
+	mergedInts := make([]uint32, 0, extra.Len()*2)
 	var expectedCount uint32
 	for i := 0; i < len(ints); i++ {
-		if cidrSet.Has(ints[i]) {
+		if cidrSet.Contains(ints[i]) {
 			expectedCount += ints[i+1] - ints[i] + 1
 			if i != 0 && ints[i] == ints[i-1]+1 {
 				mergedInts[len(mergedInts)-1] = ints[i+1]
@@ -778,8 +777,8 @@ func TestNewIPRangeListFrom(t *testing.T) {
 		}
 
 		start := util.Uint32ToIPv4(ints[i])
-		if cidrSet.Has(ints[i]) || (rand.Int()%2 == 0 && i+1 != len(ints) && !cidrSet.Has(ints[i+1])) {
-			if !cidrSet.Has(ints[i]) {
+		if cidrSet.Contains(ints[i]) || (rand.Int()%2 == 0 && i+1 != len(ints) && !cidrSet.Contains(ints[i+1])) {
+			if !cidrSet.Contains(ints[i]) {
 				end := util.Uint32ToIPv4(ints[i+1])
 				ips = append(ips, fmt.Sprintf("%s..%s", start, end))
 			}
@@ -817,7 +816,7 @@ func TestNewIPRangeListFrom(t *testing.T) {
 		}
 	}
 
-	ipList, err := NewIPRangeListFrom(strset.New(ips...).List()...)
+	ipList, err := NewIPRangeListFrom(slices.AppendSeq(make([]string, 0, set.Of[string](ips...).Len()), set.Of[string](ips...).All())...)
 	require.NoError(t, err)
 	require.Equal(t, ipList.Len(), len(mergedIPs))
 	require.Equal(t, ipList.String(), strings.Join(mergedIPs, ","))

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
@@ -36,7 +38,7 @@ func (c *Controller) reconcileServiceProxyFallbackDropPolicy(subnet *kubeovnv1.S
 	if err != nil {
 		return fmt.Errorf("list service proxy fallback drop policies for subnet %s: %w", subnet.Name, err)
 	}
-	desired := make(map[string]struct{})
+	desired := make(set.Set[string])
 	if c.subnetUsesNodeServiceProxy(subnet) && c.config.EnableOvnLB && subnetEnablesServiceLB(subnet, c.config.EnableOvnLB) {
 		subnetProtocol := util.CheckProtocol(subnet.Spec.CIDRBlock)
 		portName := ovs.LogicalRouterPortName(c.config.ClusterRouter, subnet.Name)
@@ -86,8 +88,8 @@ func (c *Controller) reconcileServiceProxyFallbackReroutePolicy(subnet *kubeovnv
 	if err != nil {
 		return fmt.Errorf("list service proxy fallback reroute policies for subnet %s: %w", subnet.Name, err)
 	}
-	desired := make(map[string]struct{})
-	desiredGroups := make(map[string]struct{})
+	desired := make(set.Set[string])
+	desiredGroups := make(set.Set[string])
 	if c.needsServiceProxyFallbackReroute(subnet) {
 		nodes, listErr := c.nodesLister.List(labels.Everything())
 		if listErr != nil {

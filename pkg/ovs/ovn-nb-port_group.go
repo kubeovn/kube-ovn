@@ -9,7 +9,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -66,20 +66,20 @@ func (c *OVNNbClient) PortGroupSetPorts(pgName string, ports []string) error {
 		return logWrap(err, wrapErr("get port group %s: %w", pgName))
 	}
 
-	expected := strset.NewWithSize(len(ports))
+	expected := make(set.Set[string], len(ports))
 	for _, port := range ports {
 		lsp, err := c.GetLogicalSwitchPort(port, true)
 		if err != nil {
 			return logErr(err)
 		}
 		if lsp != nil {
-			expected.Add(lsp.UUID)
+			expected.Insert(lsp.UUID)
 		}
 	}
 
-	existing := strset.New(pg.Ports...)
-	toAdd := strset.Difference(expected, existing).List()
-	toDel := strset.Difference(existing, expected).List()
+	existing := set.Of[string](pg.Ports...)
+	toAdd := slices.AppendSeq(make([]string, 0, expected.Difference(existing).Len()), expected.Difference(existing).All())
+	toDel := slices.AppendSeq(make([]string, 0, existing.Difference(expected).Len()), existing.Difference(expected).All())
 
 	insertOps, err := c.portGroupUpdatePortOp(pgName, toAdd, ovsdb.MutateOperationInsert)
 	if err != nil {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/kubeovn/kube-ovn/pkg/aclsampling"
@@ -329,7 +331,7 @@ func (c *OVNNbClient) cleanupACLSampling() error {
 	if err != nil {
 		return err
 	}
-	ownedCollectors := make(map[string]struct{}, len(collectors))
+	ownedCollectors := make(set.Set[string], len(collectors))
 	for i := range collectors {
 		if isOwnedACLSamplingObject(collectors[i].ExternalIDs) {
 			ownedCollectors[collectors[i].UUID] = struct{}{}
@@ -345,8 +347,8 @@ func (c *OVNNbClient) cleanupACLSampling() error {
 	return c.deleteOwnedACLSamplingApps()
 }
 
-func (c *OVNNbClient) waitForACLSamplingSampleGC(ownedCollectors map[string]struct{}) (map[string]struct{}, error) {
-	return pollUntil(c.Database, func() (map[string]struct{}, bool, error) {
+func (c *OVNNbClient) waitForACLSamplingSampleGC(ownedCollectors set.Set[string]) (set.Set[string], error) {
+	return pollUntil(c.Database, func() (set.Set[string], bool, error) {
 		retained, pending, err := c.aclSamplingCollectorReferences(ownedCollectors)
 		if err != nil {
 			return nil, false, err
@@ -360,12 +362,12 @@ func (c *OVNNbClient) waitForACLSamplingSampleGC(ownedCollectors map[string]stru
 	})
 }
 
-func (c *OVNNbClient) aclSamplingCollectorReferences(ownedCollectors map[string]struct{}) (map[string]struct{}, bool, error) {
+func (c *OVNNbClient) aclSamplingCollectorReferences(ownedCollectors set.Set[string]) (set.Set[string], bool, error) {
 	acls, err := c.ListAcls("", nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("list ACL references during sampling cleanup: %w", err)
 	}
-	referencedSamples := make(map[string]struct{})
+	referencedSamples := make(set.Set[string])
 	for _, acl := range acls {
 		if isOwnedNetworkPolicySamplingACL(acl.ExternalIDs) {
 			return nil, true, nil
@@ -379,7 +381,7 @@ func (c *OVNNbClient) aclSamplingCollectorReferences(ownedCollectors map[string]
 	if err != nil {
 		return nil, false, err
 	}
-	retained := make(map[string]struct{})
+	retained := make(set.Set[string])
 	pending := false
 	for _, sample := range samples {
 		_, referenced := referencedSamples[sample.UUID]
@@ -397,7 +399,7 @@ func (c *OVNNbClient) aclSamplingCollectorReferences(ownedCollectors map[string]
 	return retained, pending, nil
 }
 
-func (c *OVNNbClient) deleteUnreferencedACLSamplingCollectors(collectors []ovnnb.SampleCollector, retained map[string]struct{}) error {
+func (c *OVNNbClient) deleteUnreferencedACLSamplingCollectors(collectors []ovnnb.SampleCollector, retained set.Set[string]) error {
 	operations := make([]ovsdb.Operation, 0, len(collectors))
 	for i := range collectors {
 		collector := &collectors[i]

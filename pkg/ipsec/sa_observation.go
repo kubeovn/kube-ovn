@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"time"
 
+	"golang.org/x/exp/collection/set"
+
 	"github.com/vishvananda/netlink"
 )
 
@@ -75,7 +77,7 @@ func (r *runtimeManager) observeSAs(ctx context.Context, session connectionSessi
 }
 
 func (ledger *saLedger) record(bindings []saBinding) {
-	seen := make(map[saBinding]struct{}, len(ledger.Bindings)+len(bindings))
+	seen := make(set.Set[saBinding], len(ledger.Bindings)+len(bindings))
 	for _, binding := range ledger.Bindings {
 		seen[binding] = struct{}{}
 	}
@@ -101,7 +103,7 @@ func (intent *connectionIntent) bindChildren(children map[string]childAssociatio
 		inventory[key] = append(inventory[key], state)
 	}
 	bindings := make([]saBinding, 0, 2*len(children))
-	instances := make(map[saInstance]struct{})
+	instances := make(set.Set[saInstance])
 	for _, child := range children {
 		claim := intent.Connections[child.Connection]
 		for _, direction := range []string{"in", "out"} {
