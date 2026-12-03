@@ -208,3 +208,10 @@ func TestReconcileIPSubnetLabels(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{"subnet1", "subnet2"}, got)
 }
+
+func TestReconcileIPSubnetLabelsRequiresIndexer(t *testing.T) {
+	t.Parallel()
+
+	err := (&Controller{}).reconcileIPSubnetLabels(t.Context())
+	require.EqualError(t, err, "ip indexer is not initialized")
+}

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -72,6 +73,9 @@ func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{})
 // status is recalculated so an upgraded controller does not keep counting an IP
 // against a subnet it no longer uses.
 func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
+	if c.ipIndexer == nil {
+		return errors.New("ip indexer is not initialized")
+	}
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("list subnets for IP label reconciliation: %w", err)
@@ -105,10 +109,8 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 				}
 				return fmt.Errorf("update IP %s subnet labels: %w", cached.Name, err)
 			}
-			if c.ipIndexer != nil {
-				if err := c.ipIndexer.Update(result); err != nil {
-					return fmt.Errorf("update IP indexer for %s: %w", result.Name, err)
-				}
+			if err := c.ipIndexer.Update(result); err != nil {
+				return fmt.Errorf("update IP indexer for %s: %w", result.Name, err)
 			}
 			if c.updateSubnetStatusQueue != nil {
 				c.updateSubnetStatusQueue.Add(cached.Spec.Subnet)
