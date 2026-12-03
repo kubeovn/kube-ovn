@@ -5,7 +5,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -212,4 +215,47 @@ func TestReconcileIPSubnetLabelsRequiresIndexer(t *testing.T) {
 
 	err := (&Controller{}).reconcileIPSubnetLabels(t.Context())
 	require.EqualError(t, err, "ip indexer is not initialized")
+}
+
+func TestReconcileIPSubnetLabelsConflictRetries(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ip := &kubeovnv1.IP{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "pod-a.default",
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				util.SubnetNameLabel: "subnet1",
+				"subnet1":            "",
+			},
+		},
+		Spec: kubeovnv1.IPSpec{Subnet: "subnet2"},
+	}
+	client := kubeovnfake.NewSimpleClientset(ip)
+	conflicts := 0
+	client.PrependReactor("update", "ips", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		conflicts++
+		gvr := action.GetResource()
+		return true, action.(k8stesting.UpdateAction).GetObject(), k8serrors.NewConflict(gvr.GroupResource(), ip.Name, nil)
+	})
+	ipIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, ipIndexer.Add(ip))
+	subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "subnet1"}}))
+	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "subnet2"}}))
+	controller := &Controller{
+		ipsLister:     kubeovnlister.NewIPLister(ipIndexer),
+		ipIndexer:     ipIndexer,
+		subnetsLister: kubeovnlister.NewSubnetLister(subnetIndexer),
+		config:        &Configuration{KubeOvnClient: client},
+	}
+
+	err := controller.reconcileIPSubnetLabels(ctx)
+	require.EqualError(t, err, "reconcile subnet labels for IP pod-a.default after repeated conflicts")
+	require.Equal(t, 3, conflicts)
+	stored, getErr := client.KubeovnV1().IPs().Get(ctx, ip.Name, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.Equal(t, "subnet1", stored.Labels[util.SubnetNameLabel])
+	require.Contains(t, stored.Labels, "subnet1")
 }
