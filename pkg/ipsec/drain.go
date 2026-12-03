@@ -10,9 +10,8 @@ import (
 	"time"
 	"uuid"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/fileutil"
 )

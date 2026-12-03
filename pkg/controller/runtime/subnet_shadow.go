@@ -8,9 +8,8 @@ import (
 	"slices"
 	"time"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/exp/collection/set"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"

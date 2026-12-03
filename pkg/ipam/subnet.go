@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"golang.org/x/exp/collection/set"
-
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"

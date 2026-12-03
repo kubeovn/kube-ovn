@@ -8,13 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/collection/set"
 	"golang.org/x/tools/go/packages"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-
-	"github.com/stretchr/testify/require"
 
 	"github.com/kubeovn/kube-ovn/pkg/apis/kubeovn"
 )

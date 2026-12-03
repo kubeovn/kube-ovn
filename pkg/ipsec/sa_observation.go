@@ -8,9 +8,8 @@ import (
 	"os/exec"
 	"time"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 )
 
 func privateIKEStatus(ctx context.Context) ([]byte, error) {

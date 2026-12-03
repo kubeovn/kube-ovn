@@ -10,10 +10,9 @@ import (
 	"sync"
 	"syscall"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/sys/unix"
 )
 

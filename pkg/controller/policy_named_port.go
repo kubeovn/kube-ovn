@@ -9,7 +9,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 	v1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
 
@@ -418,7 +417,7 @@ func namedPortNumber(protocol corev1.Protocol, port int32) v1alpha1.AdminNetwork
 	return v1alpha1.AdminNetworkPolicyPort{PortNumber: &v1alpha1.Port{Protocol: protocol, Port: port}}
 }
 
-func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Selector, providers set.Set[string], podNames set.Set[string]) ([]string, error) {
+func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Selector, providers, podNames set.Set[string]) ([]string, error) {
 	pods, err := c.podsLister.Pods(namespace).List(selector)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pods: %w", err)

@@ -3,11 +3,10 @@ package speaker
 import (
 	"testing"
 
-	"golang.org/x/exp/collection/set"
-
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 )
 
 // countSeries returns the number of series currently exported by a collector.

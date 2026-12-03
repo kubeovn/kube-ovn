@@ -6,14 +6,12 @@ import (
 	"sync"
 
 	"golang.org/x/exp/collection/set"
-
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
-
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 	v1beta1 "sigs.k8s.io/network-policy-api/apis/v1beta1"
 )

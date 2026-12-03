@@ -4,9 +4,8 @@ import (
 	"errors"
 	"time"
 
-	"golang.org/x/exp/collection/set"
-
 	openvswitch "github.com/digitalocean/go-openvswitch/ovs"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
