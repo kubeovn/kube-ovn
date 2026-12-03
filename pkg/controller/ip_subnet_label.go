@@ -1,0 +1,127 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/klog/v2"
+
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/util"
+)
+
+func ipDynamicSubnetNames(ip *kubeovnv1.IP) map[string]struct{} {
+	names := make(map[string]struct{}, 1+len(ip.Spec.AttachSubnets))
+	if ip.Spec.Subnet != "" {
+		names[ip.Spec.Subnet] = struct{}{}
+	}
+	for _, name := range ip.Spec.AttachSubnets {
+		if name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	return names
+}
+
+// normalizeIPSubnetLabels aligns an IP CR's subnet labels with its spec.
+// knownSubnets identifies dynamic {subnetName: ""} labels. Other labels are preserved.
+// It returns true when labels were changed.
+func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{}) bool {
+	if ip == nil || ip.Spec.Subnet == "" {
+		return false
+	}
+	if ip.Labels == nil {
+		ip.Labels = map[string]string{}
+	}
+	changed := false
+	desired := ipDynamicSubnetNames(ip)
+	for key := range ip.Labels {
+		if _, known := knownSubnets[key]; !known {
+			continue
+		}
+		if _, keep := desired[key]; keep {
+			continue
+		}
+		delete(ip.Labels, key)
+		changed = true
+	}
+	if ip.Labels[util.SubnetNameLabel] != ip.Spec.Subnet {
+		ip.Labels[util.SubnetNameLabel] = ip.Spec.Subnet
+		changed = true
+	}
+	if value, ok := ip.Labels[ip.Spec.Subnet]; !ok || value != "" {
+		ip.Labels[ip.Spec.Subnet] = ""
+		changed = true
+	}
+	return changed
+}
+
+func (c *Controller) enqueueIPSubnetLabelStatus(name string) {
+	if c == nil || name == "" || c.updateSubnetStatusQueue == nil {
+		return
+	}
+	c.updateSubnetStatusQueue.Add(name)
+}
+
+// reconcileIPSubnetLabels removes subnet labels left behind by older releases
+// and makes ovn.kubernetes.io/subnet match spec.subnet. It runs before subnet
+// status is recalculated so an upgraded controller does not keep counting an IP
+// against a subnet it no longer uses.
+func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("list subnets for IP label reconciliation: %w", err)
+	}
+	knownSubnets := make(map[string]struct{}, len(subnets))
+	for _, subnet := range subnets {
+		knownSubnets[subnet.Name] = struct{}{}
+	}
+	ips, err := c.ipsLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("list IPs for subnet label reconciliation: %w", err)
+	}
+	for _, cached := range ips {
+		if cached == nil || cached.Spec.Subnet == "" || (cached.DeletionTimestamp != nil && !cached.DeletionTimestamp.IsZero()) {
+			continue
+		}
+		current := cached.DeepCopy()
+		for attempt := range 3 {
+			updated := current.DeepCopy()
+			if !normalizeIPSubnetLabels(updated, knownSubnets) {
+				break
+			}
+			result, err := c.config.KubeOvnClient.KubeovnV1().IPs().Update(ctx, updated, metav1.UpdateOptions{})
+			if err != nil {
+				if k8serrors.IsConflict(err) && attempt < 2 {
+					current, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, cached.Name, metav1.GetOptions{})
+					if err != nil {
+						return fmt.Errorf("get IP %s after label update conflict: %w", cached.Name, err)
+					}
+					continue
+				}
+				return fmt.Errorf("update IP %s subnet labels: %w", cached.Name, err)
+			}
+			if c.ipIndexer != nil {
+				if err := c.ipIndexer.Update(result); err != nil {
+					klog.Errorf("failed to update IP indexer for %s: %v", result.Name, err)
+				}
+			}
+			c.enqueueIPSubnetLabelStatus(cached.Spec.Subnet)
+			c.enqueueIPSubnetLabelStatus(result.Spec.Subnet)
+			for key := range cached.Labels {
+				if _, ok := knownSubnets[key]; ok {
+					c.enqueueIPSubnetLabelStatus(key)
+				}
+			}
+			klog.Infof("reconciled subnet labels for IP %s", result.Name)
+			break
+		}
+	}
+	return nil
+}
