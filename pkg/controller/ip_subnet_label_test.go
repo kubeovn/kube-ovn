@@ -18,15 +18,13 @@ func TestNormalizeIPSubnetLabelsRemovesStaleSubnetLabel(t *testing.T) {
 	t.Parallel()
 
 	ip := &kubeovnv1.IP{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod-a.default",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet1",
-				util.NodeNameLabel:   "node-a",
-				util.IPReservedLabel: "false",
-				"subnet1":            "",
-				"custom":             "keep",
-			},
+		Name: "pod-a.default",
+		Labels: map[string]string{
+			util.SubnetNameLabel: "subnet1",
+			util.NodeNameLabel:   "node-a",
+			util.IPReservedLabel: "false",
+			"subnet1":            "",
+			"custom":             "keep",
 		},
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet2", AttachSubnets: []string{"attach-a"}},
 	}
@@ -47,13 +45,11 @@ func TestNormalizeIPSubnetLabelsKeepsUnknownLabels(t *testing.T) {
 	t.Parallel()
 
 	ip := &kubeovnv1.IP{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod-a.default",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet2",
-				"subnet2":            "",
-				"not-a-subnet":       "",
-			},
+		Name: "pod-a.default",
+		Labels: map[string]string{
+			util.SubnetNameLabel: "subnet2",
+			"subnet2":            "",
+			"not-a-subnet":       "",
 		},
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet2"},
 	}
@@ -67,25 +63,21 @@ func TestReconcileIPSubnetLabels(t *testing.T) {
 
 	ctx := context.Background()
 	ip := &kubeovnv1.IP{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "pod-a.default",
-			ResourceVersion: "1",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet1",
-				util.IPReservedLabel: "false",
-				"subnet1":            "",
-			},
+		Name:            "pod-a.default",
+		ResourceVersion: "1",
+		Labels: map[string]string{
+			util.SubnetNameLabel: "subnet1",
+			util.IPReservedLabel: "false",
+			"subnet1":            "",
 		},
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet2", PodName: "pod-a", Namespace: "default"},
 	}
 	unchanged := &kubeovnv1.IP{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "pod-b.default",
-			ResourceVersion: "1",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet1",
-				"subnet1":            "",
-			},
+		Name:            "pod-b.default",
+		ResourceVersion: "1",
+		Labels: map[string]string{
+			util.SubnetNameLabel: "subnet1",
+			"subnet1":            "",
 		},
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet1"},
 	}
@@ -94,8 +86,8 @@ func TestReconcileIPSubnetLabels(t *testing.T) {
 	require.NoError(t, ipIndexer.Add(ip))
 	require.NoError(t, ipIndexer.Add(unchanged))
 	subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "subnet1"}}))
-	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "subnet2"}}))
+	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{Name: "subnet1"}))
+	require.NoError(t, subnetIndexer.Add(&kubeovnv1.Subnet{Name: "subnet2"}))
 	queue := newTypedRateLimitingQueue[string]("UpdateSubnetStatus", nil)
 	t.Cleanup(queue.ShutDown)
 	controller := &Controller{
@@ -141,8 +133,8 @@ func TestEnqueueUpdateIPSubnetChangeRefreshesStatus(t *testing.T) {
 	t.Cleanup(queue.ShutDown)
 	controller := &Controller{updateSubnetStatusQueue: queue}
 	oldIP := &kubeovnv1.IP{
-		ObjectMeta: metav1.ObjectMeta{Name: "pod-a.default"},
-		Spec:       kubeovnv1.IPSpec{Subnet: "subnet1"},
+		Name: "pod-a.default",
+		Spec: kubeovnv1.IPSpec{Subnet: "subnet1"},
 	}
 	newIP := oldIP.DeepCopy()
 	newIP.Spec.Subnet = "subnet2"
@@ -165,16 +157,14 @@ func TestCreateOrUpdateIPCRRemovesOldSubnetLabel(t *testing.T) {
 
 	ctx := context.Background()
 	ip := &kubeovnv1.IP{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "pod-a.default",
-			ResourceVersion: "1",
-			Labels: map[string]string{
-				util.SubnetNameLabel: "subnet1",
-				util.NodeNameLabel:   "node-a",
-				util.IPReservedLabel: "false",
-				"subnet1":            "",
-				"custom":             "keep",
-			},
+		Name:            "pod-a.default",
+		ResourceVersion: "1",
+		Labels: map[string]string{
+			util.SubnetNameLabel: "subnet1",
+			util.NodeNameLabel:   "node-a",
+			util.IPReservedLabel: "false",
+			"subnet1":            "",
+			"custom":             "keep",
 		},
 		Spec: kubeovnv1.IPSpec{
 			PodName:     "pod-a",
