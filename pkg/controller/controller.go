@@ -600,6 +600,7 @@ func Run(ctx context.Context, config *Configuration) {
 		ippoolKeyMutex:          keymutex.NewHashed(numKeyLocks),
 
 		ipsLister:     ipInformer.Lister(),
+		ipIndexer:     ipInformer.Informer().GetIndexer(),
 		ipSynced:      ipInformer.Informer().HasSynced,
 		addIPQueue:    newTypedRateLimitingQueue[string]("AddIP", nil),
 		updateIPQueue: newTypedRateLimitingQueue[string]("UpdateIP", nil),
@@ -1308,6 +1309,10 @@ func (c *Controller) Run(ctx context.Context) {
 
 	if err := c.syncNodeRoutes(); err != nil {
 		util.LogFatalAndExit(err, "failed to initialize node routes")
+	}
+
+	if err := c.reconcileIPSubnetLabels(context.Background()); err != nil {
+		util.LogFatalAndExit(err, "failed to reconcile IP subnet labels")
 	}
 
 	if err := c.syncSubnetCR(); err != nil {
