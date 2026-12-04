@@ -10,8 +10,8 @@ import (
 
 	"github.com/kubeovn/dbus/v5"
 	"github.com/kubeovn/gonetworkmanager/v3"
-	"github.com/scylladb/go-set/strset"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/mod/semver"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -38,7 +38,7 @@ type networkManagerSyncer struct {
 	connectLock sync.Mutex
 	manager     gonetworkmanager.NetworkManager
 	workqueue   workqueue.TypedInterface[string]
-	devices     *strset.Set
+	devices     set.Set[string]
 	bridgeMap   map[string]string
 	lock        sync.Mutex
 }
@@ -53,7 +53,7 @@ func newNetworkManagerSyncer(enableHelper bool) *networkManagerSyncer {
 	return &networkManagerSyncer{
 		enabled:   true,
 		workqueue: workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Name: "NetworkManagerSyncer"}),
-		devices:   strset.New(),
+		devices:   set.Of[string](),
 		bridgeMap: make(map[string]string),
 	}
 }
@@ -175,7 +175,7 @@ func (n *networkManagerSyncer) watch() {
 			}
 
 			n.lock.Lock()
-			if !n.devices.Has(name) {
+			if !n.devices.Contains(name) {
 				n.lock.Unlock()
 				continue
 			}
@@ -198,7 +198,7 @@ func (n *networkManagerSyncer) ProcessNextItem(handler func(nic, bridge string, 
 
 	var bridge string
 	n.lock.Lock()
-	if !n.devices.Has(nic) {
+	if !n.devices.Contains(nic) {
 		n.lock.Unlock()
 		return true
 	}
@@ -219,7 +219,7 @@ func (n *networkManagerSyncer) AddDevice(nicName, bridge string) error {
 
 	n.lock.Lock()
 	klog.V(3).Infof("adding device %s with bridge %s", nicName, bridge)
-	n.devices.Add(nicName)
+	n.devices.Insert(nicName)
 	n.bridgeMap[nicName] = bridge
 	n.lock.Unlock()
 
@@ -232,7 +232,7 @@ func (n *networkManagerSyncer) RemoveDevice(nicName string) {
 	}
 
 	n.lock.Lock()
-	n.devices.Remove(nicName)
+	n.devices.Delete(nicName)
 	delete(n.bridgeMap, nicName)
 	n.lock.Unlock()
 }

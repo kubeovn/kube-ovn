@@ -13,6 +13,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -136,7 +137,7 @@ func (c *OVNNbClient) resourceLoadBalancerRows(reconciliation LoadBalancerReconc
 		}
 		rows[lb.Name] = &loadBalancerReconcileRow{original: &lb, deleted: true}
 	}
-	seen := make(map[string]struct{}, len(reconciliation.LoadBalancers))
+	seen := make(set.Set[string], len(reconciliation.LoadBalancers))
 	for _, desired := range reconciliation.LoadBalancers {
 		name := desired.Config.Name
 		if name == "" {
@@ -210,7 +211,7 @@ func resourceLoadBalancerOwnedBy(lb *ovnnb.LoadBalancer, owner map[string]string
 	return true
 }
 
-func (c *OVNNbClient) resourceLoadBalancerEmptyRows(rows map[string]*loadBalancerReconcileRow, seen map[string]struct{}, names []string) error {
+func (c *OVNNbClient) resourceLoadBalancerEmptyRows(rows map[string]*loadBalancerReconcileRow, seen set.Set[string], names []string) error {
 	for _, name := range names {
 		if name == "" {
 			continue
@@ -379,8 +380,8 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckDeleteOps(rows map[string]*
 	if err != nil {
 		return nil, err
 	}
-	ownedUUIDs := make(map[string]struct{}, len(rows))
-	retainedUUIDs := make(map[string]struct{})
+	ownedUUIDs := make(set.Set[string], len(rows))
+	retainedUUIDs := make(set.Set[string])
 	for _, row := range rows {
 		if row.original != nil {
 			ownedUUIDs[row.original.UUID] = struct{}{}
@@ -392,7 +393,7 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckDeleteOps(rows map[string]*
 		}
 	}
 	var ops []ovsdb.Operation
-	scheduled := make(map[string]struct{})
+	scheduled := make(set.Set[string])
 	deleteHealthCheck := func(hc *ovnnb.LoadBalancerHealthCheck) error {
 		if _, retained := retainedUUIDs[hc.UUID]; retained {
 			return nil
@@ -633,7 +634,7 @@ func (c *OVNNbClient) resourceLoadBalancerVariableOps(reconciliation LoadBalance
 }
 
 func (c *OVNNbClient) resourceLoadBalancerAttachmentOps(rows map[string]*loadBalancerReconcileRow, desired []LoadBalancerDesiredState) ([]ovsdb.Operation, error) {
-	managed := make(map[string]struct{})
+	managed := make(set.Set[string])
 	for _, row := range rows {
 		if row.original != nil && (row.deleted || slices.ContainsFunc(desired, func(lb LoadBalancerDesiredState) bool { return lb.Config.Name == row.original.Name })) {
 			managed[row.original.UUID] = struct{}{}
@@ -667,7 +668,7 @@ func (c *OVNNbClient) resourceLoadBalancerAttachmentOps(rows map[string]*loadBal
 	return ops, nil
 }
 
-func resourceLoadBalancerAttachments(name string, current []string, managed map[string]struct{}, rows map[string]*loadBalancerReconcileRow, desired []LoadBalancerDesiredState, router bool) []string {
+func resourceLoadBalancerAttachments(name string, current []string, managed set.Set[string], rows map[string]*loadBalancerReconcileRow, desired []LoadBalancerDesiredState, router bool) []string {
 	uuids := slices.DeleteFunc(slices.Clone(current), func(uuid string) bool { _, ok := managed[uuid]; return ok })
 	for _, lb := range desired {
 		parents := lb.LogicalSwitches

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -895,7 +896,7 @@ func (s *Subnet) pickIPPoolIPs(name string, candidates []string, count int, usab
 		return list != nil && list.Contains(ip)
 	}
 	picked := make([]string, 0, count)
-	seen := make(map[string]struct{}, len(candidates))
+	seen := make(set.Set[string], len(candidates))
 	for _, candidate := range append(candidates, takeIPs(held.Intersect(usable), count)...) {
 		if len(picked) == count {
 			break

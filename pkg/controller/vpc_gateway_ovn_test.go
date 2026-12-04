@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/utils/set"
+	"golang.org/x/exp/collection/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -29,12 +29,12 @@ func TestGatewayReconciliationLegacyAndProvider(t *testing.T) {
 				rows, err := client.FindBFD(externalIDs)
 				return err == nil && len(rows) == 2
 			}, time.Second, time.Millisecond)
-			nextHops := set.New(destination)
+			nextHops := set.Of(destination)
 			ids, mapping, stale, err := controller.reconcileGatewayBFDBackend("192.0.2.1", port, nextHops, 100, 200, 3, externalIDs)
 			require.NoError(t, err)
 			require.Len(t, ids, 1)
 			require.Len(t, stale, 1)
-			require.True(t, ids.Has(mapping[destination]))
+			require.True(t, ids.Contains(mapping[destination]))
 			require.NoError(t, controller.cleanupStaleBFDBackend(stale))
 
 			reconcilePolicies := func(enabled bool, bfdIDs set.Set[string], cidrs []string) error {
@@ -48,10 +48,10 @@ func TestGatewayReconciliationLegacyAndProvider(t *testing.T) {
 				policies, err := client.ListLogicalRouterPolicies(router, util.NatGatewayPolicyPriority, externalIDs, false)
 				drops, dropErr := client.ListLogicalRouterPolicies(router, util.NatGatewayDropPolicyPriority, externalIDs, false)
 				return err == nil && dropErr == nil && len(policies) == 1 && len(drops) == 1 &&
-					policies[0].Match == "ip4.src == 10.0.0.0/24" && ids.Equal(set.New(policies[0].BFDSessions...))
+					policies[0].Match == "ip4.src == 10.0.0.0/24" && ids.Equal(set.Of(policies[0].BFDSessions...))
 			}, time.Second, time.Millisecond)
 
-			require.NoError(t, reconcilePolicies(false, set.New[string](), []string{"10.1.0.0/24"}))
+			require.NoError(t, reconcilePolicies(false, set.Of[string](), []string{"10.1.0.0/24"}))
 			require.Eventually(t, func() bool {
 				policies, err := client.ListLogicalRouterPolicies(router, util.NatGatewayPolicyPriority, externalIDs, false)
 				drops, dropErr := client.ListLogicalRouterPolicies(router, util.NatGatewayDropPolicyPriority, externalIDs, false)

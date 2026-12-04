@@ -10,8 +10,8 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -191,9 +191,9 @@ func listByUUIDs[T any](db *table.Database, prototype model.Model, uuids []strin
 	if len(uuids) == 0 {
 		return nil, nil
 	}
-	uuidSet := set.New(uuids...)
+	uuidSet := set.Of(uuids...)
 	rows, err := filterTimeout(db, prototype, func(row *T) bool {
-		if !uuidSet.Has(uuidOf(row)) {
+		if !uuidSet.Contains(uuidOf(row)) {
 			return false
 		}
 		return filter == nil || filter(row)

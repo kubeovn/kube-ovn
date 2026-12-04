@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -201,7 +202,7 @@ type endpointSliceReconcileContext struct {
 	loadBalancers              serviceLoadBalancerSet
 	scopedLBAttachments        []ovs.LoadBalancerAttachment
 	scopedLBAttachmentsApplied bool
-	desiredScopedVIPs          map[string]map[string]struct{}
+	desiredScopedVIPs          map[string]set.Set[string]
 	lbReconciliation           *serviceLoadBalancerReconciliation
 	healthCheckRetryErr        error
 }
@@ -277,7 +278,7 @@ func (c *Controller) reconcileServiceEndpointSlices(svc *v1.Service, endpointSli
 			current:  make(map[v1.Protocol]string),
 			previous: make(map[v1.Protocol]string),
 		},
-		desiredScopedVIPs: make(map[string]map[string]struct{}),
+		desiredScopedVIPs: make(map[string]set.Set[string]),
 	}
 	if _, ok := c.OVNNbClient.(resourceLoadBalancerClient); ok && serviceUsesScopedLB(svc) {
 		reconcileCtx.lbReconciliation = newServiceLoadBalancerReconciliation(svc)
@@ -373,7 +374,7 @@ func (c *Controller) endpointSliceServiceProfile(svc *v1.Service) (endpointSlice
 		if err != nil {
 			return profile, fmt.Errorf("list nodes for NodePort service %s/%s: %w", svc.Namespace, svc.Name, err)
 		}
-		addresses := make(map[string]struct{})
+		addresses := make(set.Set[string])
 		for _, node := range nodes {
 			for _, address := range nodePortNodeAddresses(node) {
 				addresses[address] = struct{}{}
@@ -385,7 +386,7 @@ func (c *Controller) endpointSliceServiceProfile(svc *v1.Service) (endpointSlice
 }
 
 func nodePortNodeAddresses(node *v1.Node) []string {
-	seen := make(map[string]struct{})
+	seen := make(set.Set[string])
 	addresses := make([]string, 0, len(node.Status.Addresses))
 	for _, nodeAddress := range node.Status.Addresses {
 		if nodeAddress.Type != v1.NodeInternalIP && nodeAddress.Type != v1.NodeExternalIP {
@@ -444,7 +445,7 @@ func (c *Controller) prepareServiceScopedLoadBalancers(reconcileCtx *endpointSli
 	if !serviceUsesScopedLB(svc) {
 		return nil
 	}
-	protocols := make(map[v1.Protocol]struct{}, len(svc.Spec.Ports))
+	protocols := make(set.Set[v1.Protocol], len(svc.Spec.Ports))
 	for _, port := range svc.Spec.Ports {
 		protocols[port.Protocol] = struct{}{}
 	}
@@ -476,7 +477,7 @@ func (c *Controller) prepareServiceScopedLoadBalancers(reconcileCtx *endpointSli
 			}
 		}
 	}
-	externalProtocols := make(map[v1.Protocol]struct{})
+	externalProtocols := make(set.Set[v1.Protocol])
 	for _, trafficClass := range reconcileCtx.profile.trafficClasses {
 		if trafficClass != serviceLBExternalTraffic || !serviceUsesScopedLB(svc) {
 			continue
@@ -706,7 +707,7 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 	reconcileCtx.scopedLBAttachmentsApplied = len(reconcileCtx.scopedLBAttachments) != 0
 	if serviceUsesScopedLB(svc) {
 		if reconcileCtx.desiredScopedVIPs[state.lb] == nil {
-			reconcileCtx.desiredScopedVIPs[state.lb] = make(map[string]struct{})
+			reconcileCtx.desiredScopedVIPs[state.lb] = make(set.Set[string])
 		}
 		reconcileCtx.desiredScopedVIPs[state.lb][state.vip] = struct{}{}
 	}

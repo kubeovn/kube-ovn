@@ -5,9 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -32,8 +33,8 @@ func (c *OVNNbClient) CreateAddressSet(asName string, externalIDs map[string]str
 // cannot be parsed is kept as is. The returned set is order independent, so it can be
 // compared against the addresses currently stored in the database.
 // The given slice is never modified: it may be owned by the caller.
-func normalizeAddresses(addresses []string) *strset.Set {
-	result := strset.NewWithSize(len(addresses))
+func normalizeAddresses(addresses []string) set.Set[string] {
+	result := make(set.Set[string], len(addresses))
 	for _, addr := range addresses {
 		if strings.ContainsRune(addr, '/') {
 			if _, ipNet, err := net.ParseCIDR(addr); err != nil {
@@ -42,7 +43,7 @@ func normalizeAddresses(addresses []string) *strset.Set {
 				addr = ipNet.String()
 			}
 		}
-		result.Add(addr)
+		result.Insert(addr)
 	}
 	return result
 }
@@ -58,12 +59,16 @@ func (c *OVNNbClient) AddressSetUpdateAddress(asName string, addresses ...string
 	// the current addresses are read from the local ovsdb cache, so comparing them
 	// costs nothing and saves a needless nb transaction when nothing has changed
 	expected := normalizeAddresses(addresses)
-	if expected.IsEqual(strset.New(as.Addresses...)) {
+	if expected.Equal(set.Of[string](as.Addresses...)) {
 		return nil
 	}
 
 	// clear addresses when addresses is empty
-	as.Addresses = expected.List()
+	normalized := slices.Sorted(expected.All())
+	if normalized == nil {
+		normalized = []string{}
+	}
+	as.Addresses = normalized
 
 	if err := c.UpdateAddressSet(as, &as.Addresses); err != nil {
 		return logWrap(err, wrapErr("set address set %s addresses %v: %w", asName, as.Addresses))
@@ -90,7 +95,7 @@ func (c *OVNNbClient) DeleteAddressSet(asName ...string) error {
 
 // BatchDeleteAddressSetByAsName batch delete address set by names
 func (c *OVNNbClient) BatchDeleteAddressSetByNames(asNames []string) error {
-	asNameMap := make(map[string]struct{}, len(asNames))
+	asNameMap := make(set.Set[string], len(asNames))
 	for _, name := range asNames {
 		asNameMap[name] = struct{}{}
 	}

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/tools/go/packages"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/utils/set"
 
 	"github.com/stretchr/testify/require"
 
@@ -55,7 +55,7 @@ func TestAddResources(t *testing.T) {
 	err = addKnownTypes(scheme)
 	require.NoError(t, err)
 
-	addedTypes := set.New[string]()
+	addedTypes := set.Of[string]()
 	for name, vt := range scheme.KnownTypes(SchemeGroupVersion) {
 		if vt.PkgPath() != pkgPath {
 			continue
@@ -95,7 +95,7 @@ func TestAddResources(t *testing.T) {
 			}
 		}
 		if hasTypeMeta && (hasObjMeta || hasListMeta) {
-			require.True(t, addedTypes.Has(name), "type %q not registered", name)
+			require.True(t, addedTypes.Contains(name), "type %q not registered", name)
 		}
 	}
 }

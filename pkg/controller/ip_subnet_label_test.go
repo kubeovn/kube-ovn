@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,7 +36,7 @@ func TestNormalizeIPSubnetLabelsRemovesStaleSubnetLabel(t *testing.T) {
 		Labels: staleSubnetLabels(),
 		Spec:   kubeovnv1.IPSpec{Subnet: "subnet2"},
 	}
-	known := map[string]struct{}{"subnet1": {}, "subnet2": {}}
+	known := set.Of("subnet1", "subnet2")
 
 	require.True(t, normalizeIPSubnetLabels(ip, known))
 	_, hasOld := ip.Labels["subnet1"]
@@ -61,7 +62,7 @@ func TestNormalizeIPSubnetLabelsKeepsUnknownLabels(t *testing.T) {
 		Spec: kubeovnv1.IPSpec{Subnet: "subnet2"},
 	}
 
-	require.False(t, normalizeIPSubnetLabels(ip, map[string]struct{}{"subnet2": {}}))
+	require.False(t, normalizeIPSubnetLabels(ip, set.Of("subnet2")))
 	require.Equal(t, "", ip.Labels["not-a-subnet"])
 }
 

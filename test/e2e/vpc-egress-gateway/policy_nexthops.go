@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 
-	"k8s.io/utils/set"
+	"golang.org/x/exp/collection/set"
 
 	apiv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
@@ -23,16 +24,16 @@ func validateVpcEgressGatewayPolicyNexthops(output string, expected []string, ex
 		return fmt.Errorf("got %d matching policies, expected %d", len(lines), expectedPolicyCount)
 	}
 
-	want := set.New(expected...)
+	want := set.Of(expected...)
 	for _, line := range lines {
-		got := set.New[string]()
+		got := set.Of[string]()
 		for _, token := range ipTokenRegexp.FindAllString(line, -1) {
 			if net.ParseIP(token) != nil {
 				got.Insert(token)
 			}
 		}
 		if !want.Equal(got) {
-			return fmt.Errorf("got policy nexthops %v, expected %v", got.UnsortedList(), expected)
+			return fmt.Errorf("got policy nexthops %v, expected %v", slices.Collect(got.All()), expected)
 		}
 	}
 	return nil

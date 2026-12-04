@@ -4,12 +4,13 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	"golang.org/x/exp/collection/set"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -31,8 +32,8 @@ var (
 	randCIDRSeedLock4 sync.Mutex
 	randCIDRSeedLock6 sync.Mutex
 
-	usedRandCIDRSeeds4 = set.New[byte]()
-	usedRandCIDRSeeds6 = set.New[uint16]()
+	usedRandCIDRSeeds4 = set.Of[byte]()
+	usedRandCIDRSeeds6 = set.Of[uint16]()
 )
 
 func randomCIDR4(seed *byte) string {
@@ -43,7 +44,7 @@ func randomCIDR4(seed *byte) string {
 		defer randCIDRSeedLock4.Unlock()
 		for usedRandCIDRSeeds4.Len() < 0xff+1 {
 			seed = new(byte(rand.IntN(0xff + 1)))
-			if !usedRandCIDRSeeds4.Has(*seed) {
+			if !usedRandCIDRSeeds4.Contains(*seed) {
 				usedRandCIDRSeeds4.Insert(*seed)
 				break
 			}
@@ -68,7 +69,7 @@ func randomCIDR6(seed *uint16) string {
 		defer randCIDRSeedLock6.Unlock()
 		for usedRandCIDRSeeds6.Len() < 0xffff+1 {
 			seed = new(uint16(rand.IntN(0xffff + 1)))
-			if !usedRandCIDRSeeds6.Has(*seed) {
+			if !usedRandCIDRSeeds6.Contains(*seed) {
 				usedRandCIDRSeeds6.Insert(*seed)
 				break
 			}
@@ -156,14 +157,14 @@ func randomSortedIPs(cidr string, count int, sort bool) []string {
 	_, ipNet, err := net.ParseCIDR(cidr)
 	ExpectNoError(err)
 
-	s := set.New[string]()
+	s := set.Of[string]()
 	r := ipam.NewIPRangeFromCIDR(*ipNet)
 	r = ipam.NewIPRange(r.Start().Add(2), r.End().Sub(1))
 	for s.Len() != count {
 		s.Insert(r.Random().String())
 	}
 
-	ips := s.UnsortedList()
+	ips := slices.Collect(s.All())
 	if sort {
 		sortIPs(ips)
 	}
@@ -209,7 +210,7 @@ func randomPool(cidr string, count int) []string {
 
 	ones, bits := ipNet.Mask.Size()
 	rl := ipam.NewEmptyIPRangeList()
-	s := set.New[string]()
+	s := set.Of[string]()
 	for s.Len() != count/4 {
 		prefix := (ones+bits)/2 + rand.IntN((bits-ones)/2+1)
 		_, ipNet, err = net.ParseCIDR(fmt.Sprintf("%s/%d", r.Random(), prefix))
@@ -229,7 +230,7 @@ func randomPool(cidr string, count int) []string {
 	m := count / 3 // <IP1>..<IP2>
 	n := count - m // <IP>
 	ips := make([]ipam.IP, 0, m*2+n)
-	ipSet := set.New[string]()
+	ipSet := set.Of[string]()
 	for len(ips) != cap(ips) {
 		ip := r.Random()
 		if rl.Contains(ip) {
@@ -237,7 +238,7 @@ func randomPool(cidr string, count int) []string {
 		}
 
 		ipStr := ip.String()
-		if ipSet.Has(ipStr) {
+		if ipSet.Contains(ipStr) {
 			continue
 		}
 		ips = append(ips, ip)
@@ -265,7 +266,7 @@ func randomPool(cidr string, count int) []string {
 		}
 	}
 
-	return s.UnsortedList()
+	return slices.Collect(s.All())
 }
 
 // RandomIPPool generates random IP addresses from the given CIDR.
@@ -277,10 +278,10 @@ func RandomIPPool(cidr string, count int) []string {
 
 	cidrV4, cidrV6 := util.SplitStringIP(cidr)
 	ipsV4, ipsV6 := randomPool(cidrV4, count), randomPool(cidrV6, count)
-	s := set.New[string]()
-	s.Insert(ipsV4...)
-	s.Insert(ipsV6...)
-	return s.UnsortedList()
+	s := set.Of[string]()
+	s.UnionWith(set.Of(ipsV4...))
+	s.UnionWith(set.Of(ipsV6...))
+	return slices.Collect(s.All())
 }
 
 func PrevIP(ip string) string {

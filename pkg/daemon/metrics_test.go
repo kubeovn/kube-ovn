@@ -5,6 +5,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 )
 
 func TestGatewayNetfilterMetrics(t *testing.T) {
@@ -13,7 +14,7 @@ func TestGatewayNetfilterMetrics(t *testing.T) {
 
 	metricFamilies, err := registry.Gather()
 	require.NoError(t, err)
-	names := make(map[string]struct{}, len(metricFamilies))
+	names := make(set.Set[string], len(metricFamilies))
 	for _, family := range metricFamilies {
 		names[family.GetName()] = struct{}{}
 	}

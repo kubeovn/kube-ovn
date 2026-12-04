@@ -15,14 +15,13 @@ import (
 	"syscall"
 
 	"github.com/kubeovn/go-iptables/iptables"
-	"github.com/scylladb/go-set/strset"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ipsets"
@@ -399,7 +398,7 @@ func (c *Controller) addNatOutGoingPolicyRuleIPset(rule kubeovnv1.NatOutgoingPol
 	}
 }
 
-func (c *Controller) removeNatOutGoingPolicyRuleIPset(protocol string, natPolicyRuleIDs *strset.Set) error {
+func (c *Controller) removeNatOutGoingPolicyRuleIPset(protocol string, natPolicyRuleIDs set.Set[string]) error {
 	sets, err := c.k8sipsets.ListSets()
 	if err != nil {
 		klog.Errorf("failed to list ipsets: %v", err)
@@ -412,7 +411,7 @@ func (c *Controller) removeNatOutGoingPolicyRuleIPset(protocol string, natPolicy
 	for _, set := range sets {
 		if setProtocol, owned := kubeOVNIPSetProtocol(set); owned && setProtocol == protocol && isNatOutGoingPolicyRuleIPSet(set) {
 			ruleID, _ := getNatOutGoingPolicyRuleIPSetItem(set)
-			if !natPolicyRuleIDs.Has(ruleID) {
+			if !natPolicyRuleIDs.Contains(ruleID) {
 				manager.RemoveIPSet(formatIPsetUnPrefix(set))
 			}
 		}
@@ -423,7 +422,7 @@ func (c *Controller) removeNatOutGoingPolicyRuleIPset(protocol string, natPolicy
 func (c *Controller) reconcileNatOutGoingPolicyIPset(allSubnets []*kubeovnv1.Subnet, protocol string) error {
 	subnets := c.getSubnetsNatOutGoingPolicy(allSubnets, protocol)
 	subnetCidrs := make([]string, 0, len(subnets))
-	natPolicyRuleIDs := strset.New()
+	natPolicyRuleIDs := set.Of[string]()
 	for _, subnet := range subnets {
 		cidrBlock, err := getCidrByProtocol(subnet.Spec.CIDRBlock, protocol)
 		if err != nil {
@@ -438,7 +437,7 @@ func (c *Controller) reconcileNatOutGoingPolicyIPset(allSubnets []*kubeovnv1.Sub
 				klog.Errorf("unexpected empty ID for NAT outgoing rule %q of subnet %s", rule.NatOutgoingPolicyRule, subnet.Name)
 				continue
 			}
-			natPolicyRuleIDs.Add(rule.RuleID)
+			natPolicyRuleIDs.Insert(rule.RuleID)
 			c.addNatOutGoingPolicyRuleIPset(rule, protocol)
 		}
 	}
@@ -1113,7 +1112,7 @@ func (c *Controller) setIptables() error {
 			return err
 		}
 	}
-	existingIPSets := set.New[string](ipsetNames...)
+	existingIPSets := set.Of[string](ipsetNames...)
 	protocols, err := c.getReconcileProtocols()
 	if err != nil {
 		return err
@@ -1304,7 +1303,7 @@ func (c *Controller) reconcileTunnelOnlyFamilyIptables(ipt *iptables.IPTables, a
 func (c *Controller) applyKubeProxyAndNodeRules(ipt *iptables.IPTables, iptablesRules *[]util.IPTableRule, protocol, kubeProxyIpsetProtocol, matchset, svcMatchset, nodeMatchSet, nodeIP string, existingIPSets set.Set[string], allServices []*v1.Service) ([]util.IPTableRule, error) {
 	var obsoleteRules []util.IPTableRule
 	ipset := fmt.Sprintf("KUBE-%sCLUSTER-IP", kubeProxyIpsetProtocol)
-	if existingIPSets.Has(ipset) {
+	if existingIPSets.Contains(ipset) {
 		(*iptablesRules)[0].Rule = strings.Fields(fmt.Sprintf(`-i %s -m set --match-set %s src -m set --match-set %s dst,dst -j MARK --set-xmark 0x4000/0x4000`, util.NodeNic, matchset, ipset))
 		rejectRule := strings.Fields(fmt.Sprintf(`-p tcp -m mark ! --mark 0x4000/0x4000 -m set --match-set %s dst -m conntrack --ctstate NEW -j REJECT`, svcMatchset))
 		*iptablesRules = append(
@@ -1341,7 +1340,7 @@ func (c *Controller) applyKubeProxyAndNodeRules(ipt *iptables.IPTables, iptables
 		}
 		*iptablesRules = rules
 		hostServiceSNATRules := generateHostServiceSNATRules(allServices, protocol, matchset, nodeIP)
-		if existingIPSets.Has(fmt.Sprintf("KUBE-%sIPVS-IPS", kubeProxyIpsetProtocol)) {
+		if existingIPSets.Contains(fmt.Sprintf("KUBE-%sIPVS-IPS", kubeProxyIpsetProtocol)) {
 			hostServiceSNATRules = append(generateHostServiceIPVSSNATRules(allServices, protocol, matchset, nodeIP), hostServiceSNATRules...)
 		}
 		if len(hostServiceSNATRules) != 0 {
@@ -1355,7 +1354,7 @@ func (c *Controller) applyKubeProxyAndNodeRules(ipt *iptables.IPTables, iptables
 		hasKubeProxyNodePortLocalSet := false
 		for _, p := range [...]string{"tcp", "udp"} {
 			ipset := fmt.Sprintf("KUBE-%sNODE-PORT-LOCAL-%s", kubeProxyIpsetProtocol, strings.ToUpper(p))
-			if !existingIPSets.Has(ipset) {
+			if !existingIPSets.Contains(ipset) {
 				klog.V(5).Infof("ipset %s does not exist", ipset)
 				continue
 			}
@@ -1379,7 +1378,7 @@ func (c *Controller) applyKubeProxyAndNodeRules(ipt *iptables.IPTables, iptables
 func (c *Controller) reconcileSubnetGatewayForwardRules(ipt *iptables.IPTables, allSubnets []*kubeovnv1.Subnet, protocol string) ([]util.IPTableRule, error) {
 	_, subnetCidrs := c.getDefaultVpcSubnetsCIDR(allSubnets, protocol)
 	var forwardRules []util.IPTableRule
-	subnetNames := set.New[string]()
+	subnetNames := set.Of[string]()
 	for _, name := range slices.Sorted(maps.Keys(subnetCidrs)) {
 		subnetCidr := subnetCidrs[name]
 		subnetNames.Insert(name)
@@ -1406,7 +1405,7 @@ func (c *Controller) reconcileSubnetGatewayForwardRules(ipt *iptables.IPTables, 
 			continue
 		}
 		commentFields := strings.Split(fields[7], ",")
-		if len(commentFields) != 2 || subnetNames.Has(commentFields[1]) {
+		if len(commentFields) != 2 || subnetNames.Contains(commentFields[1]) {
 			continue
 		}
 		if err = deleteIptablesRule(ipt, util.IPTableRule{Table: "filter", Chain: "FORWARD", Rule: fields[2:]}); err != nil {
@@ -1775,7 +1774,7 @@ func (c *Controller) reconcileTProxyIPTableRules(allPods []*v1.Pod, protocol str
 			continue
 		}
 
-		for _, probePort := range ports.SortedList() {
+		for _, probePort := range slices.Sorted(ports.All()) {
 			hostIP := c.config.NodeIPv4
 			prefixLen := 32
 			if protocol == kubeovnv1.ProtocolIPv6 {
@@ -1855,7 +1854,7 @@ func (c *Controller) generateNatOutgoingPolicyChainRules(allSubnets []*kubeovnv1
 	}
 	natPolicySubnetIptables := make([]util.IPTableRule, 0)
 	natPolicyRuleIptablesMap := make(map[string][]util.IPTableRule)
-	natPolicySubnetUIDs := strset.New()
+	natPolicySubnetUIDs := set.Of[string]()
 	gcNatPolicySubnetChains := make([]string, 0)
 	subnetNames := make([]string, 0)
 	subnetMap := make(map[string]*kubeovnv1.Subnet)
@@ -1877,7 +1876,7 @@ func (c *Controller) generateNatOutgoingPolicyChainRules(allSubnets []*kubeovnv1
 	for _, subnetName := range subnetNames {
 		subnet := subnetMap[subnetName]
 		var natPolicyRuleIptables []util.IPTableRule
-		natPolicySubnetUIDs.Add(util.GetTruncatedUID(string(subnet.GetUID())))
+		natPolicySubnetUIDs.Insert(util.GetTruncatedUID(string(subnet.GetUID())))
 		cidrBlock, err := getCidrByProtocol(subnet.Spec.CIDRBlock, protocol)
 		if err != nil {
 			klog.Errorf("failed to get subnet %s cidr block with protocol: %v", subnet.Name, err)
@@ -1941,7 +1940,7 @@ func (c *Controller) generateNatOutgoingPolicyChainRules(allSubnets []*kubeovnv1
 
 	for _, existNatChain := range existNatChains {
 		if strings.HasPrefix(existNatChain, OvnNatOutGoingPolicySubnet) &&
-			!natPolicySubnetUIDs.Has(getNatPolicySubnetChainUID(existNatChain)) {
+			!natPolicySubnetUIDs.Contains(getNatPolicySubnetChainUID(existNatChain)) {
 			gcNatPolicySubnetChains = append(gcNatPolicySubnetChains, existNatChain)
 		}
 	}

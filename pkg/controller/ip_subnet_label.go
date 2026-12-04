@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -30,7 +31,7 @@ func setCurrentIPSubnetLabels(ipLabels map[string]string, subnetName string) boo
 // normalizeIPSubnetLabels aligns an IP CR's subnet labels with its spec.
 // knownSubnets identifies dynamic {subnetName: ""} labels. Other labels are preserved.
 // It returns true when labels were changed.
-func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{}) bool {
+func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets set.Set[string]) bool {
 	if ip == nil || ip.Spec.Subnet == "" {
 		return false
 	}
@@ -39,7 +40,7 @@ func normalizeIPSubnetLabels(ip *kubeovnv1.IP, knownSubnets map[string]struct{})
 	}
 	changed := false
 	for key := range ip.Labels {
-		if _, known := knownSubnets[key]; !known || key == ip.Spec.Subnet {
+		if !knownSubnets.Contains(key) || key == ip.Spec.Subnet {
 			continue
 		}
 		delete(ip.Labels, key)
@@ -63,9 +64,9 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list subnets for IP label reconciliation: %w", err)
 	}
-	knownSubnets := make(map[string]struct{}, len(subnets))
+	knownSubnets := make(set.Set[string], len(subnets))
 	for _, subnet := range subnets {
-		knownSubnets[subnet.Name] = struct{}{}
+		knownSubnets.Insert(subnet.Name)
 	}
 	ips, err := c.ipsLister.List(labels.Everything())
 	if err != nil {
@@ -107,7 +108,7 @@ func (c *Controller) reconcileIPSubnetLabels(ctx context.Context) error {
 			c.enqueueSubnetStatus(cached.Spec.Subnet, "IP")
 			c.enqueueSubnetStatus(result.Spec.Subnet, "IP")
 			for key := range cached.Labels {
-				if _, ok := knownSubnets[key]; ok {
+				if knownSubnets.Contains(key) {
 					c.enqueueSubnetStatus(key, "IP")
 				}
 			}

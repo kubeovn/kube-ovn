@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/exp/collection/set"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
@@ -155,7 +156,7 @@ func (r *SubnetShadowReconciler) enqueueVlanStatusRequests(q workqueue.TypedRate
 }
 
 func (r *SubnetShadowReconciler) requestsForVlanStatus(objects ...client.Object) []ctrl.Request {
-	names := make(map[string]struct{})
+	names := make(set.Set[string])
 	for _, obj := range objects {
 		vlan, ok := obj.(*kubeovnv1.Vlan)
 		if !ok || vlan == nil {
@@ -234,7 +235,7 @@ func (r *SubnetShadowReconciler) requestsForProviderNetworkStatusWithError(ctx c
 	if providerName == "" || len(vlans) == 0 {
 		return nil, nil
 	}
-	names := make(map[string]struct{})
+	names := make(set.Set[string])
 	for vlanName := range vlans {
 		var vlan kubeovnv1.Vlan
 		if err := r.Get(ctx, types.NamespacedName{Name: vlanName}, &vlan); err != nil {
@@ -258,7 +259,7 @@ func (r *SubnetShadowReconciler) requestsForProviderNetworkBySubnetSpec(ctx cont
 	if err := r.List(ctx, &subnets); err != nil {
 		return nil, fmt.Errorf("list Subnets for ProviderNetwork fallback: %w", err)
 	}
-	names := make(map[string]struct{})
+	names := make(set.Set[string])
 	for _, subnet := range subnets.Items {
 		if _, ok := vlans[subnet.Spec.Vlan]; ok {
 			names[subnet.Name] = struct{}{}
@@ -267,9 +268,9 @@ func (r *SubnetShadowReconciler) requestsForProviderNetworkBySubnetSpec(ctx cont
 	return subnetRequestsForNames(names), nil
 }
 
-func providerNetworkVlanNames(objects ...client.Object) (string, map[string]struct{}) {
+func providerNetworkVlanNames(objects ...client.Object) (string, set.Set[string]) {
 	var providerName string
-	vlans := make(map[string]struct{})
+	vlans := make(set.Set[string])
 	for _, obj := range objects {
 		provider, ok := obj.(*kubeovnv1.ProviderNetwork)
 		if !ok || provider == nil {
@@ -312,7 +313,7 @@ func retrySubnetDependencyMapping(ctx context.Context, obj client.Object, mapper
 }
 
 func (r *SubnetShadowReconciler) requestsForIP(objects ...client.Object) []ctrl.Request {
-	names := make(map[string]struct{})
+	names := make(set.Set[string])
 	for _, obj := range objects {
 		ip, ok := obj.(*kubeovnv1.IP)
 		if !ok || ip == nil {
@@ -325,7 +326,7 @@ func (r *SubnetShadowReconciler) requestsForIP(objects ...client.Object) []ctrl.
 	return subnetRequestsForNames(names)
 }
 
-func subnetRequestsForNames(names map[string]struct{}) []ctrl.Request {
+func subnetRequestsForNames(names set.Set[string]) []ctrl.Request {
 	ordered := slices.Sorted(maps.Keys(names))
 	requests := make([]ctrl.Request, 0, len(ordered))
 	for _, name := range ordered {

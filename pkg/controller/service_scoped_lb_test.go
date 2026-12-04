@@ -9,6 +9,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1242,7 +1243,7 @@ func TestFinishServiceEndpointSliceReconcileDeletesFamilyScopedExternalLBsAfterI
 		service:           svc,
 		vpc:               &kubeovnv1.Vpc{},
 		vpcName:           util.DefaultVpc,
-		desiredScopedVIPs: make(map[string]map[string]struct{}),
+		desiredScopedVIPs: make(map[string]set.Set[string]),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1268,7 +1269,7 @@ func TestCleanupServiceScopedLBVIPs(t *testing.T) {
 	}}, nil)
 	fake.mockOvnClient.EXPECT().LoadBalancerDeleteVip(lbName, "10.96.0.10:81", true).Return(nil)
 	fake.mockOvnClient.EXPECT().LoadBalancerDeleteIPPortMapping(lbName, "10.96.0.10:81").Return(nil)
-	desired := map[string]map[string]struct{}{lbName: {"10.96.0.10:80": {}}}
+	desired := map[string]set.Set[string]{lbName: {"10.96.0.10:80": {}}}
 	if err := fake.fakeController.cleanupServiceScopedLBVIPs(svc, desired); err != nil {
 		t.Fatal(err)
 	}
@@ -1620,7 +1621,7 @@ func TestServiceScopedInternalLBFamilies(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("template dual-stack families = %v, want ipv4 and ipv6", got)
 	}
-	want := map[string]struct{}{"ipv4": {}, "ipv6": {}}
+	want := set.Set[string]{"ipv4": {}, "ipv6": {}}
 	for _, family := range got {
 		if _, ok := want[family]; !ok {
 			t.Fatalf("template dual-stack families = %v, unexpected %q", got, family)

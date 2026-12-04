@@ -13,6 +13,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
@@ -326,7 +327,7 @@ func (c *OVNNbClient) loadBalancerMigrateVIPOps(lbName, vip string, backends []s
 		ops = append(ops, attachmentOps...)
 	}
 
-	seen := map[string]struct{}{lbName: {}}
+	seen := set.Set[string]{lbName: {}}
 	for _, oldLBName := range oldLBNames {
 		if oldLBName == "" {
 			continue
@@ -363,7 +364,7 @@ func (c *OVNNbClient) loadBalancerAttachmentOps(lbName string, attachments []Loa
 		return nil, nil
 	}
 
-	seen := make(map[string]struct{}, len(attachments))
+	seen := make(set.Set[string], len(attachments))
 	var ops []ovsdb.Operation
 	for _, attachment := range attachments {
 		if attachment.LogicalSwitch == "" {

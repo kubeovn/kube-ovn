@@ -369,7 +369,7 @@ func addNFTTProxyTargets(snapshot *nftFamilySnapshot, pods []*corev1.Pod) {
 			if !isNFTAddressFamily(address, snapshot.Family) {
 				continue
 			}
-			ports := getTProxyRulePorts(pod, address).SortedList()
+			ports := slices.Sorted(getTProxyRulePorts(pod, address).All())
 			for _, port := range ports {
 				snapshot.TProxyTargets = append(snapshot.TProxyTargets, nftTProxyTarget{Address: address, Port: port})
 			}

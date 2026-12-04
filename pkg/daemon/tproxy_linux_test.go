@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -61,31 +62,31 @@ func TestGetTProxyRulePorts(t *testing.T) {
 	}
 
 	allPorts, tcpPorts := getProbePorts(pod)
-	require.Equal(t, []int32{8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087}, allPorts.SortedList())
-	require.Equal(t, []int32{8080, 8081, 8083, 8086}, tcpPorts.SortedList())
-	require.Equal(t, []int32{8082, 8084, 8085, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8080, 8081, 8082, 8083, 8084, 8085, 8086, 8087}, slices.Sorted(allPorts.All()))
+	require.Equal(t, []int32{8080, 8081, 8083, 8086}, slices.Sorted(tcpPorts.All()))
+	require.Equal(t, []int32{8082, 8084, 8085, 8087}, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
 
 	customVPCPodIPToNs.Store(podIP, podNetworkNamespace{podUID: "uid-old", namespace: "old-ns"})
-	require.Empty(t, getTProxyRulePorts(pod, podIP))
+	require.Empty(t, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
 	customVPCPodIPToNs.Store(podIP, podNetworkNamespace{podUID: pod.UID, namespace: "pod-ns"})
-	require.Equal(t, []int32{8082, 8084, 8085, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8082, 8084, 8085, 8087}, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
 
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8080), tcpProbeResult{podUID: pod.UID, reachable: true})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8081), tcpProbeResult{podUID: pod.UID, reachable: true})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8083), tcpProbeResult{podUID: pod.UID})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8086), tcpProbeResult{podUID: pod.UID, reachable: true})
-	require.Equal(t, []int32{8080, 8081, 8082, 8084, 8085, 8086, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8080, 8081, 8082, 8084, 8085, 8086, 8087}, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
 
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8080), tcpProbeResult{podUID: pod.UID})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8081), tcpProbeResult{podUID: pod.UID})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8083), tcpProbeResult{podUID: pod.UID, reachable: true})
 	customVPCPodTCPProbeIPPort.Store(util.JoinHostPort(podIP, 8086), tcpProbeResult{podUID: pod.UID, reachable: true})
-	require.Equal(t, []int32{8082, 8083, 8084, 8085, 8086, 8087}, getTProxyRulePorts(pod, podIP).SortedList())
-	require.Equal(t, []int32{8082, 8084, 8085, 8087}, getTProxyRulePorts(pod, "10.30.0.3").SortedList())
+	require.Equal(t, []int32{8082, 8083, 8084, 8085, 8086, 8087}, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
+	require.Equal(t, []int32{8082, 8084, 8085, 8087}, slices.Collect(getTProxyRulePorts(pod, "10.30.0.3").All()))
 
 	oldUID := pod.UID
 	pod.UID = "uid-recreated"
-	require.Empty(t, getTProxyRulePorts(pod, podIP))
+	require.Empty(t, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
 	pod.UID = oldUID
 }
 
@@ -126,11 +127,11 @@ func TestGetTProxyRulePortsForNativeSidecar(t *testing.T) {
 		},
 	}
 
-	require.Equal(t, []int32{8080, 9100, 9102}, getTProxyRulePorts(pod, podIP).SortedList())
+	require.Equal(t, []int32{8080, 9100, 9102}, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
 	_, tcpPorts := getProbePorts(pod)
-	require.Equal(t, []int32{9101}, tcpPorts.SortedList())
+	require.Equal(t, []int32{9101}, slices.Sorted(tcpPorts.All()))
 
 	customVPCPodTCPProbeIPPort.Store(sidecarTCP, tcpProbeResult{podUID: pod.UID, reachable: true})
-	require.Equal(t, []int32{8080, 9100, 9101, 9102}, getTProxyRulePorts(pod, podIP).SortedList())
-	require.Equal(t, []int32{8080, 9100, 9102}, getTProxyRulePorts(pod, "fd00::42").SortedList())
+	require.Equal(t, []int32{8080, 9100, 9101, 9102}, slices.Collect(getTProxyRulePorts(pod, podIP).All()))
+	require.Equal(t, []int32{8080, 9100, 9102}, slices.Collect(getTProxyRulePorts(pod, "fd00::42").All()))
 }

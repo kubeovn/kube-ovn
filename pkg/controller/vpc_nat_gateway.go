@@ -17,6 +17,7 @@ import (
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -25,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -2113,7 +2113,7 @@ func (c *Controller) getNatGwObservedLanIPs(gw *kubeovnv1.VpcNatGateway, pods []
 	}
 	ipAnnotation := natGwLanIPAnnotationKey(subnet)
 
-	lanIPSet := set.New[string]()
+	lanIPSet := set.Of[string]()
 	// A Pod carries its address annotation as soon as the address is allocated, which is well
 	// before it runs, so the observation is not gated on the Pod phase: waiting for Running
 	// would delay pinning the address for as long as scheduling and startup take. Terminating
@@ -2153,7 +2153,7 @@ func (c *Controller) getNatGwObservedLanIPs(gw *kubeovnv1.VpcNatGateway, pods []
 			}
 		}
 	}
-	lanIPs := lanIPSet.UnsortedList()
+	lanIPs := slices.Collect(lanIPSet.All())
 	slices.Sort(lanIPs)
 	if !util.IsNatGwHAMode(gw) && len(lanIPs) > 1 {
 		return nil, fmt.Errorf("non-HA vpc nat gateway %s has multiple observed LAN IPs: %s", gw.Name, strings.Join(lanIPs, ","))
@@ -2445,7 +2445,7 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 	// Reconcile BFD sessions for this address family
 	bfdIDs, err := c.reconcileGatewayBFDWithCleanupBackend(
 		bfdIP, bfdLrp,
-		set.New(slices.Collect(maps.Values(nextHopsAF))...),
+		set.Collect(maps.Values(nextHopsAF)),
 		gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier, externalIDs,
 	)
 	if err != nil {

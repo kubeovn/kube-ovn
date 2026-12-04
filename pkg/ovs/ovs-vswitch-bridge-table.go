@@ -9,6 +9,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
@@ -313,9 +314,9 @@ func mergeVswitchMap(current, desired map[string]string) map[string]string {
 	return merged
 }
 
-func collectVswitchPortRefs(ports []vswitch.Port) (map[string]struct{}, map[string]struct{}) {
-	interfaceIDs := make(map[string]struct{})
-	qosIDs := make(map[string]struct{})
+func collectVswitchPortRefs(ports []vswitch.Port) (set.Set[string], set.Set[string]) {
+	interfaceIDs := make(set.Set[string])
+	qosIDs := make(set.Set[string])
 	for i := range ports {
 		port := &ports[i]
 		for _, interfaceID := range port.Interfaces {
@@ -328,7 +329,7 @@ func collectVswitchPortRefs(ports []vswitch.Port) (map[string]struct{}, map[stri
 	return interfaceIDs, qosIDs
 }
 
-func appendVswitchUUIDDeletes[T any](table table.Handle, ops []ovsdb.Operation, uuids map[string]struct{}, makeRow func(string) *T, errFmt string) ([]ovsdb.Operation, error) {
+func appendVswitchUUIDDeletes[T any](table table.Handle, ops []ovsdb.Operation, uuids set.Set[string], makeRow func(string) *T, errFmt string) ([]ovsdb.Operation, error) {
 	for uuid := range uuids {
 		deleteOps, err := table.DeleteOps(makeRow(uuid))
 		if err != nil {
@@ -389,7 +390,7 @@ func vswitchIfaceIDMap[T any](ctx context.Context, provider table.Provider, prot
 	return result, nil
 }
 
-func deleteUnusedVswitchRows[T any](ctx context.Context, table table.Handle, method string, rows []T, used map[string]struct{}, uuidOf func(*T) string, errFmt string) error {
+func deleteUnusedVswitchRows[T any](ctx context.Context, table table.Handle, method string, rows []T, used set.Set[string], uuidOf func(*T) string, errFmt string) error {
 	ops := make([]ovsdb.Operation, 0, len(rows))
 	for i := range rows {
 		row := &rows[i]

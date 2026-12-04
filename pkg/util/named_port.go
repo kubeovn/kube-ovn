@@ -1,9 +1,9 @@
 package util
 
-import "github.com/scylladb/go-set/strset"
+import "golang.org/x/exp/collection/set"
 
 type NamedPortInfo struct {
 	PortID   int32
 	Protocol string
-	Pods     *strset.Set
+	Pods     set.Set[string]
 }

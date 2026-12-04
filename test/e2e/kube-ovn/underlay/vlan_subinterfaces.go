@@ -10,6 +10,7 @@ import (
 	dockernetwork "github.com/moby/moby/api/types/network"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"golang.org/x/exp/collection/set"
 
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 
@@ -67,7 +68,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 
 		kindNodeMap = make(map[string]kind.Node, len(kindNodes))
 		readyKindNodes = readyKindNodes[:0]
-		readySet := make(map[string]struct{}, len(readyNodes.Items))
+		readySet := make(set.Set[string], len(readyNodes.Items))
 		for i := range readyNodes.Items {
 			readySet[readyNodes.Items[i].Name] = struct{}{}
 		}

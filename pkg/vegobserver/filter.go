@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 
+	"golang.org/x/exp/collection/set"
+
 	apiv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
 
@@ -13,9 +15,9 @@ type compiledFilters struct {
 }
 
 type compiledRule struct {
-	addressFamilies map[string]struct{}
-	protocols       map[string]struct{}
-	natTypes        map[string]struct{}
+	addressFamilies set.Set[string]
+	protocols       set.Set[string]
+	natTypes        set.Set[string]
 	original        compiledTuple
 	translated      compiledTuple
 }
@@ -148,18 +150,18 @@ func matchPorts(ranges []apiv1.VpcEgressGatewayPortRange, port uint16) bool {
 	return false
 }
 
-func stringSet(values []string) map[string]struct{} {
+func stringSet(values []string) set.Set[string] {
 	if len(values) == 0 {
 		return nil
 	}
-	result := make(map[string]struct{}, len(values))
+	result := make(set.Set[string], len(values))
 	for _, value := range values {
 		result[value] = struct{}{}
 	}
 	return result
 }
 
-func matchesString(values map[string]struct{}, value string) bool {
+func matchesString(values set.Set[string], value string) bool {
 	if len(values) == 0 {
 		return true
 	}

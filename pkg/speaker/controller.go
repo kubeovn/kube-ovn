@@ -3,6 +3,7 @@ package speaker
 import (
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -60,7 +61,7 @@ type Controller struct {
 	// of Reset()-ing every series each cycle, which would expose a brief empty
 	// window to a concurrent Prometheus scrape (metric flapping).
 	lastBGPPeers map[string]string
-	lastBFDPeers map[string]struct{}
+	lastBFDPeers set.Set[string]
 }
 
 func NewController(config *Configuration) *Controller {

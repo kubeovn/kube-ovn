@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/keymutex"
@@ -117,7 +118,7 @@ func TestPolicyNamedPortSelectorsAndResolution(t *testing.T) {
 		&metav1.LabelSelector{MatchLabels: map[string]string{"app": "backend"}},
 	)
 	require.NoError(t, err)
-	variants, err := c.namedPortVariantsForSelectors(selectors, map[string]struct{}{"http": {}}, "anp.example")
+	variants, err := c.namedPortVariantsForSelectors(selectors, set.Set[string]{"http": {}}, "anp.example")
 	require.NoError(t, err)
 	require.Len(t, variants, 2)
 	for _, variant := range variants {
@@ -209,16 +210,16 @@ func TestPolicyNamedPortHelperVariants(t *testing.T) {
 	anpPorts := []v1alpha1.AdminNetworkPolicyPort{{NamedPort: &name}}
 	anpIngress := []v1alpha1.AdminNetworkPolicyIngressRule{{Ports: &anpPorts}}
 	anpEgress := []v1alpha1.AdminNetworkPolicyEgressRule{{Ports: &anpPorts}}
-	require.Equal(t, map[string]struct{}{name: {}}, requestedNamedPortNamesAnpIngress(anpIngress))
-	require.Equal(t, map[string]struct{}{name: {}}, requestedNamedPortNamesAnpEgress(anpEgress))
+	require.Equal(t, set.Set[string]{name: {}}, requestedNamedPortNamesAnpIngress(anpIngress))
+	require.Equal(t, set.Set[string]{name: {}}, requestedNamedPortNamesAnpEgress(anpEgress))
 	require.True(t, hasAnpNamedPort(anpIngress, anpEgress))
-	require.Equal(t, map[string]struct{}{name: {}}, requestedNamedPortNamesBanpIngress([]v1alpha1.BaselineAdminNetworkPolicyIngressRule{{Ports: &anpPorts}}))
-	require.Equal(t, map[string]struct{}{name: {}}, requestedNamedPortNamesBanpEgress([]v1alpha1.BaselineAdminNetworkPolicyEgressRule{{Ports: &anpPorts}}))
+	require.Equal(t, set.Set[string]{name: {}}, requestedNamedPortNamesBanpIngress([]v1alpha1.BaselineAdminNetworkPolicyIngressRule{{Ports: &anpPorts}}))
+	require.Equal(t, set.Set[string]{name: {}}, requestedNamedPortNamesBanpEgress([]v1alpha1.BaselineAdminNetworkPolicyEgressRule{{Ports: &anpPorts}}))
 	require.True(t, hasBanpNamedPort([]v1alpha1.BaselineAdminNetworkPolicyIngressRule{{Ports: &anpPorts}}, nil))
 
 	protocols := []v1beta1.ClusterNetworkPolicyProtocol{{DestinationNamedPort: name}}
-	require.Equal(t, map[string]struct{}{name: {}}, requestedNamedPortNamesCnp([]v1beta1.ClusterNetworkPolicyIngressRule{{Protocols: protocols}}))
-	require.Equal(t, map[string]struct{}{name: {}}, requestedNamedPortNamesCnpEgress([]v1beta1.ClusterNetworkPolicyEgressRule{{Protocols: protocols}}))
+	require.Equal(t, set.Set[string]{name: {}}, requestedNamedPortNamesCnp([]v1beta1.ClusterNetworkPolicyIngressRule{{Protocols: protocols}}))
+	require.Equal(t, set.Set[string]{name: {}}, requestedNamedPortNamesCnpEgress([]v1beta1.ClusterNetworkPolicyEgressRule{{Protocols: protocols}}))
 	require.True(t, hasCnpNamedPort(&v1beta1.ClusterNetworkPolicy{Spec: v1beta1.ClusterNetworkPolicySpec{
 		Ingress: []v1beta1.ClusterNetworkPolicyIngressRule{{Protocols: protocols}},
 	}}))

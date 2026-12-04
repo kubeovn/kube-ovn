@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -247,7 +248,7 @@ func (c *Controller) getTunnelPeerIPs() ([]string, error) {
 		c.lastTunnelPeerIPsMutex.RUnlock()
 		return cached, fmt.Errorf("list OVN tunnel ports: %w", err)
 	}
-	owned := make(map[string]struct{})
+	owned := make(set.Set[string])
 	for _, port := range ports {
 		for _, id := range port.Interfaces {
 			owned[id] = struct{}{}
@@ -276,7 +277,7 @@ func (c *Controller) getTunnelPeerIPs() ([]string, error) {
 		c.lastTunnelPeerIPsMutex.RUnlock()
 		return cached, fmt.Errorf("list OVN tunnel interfaces: %w", err)
 	}
-	seen := make(map[string]struct{}, len(interfaces))
+	seen := make(set.Set[string], len(interfaces))
 	var ips []string
 	for _, iface := range interfaces {
 		if ip := net.ParseIP(iface.Options["remote_ip"]); ip != nil {

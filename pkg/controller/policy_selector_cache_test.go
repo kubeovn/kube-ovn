@@ -7,10 +7,10 @@ import (
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -92,7 +92,7 @@ func TestFetchPolicySelectedAddressesUsesCacheUntilPodEvent(t *testing.T) {
 	addresses, _, err = controller.fetchPolicySelectedAddresses(metav1.NamespaceDefault, kubeovnv1.ProtocolIPv4, netv1.NetworkPolicyPeer{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"10.0.0.1"}, addresses)
-	emptyProviderAddresses, _, err := controller.fetchPolicySelectedAddresses(metav1.NamespaceDefault, kubeovnv1.ProtocolIPv4, peer, set.New[string]())
+	emptyProviderAddresses, _, err := controller.fetchPolicySelectedAddresses(metav1.NamespaceDefault, kubeovnv1.ProtocolIPv4, peer, set.Of[string]())
 	require.NoError(t, err)
 	require.Empty(t, emptyProviderAddresses)
 
@@ -110,7 +110,7 @@ func TestFetchPolicySelectedAddressesUsesCacheUntilPodEvent(t *testing.T) {
 		metav1.NamespaceDefault,
 		kubeovnv1.ProtocolIPv4,
 		peer,
-		set.New(util.OvnProvider),
+		set.Of(util.OvnProvider),
 	)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"10.0.0.1", "10.0.0.2"}, addresses)
@@ -118,7 +118,7 @@ func TestFetchPolicySelectedAddressesUsesCacheUntilPodEvent(t *testing.T) {
 		metav1.NamespaceDefault,
 		kubeovnv1.ProtocolIPv4,
 		peer,
-		set.New("other.default.ovn"),
+		set.Of("other.default.ovn"),
 	)
 	require.NoError(t, err)
 	require.Empty(t, addresses)
@@ -176,7 +176,7 @@ func TestFetchPolicySelectedNamedPortAddressesKeepsNamespaceAndPortVariants(t *t
 		kubeovnv1.ProtocolIPv4,
 		corev1.ProtocolTCP,
 		[]netv1.NetworkPolicyPeer{peer},
-		set.New(util.OvnProvider),
+		set.Of(util.OvnProvider),
 		"http",
 	)
 	require.NoError(t, err)
@@ -188,7 +188,7 @@ func TestFetchPolicySelectedNamedPortAddressesKeepsNamespaceAndPortVariants(t *t
 		kubeovnv1.ProtocolIPv4,
 		corev1.ProtocolTCP,
 		nil,
-		set.New(util.OvnProvider),
+		set.Of(util.OvnProvider),
 		"http",
 	)
 	require.NoError(t, err)
@@ -201,7 +201,7 @@ func TestFetchPolicySelectedNamedPortAddressesKeepsNamespaceAndPortVariants(t *t
 		kubeovnv1.ProtocolIPv4,
 		corev1.ProtocolTCP,
 		[]netv1.NetworkPolicyPeer{{}},
-		set.New(util.OvnProvider),
+		set.Of(util.OvnProvider),
 		"http",
 	)
 	require.NoError(t, err)

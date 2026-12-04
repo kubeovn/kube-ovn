@@ -2,14 +2,15 @@ package util
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
-	"sort"
 	"strings"
 
-	"k8s.io/utils/set"
+	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 )
 
 // ExpandIPPoolAddresses expands a list of pool entries (IPs, ranges, CIDRs) into canonical CIDR strings without duplicates.
@@ -47,20 +48,19 @@ func expandIPPoolAddressesInternal(entries []string, checkMixedIPFamily bool) ([
 		return nil, nil
 	}
 
-	seen := make(map[string]struct{})
+	seen := sorted.NewSet[string](cmp.Compare)
 	hasIPv4 := false
 	hasIPv6 := false
 
 	addUnique := func(cidr string) {
-		if _, exists := seen[cidr]; !exists {
-			seen[cidr] = struct{}{}
-			// Detect IP family if check is enabled
-			if checkMixedIPFamily {
-				if strings.Contains(cidr, ":") {
-					hasIPv6 = true
-				} else {
-					hasIPv4 = true
-				}
+		if !seen.Insert(cidr) {
+			return
+		}
+		if checkMixedIPFamily {
+			if strings.Contains(cidr, ":") {
+				hasIPv6 = true
+			} else {
+				hasIPv4 = true
 			}
 		}
 	}
@@ -100,12 +100,10 @@ func expandIPPoolAddressesInternal(entries []string, checkMixedIPFamily bool) ([
 		return nil, errors.New("mixed IPv4 and IPv6 addresses are not supported in OVN address set")
 	}
 
-	// Convert set to sorted slice
-	addresses := make([]string, 0, len(seen))
-	for cidr := range seen {
+	addresses := make([]string, 0, seen.Len())
+	for cidr := range seen.All() {
 		addresses = append(addresses, cidr)
 	}
-	sort.Strings(addresses)
 	return addresses, nil
 }
 
@@ -190,7 +188,7 @@ func CanonicalizeIPPoolEntries(entries []string) (map[string]bool, error) {
 func NormalizeAddressSetEntries(raw string) set.Set[string] {
 	clean := strings.ReplaceAll(raw, "\"", "")
 	tokens := strings.Fields(strings.TrimSpace(clean))
-	return set.New(tokens...)
+	return set.Of(tokens...)
 }
 
 // IPPoolAddressSetName converts an IPPool name into the OVN address set name.

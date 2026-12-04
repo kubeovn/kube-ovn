@@ -3,7 +3,7 @@ package util
 import (
 	"slices"
 
-	"k8s.io/utils/set"
+	"golang.org/x/exp/collection/set"
 )
 
 func DiffStringSlice(slice1, slice2 []string) []string {
@@ -27,12 +27,12 @@ func DiffStringSlice(slice1, slice2 []string) []string {
 	return diff
 }
 
-func UnionStringSlice(slices ...[]string) []string {
-	union := set.New[string]()
-	for _, s := range slices {
-		union.Insert(s...)
+func UnionStringSlice(parts ...[]string) []string {
+	union := set.Of[string]()
+	for _, s := range parts {
+		union.UnionWith(set.Of(s...))
 	}
-	return union.UnsortedList()
+	return slices.Collect(union.All())
 }
 
 // IsStringsOverlap check if two string slices are overlapped

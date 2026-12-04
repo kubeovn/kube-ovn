@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cnf/structhash"
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -470,7 +471,7 @@ func (c *Controller) securityGroupLostACL(sg *kubeovnv1.SecurityGroup) (bool, er
 	if pg == nil {
 		return true, nil
 	}
-	allowed := make(map[string]struct{}, len(pg.ACLs))
+	allowed := make(set.Set[string], len(pg.ACLs))
 	for _, uuid := range pg.ACLs {
 		allowed[uuid] = struct{}{}
 	}

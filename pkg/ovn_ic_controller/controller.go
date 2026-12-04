@@ -1,9 +1,10 @@
 package ovn_ic_controller
 
 import (
+	"cmp"
 	"time"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/sorted"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -51,7 +52,7 @@ type Controller struct {
 	icNbAddress string
 	icSbAddress string
 
-	icConflictCIDRs *strset.Set
+	icConflictCIDRs *sorted.Set[string]
 }
 
 func NewController(config *Configuration) *Controller {
@@ -94,7 +95,7 @@ func NewController(config *Configuration) *Controller {
 		kubeovnInformerFactory: kubeovnInformerFactory,
 		recorder:               recorder,
 
-		icConflictCIDRs: strset.New(),
+		icConflictCIDRs: sorted.NewSet[string](cmp.Compare),
 	}
 
 	var err error
