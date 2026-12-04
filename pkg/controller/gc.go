@@ -1469,13 +1469,7 @@ func (c *Controller) getVMLsps() ([]string, error) {
 	}
 
 	for _, vm := range vms.Items {
-		defaultMultus := false
-		for _, network := range vm.Spec.Template.Spec.Networks {
-			if network.Multus != nil && network.Multus.Default {
-				defaultMultus = true
-				break
-			}
-		}
+		attachmentPorts, defaultMultus := vmAttachmentPortNames(vm.Name, vm.Namespace, vm.Spec.Template.Spec.Networks)
 		// In non-primary CNI mode the VM's default network belongs to the primary CNI, so
 		// Kube-OVN never creates a port for the default provider.
 		if !defaultMultus && !c.config.EnableNonPrimaryCNI {
@@ -1497,17 +1491,7 @@ func (c *Controller) getVMLsps() ([]string, error) {
 			}
 		}
 
-		for _, network := range vm.Spec.Template.Spec.Networks {
-			if network.Multus != nil && network.Multus.NetworkName != "" {
-				items := strings.Split(network.Multus.NetworkName, "/")
-				if len(items) != 2 {
-					items = []string{vm.GetNamespace(), items[0]}
-				}
-				provider := fmt.Sprintf("%s.%s.%s", items[1], items[0], util.OvnProvider)
-				vmLsp := ovs.PodNameToPortName(vm.Name, vm.Namespace, provider)
-				vmLsps = append(vmLsps, vmLsp)
-			}
-		}
+		vmLsps = append(vmLsps, attachmentPorts...)
 	}
 
 	return vmLsps, nil

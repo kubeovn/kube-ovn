@@ -16,11 +16,48 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	"github.com/kubeovn/kube-ovn/pkg/informer"
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 // value kubevirt sets on kubevirtv1.AppLabel for the pods a VM runs in
 const virtLauncherAppLabel = "virt-launcher"
+
+func vmAttachmentPortNames(vmName, namespace string, networks []kubevirtv1.Network) ([]string, bool) {
+	nadNames := make([]string, len(networks))
+	nadCounts := make(map[string]int)
+	defaultMultus := false
+	for i, network := range networks {
+		if network.Multus == nil {
+			continue
+		}
+		defaultMultus = defaultMultus || network.Multus.Default
+		if network.Multus.NetworkName == "" {
+			continue
+		}
+		nadName := network.Multus.NetworkName
+		if !strings.Contains(nadName, "/") {
+			nadName = namespace + "/" + nadName
+		}
+		nadNames[i] = nadName
+		nadCounts[nadName]++
+	}
+
+	var ports []string
+	for i, nadName := range nadNames {
+		if nadName == "" {
+			continue
+		}
+		nadNamespace, name, _ := strings.Cut(nadName, "/")
+		provider := fmt.Sprintf("%s.%s.%s", name, nadNamespace, util.OvnProvider)
+		if nadCounts[nadName] > 1 && !networks[i].Multus.Default {
+			// KubeVirt requests pod + the first 11 SHA256 hex digits of the network name.
+			provider += ".pod" + util.Sha256Hash([]byte(networks[i].Name))[:11]
+		}
+		ports = append(ports, ovs.PodNameToPortName(vmName, namespace, provider))
+	}
+	return ports, defaultMultus
+}
 
 func (c *Controller) enqueueAddVMIMigration(obj any) {
 	key := cache.MetaObjectToName(obj.(*kubevirtv1.VirtualMachineInstanceMigration)).String()
