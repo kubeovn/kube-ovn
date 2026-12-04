@@ -440,31 +440,61 @@ func (c *Controller) reconcileRouters(event *subnetEvent) error {
 		return fmt.Errorf("failed to get nic %s", util.NodeNic)
 	}
 
-	allRoutes, err := getNicExistRoutes(nil, gateway)
+	allRoutes, err := getSubnetRoutes(gateway)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	nodeNicRoutes, err := getNicExistRoutes(nic, gateway)
-	if err != nil {
-		klog.Error(err)
-		return err
+	linkIndex := nic.Attrs().Index
+	var nodeNicRoutes []subnetRoute
+	for i, route := range allRoutes {
+		if route.LinkIndex == linkIndex {
+			if route.needsNextHopLookup && route.Dst != nil {
+				if selected, ok := lookupSubnetNextHop(route.Route); ok {
+					route = subnetRoute{Route: selected}
+					allRoutes[i] = route
+				}
+			}
+			nodeNicRoutes = append(nodeNicRoutes, route)
+		}
 	}
 	toAdd, toDel := routeDiff(nodeNicRoutes, allRoutes, cidrs, joinCIDR, joinIPv4, joinIPv6, gateway, net.ParseIP(nodeIPv4), net.ParseIP(nodeIPv6))
-	for _, r := range toDel {
-		if err = netlink.RouteDel(&netlink.Route{Dst: r.Dst}); err != nil {
-			klog.Errorf("failed to del route %v", err)
-		}
-	}
-
-	for _, r := range toAdd {
-		r.LinkIndex = nic.Attrs().Index
-		if err = netlink.RouteReplace(&r); err != nil {
-			klog.Errorf("failed to replace route %v: %v", r, err)
-		}
-	}
-
+	applySubnetRouteDiff(linkIndex, toAdd, toDel)
 	return nil
+}
+
+func applySubnetRouteDiff(linkIndex int, toAdd, toDel []netlink.Route) {
+	deleted := make(map[string][]netlink.Route)
+	for _, route := range toDel {
+		target := route
+		if target.Family == netlink.FAMILY_V6 && target.Gw == nil && len(target.MultiPath) == 0 {
+			// A missing IPv6 gateway in an RTM_DELROUTE request matches any next hop.
+			target.Gw = net.IPv6zero
+		}
+		if err := netlink.RouteDel(&target); err != nil {
+			klog.Errorf("failed to delete route %v: %v", target, err)
+		} else {
+			cidr := route.Dst.String()
+			deleted[cidr] = append(deleted[cidr], route)
+		}
+	}
+
+	for _, route := range toAdd {
+		route.LinkIndex = linkIndex
+		install := netlink.RouteAppend
+		if route.Scope == netlink.SCOPE_LINK {
+			install = netlink.RouteReplace
+		}
+		// Appending a subnet route preserves routes on other interfaces with the same metric.
+		if err := install(&route); err != nil {
+			klog.Errorf("failed to install route %v: %v", route, err)
+			for _, previous := range deleted[route.Dst.String()] {
+				if err := netlink.RouteAppend(&previous); err != nil {
+					klog.Errorf("failed to restore route %v: %v", previous, err)
+				}
+			}
+		}
+	}
 }
 
 func genLBServiceRules(service *v1.Service, bridgeName, underlayNic, dstMac, subnetName string) []LbServiceRules {
@@ -653,102 +683,169 @@ func getNicExistRoutes(nic netlink.Link, gateway string) ([]netlink.Route, error
 	return existRoutes, nil
 }
 
-func routeDiff(nodeNicRoutes, allRoutes []netlink.Route, cidrs, joinCIDR []string, joinIPv4, joinIPv6, gateway string, srcIPv4, srcIPv6 net.IP) (toAdd, toDel []netlink.Route) {
+type subnetRoute struct {
+	netlink.Route
+	// IPv6 multipath dumps use the first next hop's preferred source and protocol.
+	needsNextHopLookup bool
+}
+
+func getSubnetRoutes(gateway string) ([]subnetRoute, error) {
+	routes, err := getNicExistRoutes(nil, gateway)
+	if err != nil {
+		return nil, err
+	}
+	var existing []subnetRoute
+	for _, route := range routes {
+		if route.Family != netlink.FAMILY_V6 || len(route.MultiPath) == 0 {
+			existing = append(existing, subnetRoute{Route: route})
+			continue
+		}
+		// The IPv6 dump groups equal-cost routes. Reconcile their next hops independently.
+		for i, hop := range route.MultiPath {
+			existing = append(existing, subnetRoute{Route: subnetNextHop(route, hop), needsNextHopLookup: i != 0})
+		}
+	}
+	return existing, nil
+}
+
+func subnetNextHop(route netlink.Route, hop *netlink.NexthopInfo) netlink.Route {
+	route.MultiPath = nil
+	route.LinkIndex = hop.LinkIndex
+	route.Gw = hop.Gw
+	route.Flags = hop.Flags
+	route.NewDst = hop.NewDst
+	route.Encap = hop.Encap
+	route.Via = hop.Via
+	return route
+}
+
+func lookupSubnetNextHop(route netlink.Route) (netlink.Route, bool) {
+	routes, err := netlink.RouteGetWithOptions(route.Dst.IP, &netlink.RouteGetOptions{OifIndex: route.LinkIndex, FIBMatch: true})
+	if err != nil {
+		klog.V(3).Infof("failed to look up next hop for route %v: %v", route, err)
+		return netlink.Route{}, false
+	}
+	for _, selected := range routes {
+		if selected.Dst == nil || selected.Dst.String() != route.Dst.String() ||
+			selected.Table != route.Table || selected.Priority != route.Priority {
+			continue
+		}
+		// A FIB lookup returns the selected next hop first.
+		if len(selected.MultiPath) != 0 {
+			selected = subnetNextHop(selected, selected.MultiPath[0])
+		}
+		if selected.LinkIndex == route.LinkIndex && selected.Gw.Equal(route.Gw) {
+			return selected, true
+		}
+	}
+	return netlink.Route{}, false
+}
+
+func routeDiff(nodeNicRoutes, allRoutes []subnetRoute, cidrs, joinCIDR []string, joinIPv4, joinIPv6, gateway string, srcIPv4, srcIPv6 net.IP) (toAdd, toDel []netlink.Route) {
 	// joinIPv6 is not used for now
 	_ = joinIPv6
 
-	for _, route := range nodeNicRoutes {
-		if route.Scope == netlink.SCOPE_LINK || route.Dst == nil || route.Dst.IP.IsLinkLocalUnicast() {
-			continue
-		}
-
-		found := slices.Contains(cidrs, route.Dst.String())
-		if !found {
-			toDel = append(toDel, route)
-		}
-		conflict := false
-		for _, ar := range allRoutes {
-			if ar.Dst != nil && ar.Dst.String() == route.Dst.String() && ar.LinkIndex != route.LinkIndex {
-				// route conflict
-				conflict = true
-				break
-			}
-		}
-		if conflict {
+	deleteRoute := func(route netlink.Route) {
+		if !slices.ContainsFunc(toDel, route.Equal) {
 			toDel = append(toDel, route)
 		}
 	}
-	if len(toDel) > 0 {
-		klog.Infof("routes to delete: %v", toDel)
+	for _, route := range nodeNicRoutes {
+		if canDeleteSubnetRoute(route.Route) && !slices.Contains(cidrs, route.Dst.String()) {
+			deleteRoute(route.Route)
+		}
 	}
 
 	ipv4, ipv6 := util.SplitStringIP(gateway)
 	gwV4, gwV6 := net.ParseIP(ipv4), net.ParseIP(ipv6)
-	for _, c := range cidrs {
+	for _, cidr := range cidrs {
 		var src, gw net.IP
-		switch util.CheckProtocol(c) {
+		protocol := util.CheckProtocol(cidr)
+		switch protocol {
 		case kubeovnv1.ProtocolIPv4:
 			src, gw = srcIPv4, gwV4
 		case kubeovnv1.ProtocolIPv6:
 			src, gw = srcIPv6, gwV6
 		}
 
-		found := false
-		for _, ar := range allRoutes {
-			if ar.Dst != nil && ar.Dst.String() == c {
-				if slices.Contains(joinCIDR, c) {
-					// Only compare Dst for join subnets
+		isJoinSubnet := slices.Contains(joinCIDR, cidr)
+		if !isJoinSubnet && gw == nil {
+			klog.V(3).Infof("Skipping route for subnet %s because its gateway is missing", cidr)
+			continue
+		}
+		matches := func(route subnetRoute) bool {
+			return route.Dst != nil && route.Dst.String() == cidr &&
+				(isJoinSubnet || route.Gw.Equal(gw) && !route.needsNextHopLookup && route.Src.Equal(src))
+		}
+		found := slices.ContainsFunc(allRoutes, matches)
+		priority, hasStale := 0, false
+		for i, route := range nodeNicRoutes {
+			if matches(route) {
+				found = true
+			} else if !isJoinSubnet && canDeleteSubnetRoute(route.Route) && route.Dst.String() == cidr {
+				if route.needsNextHopLookup && route.Gw.Equal(gw) {
+					// If the source cannot be verified, preserve the existing next hop on ovn0.
 					found = true
-					klog.V(3).Infof("[routeDiff] joinCIDR route already exists in allRoutes: %v", ar)
-					break
-				} else if (ar.Src == nil && src == nil) || (ar.Src != nil && src != nil && ar.Src.Equal(src)) {
-					// For non-join subnets, both Dst and Src must be the same
-					found = true
-					klog.V(3).Infof("[routeDiff] route already exists in allRoutes: %v", ar)
-					break
+					continue
 				}
+				if route.Family == netlink.FAMILY_V4 && route.Gw == nil &&
+					slices.ContainsFunc(nodeNicRoutes[:i], func(previous subnetRoute) bool {
+						return matches(previous) && route.LinkIndex == previous.LinkIndex &&
+							route.Table == previous.Table && route.Tos == previous.Tos &&
+							(route.Priority == 0 || route.Priority == previous.Priority) &&
+							(route.Protocol == 0 || route.Protocol == previous.Protocol) &&
+							(route.Src == nil || route.Src.Equal(previous.Src))
+					}) {
+					// IPv4 cannot specify a zero gateway in a delete. Keep this
+					// lower-precedence route if the delete would hit the correct one first.
+					continue
+				}
+				if !hasStale || route.Priority < priority {
+					priority = route.Priority
+					hasStale = true
+				}
+				deleteRoute(route.Route)
 			}
 		}
 		if found {
 			continue
 		}
-		for _, r := range nodeNicRoutes {
-			if r.Dst == nil || r.Dst.String() != c {
-				continue
-			}
-			if (src == nil && r.Src == nil) || (src != nil && r.Src != nil && src.Equal(r.Src)) {
-				found = true
-				break
-			}
+		_, dst, err := net.ParseCIDR(cidr)
+		if err != nil {
+			klog.Errorf("failed to parse subnet CIDR %s: %v", cidr, err)
+			continue
 		}
-		if !found {
-			var priority int
-			scope := netlink.SCOPE_UNIVERSE
-			proto := netlink.RouteProtocol(syscall.RTPROT_STATIC)
-			if slices.Contains(joinCIDR, c) {
-				if util.CheckProtocol(c) == kubeovnv1.ProtocolIPv4 {
-					src = net.ParseIP(joinIPv4)
-				} else {
-					src, priority = nil, 256
-				}
-				gw, scope = nil, netlink.SCOPE_LINK
-				proto = netlink.RouteProtocol(unix.RTPROT_KERNEL)
+		scope := netlink.SCOPE_UNIVERSE
+		proto := netlink.RouteProtocol(unix.RTPROT_STATIC)
+		if isJoinSubnet {
+			if protocol == kubeovnv1.ProtocolIPv4 {
+				src = net.ParseIP(joinIPv4)
+			} else {
+				src, priority = nil, 256
 			}
-			_, cidr, _ := net.ParseCIDR(c)
-			toAdd = append(toAdd, netlink.Route{
-				Dst:      cidr,
-				Src:      src,
-				Gw:       gw,
-				Protocol: proto,
-				Scope:    scope,
-				Priority: priority,
-			})
+			gw, scope = nil, netlink.SCOPE_LINK
+			proto = netlink.RouteProtocol(unix.RTPROT_KERNEL)
 		}
+		toAdd = append(toAdd, netlink.Route{
+			Dst:      dst,
+			Src:      src,
+			Gw:       gw,
+			Protocol: proto,
+			Scope:    scope,
+			Priority: priority,
+		})
+	}
+	if len(toDel) > 0 {
+		klog.Infof("routes to delete: %v", toDel)
 	}
 	if len(toAdd) > 0 {
 		klog.Infof("routes to add: %v", toAdd)
 	}
 	return toAdd, toDel
+}
+
+func canDeleteSubnetRoute(route netlink.Route) bool {
+	return route.Scope != netlink.SCOPE_LINK && route.Dst != nil && !route.Dst.IP.IsLinkLocalUnicast()
 }
 
 func getRulesToAdd(oldRules, newRules []netlink.Rule) []netlink.Rule {
