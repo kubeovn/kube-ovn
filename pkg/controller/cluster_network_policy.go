@@ -214,7 +214,8 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 			return err
 		}
 
-		desiredIngressAddrSet.UnionWith(set.Of(v4AddressSetName, v6AddressSetName))
+		desiredIngressAddrSet.Insert(v4AddressSetName)
+		desiredIngressAddrSet.Insert(v6AddressSetName)
 
 		aclPriority := getCnpACLPriority(cnp, index)
 		rulePorts := rule.Protocols
@@ -307,7 +308,8 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 			return err
 		}
 
-		desiredEgressAddrSet.UnionWith(set.Of(v4AddressSetName, v6AddressSetName))
+		desiredEgressAddrSet.Insert(v4AddressSetName)
+		desiredEgressAddrSet.Insert(v6AddressSetName)
 
 		aclPriority := getCnpACLPriority(cnp, index)
 		rulePorts := rule.Protocols

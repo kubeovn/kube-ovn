@@ -265,7 +265,8 @@ func (c *Controller) prepareNetworkPolicyContext(key string, np *netv1.NetworkPo
 			return nil, err
 		}
 		if subnet.Spec.Protocol == kubeovnv1.ProtocolDual {
-			ctx.protocolSet.UnionWith(set.Of(kubeovnv1.ProtocolIPv4, kubeovnv1.ProtocolIPv6))
+			ctx.protocolSet.Insert(kubeovnv1.ProtocolIPv4)
+			ctx.protocolSet.Insert(kubeovnv1.ProtocolIPv6)
 		} else {
 			ctx.protocolSet.Insert(subnet.Spec.Protocol)
 		}

@@ -212,7 +212,8 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 	for index, banpr := range banp.Spec.Ingress {
 		// A single address set must contain addresses of the same type and the name must be unique within table, so IPv4 and IPv6 address set should be different
 		ingressAsV4Name, ingressAsV6Name := getAnpAddressSetName(pgName, banpr.Name, index, true)
-		desiredIngressAddrSet.UnionWith(set.Of(ingressAsV4Name, ingressAsV6Name))
+		desiredIngressAddrSet.Insert(ingressAsV4Name)
+		desiredIngressAddrSet.Insert(ingressAsV6Name)
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
 		// This field must be defined and contain at least one item.
@@ -313,7 +314,8 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 	for index, banpr := range banp.Spec.Egress {
 		// A single address set must contain addresses of the same type and the name must be unique within table, so IPv4 and IPv6 address set should be different
 		egressAsV4Name, egressAsV6Name := getAnpAddressSetName(pgName, banpr.Name, index, false)
-		desiredEgressAddrSet.UnionWith(set.Of(egressAsV4Name, egressAsV6Name))
+		desiredEgressAddrSet.Insert(egressAsV4Name)
+		desiredEgressAddrSet.Insert(egressAsV6Name)
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
 		// This field must be defined and contain at least one item.
