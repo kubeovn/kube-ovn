@@ -296,6 +296,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		podKeyMutex:               keymutex.NewHashed(0),
 		subnetKeyMutex:            keymutex.NewHashed(0),
 		nsKeyMutex:                keymutex.NewHashed(0),
+		switchLBRuleKeyMutex:      keymutex.NewHashed(0),
 		addOrUpdateSubnetQueue:    newTypedRateLimitingQueue[string]("AddOrUpdateSubnet", nil),
 		syncVirtualPortsQueue:     newTypedRateLimitingQueue[string]("SyncVirtualPort", nil),
 		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
