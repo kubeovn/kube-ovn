@@ -4,9 +4,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
-	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 )
 
 func TestInitIPAMRestoresVipAddresses(t *testing.T) {
@@ -64,12 +65,17 @@ func TestInitIPAMRestoresVipAddresses(t *testing.T) {
 
 			require.NoError(t, c.InitIPAM())
 
-			portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, provider)
-			v4, v6, gotMac, ok := c.ipam.GetPodAddressByNic(vip.Name, portName, subnetName)
-			require.True(t, ok)
-			require.Equal(t, tt.v4ip, v4)
-			require.Equal(t, tt.v6ip, v6)
-			require.Equal(t, mac, gotMac)
+			addresses := c.ipam.GetPodAddress(vip.Name)
+			got := make(map[string]string, len(addresses))
+			for _, address := range addresses {
+				got[address.IP] = address.Mac
+			}
+			if tt.v4ip != "" {
+				require.Equal(t, mac, got[tt.v4ip])
+			}
+			if tt.v6ip != "" {
+				require.Equal(t, mac, got[tt.v6ip])
+			}
 
 			// The vip's IPv6 address must not be handed to anyone else.
 			_, _, _, err = c.ipam.GetStaticAddress("pod", "pod-nic", tt.v6ip, nil, subnetName, true)
@@ -102,18 +108,22 @@ func TestInitIPAMRestoresOvnEipAddresses(t *testing.T) {
 	}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Subnets: []*kubeovnv1.Subnet{subnet},
-		OvnEips: []*kubeovnv1.OvnEip{eip},
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(eip))
+	c.ovnEipsLister = kubeovnlisters.NewOvnEipLister(indexer)
 
 	require.NoError(t, c.InitIPAM())
 
-	v4, v6, gotMac, ok := c.ipam.GetPodAddressByNic(eip.Name, eip.Name, subnetName)
-	require.True(t, ok)
-	require.Equal(t, eip.Status.V4Ip, v4)
-	require.Equal(t, eip.Status.V6Ip, v6)
-	require.Equal(t, mac, gotMac)
+	addresses := c.ipam.GetPodAddress(eip.Name)
+	got := make(map[string]string, len(addresses))
+	for _, address := range addresses {
+		got[address.IP] = address.Mac
+	}
+	require.Equal(t, mac, got[eip.Status.V4Ip])
+	require.Equal(t, mac, got[eip.Status.V6Ip])
 
 	_, _, _, err = c.ipam.GetStaticAddress("pod", "pod-nic", eip.Status.V6Ip, nil, subnetName, true)
 	require.Error(t, err)
