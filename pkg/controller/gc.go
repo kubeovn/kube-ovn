@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -632,77 +633,80 @@ func (c *Controller) gcLoadBalancer() error {
 	}
 
 	vpcLbs := make(set.Set[string], len(dnats))
+	dnatOwnerKeys := make(set.Set[string], len(dnats))
 	for _, dnat := range dnats {
 		vpcLbs.Insert(dnat.Name)
+		vpcName := cmp.Or(dnat.Status.Vpc, dnat.Spec.Vpc)
+		if ownerKey := dnatLoadBalancerOwnerKey(dnat, vpcName); ownerKey != "" {
+			dnatOwnerKeys.Insert(ownerKey)
+		}
 	}
 
 	if !c.config.EnableOvnLB {
-		// remove lb from logical switch
-		vpcs, err := c.vpcsLister.List(labels.Everything())
+		return c.gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys)
+	}
+	return c.gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys)
+}
+
+func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[string]) error {
+	vpcs, err := c.vpcsLister.List(labels.Everything())
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	for _, cachedVpc := range vpcs {
+		vpc := cachedVpc.DeepCopy()
+		for _, subnetName := range vpc.Status.Subnets {
+			subnet, err := c.subnetsLister.Get(subnetName)
+			if err != nil {
+				if k8serrors.IsNotFound(err) {
+					continue
+				}
+				klog.Error(err)
+				return err
+			}
+			if !isOvnSubnet(subnet) {
+				continue
+			}
+			lbs := []string{vpc.Status.TCPLoadBalancer, vpc.Status.TCPSessionLoadBalancer, vpc.Status.UDPLoadBalancer, vpc.Status.UDPSessionLoadBalancer, vpc.Status.SctpLoadBalancer, vpc.Status.SctpSessionLoadBalancer}
+			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationDelete, lbs...); err != nil {
+				klog.Error(err)
+				return err
+			}
+		}
+
+		vpc.Status.TCPLoadBalancer = ""
+		vpc.Status.TCPSessionLoadBalancer = ""
+		vpc.Status.UDPLoadBalancer = ""
+		vpc.Status.UDPSessionLoadBalancer = ""
+		vpc.Status.SctpLoadBalancer = ""
+		vpc.Status.SctpSessionLoadBalancer = ""
+		bytes, err := vpc.Status.Bytes()
 		if err != nil {
 			klog.Error(err)
 			return err
 		}
-		for _, cachedVpc := range vpcs {
-			vpc := cachedVpc.DeepCopy()
-			for _, subnetName := range vpc.Status.Subnets {
-				subnet, err := c.subnetsLister.Get(subnetName)
-				if err != nil {
-					if k8serrors.IsNotFound(err) {
-						continue
-					}
-					klog.Error(err)
-					return err
-				}
-				if !isOvnSubnet(subnet) {
-					continue
-				}
-				lbs := []string{vpc.Status.TCPLoadBalancer, vpc.Status.TCPSessionLoadBalancer, vpc.Status.UDPLoadBalancer, vpc.Status.UDPSessionLoadBalancer, vpc.Status.SctpLoadBalancer, vpc.Status.SctpSessionLoadBalancer}
-				if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationDelete, lbs...); err != nil {
-					klog.Error(err)
-					return err
-				}
-			}
-
-			vpc.Status.TCPLoadBalancer = ""
-			vpc.Status.TCPSessionLoadBalancer = ""
-			vpc.Status.UDPLoadBalancer = ""
-			vpc.Status.UDPSessionLoadBalancer = ""
-			vpc.Status.SctpLoadBalancer = ""
-			vpc.Status.SctpSessionLoadBalancer = ""
-			bytes, err := vpc.Status.Bytes()
-			if err != nil {
-				klog.Error(err)
-				return err
-			}
-			_, err = c.config.KubeOvnClient.KubeovnV1().Vpcs().Patch(context.Background(), vpc.Name, types.MergePatchType, bytes, metav1.PatchOptions{}, "status")
-			if err != nil {
-				klog.Error(err)
-				return err
-			}
-		}
-		// lbs will remove from logical switch automatically when delete lbs
-		// Only delete load balancers that belong to kube-ovn (vendor=kube-ovn)
-		// This prevents deleting load balancers managed by external systems like OpenStack Neutron
-		if err = c.OVNNbClient.DeleteLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
-			if lb.ExternalIDs["vendor"] != util.CniTypeName {
-				return false
-			}
-			return !vpcLbs.Contains(lb.Name)
-		}); err != nil {
-			klog.Errorf("delete all load balancers: %v", err)
+		if _, err = c.config.KubeOvnClient.KubeovnV1().Vpcs().Patch(context.Background(), vpc.Name, types.MergePatchType, bytes, metav1.PatchOptions{}, "status"); err != nil {
+			klog.Error(err)
 			return err
 		}
-		if err := c.gcServiceNodePortIngressGuards(nil); err != nil {
-			return err
-		}
-		if err := c.gcServiceTrafficDistributionVariables(nil); err != nil {
-			return err
-		}
-		klog.Infof("finish to gc load balancers")
-		return nil
 	}
 
+	if err := c.deleteGarbageCollectedLoadBalancers(c.garbageCollectsLoadBalancer(vpcLbs, dnatOwnerKeys)); err != nil {
+		klog.Errorf("delete all load balancers: %v", err)
+		return err
+	}
+	if err := c.gcServiceNodePortIngressGuards(nil); err != nil {
+		return err
+	}
+	if err := c.gcServiceTrafficDistributionVariables(nil); err != nil {
+		return err
+	}
+	klog.Infof("finish to gc load balancers")
+	return nil
+}
+
+func (c *Controller) gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys set.Set[string]) error {
 	svcs, err := c.servicesLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list svc, %v", err)
@@ -726,7 +730,6 @@ func (c *Controller) gcLoadBalancer() error {
 		klog.Errorf("failed to list vpc, %v", err)
 		return err
 	}
-
 	for _, vpc := range vpcs {
 		regular, session := c.legacyVpcLoadBalancerNames(vpc)
 		for _, loadBalancers := range []map[corev1.Protocol]string{regular, session} {
@@ -741,16 +744,36 @@ func (c *Controller) gcLoadBalancer() error {
 		}
 	}
 
-	// delete lbs
-	if err = c.OVNNbClient.DeleteLoadBalancers(
-		func(lb *ovnnb.LoadBalancer) bool {
-			return lb.ExternalIDs["vendor"] == util.CniTypeName && !vpcLbs.Contains(lb.Name)
-		},
-	); err != nil {
+	if err := c.deleteGarbageCollectedLoadBalancers(c.garbageCollectsLoadBalancer(vpcLbs, dnatOwnerKeys)); err != nil {
 		klog.Errorf("delete load balancers: %v", err)
 		return err
 	}
 	klog.Infof("finish to gc load balancers")
+	return nil
+}
+
+func (c *Controller) garbageCollectsLoadBalancer(vpcLbs, dnatOwnerKeys set.Set[string]) func(*ovnnb.LoadBalancer) bool {
+	return func(lb *ovnnb.LoadBalancer) bool {
+		if lb.ExternalIDs["vendor"] != util.CniTypeName {
+			return false
+		}
+		if ownerKey := dnatLoadBalancerExternalIDOwnerKey(lb); ownerKey != "" {
+			return !dnatOwnerKeys.Contains(ownerKey)
+		}
+		return !vpcLbs.Contains(lb.Name)
+	}
+}
+
+func (c *Controller) deleteGarbageCollectedLoadBalancers(filter func(*ovnnb.LoadBalancer) bool) error {
+	lbs, err := c.OVNNbClient.ListLoadBalancers(filter)
+	if err != nil {
+		return err
+	}
+	for i := range lbs {
+		if _, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(&lbs[i]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

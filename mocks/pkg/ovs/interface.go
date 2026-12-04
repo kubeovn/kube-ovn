@@ -1782,6 +1782,21 @@ func (mr *MockLoadBalancerMockRecorder) DeleteLoadBalancerAffinityTimeout(lbName
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerAffinityTimeout", reflect.TypeOf((*MockLoadBalancer)(nil).DeleteLoadBalancerAffinityTimeout), lbName)
 }
 
+// DeleteLoadBalancerIfUnchanged mocks base method.
+func (m *MockLoadBalancer) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalancer) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLoadBalancerIfUnchanged", observed)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteLoadBalancerIfUnchanged indicates an expected call of DeleteLoadBalancerIfUnchanged.
+func (mr *MockLoadBalancerMockRecorder) DeleteLoadBalancerIfUnchanged(observed any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerIfUnchanged", reflect.TypeOf((*MockLoadBalancer)(nil).DeleteLoadBalancerIfUnchanged), observed)
+}
+
 // DeleteLoadBalancers mocks base method.
 func (m *MockLoadBalancer) DeleteLoadBalancers(filter func(*ovnnb.LoadBalancer) bool) error {
 	m.ctrl.T.Helper()
@@ -4587,6 +4602,21 @@ func (m *MockNbClient) DeleteLoadBalancerHealthChecks(filter func(*ovnnb.LoadBal
 func (mr *MockNbClientMockRecorder) DeleteLoadBalancerHealthChecks(filter any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerHealthChecks", reflect.TypeOf((*MockNbClient)(nil).DeleteLoadBalancerHealthChecks), filter)
+}
+
+// DeleteLoadBalancerIfUnchanged mocks base method.
+func (m *MockNbClient) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalancer) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLoadBalancerIfUnchanged", observed)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteLoadBalancerIfUnchanged indicates an expected call of DeleteLoadBalancerIfUnchanged.
+func (mr *MockNbClientMockRecorder) DeleteLoadBalancerIfUnchanged(observed any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLoadBalancerIfUnchanged), observed)
 }
 
 // DeleteLoadBalancers mocks base method.

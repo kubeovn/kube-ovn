@@ -950,6 +950,42 @@ func (c *OVNNbClient) DeleteLoadBalancers(filter func(lb *ovnnb.LoadBalancer) bo
 	return nil
 }
 
+// DeleteLoadBalancerIfUnchanged deletes the observed load balancer only when
+// its external IDs are still unchanged. The check and delete share one
+// transaction, so a row re-owned after it was listed is left alone.
+func (c *OVNNbClient) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalancer) (bool, error) {
+	externalIDs, err := ovsdb.NewOvsMap(observed.ExternalIDs)
+	if err != nil {
+		klog.Error(err)
+		return false, fmt.Errorf("convert external IDs of load balancer %s: %w", observed.UUID, err)
+	}
+	timeout := 0
+	byUUID := ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: observed.UUID})
+	wait := ovsdb.Operation{
+		Op:      ovsdb.OperationWait,
+		Table:   ovnnb.LoadBalancerTable,
+		Timeout: &timeout,
+		Where:   []ovsdb.Condition{byUUID},
+		Columns: []string{"external_ids"},
+		Until:   string(ovsdb.WaitConditionEqual),
+		Rows:    []ovsdb.Row{{"external_ids": externalIDs}},
+	}
+	_, err = c.TransactResults(context.Background(), wait, ovsdb.Operation{
+		Op:    ovsdb.OperationDelete,
+		Table: ovnnb.LoadBalancerTable,
+		Where: []ovsdb.Condition{byUUID},
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*ovsdb.TimedOut](err); ok {
+			klog.Infof("load balancer %s changed since it was listed, skip deleting it", observed.UUID)
+			return false, nil
+		}
+		klog.Error(err)
+		return false, fmt.Errorf("delete load balancer %s if unchanged: %w", observed.UUID, err)
+	}
+	return true, nil
+}
+
 // DeleteLoadBalancer delete loadbalancer
 func (c *OVNNbClient) DeleteLoadBalancer(lbName string) error {
 	var (
