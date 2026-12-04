@@ -165,6 +165,9 @@ function ovndb_query_database {
     cid)
         query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["cid"],"op":"select"}]'
         ;;
+    member)
+        query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["cid","leader"],"op":"select"}]'
+        ;;
     *)
         echo "invalid database query field: $3"
         return 2
@@ -236,6 +239,9 @@ function get_live_cluster_id {
 
 function quit {
     local status=$?
+    if [[ "${OVN_CENTRAL_COMPONENT:-all}" != "all" ]]; then
+        return "$status"
+    fi
     /usr/share/ovn/scripts/ovn-ctl stop_northd || echo "failed to stop northd during cleanup" >&2
     exit "$status"
 }
@@ -526,6 +532,9 @@ function ovn_db_pre_start() {
         local rejoin_status=0
         rejoin_db_from_raft_header "$db_file" "$hdr_file" "$db" "$1" "$local_addr" "${remote_addr[@]}" || rejoin_status=$?
         if [[ $rejoin_status -eq 0 ]]; then
+            if [[ ! -e "/etc/ovn/ovn${1}_local_config.db" ]]; then
+                create_local_config "$1" "$db_eval" || return 1
+            fi
             return 0
         elif [[ $rejoin_status -ne 1 ]]; then
             return 1
@@ -544,6 +553,7 @@ function ovn_db_pre_start() {
 }
 
 trap quit EXIT
+if [[ "${OVN_CENTRAL_COMPONENT:-all}" == "all" ]]; then
 if [[ "$ENABLE_SSL" == "false" ]]; then
     if [[ -z "$NODE_IPS" ]]; then
         # Standalone (single-replica) mode. The pod can drift between nodes when
@@ -806,3 +816,4 @@ chmod 600 /etc/ovn/*
     --probeInterval=${OVN_LEADER_PROBE_INTERVAL} \
     --enableCompact=${ENABLE_COMPACT} \
     --remoteAddresses="${NODE_IPS}"
+fi

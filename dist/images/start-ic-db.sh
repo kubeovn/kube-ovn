@@ -18,6 +18,9 @@ function get_leader_addr {
 
 function quit {
     local status=$?
+    if [[ "${OVN_IC_COMPONENT:-all}" != "all" ]]; then
+        return "$status"
+    fi
     /usr/share/ovn/scripts/ovn-ctl stop_ic_ovsdb || echo "failed to stop interconnection databases during cleanup" >&2
     exit "$status"
 }
@@ -298,6 +301,7 @@ function is_clustered {
 }
 
 trap quit EXIT
+if [[ "${OVN_IC_COMPONENT:-all}" == "all" ]]; then
 /usr/share/ovn/scripts/ovn-ctl stop_ic_ovsdb
 ovn_db_pre_start ic_nb
 ovn_db_pre_start ic_sb
@@ -386,4 +390,5 @@ else
         --may-exist ts-add "$TS_NAME" -- \
         set Transit_Switch "$TS_NAME" external_ids:subnet="$TS_CIDR" external_ids:vendor=kube-ovn
     tail --follow=name --retry /var/log/ovn/ovsdb-server-ic-nb.log
+fi
 fi

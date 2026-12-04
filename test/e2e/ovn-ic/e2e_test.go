@@ -319,7 +319,7 @@ var _ = framework.OrderedDescribe("[group:ovn-ic]", func() {
 
 	scaleICServer := func(tsNum string) {
 		k8sframework.TestContext.KubeContext = "kind-kube-ovn"
-		e2ekubectl.NewKubectlCommand("kube-system", "patch", "deployment", "ovn-ic-server", "--type=json", "-p", fmt.Sprintf(`[{"op":"replace","path":"/spec/template/spec/containers/0/env/1/value","value":"%s"}]`, tsNum)).ExecOrDie("")
+		e2ekubectl.NewKubectlCommand("kube-system", "set", "env", "deployment/ovn-ic-server", "--containers=ovn-ic-server", "TS_NUM="+tsNum).ExecOrDie("")
 		e2ekubectl.NewKubectlCommand("kube-system", "rollout", "status", "deployment/ovn-ic-server", "--timeout=90s").ExecOrDie("")
 	}
 

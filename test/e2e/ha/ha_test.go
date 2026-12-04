@@ -555,9 +555,16 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 		ginkgo.By("Waiting for deployment ovn-central to be ready")
 		deployClient.RolloutStatus(deploy.Name)
 	} else {
-		ginkgo.By("Waiting for the corrupted ovn-central member to restart without rewriting its database")
-		framework.WaitUntil(time.Second, 60*time.Second, func(_ context.Context) (bool, error) {
-			pods, err := getCentralPods(deployClient, deploy)
+		containerName := "ovn-" + dbKind
+		if !slices.ContainsFunc(deploy.Spec.Template.Spec.Containers, func(container corev1.Container) bool {
+			return container.Name == containerName
+		}) {
+			containerName = "ovn-central"
+		}
+		restartMessage := fmt.Sprintf("corrupted %s container on %s to restart and remain unready", containerName, nodeName)
+		ginkgo.By("Waiting for the " + restartMessage)
+		framework.WaitUntil(time.Second, 60*time.Second, func(ctx context.Context) (bool, error) {
+			pods, err := deployClient.GetAllPodsContext(ctx, deploy)
 			if err != nil || len(pods.Items) != int(replicas) {
 				return false, err
 			}
@@ -566,13 +573,13 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 					continue
 				}
 				for _, status := range pod.Status.ContainerStatuses {
-					if status.Name == "ovn-central" && status.RestartCount > 0 {
+					if status.Name == containerName && status.RestartCount > 0 && !status.Ready {
 						return true, nil
 					}
 				}
 			}
 			return false, nil
-		}, "corrupted ovn-central member to restart")
+		}, restartMessage)
 		gotBirth, gotSize := getFileInfo(node, dbFileHost)
 		framework.ExpectEqual(gotBirth, corruptedBirth, "corrupted database birth time must remain unchanged")
 		framework.ExpectEqual(gotSize, corruptedSize, "corrupted database size must remain unchanged")
