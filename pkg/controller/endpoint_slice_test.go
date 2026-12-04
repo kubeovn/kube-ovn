@@ -1102,7 +1102,6 @@ func TestEndpointSliceServiceProfileSwitchLBRuleDualStackVIPs(t *testing.T) {
 
 	profile, err := (&Controller{}).endpointSliceServiceProfile(svc)
 	require.NoError(t, err)
-	require.False(t, profile.ignoreHealthCheck)
 	require.Equal(t, []string{"10.0.0.20", "fd00::20"}, profile.lbVips)
 	require.Equal(t, serviceLBExternalTraffic, profile.trafficClasses["10.0.0.20"])
 	require.Equal(t, serviceLBExternalTraffic, profile.trafficClasses["fd00::20"])

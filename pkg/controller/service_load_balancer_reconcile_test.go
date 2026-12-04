@@ -1089,6 +1089,8 @@ func TestSwitchLBRuleDualStackHealthCheckOnlyIPv4(t *testing.T) {
 			ctrl.OVNNbClient = nbClient
 			require.NoError(t, nbClient.CreateBareLogicalSwitch("subnet"))
 			require.NoError(t, nbClient.CreateLogicalRouter("vpc"))
+			portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+			require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", portName, "10.0.0.2,fd00::2", "00:00:00:00:00:02"))
 			ports := []discoveryv1.EndpointPort{{Name: new("web"), Protocol: new(corev1.ProtocolTCP), Port: new(int32(8080))}}
 			target := &corev1.ObjectReference{Namespace: "default", Name: "web-0"}
 			endpoints := []*discoveryv1.EndpointSlice{
