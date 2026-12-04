@@ -332,7 +332,48 @@ func (c *Controller) genVpcDNSDeployment(vpcDNS *kubeovnv1.VpcDns) (*v1.Deployme
 	setCoreDNSEnv(dep)
 	setVpcDNSInterface(dep, vpcDNS.Spec.Subnet, defaultSubnet)
 
+	// in non-primary CNI mode Kube-OVN does not manage eth0, so attach the VPC subnet through its NAD as eth0
+	if c.config.EnableNonPrimaryCNI {
+		subnet, err := c.subnetsLister.Get(vpcDNS.Spec.Subnet)
+		if err != nil {
+			klog.Errorf("failed to get subnet %s: %v", vpcDNS.Spec.Subnet, err)
+			return nil, err
+		}
+		provider, network, err := c.resolveVpcDNSSubnetProvider(subnet)
+		if err != nil {
+			return nil, err
+		}
+		// both attachments are configured through provider-keyed annotations, so they must not share a provider
+		if provider == nadProvider {
+			err := fmt.Errorf("subnet %s uses provider %s, which is also the nad-provider in %s; use a different NAD for the vpc-dns default VPC attachment", subnet.Name, provider, util.VpcDNSConfig)
+			klog.Error(err)
+			return nil, err
+		}
+		dep.Spec.Template.Annotations[util.DefaultNetworkAnnotation] = network
+		dep.Spec.Template.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] = subnet.Name
+	}
+
 	return dep, nil
+}
+
+func (c *Controller) resolveVpcDNSSubnetProvider(subnet *kubeovnv1.Subnet) (string, string, error) {
+	parts := strings.SplitN(subnet.Spec.Provider, ".", 3)
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] != util.OvnProvider {
+		return "", "", fmt.Errorf(
+			"invalid provider %q for internal subnet %s: expected <nad-name>.<nad-namespace>.ovn when non-primary CNI is enabled",
+			subnet.Spec.Provider, subnet.Name,
+		)
+	}
+
+	if _, err := c.netAttachLister.NetworkAttachmentDefinitions(parts[1]).Get(parts[0]); err != nil {
+		klog.Error(err)
+		return "", "", fmt.Errorf(
+			"failed to get net-attach-def %s/%s for internal subnet %s: %w",
+			parts[1], parts[0], subnet.Name, err,
+		)
+	}
+
+	return subnet.Spec.Provider, fmt.Sprintf("%s/%s", parts[1], parts[0]), nil
 }
 
 func (c *Controller) genVpcDNSSlr(vpcName, namespace string) (*kubeovnv1.SwitchLBRule, error) {
