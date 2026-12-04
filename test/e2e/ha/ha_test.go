@@ -165,7 +165,10 @@ func cmdClusterStatus(db string) string {
 	return fmt.Sprintf("ovn-appctl -t /var/run/ovn/ovn%s_db.ctl cluster/status %s", db, dbNames[db])
 }
 
-func dbHealthCheckCommand(dbFile string) string {
+func dbHealthCheckCommand(dbFile string, useLegacyCheck bool) string {
+	if useLegacyCheck {
+		return "ovsdb-tool check-cluster " + dbFile
+	}
 	return "python3 /kube-ovn/ovn-db-check.py " + dbFile
 }
 
@@ -429,10 +432,12 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.ExpectNoError(err)
 	framework.ExpectHaveLen(pods.Items, int(replicas))
 
-	// Use the same validator as the OVN health probe. A preserved zero-filled
-	// Raft tail is a supported recovery state even though raw check-cluster
-	// reports the truncated suffix as a semantic error.
-	checkCmd := dbHealthCheckCommand(dbFile)
+	// Use the validator available in the target image. A preserved zero-filled
+	// Raft tail is a supported recovery state in v1.15 and later even though
+	// raw check-cluster reports the truncated suffix as a semantic error.
+	// ovn-db-check.py was added to the image in v1.15. Keep the HA suite
+	// compatible with release-1.14 images by using the native validator there.
+	checkCmd := dbHealthCheckCommand(dbFile, f.VersionPriorTo(1, 15))
 	for _, pod := range pods.Items {
 		ginkgo.By("Waiting for db file " + dbFile + " on node " + pod.Spec.NodeName + " to be healthy before corruption")
 		var lastStdout, lastStderr string
