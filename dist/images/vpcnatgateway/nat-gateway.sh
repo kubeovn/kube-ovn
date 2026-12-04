@@ -403,25 +403,58 @@ function add_snat() {
         fi
     done
 }
+function flush_snat_conntrack() {
+    # Delete the conntrack entries that a SHARED_SNAT rule (eip, internalCIDR)
+    # translated, so established flows stop being SNATed once the rule is gone.
+    #
+    # An entry is matched by original source in internalCIDR and reply
+    # destination equal to the EIP. A FIP whose internal IP is inside
+    # internalCIDR and that shares the EIP produces outbound entries with the
+    # same tuple, so those sources are skipped: EXCLUSIVE_SNAT is evaluated
+    # before SHARED_SNAT, so their flows belong to the FIP, not to this rule.
+    local eip=$1
+    local internalCIDR=$2
+    local fipIps
+    fipIps=$($iptables_save_cmd -t nat | grep EXCLUSIVE_SNAT | grep -E -- "--to-source $eip(\$| )" |
+        sed -n 's/.* -s \([0-9.]*\)[/ ].*/\1/p' || true)
+    if [ -z "$fipIps" ]; then
+        conntrack -D --orig-src "$internalCIDR" --reply-dst "$eip" >/dev/null 2>&1 || true
+        return 0
+    fi
+    # conntrack cannot exclude sources, so delete the remaining ones one by one.
+    local src
+    for src in $(conntrack -L --orig-src "$internalCIDR" --reply-dst "$eip" 2>/dev/null |
+        awk '{for (i = 1; i <= NF; i++) if ($i ~ /^src=/) {print substr($i, 5); break}}' | sort -u || true); do
+        if echo "$fipIps" | grep -qxF -- "$src"; then
+            continue
+        fi
+        conntrack -D --orig-src "$src" --reply-dst "$eip" >/dev/null 2>&1 || true
+    done
+}
+
 function del_snat() {
+    # Lenient deletion (SNAT identity = (EIP, InternalCIDR)): delete the rule if
+    # it exists, then flush the conntrack entries it translated. The flush also
+    # runs when the rule is already gone, so a retried deletion still cleans up.
     # NOTE: Current SNAT CRD/controller path sends one rule per invocation.
     # The for-loop is currently of limited practical value.
     # TODO: Consider removing the for-loop and avoid cache optimizations driven only by loop batching.
     # make sure inited
     check_inited
     local all_shared_snat_rules
-    all_shared_snat_rules=$($iptables_save_cmd -t nat | grep SHARED_SNAT)
+    all_shared_snat_rules=$($iptables_save_cmd -t nat | grep SHARED_SNAT || true)
     for rule in "$@"
     do
         arr=(${rule//,/ })
         eip=(${arr[0]//\// })
         internalCIDR=${arr[1]}
         # check if already exist
-        ruleMatch=$(echo "$all_shared_snat_rules" | grep -w -- "-s $internalCIDR" | grep -E -- "--to-source $eip(\$| )" | head -1)
+        ruleMatch=$(echo "$all_shared_snat_rules" | grep -w -- "-s $internalCIDR" | grep -E -- "--to-source $eip(\$| )" | head -1 || true)
         if [ -n "$ruleMatch" ]; then
           ruleMatch=$(echo "$ruleMatch" | sed 's/^-A //')
           exec_cmd "$iptables_cmd -t nat -D $ruleMatch"
         fi
+        flush_snat_conntrack "$eip" "$internalCIDR"
     done
 }
 
