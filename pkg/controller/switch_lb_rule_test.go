@@ -303,7 +303,7 @@ func setupHandleDelSLRTest(t *testing.T, vpcName, subnetName, slrName, namespace
 		Vips:     []*kubeovnv1.Vip{{Name: subnetName}},
 	})
 	require.NoError(t, err)
-	fc.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).Return(nil)
+	fc.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).Return(nil).AnyTimes()
 
 	return fc
 }
@@ -388,7 +388,7 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted", subnetName)
 	})
 
-	t.Run("forged live service owner uid still cleans owner LB", func(t *testing.T) {
+	t.Run("forged live service owner uid skips stale cleanup", func(t *testing.T) {
 		fc := setupHandleDelSLRTest(t, vpcName, subnetName, slrName, namespace, tcpLBName)
 
 		svc, err := fc.fakeController.servicesLister.Services(namespace).Get(generateSvcName(slrName))
@@ -408,31 +408,6 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 			owner := metav1.GetControllerOf(cached)
 			return owner != nil && owner.UID == ref.UID
 		}, fakeInformerTimeout, time.Millisecond, "handler must observe the forged owner")
-
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(
-			[]ovnnb.LoadBalancerHealthCheck{{
-				UUID:        lbhcUUID1,
-				Vip:         vip1,
-				ExternalIDs: map[string]string{util.SwitchLBRuleSubnet: subnetName},
-			}}, nil,
-		)
-		fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).Return(
-			[]ovnnb.LoadBalancer{{
-				Name:        tcpLBName,
-				HealthCheck: []string{lbhcUUID1},
-				ExternalIDs: map[string]string{
-					serviceLBOwnerExternalID: ownerUID,
-					serviceLBOwnerKindID:     switchLBRuleLBOwnerKind,
-					serviceLBNamespaceID:     namespace,
-					serviceLBNameExternalID:  slrName,
-					serviceLBVersionID:       serviceLBVersion,
-				},
-			}}, nil,
-		)
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteHealthCheck(tcpLBName, lbhcUUID1).Return(nil)
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteIPPortMapping(tcpLBName, vip1).Return(nil)
-		fc.mockOvnClient.EXPECT().DeleteLoadBalancerHealthChecks(gomock.Any()).Return(nil)
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
 
 		info := &SwitchLBRuleInfo{Name: slrName, Namespace: namespace, UID: ownerUID, Vips: []string{vip1}}
 		require.NoError(t, fc.fakeController.handleDelSwitchLBRule(info))
@@ -598,4 +573,43 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 		_, err = fc.fakeController.config.KubeOvnClient.KubeovnV1().Vips().Get(context.Background(), subnetName, metav1.GetOptions{})
 		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted", subnetName)
 	})
+}
+
+func TestHandleDelSwitchLBRuleSkipsStaleDeleteAfterRecreate(t *testing.T) {
+	const (
+		ruleName = "recreated-slr"
+		ns       = metav1.NamespaceDefault
+	)
+	current := &kubeovnv1.SwitchLBRule{
+		Name: ruleName,
+		UID:  "new-uid",
+		Spec: kubeovnv1.SwitchLBRuleSpec{
+			Namespace: ns,
+			Vip:       "10.0.0.10",
+		},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{SwitchLBRules: []*kubeovnv1.SwitchLBRule{current}})
+	require.NoError(t, err)
+
+	info := &SwitchLBRuleInfo{Name: ruleName, Namespace: ns, UID: "old-uid", Vips: []string{"10.0.0.10:80"}}
+	require.NoError(t, fc.fakeController.handleDelSwitchLBRule(info))
+
+	for _, action := range fc.kubeClient.Actions() {
+		require.NotEqual(t, "delete", action.GetVerb(), "stale delete must not delete the recreated Service")
+	}
+}
+
+func TestHandleDelSwitchLBRuleUsesAPIServerWhenListerIsStale(t *testing.T) {
+	const ruleName = "api-current-slr"
+	current := &kubeovnv1.SwitchLBRule{
+		Name: ruleName,
+		UID:  "new-uid",
+		Spec: kubeovnv1.SwitchLBRuleSpec{Namespace: metav1.NamespaceDefault},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{SwitchLBRules: []*kubeovnv1.SwitchLBRule{current}})
+	require.NoError(t, err)
+	require.NoError(t, fc.fakeInformers.switchLBRuleInformer.Informer().GetStore().Delete(current))
+
+	info := &SwitchLBRuleInfo{Name: ruleName, Namespace: metav1.NamespaceDefault, UID: "old-uid"}
+	require.NoError(t, fc.fakeController.handleDelSwitchLBRule(info))
 }
