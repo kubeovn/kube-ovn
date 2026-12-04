@@ -277,6 +277,17 @@ entries:
     - kube-ovn-v1.16.0.tgz
     version: v1.16.0
   - apiVersion: v2
+    appVersion: 1.15.37
+    created: "2026-12-04T10:05:20.272037084Z"
+    description: Helm chart for Kube-OVN
+    digest: 7338e3a56a99e236f2982a7f21397e7a4e35b425d9bef6cee725d6d5f96c9848
+    kubeVersion: '>= 1.29.0-0'
+    name: kube-ovn
+    type: application
+    urls:
+    - kube-ovn-v1.15.37.tgz
+    version: v1.15.37
+  - apiVersion: v2
     appVersion: 1.15.36
     created: "2026-11-29T08:04:44.561602285Z"
     description: Helm chart for Kube-OVN
@@ -2008,6 +2019,17 @@ entries:
     - kube-ovn-v2-v1.16.0.tgz
     version: v1.16.0
   - apiVersion: v2
+    appVersion: 1.15.37
+    created: "2026-12-04T10:05:20.633460938Z"
+    description: Helm chart for Kube-OVN
+    digest: ff70cd2ee1c4330a65434c3e5370494f6e7e7b610530b922b16c4daaaa6940bb
+    kubeVersion: '>= 1.29.0-0'
+    name: kube-ovn-v2
+    type: application
+    urls:
+    - kube-ovn-v2-v1.15.37.tgz
+    version: v1.15.37
+  - apiVersion: v2
     appVersion: 1.15.36
     created: "2026-11-29T08:04:44.721951009Z"
     description: Helm chart for Kube-OVN
@@ -2821,4 +2843,4 @@ entries:
     urls:
     - kube-ovn-v2-1.14.0.tgz
     version: 1.14.0
-generated: "2026-12-04T09:25:45.800749024Z"
+generated: "2026-12-04T10:05:20.634188273Z"
