@@ -159,6 +159,7 @@ type Controller struct {
 	addSwitchLBRuleQueue    workqueue.TypedRateLimitingInterface[string]
 	updateSwitchLBRuleQueue workqueue.TypedRateLimitingInterface[*SlrInfo]
 	delSwitchLBRuleQueue    workqueue.TypedRateLimitingInterface[*SlrInfo]
+	switchLBRuleKeyMutex    keymutex.KeyMutex
 
 	vpcDNSLister           kubeovnlister.VpcDnsLister
 	vpcDNSSynced           cache.InformerSynced
@@ -609,6 +610,7 @@ func Run(ctx context.Context, config *Configuration) {
 		endpointSlicesSynced:          endpointSliceInformer.Informer().HasSynced,
 		addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue[string]("UpdateEndpointSlice", nil),
 		epKeyMutex:                    keymutex.NewHashed(numKeyLocks),
+		switchLBRuleKeyMutex:          keymutex.NewHashed(numKeyLocks),
 
 		deploymentsLister: deploymentInformer.Lister(),
 		deploymentsSynced: deploymentInformer.Informer().HasSynced,

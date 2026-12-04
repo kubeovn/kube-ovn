@@ -24,6 +24,7 @@ import (
 type SlrInfo struct {
 	Name       string
 	Namespace  string
+	UID        string
 	IsRecreate bool
 	Vips       []string
 	// LoadBalancerNames preserves the owning VPC's LB set if the Service disappears before deletion is handled.
@@ -48,6 +49,7 @@ func NewSlrInfo(slr *kubeovnv1.SwitchLBRule) *SlrInfo {
 	return &SlrInfo{
 		Name:      slr.Name,
 		Namespace: namespace,
+		UID:       string(slr.UID),
 		Vips:      vips,
 	}
 }
@@ -117,6 +119,12 @@ func (c *Controller) enqueueDeleteSwitchLBRule(obj any) {
 }
 
 func (c *Controller) handleAddOrUpdateSwitchLBRule(key string) error {
+	c.switchLBRuleKeyMutex.LockKey(key)
+	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(key) }()
+	return c.handleAddOrUpdateSwitchLBRuleLocked(key)
+}
+
+func (c *Controller) handleAddOrUpdateSwitchLBRuleLocked(key string) error {
 	klog.V(3).Infof("handleAddOrUpdateSwitchLBRule %s", key)
 
 	var (
@@ -225,7 +233,21 @@ func (c *Controller) handleAddOrUpdateSwitchLBRule(key string) error {
 }
 
 func (c *Controller) handleDelSwitchLBRule(info *SlrInfo) error {
+	c.switchLBRuleKeyMutex.LockKey(info.Name)
+	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(info.Name) }()
+	return c.handleDelSwitchLBRuleLocked(info)
+}
+
+func (c *Controller) handleDelSwitchLBRuleLocked(info *SlrInfo) error {
 	klog.V(3).Infof("handleDelSwitchLBRule %s", info.Name)
+	current, currentErr := c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(context.Background(), info.Name, metav1.GetOptions{})
+	if currentErr == nil && info.UID != "" && string(current.UID) != info.UID {
+		klog.Infof("skip stale delete for SwitchLBRule %s with uid %s, current uid is %s", info.Name, info.UID, current.UID)
+		return nil
+	}
+	if currentErr != nil && !k8serrors.IsNotFound(currentErr) {
+		return fmt.Errorf("get current SwitchLBRule %s before deletion: %w", info.Name, currentErr)
+	}
 
 	subnetForVip, vpcLBNames, err := c.prepareSwitchLBRuleDeletion(info)
 	if err != nil {
@@ -246,14 +268,25 @@ func (c *Controller) prepareSwitchLBRuleDeletion(info *SlrInfo) (string, set.Set
 	name := generateSvcName(info.Name)
 	subnetForVip := ""
 	vpcForSlr := ""
-	if svc, err := c.servicesLister.Services(info.Namespace).Get(name); err == nil {
-		subnetForVip = svc.Annotations[util.LogicalSwitchAnnotation]
-		vpcForSlr = svc.Annotations[util.VpcAnnotation]
-		if vpcForSlr == "" {
-			vpcForSlr = svc.Annotations[util.LogicalRouterAnnotation]
+	var liveSvc *corev1.Service
+	if liveSvc, err := c.config.KubeClient.CoreV1().Services(info.Namespace).Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+		if owner := metav1.GetControllerOf(liveSvc); owner != nil && owner.Kind == "SwitchLBRule" && owner.Name == info.Name && info.UID != "" && string(owner.UID) != info.UID {
+			klog.Infof("skip stale delete for SwitchLBRule %s because Service %s/%s belongs to uid %s", info.Name, info.Namespace, name, owner.UID)
+			return subnetForVip, nil, nil
 		}
+		subnetForVip = liveSvc.Annotations[util.LogicalSwitchAnnotation]
+		vpcForSlr = liveSvc.Annotations[util.VpcAnnotation]
+		if vpcForSlr == "" {
+			vpcForSlr = liveSvc.Annotations[util.LogicalRouterAnnotation]
+		}
+	} else if !k8serrors.IsNotFound(err) {
+		return "", nil, fmt.Errorf("get Service %s/%s before SwitchLBRule deletion: %w", info.Namespace, name, err)
 	}
-	if err := c.config.KubeClient.CoreV1().Services(info.Namespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+	deleteOptions := metav1.DeleteOptions{}
+	if liveSvc != nil {
+		deleteOptions.Preconditions = &metav1.Preconditions{UID: &liveSvc.UID, ResourceVersion: &liveSvc.ResourceVersion}
+	}
+	if err := c.config.KubeClient.CoreV1().Services(info.Namespace).Delete(context.Background(), name, deleteOptions); err != nil && !k8serrors.IsNotFound(err) {
 		klog.Errorf("failed to delete service %s, err: %v", name, err)
 		return "", nil, err
 	}
@@ -453,15 +486,17 @@ func (c *Controller) sharedServiceVIPs(info *SlrInfo, vpcLBNames set.Set[string]
 }
 
 func (c *Controller) handleUpdateSwitchLBRule(info *SlrInfo) error {
+	c.switchLBRuleKeyMutex.LockKey(info.Name)
+	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(info.Name) }()
 	klog.V(3).Infof("handleUpdateSwitchLBRule %s", info.Name)
 	if info.IsRecreate {
-		if err := c.handleDelSwitchLBRule(info); err != nil {
+		if err := c.handleDelSwitchLBRuleLocked(info); err != nil {
 			klog.Errorf("failed to update switchLBRule, %s", err)
 			return err
 		}
 	}
 
-	if err := c.handleAddOrUpdateSwitchLBRule(info.Name); err != nil {
+	if err := c.handleAddOrUpdateSwitchLBRuleLocked(info.Name); err != nil {
 		klog.Errorf("failed to update switchLBRule, %s", err)
 		return err
 	}
