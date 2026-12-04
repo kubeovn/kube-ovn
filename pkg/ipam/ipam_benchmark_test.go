@@ -400,14 +400,14 @@ func newStringSet() *stringSet {
 }
 
 func (s *stringSet) Add(item string) {
-	s.Set.Insert(item)
+	s.Insert(item)
 }
 
 func (s *stringSet) Pop() (string, bool) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	for item := range s.Set {
-		s.Set.Delete(item)
+		s.Delete(item)
 		return item, true
 	}
 	return "", false

@@ -651,5 +651,9 @@ func getIPFamilies(vip string) (families []corev1.IPFamily, policy corev1.IPFami
 	if ipFamilies.Len() > 1 {
 		policy = corev1.IPFamilyPolicyPreferDualStack
 	}
-	return slices.Sorted(ipFamilies.All()), policy
+	families = slices.Sorted(ipFamilies.All())
+	if families == nil {
+		families = []corev1.IPFamily{}
+	}
+	return families, policy
 }

@@ -970,7 +970,7 @@ func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.Label
 	return ports, subnets, nil
 }
 
-func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *metav1.LabelSelector, providers set.Set[string], podNames set.Set[string]) ([]string, error) {
+func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *metav1.LabelSelector, providers, podNames set.Set[string]) ([]string, error) {
 	sel, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return nil, fmt.Errorf("error creating label selector, %w", err)
