@@ -34,7 +34,8 @@ func (a *Application) addDiagnosticCommands() {
 	a.root.AddCommand(&cobra.Command{Use: "restart", Short: "Restart all Kube-OVN components in dependency order", Args: cobra.NoArgs, RunE: a.run(a.reload)})
 	parent := &cobra.Command{Use: "diagnose", Short: "Check the environment, configuration and network connectivity"}
 	parent.AddCommand(&cobra.Command{Use: "environment", Short: "Run the image environment checker on every node", Args: cobra.NoArgs, RunE: a.run(a.environmentCheck)})
-	for _, mode := range []string{"cluster", "node", "subnet", "connectivity", "load-balancers"} {
+	parent.AddCommand(&cobra.Command{Use: "load-balancers", Short: "Report OVN load balancer ownership and attachments as JSON", Args: cobra.NoArgs, RunE: a.run(a.inventoryLoadBalancers)})
+	for _, mode := range []string{"cluster", "node", "subnet", "connectivity"} {
 		a.addDiagnosticMode(parent, mode)
 	}
 	a.root.AddCommand(parent)
@@ -46,7 +47,7 @@ func (a *Application) addDiagnosticMode(parent *cobra.Command, mode string) {
 	command := &cobra.Command{Use: mode, Short: "Check " + mode + " configuration and active connectivity"}
 	flags := command.Flags()
 	flags.BoolVar(&options.skipKubeProxy, "skip-kube-proxy", os.Getenv("WITHOUT_KUBE_PROXY") == "true", "Skip kube-proxy checks (default from WITHOUT_KUBE_PROXY)")
-	if mode != "connectivity" && mode != "load-balancers" {
+	if mode != "connectivity" {
 		flags.BoolVar(&options.readOnly, "read-only", false, "Check configuration without creating probe resources or sending traffic")
 		flags.StringArrayVar(&options.externalAddresses, "external-address", nil, "External IP address to ping (repeatable; disabled by default)")
 	}
@@ -99,9 +100,6 @@ func (a *Application) addDiagnosticMode(parent *cobra.Command, mode string) {
 		return nil
 	}
 	command.RunE = a.run(func(ctx context.Context, client *Client, args []string) error {
-		if mode == "load-balancers" {
-			return a.inventoryLoadBalancers(ctx, client)
-		}
 		internalMode, value := mode, ""
 		if mode == "cluster" {
 			internalMode = "all"
