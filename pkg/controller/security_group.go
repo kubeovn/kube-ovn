@@ -12,7 +12,6 @@ import (
 
 	"github.com/cnf/structhash"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -92,7 +91,8 @@ func (c *Controller) syncSecurityGroup() error {
 	for _, sg := range sgs {
 		validationErr := c.validateSgRule(sg.DeepCopy())
 		// Upgrade existing base ACLs even when legacy rules fail validation.
-		if err := c.syncSgBaseACLs(sg.Name, validationErr == nil); err != nil {
+		repairMissing := validationErr == nil || strings.Contains(validationErr.Error(), "failed to get remote sg")
+		if err := c.syncSgBaseACLs(sg.Name, repairMissing); err != nil {
 			return fmt.Errorf("sync base ACLs for security group %s: %w", sg.Name, err)
 		}
 		// Invalid legacy objects must not prevent the controller from starting.
