@@ -74,6 +74,7 @@ IPSEC_CERT_DURATION=${IPSEC_CERT_DURATION:-63072000} # 2 years in seconds
 CERT_MANAGER_ISSUER_NAME=${CERT_MANAGER_ISSUER_NAME:-kube-ovn}
 ENABLE_ANP=${ENABLE_ANP:-false}
 ENABLE_DNS_NAME_RESOLVER=${ENABLE_DNS_NAME_RESOLVER:-false}
+MAC_LEARNING_FALLBACK=${MAC_LEARNING_FALLBACK:-true}
 SET_GENEVE_TX_OFF=${SET_GENEVE_TX_OFF:-false}
 SET_VXLAN_TX_OFF=${SET_VXLAN_TX_OFF:-false}
 HOST_TUNNEL_SRC=${HOST_TUNNEL_SRC:-false}
@@ -270,6 +271,7 @@ echo "Enable Networkpolicy: $ENABLE_NP"
 echo "Enable ACL Sampling:  $ENABLE_ACL_SAMPLING"
 echo "Enable EIP and SNAT:  $ENABLE_EIP_SNAT"
 echo "Enable Mirror:        $ENABLE_MIRROR"
+echo "MAC Learning Fallback:$MAC_LEARNING_FALLBACK"
 echo "Enable Tunnel Notrack:$ENABLE_TUNNEL_NOTRACK"
 echo "-------------------------------"
 
@@ -9602,6 +9604,7 @@ ${IPSEC_CLEANUP_INIT}
           - --enable-nm-helper=$ENABLE_NM_HELPER
           - --enable-recompute=$ENABLE_RECOMPUTE
           - --secure-serving=${SECURE_SERVING}
+          - --mac-learning-fallback=$MAC_LEARNING_FALLBACK
           - --set-geneve-tx-off=$SET_GENEVE_TX_OFF
           - --set-vxlan-tx-off=$SET_VXLAN_TX_OFF
           - --host-tunnel-src=$HOST_TUNNEL_SRC
