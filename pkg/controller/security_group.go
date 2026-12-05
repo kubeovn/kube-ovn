@@ -103,6 +103,14 @@ func (c *Controller) syncSecurityGroup() error {
 			if err := c.handleAddOrUpdateSg(sg.Name, true); err != nil {
 				klog.Errorf("failed to sync security group %s: %v", sg.Name, err)
 			}
+			continue
+		}
+		// Install the current base ACLs even when the group's rules are already in sync.
+		// This repairs older priorities without detaching any user rules.
+		for _, direction := range []ovnnb.ACLDirection{ovnnb.ACLDirectionToLport, ovnnb.ACLDirectionFromLport} {
+			if err := c.createSgBaseACL(sg.Name, direction); err != nil {
+				return fmt.Errorf("sync base ACLs for security group %s, direction %s: %w", sg.Name, direction, err)
+			}
 		}
 	}
 	return nil
