@@ -1756,6 +1756,20 @@
  * zhangzujian
  * 张祖建
 
+## v1.15.37 (2026-12-04)
+
+ * [0c44450b1](https://github.com/kubeovn/kube-ovn/commit/0c44450b1ec0560065b0ec1543b278c7e0bece8d) release v1.15.37
+ * [f8d5b4e13](https://github.com/kubeovn/kube-ovn/commit/f8d5b4e1356c1e30cdfe6ad4ac04a8a07c4d5414) [release-1.15] fix: reconcile IP subnet labels on controller upgrade (#8204)
+ * [fb24c2fdd](https://github.com/kubeovn/kube-ovn/commit/fb24c2fdd14ae49a8b6c68d18dc9e2c70222597f) [release-1.15] fix: manage dynamic subnet labels when an IP changes subnet (#8201)
+ * [96622cd4f](https://github.com/kubeovn/kube-ovn/commit/96622cd4ff520486c3b0c95ff5431c464b4bc354) [release-1.15] revert(underlay): remove VLAN interface preservation (#8173)
+ * [1643275c5](https://github.com/kubeovn/kube-ovn/commit/1643275c5fb01aa961ec943c7c50c9df7988273a) [release-1.15] fix(underlay): wait for localnet patch port before IPv6 DAD (#8170)
+ * [df6f5403d](https://github.com/kubeovn/kube-ovn/commit/df6f5403d6247b0314f030269af93d7b7c19fee2) prepare for next release
+
+### Contributors
+
+ * zhangzujian
+ * 张祖建
+
 ## v1.15.36 (2026-11-29)
 
  * [55d9920e5](https://github.com/kubeovn/kube-ovn/commit/55d9920e568a183d5db4a23633a70a95e1212115) release v1.15.36
@@ -2982,6 +2996,25 @@
  * renovate[bot]
  * xieyanker
  * zbb88888
+ * zhangzujian
+ * 张祖建
+
+## v1.14.48 (2026-12-04)
+
+ * [af6836696](https://github.com/kubeovn/kube-ovn/commit/af6836696235cdf72e8b35387e079391be22d1ee) release v1.14.48
+ * [990e0defb](https://github.com/kubeovn/kube-ovn/commit/990e0defb7ba870a829241b991351598a5783b43) [release-1.14] fix: reconcile IP subnet labels on controller upgrade (#8203)
+ * [59219781b](https://github.com/kubeovn/kube-ovn/commit/59219781bb0bb2c60d0a12a669205a0d840c0538) [release-1.14] fix: manage dynamic subnet labels when an IP changes subnet (#8202)
+ * [9cc062700](https://github.com/kubeovn/kube-ovn/commit/9cc062700a625fdf35dd69b32a10cd7258f693bc) [release-1.14] fix(deps): update Kubernetes patch dependencies (#8126)
+ * [2d4763982](https://github.com/kubeovn/kube-ovn/commit/2d47639826d3bf2dfdc461c996a8914379492dfe) fix(deps): update containerd to v2.4.2 (release-1.14) (#8059)
+ * [d3c1ecacf](https://github.com/kubeovn/kube-ovn/commit/d3c1ecacf551174a378a8d1488c5570987d7779f) fix(deps): update golang (release-1.14) (#8018)
+ * [698ab574d](https://github.com/kubeovn/kube-ovn/commit/698ab574d98eadee499737ce2c4e4aaddb75eaf3) [release-1.14] fix(deps): update OpenTelemetry to v1.47.0 (#8008)
+ * [4b8fd6ebc](https://github.com/kubeovn/kube-ovn/commit/4b8fd6ebca32e056d598b2126718ec3415a8d37d) [release-1.14] fix(deps): update Go 1.26.11 and golang.org/x modules (#8011)
+ * [7dd9d0b91](https://github.com/kubeovn/kube-ovn/commit/7dd9d0b912393390485f07deb0c5916256018de6) fix(deps): update Go version and dependencies (#7918)
+ * [660c8d564](https://github.com/kubeovn/kube-ovn/commit/660c8d5642ee8e3a0e30b9bc312eb04dfdb82ece) fix: route terminating ippools to the delete queue on informer list (#7697)
+ * [2a5a7d83f](https://github.com/kubeovn/kube-ovn/commit/2a5a7d83fbbf9e5d80ef27c1ffff47ba0fa3acbd) prepare for next release
+
+### Contributors
+
  * zhangzujian
  * 张祖建
 
