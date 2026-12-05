@@ -34,6 +34,7 @@ func (a *Application) addDiagnosticCommands() {
 	a.root.AddCommand(&cobra.Command{Use: "restart", Short: "Restart all Kube-OVN components in dependency order", Args: cobra.NoArgs, RunE: a.run(a.reload)})
 	parent := &cobra.Command{Use: "diagnose", Short: "Check the environment, configuration and network connectivity"}
 	parent.AddCommand(&cobra.Command{Use: "environment", Short: "Run the image environment checker on every node", Args: cobra.NoArgs, RunE: a.run(a.environmentCheck)})
+	parent.AddCommand(&cobra.Command{Use: "load-balancers", Short: "Report OVN load balancer ownership and attachments as JSON", Args: cobra.NoArgs, RunE: a.run(a.inventoryLoadBalancers)})
 	for _, mode := range []string{"cluster", "node", "subnet", "connectivity"} {
 		a.addDiagnosticMode(parent, mode)
 	}
