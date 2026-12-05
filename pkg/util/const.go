@@ -162,9 +162,9 @@ const (
 	// User rules occupy OVN priorities 2100 through 18483.
 	SecurityGroupHighestPriority = "18484"
 	// User rules subtract their API priority (at least 1) from the upper bound.
-	SecurityGroupBasePriority    = SecurityGroupHighestPriority
-	SecurityGroupAllowPriority   = "2004"
-	SecurityGroupDropPriority    = "2003"
+	SecurityGroupBasePriority  = SecurityGroupHighestPriority
+	SecurityGroupAllowPriority = "2004"
+	SecurityGroupDropPriority  = "2003"
 
 	// SecurityGroup API limits for priority and tier
 	SecurityGroupPriorityMax = 16384
