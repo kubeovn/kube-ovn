@@ -1837,6 +1837,81 @@ func TestHandleDeletePodRetriesOrphanedVMPortIPLookupFailure(t *testing.T) {
 	assertNoPodEvent(t, fc.fakeController)
 }
 
+func TestHandleDeletePodKeepsSharedNADVMIPs(t *testing.T) {
+	pod, subnet := podEventFixture()
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: kubevirtv1.SchemeGroupVersion.String(),
+		Kind:       util.KindVirtualMachineInstance, Name: "test-vm",
+	}}
+	portNames := []string{
+		"test-vm.default.shared.default.ovn",
+		"test-vm.default.shared.default.ovn.pod34a0261db67",
+		"test-vm.default.removed.default.ovn.pode1f79758cc4",
+	}
+	var ips []*kubeovnv1.IP
+	var ports []ovnnb.LogicalSwitchPort
+	for _, name := range portNames {
+		ips = append(ips, &kubeovnv1.IP{Name: name, Spec: kubeovnv1.IPSpec{
+			PodName: "test-vm", Namespace: pod.Namespace, Subnet: subnet.Name,
+		}})
+		ports = append(ports, ovnnb.LogicalSwitchPort{Name: name})
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}, IPs: ips,
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.EnableKeepVMIP = true
+	require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, nil))
+	for i, name := range portNames {
+		_, _, _, err := c.ipam.GetStaticAddress("default/test-vm", name, fmt.Sprintf("10.0.0.%d", i+2), nil, subnet.Name, false)
+		require.NoError(t, err)
+	}
+
+	ctrl := gomock.NewController(t)
+	vmis := kubecli.NewMockVirtualMachineInstanceInterface(ctrl)
+	vms := kubecli.NewMockVirtualMachineInterface(ctrl)
+	client := kubecli.NewMockKubevirtClient(ctrl)
+	client.EXPECT().VirtualMachineInstance("default").Return(vmis).AnyTimes()
+	vmis.EXPECT().Get(gomock.Any(), "test-vm", gomock.Any()).Return(&kubevirtv1.VirtualMachineInstance{
+		Status: kubevirtv1.VirtualMachineInstanceStatus{ActivePods: map[types.UID]string{pod.UID: "node1"}},
+	}, nil).AnyTimes()
+	client.EXPECT().VirtualMachine("default").Return(vms).AnyTimes()
+	vm := &kubevirtv1.VirtualMachine{Spec: kubevirtv1.VirtualMachineSpec{Template: vmTemplate([]kubevirtv1.Network{
+		{Name: "primary", Multus: &kubevirtv1.MultusNetwork{NetworkName: "shared", Default: true}},
+		{Name: "secondary-a", Multus: &kubevirtv1.MultusNetwork{NetworkName: "default/shared"}},
+	}, map[string]string{util.LogicalSwitchAnnotation: subnet.Name})}}
+	vms.EXPECT().Get(gomock.Any(), "test-vm", gomock.Any()).Return(vm, nil).AnyTimes()
+	c.config.KubevirtClient = client
+
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/test-vm"}).Return(ports, nil)
+	for _, name := range portNames {
+		fc.mockOvnClient.EXPECT().CleanLogicalSwitchPortMigrateOptions(name).Return(nil)
+	}
+	for _, name := range portNames[:2] {
+		fc.mockOvnClient.EXPECT().RemovePortFromPortGroups(name).Return(nil)
+	}
+	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(portNames[2]).Return(nil)
+	storeDeletingPod(c, pod)
+
+	require.NoError(t, c.handleDeletePod("default/test-pod"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, name := range portNames[:2] {
+		_, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+	}
+	_, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, portNames[2], metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err))
+	addresses := c.ipam.GetPodAddress("default/test-vm")
+	require.Len(t, addresses, 2)
+	for _, address := range addresses {
+		require.Contains(t, []string{"10.0.0.2", "10.0.0.3"}, address.IP)
+	}
+}
+
 func TestHandleDeletePodReportsStatefulSetOwnerCheckStage(t *testing.T) {
 	pod, subnet := podEventFixture()
 	pod.Name = "test-sts-0"

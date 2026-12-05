@@ -3226,26 +3226,10 @@ func (c *Controller) getVMOrphanedAttachmentPorts(namespace, vmName string, exis
 		return nil
 	}
 
-	// Build expected port names from VM spec in a single pass (pattern from gc.go:1108-1145)
-	expectedPorts := make(map[string]bool)
-	defaultMultus := false
-	hasMultusNetwork := false
-	for _, network := range vm.Spec.Template.Spec.Networks {
-		if network.Multus == nil {
-			continue
-		}
-		if network.Multus.Default {
-			defaultMultus = true
-		}
-		if network.Multus.NetworkName != "" {
-			hasMultusNetwork = true
-			items := strings.Split(network.Multus.NetworkName, "/")
-			if len(items) != 2 {
-				items = []string{namespace, items[0]}
-			}
-			provider := fmt.Sprintf("%s.%s.%s", items[1], items[0], util.OvnProvider)
-			expectedPorts[ovs.PodNameToPortName(vmName, namespace, provider)] = true
-		}
+	attachmentPorts, defaultMultus := vmAttachmentPortNames(vmName, namespace, vm.Spec.Template.Spec.Networks)
+	expectedPorts := make(map[string]bool, len(attachmentPorts)+1)
+	for _, portName := range attachmentPorts {
+		expectedPorts[portName] = true
 	}
 	if !defaultMultus {
 		expectedPorts[ovs.PodNameToPortName(vmName, namespace, util.OvnProvider)] = true
@@ -3253,7 +3237,7 @@ func (c *Controller) getVMOrphanedAttachmentPorts(namespace, vmName string, exis
 
 	// If VM spec has no multus networks, skip detection to avoid
 	// false positives for VMs that only use template annotations.
-	if !hasMultusNetwork {
+	if len(attachmentPorts) == 0 {
 		return nil
 	}
 
