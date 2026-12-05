@@ -44,6 +44,7 @@ func TestSecurityGroupDHCPv6PrecedesDrop(t *testing.T) {
 		{name: "controller startup", useTables: true, upgrade: true},
 		{name: "controller startup with missing remote group", useTables: true, upgrade: true, missingRemote: true},
 		{name: "controller startup with missing DHCPv6 ACL", useTables: true, upgrade: true, missingDHCPv6: true},
+		{name: "controller startup with missing remote and DHCPv6 ACL", useTables: true, upgrade: true, missingRemote: true, missingDHCPv6: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sg := group.DeepCopy()

@@ -92,7 +92,7 @@ func (c *Controller) syncSecurityGroup() error {
 	for _, sg := range sgs {
 		validationErr := c.validateSgRule(sg.DeepCopy())
 		// Upgrade existing base ACLs even when legacy rules fail validation.
-		if err := c.syncSgBaseACLs(sg.Name, validationErr == nil); err != nil {
+		if err := c.syncSgBaseACLs(sg.Name); err != nil {
 			return fmt.Errorf("sync base ACLs for security group %s: %w", sg.Name, err)
 		}
 		// Invalid legacy objects must not prevent the controller from starting.
@@ -388,7 +388,7 @@ func (c *Controller) createSgDenyAllACL(sgName string) error {
 	return c.createMissingSecurityGroupACLs(pgName, acls...)
 }
 
-func (c *Controller) syncSgBaseACLs(sgName string, repairMissing bool) error {
+func (c *Controller) syncSgBaseACLs(sgName string) error {
 	if c.OVNNbTables == nil {
 		return nil
 	}
@@ -425,9 +425,7 @@ func (c *Controller) syncSgBaseACLs(sgName string, repairMissing bool) error {
 			legacy.Priority = legacyPriority
 			old := existing[aclIdentity(&legacy)]
 			if old == nil {
-				if repairMissing {
-					missing = append(missing, desired)
-				}
+				missing = append(missing, desired)
 				continue
 			}
 			updated := &ovnnb.ACL{UUID: old.UUID, Priority: desired.Priority}
