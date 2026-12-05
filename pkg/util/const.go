@@ -159,9 +159,10 @@ const (
 	VxlanNic  = "vxlan_sys_4789"
 	GeneveNic = "genev_sys_6081"
 
-	// Allow 16384 priorities with base set to 2100.
+	// User rules occupy OVN priorities 2100 through 18483.
 	SecurityGroupHighestPriority = "18484"
-	SecurityGroupBasePriority    = "2005"
+	// User rules subtract their API priority (at least 1) from the upper bound.
+	SecurityGroupBasePriority    = SecurityGroupHighestPriority
 	SecurityGroupAllowPriority   = "2004"
 	SecurityGroupDropPriority    = "2003"
 
