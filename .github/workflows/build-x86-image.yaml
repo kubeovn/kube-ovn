@@ -285,6 +285,7 @@ jobs:
         run: |
           python3 hack/test-ipsec-container.py
           bash dist/images/install-cni-security_test.sh
+          bash dist/images/install-mac-learning_test.sh
           bash -n dist/images/install.sh
           git diff --check
 
