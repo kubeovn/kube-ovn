@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
@@ -20,7 +21,7 @@ func TestSecurityGroupDHCPv6PrecedesDrop(t *testing.T) {
 	pgName := ovs.GetSgPortGroupName(sgName)
 	tier := util.ConvertSGTierToOvnTier(util.SecurityGroupAPITierMinimum)
 	dhcpMatch := "inport == @" + pgName + " && udp.src == 546 && udp.dst == 547 && ip6"
-	sg := &kubeovnv1.SecurityGroup{Name: sgName, Spec: kubeovnv1.SecurityGroupSpec{
+	group := &kubeovnv1.SecurityGroup{Name: sgName, Spec: kubeovnv1.SecurityGroupSpec{
 		Tier: util.SecurityGroupAPITierMinimum,
 		EgressRules: []kubeovnv1.SecurityGroupRule{{
 			IPVersion:     "ipv6",
@@ -31,29 +32,60 @@ func TestSecurityGroupDHCPv6PrecedesDrop(t *testing.T) {
 			Policy:        kubeovnv1.SgPolicyDrop,
 		}},
 	}}
-	for _, mode := range []string{"legacy client", "table provider", "controller startup"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		useTables     bool
+		upgrade       bool
+		missingRemote bool
+		missingDHCPv6 bool
+	}{
+		{name: "legacy client"},
+		{name: "table provider", useTables: true},
+		{name: "controller startup", useTables: true, upgrade: true},
+		{name: "controller startup with missing remote group", useTables: true, upgrade: true, missingRemote: true},
+		{name: "controller startup with missing DHCPv6 ACL", useTables: true, upgrade: true, missingDHCPv6: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sg := group.DeepCopy()
 			client := newInMemoryOVNNbClient(t)
 			controller := &Controller{OVNNbClient: client}
-			if mode != "legacy client" {
+			if tc.useTables {
 				controller.OVNNbTables = client
 			}
 			require.NoError(t, client.CreatePortGroup(pgName, nil))
 			require.NoError(t, controller.updateSgACL(sg, direction))
 
-			if mode == "controller startup" {
-				legacy := securityGroupACL(pgName, direction, 2005, dhcpMatch, ovnnb.ACLActionAllowRelated, tier)
-				require.NoError(t, client.CreateAcls(pgName, "pg", legacy))
+			if tc.upgrade {
+				var missingMatch string
+				if tc.missingDHCPv6 {
+					missingMatch = dhcpMatch
+				}
+				createLegacySgBaseACLs(t, client, pgName, missingMatch, tier)
+				if tc.missingRemote {
+					sg.Spec.EgressRules = append(sg.Spec.EgressRules, kubeovnv1.SecurityGroupRule{
+						IPVersion: "ipv6", Priority: 2, RemoteType: kubeovnv1.SgRemoteTypeSg,
+						RemoteSecurityGroup: "removed", Protocol: kubeovnv1.SgProtocolALL, Policy: kubeovnv1.SgPolicyDrop,
+					})
+				}
 				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 				require.NoError(t, indexer.Add(sg))
 				controller.sgsLister = kubeovnlister.NewSecurityGroupLister(indexer)
-				require.NoError(t, controller.syncSecurityGroup())
+				controller.sgKeyMutex = keymutex.NewHashed(0)
 				pg, err := client.GetPortGroup(pgName, false)
 				require.NoError(t, err)
 				require.NoError(t, controller.syncSecurityGroup())
 				resynced, err := client.GetPortGroup(pgName, false)
 				require.NoError(t, err)
-				require.ElementsMatch(t, pg.ACLs, resynced.ACLs)
+				if tc.missingDHCPv6 {
+					require.Len(t, resynced.ACLs, len(pg.ACLs)+1)
+					require.Subset(t, resynced.ACLs, pg.ACLs)
+				} else {
+					require.ElementsMatch(t, pg.ACLs, resynced.ACLs)
+				}
+				require.NoError(t, controller.syncSecurityGroup())
+				repeated, err := client.GetPortGroup(pgName, false)
+				require.NoError(t, err)
+				require.ElementsMatch(t, resynced.ACLs, repeated.ACLs)
 			} else {
 				require.NoError(t, controller.createSgBaseACL(sgName, direction))
 			}
@@ -71,11 +103,27 @@ func TestSecurityGroupDHCPv6PrecedesDrop(t *testing.T) {
 			for _, acl := range acls {
 				if acl.Tier == tier && acl.Match == dhcpMatch && acl.Action == ovnnb.ACLActionAllowRelated {
 					require.Contains(t, pg.ACLs, acl.UUID)
+					require.NotEqual(t, 2005, acl.Priority, "the legacy DHCPv6 ACL must be upgraded in place")
 					allowPriority = max(allowPriority, acl.Priority)
 				}
 			}
 			require.Greater(t, allowPriority, drop.Priority, "DHCPv6 must take precedence over the group drop rule")
 		})
+	}
+}
+
+func createLegacySgBaseACLs(t *testing.T, client *ovs.OVNNbClient, pgName, missingMatch string, missingTier int) {
+	t.Helper()
+	for _, direction := range []ovnnb.ACLDirection{ovnnb.ACLDirectionToLport, ovnnb.ACLDirectionFromLport} {
+		var legacy []*ovnnb.ACL
+		for _, acl := range securityGroupBaseACLs(pgName, direction) {
+			if acl.Match == missingMatch && acl.Tier == missingTier {
+				continue
+			}
+			acl.Priority = 2005
+			legacy = append(legacy, acl)
+		}
+		require.NoError(t, client.CreateAcls(pgName, "pg", legacy...))
 	}
 }
 
