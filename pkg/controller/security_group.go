@@ -98,6 +98,17 @@ func (c *Controller) syncSecurityGroup() error {
 			klog.Error(err)
 			return err
 		}
+		exists, err := c.OVNNbClient.PortGroupExists(ovs.GetSgPortGroupName(sg.Name))
+		if err != nil {
+			return fmt.Errorf("failed to check if security group %s port group exists: %w", sg.Name, err)
+		}
+		if exists {
+			for _, direction := range []string{ovnnb.ACLDirectionToLport, ovnnb.ACLDirectionFromLport} {
+				if err := c.OVNNbClient.CreateSgBaseACL(sg.Name, direction); err != nil {
+					return fmt.Errorf("sync base ACLs for security group %s, direction %s: %w", sg.Name, direction, err)
+				}
+			}
+		}
 		if lost {
 			if err := c.handleAddOrUpdateSg(sg.Name, true); err != nil {
 				klog.Errorf("failed to sync security group %s: %v", sg.Name, err)
