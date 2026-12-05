@@ -1636,7 +1636,7 @@ false
   "enableLiveMigrationOptimization": true,
   "enableLoadbalancer": true,
   "enableLoadbalancerService": false,
-  "enableMacLearningFallback": false,
+  "enableMacLearningFallback": true,
   "enableNatGateways": true,
   "enableNetworkPolicies": true,
   "enableNmHelper": false,
@@ -1736,7 +1736,7 @@ false
 			<td>features.enableMacLearningFallback</td>
 			<td>bool</td>
 			<td><pre lang="json">
-false
+true
 </pre>
 </td>
 			<td>Enable fallback to the legacy MAC learning mode.</td>
