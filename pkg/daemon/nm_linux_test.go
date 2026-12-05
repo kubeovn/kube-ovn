@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	godbus "github.com/godbus/dbus/v5"
+	"github.com/kubeovn/gonetworkmanager/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
@@ -53,6 +55,36 @@ func TestNetworkManagerSyncerRetriesConnection(t *testing.T) {
 		require.ErrorIs(t, syncer.SetManaged("eth0", false), errNetworkManagerUnavailable)
 		require.Eventually(t, func() bool { return connections.Load() == i }, 5*time.Second, 10*time.Millisecond)
 	}
+}
+
+// signalOnlyManager is a NetworkManager client that only has signals.
+type signalOnlyManager struct {
+	gonetworkmanager.NetworkManager
+	signals     chan *godbus.Signal
+	unsubscribe atomic.Int32
+}
+
+func (m *signalOnlyManager) Subscribe() <-chan *godbus.Signal { return m.signals }
+func (m *signalOnlyManager) Unsubscribe()                     { m.unsubscribe.Add(1) }
+
+// When the system bus drops, godbus closes the signal channels. The watch must
+// then stop instead of dereferencing the nil event, and the syncer must forget
+// the dead connection, so that the next SetManaged connects again.
+func TestNetworkManagerWatchStopsWhenSignalChannelCloses(t *testing.T) {
+	connections := systemBus(t)
+	manager := &signalOnlyManager{signals: make(chan *godbus.Signal)}
+	syncer := newNetworkManagerSyncer(true)
+	syncer.manager = manager
+	syncer.watch(manager)
+
+	close(manager.signals)
+	require.Eventually(t, func() bool { return manager.unsubscribe.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	syncer.connectLock.Lock()
+	require.Nil(t, syncer.manager)
+	syncer.connectLock.Unlock()
+
+	require.ErrorIs(t, syncer.SetManaged("eth0", false), errNetworkManagerUnavailable)
+	require.Eventually(t, func() bool { return connections.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 }
 
 // Cleanup renames the NIC back while cni-server cannot reach NetworkManager, and
