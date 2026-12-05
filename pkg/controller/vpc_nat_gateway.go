@@ -1483,6 +1483,12 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway) (*v1.State
 		klog.Errorf("failed to get gw external subnet nad: %v", err)
 		return nil, err
 	}
+	if gw.Spec.NoDefaultEIP {
+		if err := c.validateNoDefaultEIPExternalNad(gw, externalNadNamespace, externalNadName); err != nil {
+			klog.Error(err)
+			return nil, err
+		}
+	}
 
 	eth0SubnetProvider, err := c.GetSubnetProvider(gw.Spec.Subnet)
 	if err != nil {
@@ -1651,6 +1657,12 @@ func (c *Controller) genNatGwDeployment(gw *kubeovnv1.VpcNatGateway) (*v1.Deploy
 	if err != nil {
 		klog.Errorf("failed to get gw external subnet nad: %v", err)
 		return nil, err
+	}
+	if gw.Spec.NoDefaultEIP {
+		if err := c.validateNoDefaultEIPExternalNad(gw, externalNadNamespace, externalNadName); err != nil {
+			klog.Error(err)
+			return nil, err
+		}
 	}
 
 	eth0SubnetProvider, err := c.GetSubnetProvider(gw.Spec.Subnet)
@@ -1863,6 +1875,18 @@ func (c *Controller) getExternalSubnetNad(gw *kubeovnv1.VpcNatGateway) (string, 
 	klog.Warningf("subnet %s provider %q cannot be parsed to NAD info, using default NAD %s/%s",
 		externalSubnetName, externalSubnet.Spec.Provider, externalNadNamespace, externalSubnetName)
 	return externalNadNamespace, externalSubnetName, nil
+}
+
+func (c *Controller) validateNoDefaultEIPExternalNad(gw *kubeovnv1.VpcNatGateway, nadNamespace, nadName string) error {
+	if c.netAttachLister == nil {
+		return fmt.Errorf("network attachment lister is not initialized for NAT gateway %s", gw.Name)
+	}
+	nad, err := c.netAttachLister.NetworkAttachmentDefinitions(nadNamespace).Get(nadName)
+	if err != nil {
+		return fmt.Errorf("failed to get external NetworkAttachmentDefinition %s/%s for NAT gateway %s with noDefaultEIP: %w",
+			nadNamespace, nadName, gw.Name, err)
+	}
+	return util.ValidateNoDefaultEIPExternalNad(nad)
 }
 
 func (c *Controller) cleanUpVpcNatGw() error {

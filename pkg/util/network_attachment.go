@@ -11,6 +11,20 @@ import (
 	"k8s.io/klog/v2"
 )
 
+func LoadDelegateNetConf(bytes []byte) (*types.DelegateNetConf, error) {
+	delegateConf := &types.DelegateNetConf{}
+	if err := json.Unmarshal(bytes, &delegateConf.Conf); err != nil {
+		return nil, fmt.Errorf("LoadDelegateNetConf: error unmarshalling delegate config: %w", err)
+	}
+
+	if delegateConf.Conf.Type == "" {
+		if err := types.LoadDelegateNetConfList(bytes, delegateConf); err != nil {
+			return nil, fmt.Errorf("LoadDelegateNetConf: failed with: %w", err)
+		}
+	}
+	return delegateConf, nil
+}
+
 func IsOvnNetwork(netCfg *types.DelegateNetConf) bool {
 	if netCfg.Conf.Type == CniTypeName {
 		return true
@@ -21,6 +35,50 @@ func IsOvnNetwork(netCfg *types.DelegateNetConf) bool {
 		}
 	}
 	return false
+}
+
+// HasIPAM reports whether the CNI delegate config (single plugin or plugin list)
+// configures an IPAM plugin, returning the first configured ipam.type and true.
+func HasIPAM(netCfg *types.DelegateNetConf) (string, bool) {
+	if netCfg == nil {
+		return "", false
+	}
+	if netCfg.Conf.IPAM.Type != "" {
+		return netCfg.Conf.IPAM.Type, true
+	}
+	for _, plugin := range netCfg.ConfList.Plugins {
+		if plugin != nil && plugin.IPAM.Type != "" {
+			return plugin.IPAM.Type, true
+		}
+	}
+	return "", false
+}
+
+// ValidateNoDefaultEIPExternalNad validates that an external NetworkAttachmentDefinition
+// is compatible with VpcNatGateway spec.noDefaultEIP=true. When noDefaultEIP is enabled,
+// the external interface must be an L2-only attachment without an IPAM block or kube-ovn CNI.
+func ValidateNoDefaultEIPExternalNad(nad *nadv1.NetworkAttachmentDefinition) error {
+	if nad == nil {
+		return errors.New("external NetworkAttachmentDefinition is nil")
+	}
+	if strings.TrimSpace(nad.Spec.Config) == "" {
+		return nil
+	}
+
+	netCfg, err := LoadDelegateNetConf([]byte(nad.Spec.Config))
+	if err != nil {
+		return fmt.Errorf("failed to parse config of external NetworkAttachmentDefinition %s/%s: %w", nad.Namespace, nad.Name, err)
+	}
+
+	if IsOvnNetwork(netCfg) {
+		return fmt.Errorf("noDefaultEIP: true is not supported when external NetworkAttachmentDefinition %s/%s uses %q CNI; use an L2-only NetworkAttachmentDefinition without ipam or set noDefaultEIP: false", nad.Namespace, nad.Name, CniTypeName)
+	}
+
+	if ipamType, ok := HasIPAM(netCfg); ok {
+		return fmt.Errorf("noDefaultEIP: true requires external NetworkAttachmentDefinition %s/%s to omit ipam (found ipam.type %q); remove ipam from the NetworkAttachmentDefinition or set noDefaultEIP: false", nad.Namespace, nad.Name, ipamType)
+	}
+
+	return nil
 }
 
 func IsDefaultNet(defaultNetAnnotation string, attach *nadv1.NetworkSelectionElement) bool {
