@@ -233,7 +233,7 @@ features:
   enableGwNftableLoadbalancerService: false
   # -- Enable fallback to the legacy MAC learning mode.
   # @section -- Opt-in/out Features
-  enableMacLearningFallback: false
+  enableMacLearningFallback: true
   # -- Enable ClusterIP services through nftable share DNAT on a VPC NAT gateway. Mutually exclusive with enableLoadbalancer.
   # @section -- Opt-in/out Features
   enableGwNftableServiceClusterIp: false
