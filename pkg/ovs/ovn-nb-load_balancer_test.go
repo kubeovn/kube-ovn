@@ -257,6 +257,39 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancers() {
 	}
 }
 
+func (suite *OvnClientTestSuite) testDeleteLoadBalancerIfUnchanged() {
+	t := suite.T()
+	t.Parallel()
+
+	nbClient := suite.ovnNBClient
+	lbName := "test-del-lb-if-unchanged"
+	require.NoError(t, nbClient.CreateLoadBalancer(lbName, "tcp"))
+
+	observed, err := nbClient.GetLoadBalancer(lbName, false)
+	require.NoError(t, err)
+	ids := map[string]string{"vendor": util.CniTypeName, "owner": "old"}
+	observed.ExternalIDs = ids
+	require.NoError(t, nbClient.UpdateLoadBalancer(observed, &observed.ExternalIDs))
+
+	current, err := nbClient.GetLoadBalancer(lbName, false)
+	require.NoError(t, err)
+	current.ExternalIDs["owner"] = "new"
+	require.NoError(t, nbClient.UpdateLoadBalancer(current, &current.ExternalIDs))
+
+	deleted, err := nbClient.DeleteLoadBalancerIfUnchanged(observed)
+	require.NoError(t, err)
+	require.False(t, deleted)
+	remaining, err := nbClient.GetLoadBalancer(lbName, false)
+	require.NoError(t, err)
+	require.Equal(t, "new", remaining.ExternalIDs["owner"])
+
+	deleted, err = nbClient.DeleteLoadBalancerIfUnchanged(remaining)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	_, err = nbClient.GetLoadBalancer(lbName, true)
+	require.NoError(t, err)
+}
+
 func (suite *OvnClientTestSuite) testDeleteLoadBalancer() {
 	t := suite.T()
 	t.Parallel()

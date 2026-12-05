@@ -23,6 +23,68 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+const (
+	dnatLBOwnerKind       = "ovndnatrule"
+	dnatLBAttachmentScope = "logical-router"
+)
+
+func dnatLoadBalancerExternalIDs(dnat *kubeovnv1.OvnDnatRule, vpcName string) map[string]string {
+	return map[string]string{
+		"vendor":                 util.CniTypeName,
+		serviceLBOwnerExternalID: string(dnat.UID),
+		serviceLBOwnerKindID:     dnatLBOwnerKind,
+		serviceLBNamespaceID:     "",
+		serviceLBNameExternalID:  dnat.Name,
+		serviceLBVPCExternalID:   vpcName,
+		serviceLBScopeExternalID: dnatLBAttachmentScope,
+		serviceLBVersionID:       serviceLBVersion,
+	}
+}
+
+func dnatLoadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
+	return lb.ExternalIDs[serviceLBOwnerExternalID] != "" ||
+		lb.ExternalIDs[serviceLBOwnerKindID] != "" ||
+		lb.ExternalIDs[serviceLBNameExternalID] != "" ||
+		lb.ExternalIDs[serviceLBVersionID] != ""
+}
+
+func dnatLoadBalancerOwns(dnat *kubeovnv1.OvnDnatRule, vpcName string, lb *ovnnb.LoadBalancer) bool {
+	return string(dnat.UID) != "" &&
+		lb.ExternalIDs[serviceLBOwnerExternalID] == string(dnat.UID) &&
+		lb.ExternalIDs[serviceLBOwnerKindID] == dnatLBOwnerKind &&
+		lb.ExternalIDs[serviceLBNamespaceID] == "" &&
+		lb.ExternalIDs[serviceLBNameExternalID] == dnat.Name &&
+		lb.ExternalIDs[serviceLBVPCExternalID] == vpcName &&
+		lb.ExternalIDs[serviceLBScopeExternalID] == dnatLBAttachmentScope &&
+		lb.ExternalIDs[serviceLBVersionID] == serviceLBVersion
+}
+
+func dnatLoadBalancerOwnerKey(dnat *kubeovnv1.OvnDnatRule, vpcName string) string {
+	if string(dnat.UID) == "" {
+		return ""
+	}
+	return strings.Join([]string{dnatLBOwnerKind, dnat.Name, string(dnat.UID), vpcName, dnatLBAttachmentScope, serviceLBVersion}, "\x00")
+}
+
+func dnatLoadBalancerExternalIDOwnerKey(lb *ovnnb.LoadBalancer) string {
+	if lb.ExternalIDs[serviceLBOwnerKindID] != dnatLBOwnerKind ||
+		lb.ExternalIDs[serviceLBOwnerExternalID] == "" ||
+		lb.ExternalIDs[serviceLBNamespaceID] != "" ||
+		lb.ExternalIDs[serviceLBNameExternalID] == "" ||
+		lb.ExternalIDs[serviceLBScopeExternalID] != dnatLBAttachmentScope ||
+		lb.ExternalIDs[serviceLBVersionID] != serviceLBVersion {
+		return ""
+	}
+	return strings.Join([]string{
+		lb.ExternalIDs[serviceLBOwnerKindID],
+		lb.ExternalIDs[serviceLBNameExternalID],
+		lb.ExternalIDs[serviceLBOwnerExternalID],
+		lb.ExternalIDs[serviceLBVPCExternalID],
+		lb.ExternalIDs[serviceLBScopeExternalID],
+		lb.ExternalIDs[serviceLBVersionID],
+	}, "\x00")
+}
+
 func (c *Controller) enqueueAddOvnDnatRule(obj any) {
 	dnat := obj.(*kubeovnv1.OvnDnatRule)
 	key := cache.MetaObjectToName(dnat).String()
@@ -88,6 +150,10 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 	}
 
 	if cachedDnat.Status.Ready && (cachedDnat.Status.V4Ip != "" || cachedDnat.Status.V6Ip != "") {
+		if err = c.ensureDnatLoadBalancerOwner(cachedDnat, cmp.Or(cachedDnat.Status.Vpc, cachedDnat.Spec.Vpc)); err != nil {
+			klog.Errorf("failed to reconcile owner metadata for load balancer %s: %v", cachedDnat.Name, err)
+			return err
+		}
 		// backfill ct_flush for existing UDP DNAT load balancers
 		if strings.EqualFold(cachedDnat.Spec.Protocol, "udp") {
 			if err = c.setDnatLoadBalancerCtFlush(cachedDnat.Name); err != nil {
@@ -197,13 +263,13 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 	}
 
 	if internalV4Ip != "" && v4Eip != "" {
-		if err = c.AddDnatRule(vpcName, cachedDnat.Name, v4Eip, internalV4Ip, externalPort, internalPort, protocol); err != nil {
+		if err = c.AddDnatRule(vpcName, cachedDnat.Name, v4Eip, internalV4Ip, externalPort, internalPort, protocol, string(cachedDnat.UID)); err != nil {
 			klog.Errorf("failed to create v4 dnat, %v", err)
 			return err
 		}
 	}
 	if internalV6Ip != "" && v6Eip != "" {
-		if err = c.AddDnatRule(vpcName, cachedDnat.Name, v6Eip, internalV6Ip, externalPort, internalPort, protocol); err != nil {
+		if err = c.AddDnatRule(vpcName, cachedDnat.Name, v6Eip, internalV6Ip, externalPort, internalPort, protocol, string(cachedDnat.UID)); err != nil {
 			klog.Errorf("failed to create v6 dnat, %v", err)
 			return err
 		}
@@ -545,7 +611,7 @@ func (c *Controller) patchOvnDnatStatus(key, vpcName, v4Eip, v6Eip, internalV4Ip
 	return nil
 }
 
-func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, externalPort, internalPort, protocol string) error {
+func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, externalPort, internalPort, protocol, ownerUID string) error {
 	router, err := c.getLogicalRouter(vpcName, false)
 	if err != nil {
 		return err
@@ -559,6 +625,10 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 	}
 	if dnatLoadBalancerHasForeignVendor(lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s belongs to vendor %q", dnatName, lb.ExternalIDs["vendor"])
+	}
+	owner := &kubeovnv1.OvnDnatRule{Name: dnatName, UID: types.UID(ownerUID)}
+	if ownerUID != "" && dnatLoadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(owner, vpcName, lb) {
+		return fmt.Errorf("load balancer for ovn dnat %s is owned by another object", dnatName)
 	}
 	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
 	if err != nil {
@@ -578,6 +648,9 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 	backend := net.JoinHostPort(internalIP, internalPort)
 	// Update only this VIP. Other VIPs may change independently of ownership.
 	ops = append(ops, setDnatLoadBalancerMapEntry(lb.UUID, "vips", vip, backend))
+	if ownerUID != "" && !dnatLoadBalancerOwns(owner, vpcName, lb) {
+		ops = append(ops, setDnatLoadBalancerExternalIDs(lb.UUID, dnatLoadBalancerExternalIDs(owner, vpcName)))
+	}
 	if strings.EqualFold(protocol, "udp") {
 		ops = append(ops, setDnatLoadBalancerMapEntry(lb.UUID, "options", "ct_flush", "true"))
 	}
@@ -589,9 +662,51 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 	return c.transactDnatLoadBalancer("dnat-lb-add", dnatName, ops...)
 }
 
+func (c *Controller) ensureDnatLoadBalancerOwner(dnat *kubeovnv1.OvnDnatRule, vpcName string) error {
+	if dnat == nil || dnat.UID == "" || vpcName == "" {
+		return nil
+	}
+	lb, err := c.getLoadBalancer(dnat.Name, true)
+	if err != nil {
+		return fmt.Errorf("get load balancer for ovn dnat %s: %w", dnat.Name, err)
+	}
+	if lb == nil || dnatLoadBalancerOwns(dnat, vpcName, lb) {
+		return nil
+	}
+	if dnatLoadBalancerHasForeignVendor(lb) {
+		return fmt.Errorf("load balancer for ovn dnat %s belongs to vendor %q", dnat.Name, lb.ExternalIDs["vendor"])
+	}
+	if dnatLoadBalancerHasOwnerMetadata(lb) {
+		return fmt.Errorf("load balancer for ovn dnat %s is owned by another object", dnat.Name)
+	}
+	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
+	if err != nil {
+		return err
+	}
+	return c.transactDnatLoadBalancer("dnat-lb-owner", dnat.Name, wait,
+		setDnatLoadBalancerExternalIDs(lb.UUID, dnatLoadBalancerExternalIDs(dnat, vpcName)))
+}
+
 func dnatLoadBalancerHasForeignVendor(lb *ovnnb.LoadBalancer) bool {
 	vendor := lb.ExternalIDs["vendor"]
 	return vendor != "" && vendor != util.CniTypeName
+}
+
+func setDnatLoadBalancerExternalIDs(uuid string, externalIDs map[string]string) ovsdb.Operation {
+	keys := make([]any, 0, len(externalIDs))
+	values := make(map[any]any, len(externalIDs))
+	for key, value := range externalIDs {
+		keys = append(keys, key)
+		values[key] = value
+	}
+	return ovsdb.Operation{
+		Op: ovsdb.OperationMutate, Table: ovnnb.LoadBalancerTable,
+		Where: []ovsdb.Condition{ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: uuid})},
+		Mutations: []ovsdb.Mutation{
+			*ovsdb.NewMutation("external_ids", ovsdb.MutateOperationDelete, ovsdb.OvsSet{GoSet: keys}),
+			*ovsdb.NewMutation("external_ids", ovsdb.MutateOperationInsert, ovsdb.OvsMap{GoMap: values}),
+		},
+	}
 }
 
 func (c *Controller) setDnatLoadBalancerCtFlush(name string) error {
@@ -634,11 +749,16 @@ func (c *Controller) deleteDnatLoadBalancer(dnat *kubeovnv1.OvnDnatRule) error {
 			Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{},
 		})
 	}
+	vpcName := cmp.Or(dnat.Status.Vpc, dnat.Spec.Vpc)
+	if dnat.UID != "" && dnatLoadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(dnat, vpcName, lb) {
+		klog.Warningf("preserving load balancer %s: owner metadata does not match ovn dnat %s", lb.Name, dnat.Name)
+		return nil
+	}
 	if dnatLoadBalancerHasForeignVendor(lb) {
 		return c.deleteAppliedDnatVIPsFromForeignLoadBalancer(dnat, lb)
 	}
 
-	needsOwnershipProof := lb.ExternalIDs["vendor"] != util.CniTypeName || dnat.Status.Vpc == ""
+	needsOwnershipProof := lb.ExternalIDs["vendor"] != util.CniTypeName || vpcName == ""
 	emptyRowOwned := !needsOwnershipProof
 	var ops []ovsdb.Operation
 	vipsToRemove := make(map[string]string)
@@ -656,7 +776,7 @@ func (c *Controller) deleteDnatLoadBalancer(dnat *kubeovnv1.OvnDnatRule) error {
 		// An empty row without the vendor or applied VPC needs evidence from the rule's router.
 		protocol := cmp.Or(dnat.Status.Protocol, dnat.Spec.Protocol)
 		if protocol != "" && lb.Protocol != nil && strings.EqualFold(protocol, *lb.Protocol) {
-			ops, emptyRowOwned, err = c.dnatRouterAttachmentGuard(cmp.Or(dnat.Status.Vpc, dnat.Spec.Vpc), lb)
+			ops, emptyRowOwned, err = c.dnatRouterAttachmentGuard(vpcName, lb)
 			if err != nil {
 				return err
 			}

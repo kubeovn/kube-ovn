@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	netlisters "k8s.io/client-go/listers/networking/v1"
 	k8stesting "k8s.io/client-go/testing"
@@ -208,7 +209,10 @@ func TestGcLoadBalancerWhenOvnLBDisabledDeletesOwnedOrphans(t *testing.T) {
 				SctpSessionLoadBalancer: "sctp-session-lb",
 			},
 		}},
-		OvnDnatRules: []*kubeovnv1.OvnDnatRule{{Name: keptLB}},
+		OvnDnatRules: []*kubeovnv1.OvnDnatRule{{
+			Name: keptLB, UID: types.UID("live-dnat-uid"),
+			Spec: kubeovnv1.OvnDnatRuleSpec{Vpc: vpcName},
+		}},
 	})
 	require.NoError(t, err)
 	fc.fakeController.config.EnableOvnLB = false
@@ -217,12 +221,29 @@ func TestGcLoadBalancerWhenOvnLBDisabledDeletesOwnedOrphans(t *testing.T) {
 		subnetName, ovsdb.MutateOperationDelete,
 		"tcp-lb", "tcp-session-lb", "udp-lb", "udp-session-lb", "sctp-lb", "sctp-session-lb",
 	).Return(nil)
-	fc.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) error {
-		require.True(t, filter(&ovnnb.LoadBalancer{Name: orphanLB, ExternalIDs: map[string]string{"vendor": util.CniTypeName}}))
-		require.False(t, filter(&ovnnb.LoadBalancer{Name: keptLB, ExternalIDs: map[string]string{"vendor": util.CniTypeName}}))
-		require.False(t, filter(&ovnnb.LoadBalancer{Name: "external-lb", ExternalIDs: map[string]string{"vendor": "external"}}))
-		return nil
+	fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+		rows := []ovnnb.LoadBalancer{
+			{Name: orphanLB, ExternalIDs: map[string]string{"vendor": util.CniTypeName}},
+			{Name: keptLB, ExternalIDs: map[string]string{"vendor": util.CniTypeName}},
+		}
+		live := &kubeovnv1.OvnDnatRule{Name: keptLB, UID: types.UID("live-dnat-uid"), Spec: kubeovnv1.OvnDnatRuleSpec{Vpc: vpcName}}
+		orphan := live.DeepCopy()
+		orphan.UID = types.UID("deleted-dnat-uid")
+		rows = append(rows, ovnnb.LoadBalancer{Name: "live-owned-lb", ExternalIDs: dnatLoadBalancerExternalIDs(live, vpcName)})
+		rows = append(rows, ovnnb.LoadBalancer{Name: "orphan-owned-lb", ExternalIDs: dnatLoadBalancerExternalIDs(orphan, vpcName)})
+		wrongScope := dnatLoadBalancerExternalIDs(live, vpcName)
+		wrongScope[serviceLBNamespaceID] = "unexpected"
+		rows = append(rows, ovnnb.LoadBalancer{Name: "wrong-namespace-lb", ExternalIDs: wrongScope})
+		rows = append(rows, ovnnb.LoadBalancer{Name: "external-lb", ExternalIDs: map[string]string{"vendor": "external"}})
+		filtered := make([]ovnnb.LoadBalancer, 0, len(rows))
+		for i := range rows {
+			if filter(&rows[i]) {
+				filtered = append(filtered, rows[i])
+			}
+		}
+		return filtered, nil
 	})
+	fc.mockOvnClient.EXPECT().DeleteLoadBalancerIfUnchanged(gomock.Any()).Times(3).Return(true, nil)
 	fc.mockOvnClient.EXPECT().DeleteChassisTemplateVariables(gomock.Any()).Return(nil)
 
 	require.NoError(t, fc.fakeController.gcLoadBalancer())
