@@ -5,12 +5,79 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestSecurityGroupDHCPv6PrecedesDrop(t *testing.T) {
+	const sgName = "dhcpv6"
+	direction := ovnnb.ACLDirectionFromLport
+	pgName := ovs.GetSgPortGroupName(sgName)
+	tier := util.ConvertSGTierToOvnTier(util.SecurityGroupAPITierMinimum)
+	dhcpMatch := "inport == @" + pgName + " && udp.src == 546 && udp.dst == 547 && ip6"
+	sg := &kubeovnv1.SecurityGroup{Name: sgName, Spec: kubeovnv1.SecurityGroupSpec{
+		Tier: util.SecurityGroupAPITierMinimum,
+		EgressRules: []kubeovnv1.SecurityGroupRule{{
+			IPVersion:     "ipv6",
+			Priority:      util.SecurityGroupPriorityMin,
+			RemoteType:    kubeovnv1.SgRemoteTypeAddress,
+			RemoteAddress: "::/0",
+			Protocol:      kubeovnv1.SgProtocolALL,
+			Policy:        kubeovnv1.SgPolicyDrop,
+		}},
+	}}
+	for _, mode := range []string{"legacy client", "table provider", "controller startup"} {
+		t.Run(mode, func(t *testing.T) {
+			client := newInMemoryOVNNbClient(t)
+			controller := &Controller{OVNNbClient: client}
+			if mode != "legacy client" {
+				controller.OVNNbTables = client
+			}
+			require.NoError(t, client.CreatePortGroup(pgName, nil))
+			require.NoError(t, controller.updateSgACL(sg, direction))
+
+			if mode == "controller startup" {
+				legacy := securityGroupACL(pgName, direction, 2005, dhcpMatch, ovnnb.ACLActionAllowRelated, tier)
+				require.NoError(t, client.CreateAcls(pgName, "pg", legacy))
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				require.NoError(t, indexer.Add(sg))
+				controller.sgsLister = kubeovnlister.NewSecurityGroupLister(indexer)
+				require.NoError(t, controller.syncSecurityGroup())
+				pg, err := client.GetPortGroup(pgName, false)
+				require.NoError(t, err)
+				require.NoError(t, controller.syncSecurityGroup())
+				resynced, err := client.GetPortGroup(pgName, false)
+				require.NoError(t, err)
+				require.ElementsMatch(t, pg.ACLs, resynced.ACLs)
+			} else {
+				require.NoError(t, controller.createSgBaseACL(sgName, direction))
+			}
+
+			drop, err := client.GetACL(pgName, direction, "18483", "inport == @"+pgName+" && ip6 && ip6.dst == ::/0", tier, false)
+			require.NoError(t, err)
+			require.Equal(t, ovnnb.ACLActionDrop, drop.Action)
+			pg, err := client.GetPortGroup(pgName, false)
+			require.NoError(t, err)
+			require.Contains(t, pg.ACLs, drop.UUID)
+
+			acls, err := client.ListAcls(direction, map[string]string{"parent": pgName})
+			require.NoError(t, err)
+			allowPriority := 0
+			for _, acl := range acls {
+				if acl.Tier == tier && acl.Match == dhcpMatch && acl.Action == ovnnb.ACLActionAllowRelated {
+					require.Contains(t, pg.ACLs, acl.UUID)
+					allowPriority = max(allowPriority, acl.Priority)
+				}
+			}
+			require.Greater(t, allowPriority, drop.Priority, "DHCPv6 must take precedence over the group drop rule")
+		})
+	}
+}
 
 func TestControllerSecurityGroupRulePaths(t *testing.T) {
 	client := newInMemoryOVNNbClient(t)
