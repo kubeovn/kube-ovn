@@ -69,6 +69,7 @@ IPSEC_CERT_DURATION=${IPSEC_CERT_DURATION:-63072000} # 2 years in seconds
 CERT_MANAGER_ISSUER_NAME=${CERT_MANAGER_ISSUER_NAME:-kube-ovn}
 ENABLE_ANP=${ENABLE_ANP:-false}
 ENABLE_DNS_NAME_RESOLVER=${ENABLE_DNS_NAME_RESOLVER:-false}
+MAC_LEARNING_FALLBACK=${MAC_LEARNING_FALLBACK:-true}
 SET_GENEVE_TX_OFF=${SET_GENEVE_TX_OFF:-true}
 SET_VXLAN_TX_OFF=${SET_VXLAN_TX_OFF:-false}
 HOST_TUNNEL_SRC=${HOST_TUNNEL_SRC:-false}
@@ -257,6 +258,7 @@ echo "Enable Networkpolicy: $ENABLE_NP"
 echo "Enable ACL Sampling:  $ENABLE_ACL_SAMPLING"
 echo "Enable EIP and SNAT:  $ENABLE_EIP_SNAT"
 echo "Enable Mirror:        $ENABLE_MIRROR"
+echo "MAC Learning Fallback:$MAC_LEARNING_FALLBACK"
 echo "-------------------------------"
 
 if [[ $ENABLE_SSL = "true" ]];then
@@ -8827,6 +8829,7 @@ spec:
           - --enable-recompute=$ENABLE_RECOMPUTE
           - --ovs-vsctl-concurrency=$OVS_VSCTL_CONCURRENCY
           - --secure-serving=${SECURE_SERVING}
+          - --mac-learning-fallback=$MAC_LEARNING_FALLBACK
           - --enable-ovn-ipsec=$ENABLE_OVN_IPSEC
           - --cert-manager-ipsec-cert=$CERT_MANAGER_IPSEC_CERT
           - --ovn-ipsec-cert-duration=$IPSEC_CERT_DURATION
