@@ -272,6 +272,26 @@ func TestLoadDelegateNetConf(t *testing.T) {
 			raw:     `{}`,
 			wantErr: true,
 		},
+		{
+			name:    "empty plugin list",
+			raw:     `{"plugins":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "null first plugin",
+			raw:     `{"plugins":[null]}`,
+			wantErr: true,
+		},
+		{
+			name:    "null later plugin",
+			raw:     `{"plugins":[{"type":"macvlan"},null]}`,
+			wantErr: true,
+		},
+		{
+			name:    "untyped later plugin",
+			raw:     `{"plugins":[{"type":"macvlan"},{"master":"eth0"}]}`,
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -435,6 +455,16 @@ func TestValidateNoDefaultEIPExternalNad(t *testing.T) {
 		{
 			name:        "invalid json is rejected",
 			nad:         makeNad(`{invalid json`),
+			wantErrPart: "failed to parse config of external NetworkAttachmentDefinition",
+		},
+		{
+			name:        "empty plugin list is rejected",
+			nad:         makeNad(`{"cniVersion":"0.3.1","name":"ext","plugins":[]}`),
+			wantErrPart: "failed to parse config of external NetworkAttachmentDefinition",
+		},
+		{
+			name:        "null plugin entry is rejected",
+			nad:         makeNad(`{"cniVersion":"0.3.1","name":"ext","plugins":[{"type":"macvlan","master":"eth0"},null]}`),
 			wantErrPart: "failed to parse config of external NetworkAttachmentDefinition",
 		},
 		{

@@ -18,6 +18,9 @@ func LoadDelegateNetConf(bytes []byte) (*types.DelegateNetConf, error) {
 	}
 
 	if delegateConf.Conf.Type == "" {
+		if err := validateDelegatePluginList(bytes); err != nil {
+			return nil, fmt.Errorf("LoadDelegateNetConf: %w", err)
+		}
 		if err := types.LoadDelegateNetConfList(bytes, delegateConf); err != nil {
 			return nil, fmt.Errorf("LoadDelegateNetConf: failed with: %w", err)
 		}
@@ -25,12 +28,41 @@ func LoadDelegateNetConf(bytes []byte) (*types.DelegateNetConf, error) {
 	return delegateConf, nil
 }
 
+// validateDelegatePluginList rejects plugin lists that the Multus helper would
+// index or dereference without checking: an empty list, or null or untyped entries.
+func validateDelegatePluginList(bytes []byte) error {
+	var list struct {
+		Plugins []*struct {
+			Type string `json:"type"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal(bytes, &list); err != nil {
+		return fmt.Errorf("error unmarshalling delegate conflist: %w", err)
+	}
+	// A missing or null plugins field is reported by the Multus helper.
+	if list.Plugins == nil {
+		return nil
+	}
+	if len(list.Plugins) == 0 {
+		return errors.New("delegate conflist must have at least one plugin")
+	}
+	for i, plugin := range list.Plugins {
+		if plugin == nil || plugin.Type == "" {
+			return fmt.Errorf("delegate conflist plugin %d must be an object with a 'type' field", i)
+		}
+	}
+	return nil
+}
+
 func IsOvnNetwork(netCfg *types.DelegateNetConf) bool {
+	if netCfg == nil {
+		return false
+	}
 	if netCfg.Conf.Type == CniTypeName {
 		return true
 	}
 	for _, item := range netCfg.ConfList.Plugins {
-		if item.Type == CniTypeName {
+		if item != nil && item.Type == CniTypeName {
 			return true
 		}
 	}
