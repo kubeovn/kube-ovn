@@ -14,7 +14,6 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"golang.org/x/exp/collection/set"
-	"k8s.io/klog/v2"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -75,7 +74,7 @@ func (c *OVNNbClient) ReconcileLoadBalancers(reconciliation LoadBalancerReconcil
 }
 
 // DeleteLoadBalancerVIPsIfUnchanged removes VIPs from an observed load balancer.
-// A changed or removed row is left alone.
+// A stale snapshot returns an error so the caller can recheck VIP ownership.
 func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
 	desired := cloneLoadBalancer(observed)
 	for _, vip := range vips {
@@ -87,35 +86,40 @@ func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBala
 	}
 	row := &loadBalancerReconcileRow{original: observed, desired: desired}
 	c.pruneResourceLoadBalancerMappings(row)
+	guards, err := c.Where(observed).Wait(ovsdb.WaitConditionEqual, new(0), observed,
+		&observed.Name, &observed.Protocol, &observed.ExternalIDs, &observed.Vips, &observed.IPPortMappings, &observed.HealthCheck)
+	if err != nil {
+		return logFmt("guard VIP cleanup on load balancer %s: %w", observed.Name, err)
+	}
+
+	// Health checks are strong references and OVN collects an unreferenced row.
 	desired.HealthCheck = nil
 	for _, uuid := range observed.HealthCheck {
 		hc := &ovnnb.LoadBalancerHealthCheck{UUID: uuid}
 		if err := c.getResourceLoadBalancerHealthCheck(hc); err != nil {
-			return err
+			if errors.Is(err, client.ErrNotFound) {
+				return fmt.Errorf("load balancer %s changed during VIP cleanup: health check %s: %w", observed.Name, uuid, err)
+			}
+			return logFmt("get health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
 		}
+		waitOps, err := c.Where(hc).Wait(ovsdb.WaitConditionEqual, new(0), hc, &hc.Vip)
+		if err != nil {
+			return logFmt("guard health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
+		}
+		guards = append(guards, waitOps...)
 		if !slices.Contains(vips, hc.Vip) {
 			desired.HealthCheck = append(desired.HealthCheck, uuid)
 		}
 	}
-	// Health checks are strong references and OVN collects an unreferenced row.
-	guards, err := c.Where(observed).Wait(ovsdb.WaitConditionEqual, new(0), observed,
-		&observed.Name, &observed.Protocol, &observed.ExternalIDs, &observed.Vips, &observed.IPPortMappings, &observed.HealthCheck)
-	if err != nil {
-		klog.Error(err)
-		return fmt.Errorf("guard VIP cleanup on load balancer %s: %w", observed.Name, err)
-	}
 	ops, err := c.Where(observed).Update(desired, &desired.ExternalIDs, &desired.Vips, &desired.IPPortMappings, &desired.HealthCheck)
 	if err != nil {
-		klog.Error(err)
-		return fmt.Errorf("plan VIP cleanup on load balancer %s: %w", observed.Name, err)
+		return logFmt("plan VIP cleanup on load balancer %s: %w", observed.Name, err)
 	}
-	if _, err := c.TransactResults(context.Background(), append(guards, ops...)...); err != nil {
+	if err := c.Transact("legacy-lb-vip-cleanup", append(guards, ops...)); err != nil {
 		if _, stale := errors.AsType[*ovsdb.TimedOut](err); stale {
-			klog.Infof("load balancer %s changed since it was observed, skip VIP cleanup", observed.UUID)
-			return nil
+			return fmt.Errorf("load balancer %s changed during VIP cleanup: %w", observed.Name, err)
 		}
-		klog.Error(err)
-		return fmt.Errorf("delete VIPs from load balancer %s if unchanged: %w", observed.Name, err)
+		return logFmt("delete VIPs from load balancer %s if unchanged: %w", observed.Name, err)
 	}
 	return nil
 }
