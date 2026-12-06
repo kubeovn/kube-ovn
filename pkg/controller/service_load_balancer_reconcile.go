@@ -140,7 +140,7 @@ func (c *Controller) planServiceScopedLoadBalancers(ctx *endpointSliceReconcileC
 					HealthChecks: make(map[string]map[string]string), LogicalSwitches: switches, LogicalRouters: routers,
 				}
 				if family == "" && (class == serviceLBInternalTraffic || owner.kind != serviceLBOwnerKind) {
-					ctx.loadBalancers.current[port.Protocol] = config.Name
+					ctx.loadBalancers[port.Protocol] = config.Name
 				}
 			}
 		}

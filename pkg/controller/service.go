@@ -390,7 +390,7 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 		}
 	}
 
-	if !serviceUsesScopedLB(svc) {
+	if !serviceUsesScopedLB(svc) && (svc.Spec.Type != v1.ServiceTypeExternalName || len(ipsToDel) != 0) {
 		ips := getVipIps(svc)
 
 		vpcName := svc.Annotations[util.VpcAnnotation]
@@ -428,8 +428,20 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 			ignoreHealthCheck       = true
 		)
 
+		wasReleased := func(vip, ip string, protocol v1.Protocol) bool {
+			if !slices.Contains(ipsToDel, ip) {
+				return false
+			}
+			if svc.Spec.Type != v1.ServiceTypeExternalName {
+				return true
+			}
+			return slices.ContainsFunc(svcObject.oldPorts, func(port v1.ServicePort) bool {
+				return port.Protocol == protocol && util.JoinHostPort(ip, port.Port) == vip
+			})
+		}
+
 		// for service update
-		updateVip := func(lbName, oLbName string, svcVips []string) error {
+		updateVip := func(protocol v1.Protocol, lbName, oLbName string, svcVips []string) error {
 			if len(lbName) == 0 {
 				return nil
 			}
@@ -453,7 +465,7 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 				}
 			}
 			for vip := range lbVIPs {
-				if ip := parseVipAddr(vip); (slices.Contains(ips, ip) && !slices.Contains(svcVips, vip)) || slices.Contains(ipsToDel, ip) {
+				if ip := parseVipAddr(vip); (slices.Contains(ips, ip) && !slices.Contains(svcVips, vip)) || wasReleased(vip, ip, protocol) {
 					klog.Infof("remove stale vip %s from LB %s", vip, lbName)
 					if err := c.OVNNbClient.LoadBalancerDeleteVip(lbName, vip, ignoreHealthCheck); err != nil {
 						klog.Errorf("failed to delete vip %s from LB %s: %v", vip, lbName, err)
@@ -474,7 +486,7 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 			oLbVIPs := maps.Clone(oLb.Vips)
 			klog.V(3).Infof("existing vips of LB %s: %v", oLbName, oLbVIPs)
 			for vip := range oLbVIPs {
-				if ip := parseVipAddr(vip); slices.Contains(ips, ip) || slices.Contains(ipsToDel, ip) {
+				if ip := parseVipAddr(vip); slices.Contains(ips, ip) || wasReleased(vip, ip, protocol) {
 					klog.Infof("remove stale vip %s from LB %s", vip, oLbName)
 					if err = c.OVNNbClient.LoadBalancerDeleteVip(oLbName, vip, ignoreHealthCheck); err != nil {
 						klog.Errorf("failed to delete vip %s from LB %s: %v", vip, oLbName, err)
@@ -485,15 +497,15 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 			return nil
 		}
 
-		if err = updateVip(tcpLb, oTCPLb, tcpVips); err != nil {
+		if err = updateVip(v1.ProtocolTCP, tcpLb, oTCPLb, tcpVips); err != nil {
 			klog.Error(err)
 			return err
 		}
-		if err = updateVip(udpLb, oUDPLb, udpVips); err != nil {
+		if err = updateVip(v1.ProtocolUDP, udpLb, oUDPLb, udpVips); err != nil {
 			klog.Error(err)
 			return err
 		}
-		if err = updateVip(sctpLb, oSctpLb, sctpVips); err != nil {
+		if err = updateVip(v1.ProtocolSCTP, sctpLb, oSctpLb, sctpVips); err != nil {
 			klog.Error(err)
 			return err
 		}
@@ -505,21 +517,6 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 
 		if needUpdateEndpointQueue {
 			c.enqueueEndpointSliceService(key, svc)
-		}
-		// add the svc key which has the same vip
-		vip, ok := svc.Annotations[util.SwitchLBRuleVipsAnnotation]
-		if ok && vip != "" {
-			allSlrs, err := c.switchLBRuleLister.List(labels.Everything())
-			if err != nil {
-				klog.Error(err)
-				return err
-			}
-			for _, slr := range allSlrs {
-				if slr.Spec.Vip == vip {
-					slrKey := fmt.Sprintf("%s/slr-%s", slr.Spec.Namespace, slr.Name)
-					c.enqueueEndpointSliceService(slrKey)
-				}
-			}
 		}
 	}
 
@@ -687,6 +684,9 @@ func (c *Controller) handleAddService(key string) error {
 }
 
 func getVipIps(svc *v1.Service) []string {
+	if svc.Spec.Type == v1.ServiceTypeExternalName {
+		return nil
+	}
 	var ips []string
 	if vip, ok := svc.Annotations[util.SwitchLBRuleVipsAnnotation]; ok {
 		for ip := range strings.SplitSeq(vip, ",") {

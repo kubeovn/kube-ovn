@@ -66,10 +66,13 @@ func subnetEnablesServiceLB(subnet *kubeovnv1.Subnet, defaultEnable bool) bool {
 }
 
 func serviceUsesScopedLB(svc *v1.Service) bool {
+	if svc.Spec.Type == v1.ServiceTypeExternalName {
+		return false
+	}
 	if svc.Annotations[util.SwitchLBRuleVipsAnnotation] != "" || svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" {
 		return true
 	}
-	return svc.Spec.Type != v1.ServiceTypeExternalName && svc.Spec.ClusterIP != v1.ClusterIPNone
+	return svc.Spec.ClusterIP != v1.ClusterIPNone
 }
 
 func serviceRejectsEmptyBackends(svc *v1.Service, trafficClass serviceLBTrafficClass) bool {
