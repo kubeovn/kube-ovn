@@ -39,6 +39,32 @@ func TestParseFlagsGeneveTxOffDefaultsEnabled(t *testing.T) {
 	}
 }
 
+func TestParseFlagsMacLearningFallback(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "enabled by default", want: true},
+		{name: "disabled explicitly", args: []string{"--mac-learning-fallback=false"}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldArgs, oldFlags, oldLogLevel := os.Args, pflag.CommandLine, logrus.GetLevel()
+			t.Cleanup(func() {
+				os.Args, pflag.CommandLine = oldArgs, oldFlags
+				logrus.SetLevel(oldLogLevel)
+			})
+			pflag.CommandLine = pflag.NewFlagSet("daemon", pflag.PanicOnError)
+			os.Args = append([]string{"daemon"}, tt.args...)
+
+			config := ParseFlags()
+			require.Equal(t, tt.want, config.MacLearningFallback)
+		})
+	}
+}
+
 func TestParseNodeNetworks(t *testing.T) {
 	tests := []struct {
 		name        string
