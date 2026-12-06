@@ -427,17 +427,14 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 				klog.Error(err)
 				return fmt.Errorf("get legacy load balancer %s for released Service VIP cleanup: %w", name, err)
 			}
-			if lb == nil {
+			if lb == nil || loadBalancerHasOwnerMetadata(lb) || loadBalancerHasForeignVendor(lb) {
 				continue
 			}
-			for vip := range vips.All() {
-				if _, exists := lb.Vips[vip]; !exists {
-					continue
-				}
-				if err := c.OVNNbClient.LoadBalancerDeleteVip(name, vip, true); err != nil {
-					klog.Error(err)
-					return fmt.Errorf("delete released VIP %s from legacy load balancer %s: %w", vip, name, err)
-				}
+			if lb.Protocol == nil && protocol != v1.ProtocolTCP || lb.Protocol != nil && !strings.EqualFold(*lb.Protocol, string(protocol)) {
+				continue
+			}
+			if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, slices.Sorted(vips.All())); err != nil {
+				return err
 			}
 		}
 	}

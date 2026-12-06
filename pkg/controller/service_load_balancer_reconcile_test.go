@@ -788,10 +788,13 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 		name       string
 		oldType    corev1.ServiceType
 		reassigned bool
+		ownerIDs   map[string]string
 	}{
 		{name: "ExternalName update", oldType: corev1.ServiceTypeExternalName},
 		{name: "ClusterIP released", oldType: corev1.ServiceTypeClusterIP},
 		{name: "ClusterIP reassigned", oldType: corev1.ServiceTypeClusterIP, reassigned: true},
+		{name: "legacy name reused by DNAT", oldType: corev1.ServiceTypeClusterIP, ownerIDs: map[string]string{serviceLBOwnerKindID: dnatLBOwnerKind, serviceLBOwnerExternalID: "dnat-uid"}},
+		{name: "legacy name reused by foreign vendor", oldType: corev1.ServiceTypeClusterIP, ownerIDs: map[string]string{"vendor": "other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl, nbClient, oldSvc, endpoints := serviceLBReconcileFixture(t, tc.oldType, false)
@@ -827,6 +830,9 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 				require.NoError(t, nbClient.LoadBalancerAddVip(name, clusterVIP, backend))
 				require.NoError(t, nbClient.LoadBalancerAddVip(name, unrelatedPortVIP, backend))
 			}
+			if tc.ownerIDs != nil {
+				require.NoError(t, nbClient.SetLoadBalancerExternalIDs(legacy.Status.TCPLoadBalancer, tc.ownerIDs))
+			}
 			require.NoError(t, nbClient.CreateLoadBalancer(legacy.Status.UDPLoadBalancer, "udp"))
 			require.NoError(t, nbClient.LoadBalancerAddVip(legacy.Status.UDPLoadBalancer, clusterVIP, backend))
 			newSvc := oldSvc.DeepCopy()
@@ -859,7 +865,7 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, backend, lb.Vips[vipFromAnnotation])
 				require.Equal(t, backend, lb.Vips[unrelatedPortVIP])
-				if tc.oldType == corev1.ServiceTypeExternalName || tc.reassigned {
+				if tc.oldType == corev1.ServiceTypeExternalName || tc.reassigned || (name == legacy.Status.TCPLoadBalancer && tc.ownerIDs != nil) {
 					require.Equal(t, backend, lb.Vips[clusterVIP])
 				} else {
 					require.NotContains(t, lb.Vips, clusterVIP)
