@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -39,6 +40,11 @@ type updateSvcObject struct {
 	previousScopedService    *v1.Service
 	oldTrafficDistribution   bool
 	oldExternalLocalTemplate bool
+}
+
+type serviceVIPAddress struct {
+	ip   netip.Addr
+	port int32
 }
 
 // podLbSvcEnabled reports whether the per-Service forwarding Pod lifecycle must run. The Pod DNATs
@@ -426,13 +432,17 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 		return fmt.Errorf("get VPC %s for released Service VIP cleanup: %w", update.previousVPC, err)
 	}
 
-	vipsByProtocol := make(map[v1.Protocol]set.Set[string])
-	for _, port := range update.oldPorts {
-		if vipsByProtocol[port.Protocol] == nil {
-			vipsByProtocol[port.Protocol] = set.Of[string]()
+	vipsByProtocol := make(map[v1.Protocol]set.Set[serviceVIPAddress])
+	for _, address := range update.releasedVIPIPs {
+		ip, err := netip.ParseAddr(strings.TrimSpace(address))
+		if err != nil {
+			continue
 		}
-		for _, ip := range update.releasedVIPIPs {
-			vipsByProtocol[port.Protocol].Insert(util.JoinHostPort(ip, port.Port))
+		for _, port := range update.oldPorts {
+			if vipsByProtocol[port.Protocol] == nil {
+				vipsByProtocol[port.Protocol] = set.Of[serviceVIPAddress]()
+			}
+			vipsByProtocol[port.Protocol].Insert(serviceVIPAddress{ip: ip, port: port.Port})
 		}
 	}
 	loadBalancers := make(map[v1.Protocol][]*ovnnb.LoadBalancer, len(vipsByProtocol))
@@ -466,12 +476,16 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 		return err
 	}
 	for protocol, lbs := range loadBalancers {
-		vips := slices.Sorted(vipsByProtocol[protocol].All())
-		if len(vips) == 0 {
+		released := vipsByProtocol[protocol]
+		if len(released) == 0 {
 			continue
 		}
 		for _, lb := range lbs {
-			if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, vips); err != nil {
+			keys := releasedLoadBalancerVIPKeys(lb, released)
+			if len(keys) == 0 {
+				continue
+			}
+			if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, keys); err != nil {
 				return err
 			}
 		}
@@ -479,8 +493,28 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 	return nil
 }
 
+// releasedLoadBalancerVIPKeys keeps OVN's original keys after matching their addresses.
+func releasedLoadBalancerVIPKeys(lb *ovnnb.LoadBalancer, released set.Set[serviceVIPAddress]) []string {
+	keys := set.Of[string]()
+	match := func(key string) {
+		endpoint, err := netip.ParseAddrPort(key)
+		if err == nil && released.Contains(serviceVIPAddress{ip: endpoint.Addr(), port: int32(endpoint.Port())}) {
+			keys.Insert(key)
+		}
+	}
+	for key := range lb.Vips {
+		match(key)
+	}
+	for key := range lb.ExternalIDs {
+		if vip, ok := strings.CutPrefix(key, localExternalVIPKeyPrefix); ok {
+			match(vip)
+		}
+	}
+	return slices.Sorted(keys.All())
+}
+
 // excludeClaimedServiceVIPs keeps VIPs another Service may still use while its scoped load balancers converge.
-func (c *Controller) excludeClaimedServiceVIPs(vpcName string, released map[v1.Protocol]set.Set[string]) error {
+func (c *Controller) excludeClaimedServiceVIPs(vpcName string, released map[v1.Protocol]set.Set[serviceVIPAddress]) error {
 	services, err := c.servicesLister.List(labels.Everything())
 	if err != nil {
 		klog.Error(err)
@@ -499,9 +533,13 @@ func (c *Controller) excludeClaimedServiceVIPs(vpcName string, released map[v1.P
 				}
 			}
 		}
-		for _, port := range svc.Spec.Ports {
-			for _, ip := range ips {
-				released[port.Protocol].Delete(util.JoinHostPort(strings.TrimSpace(ip), port.Port))
+		for _, address := range ips {
+			ip, err := netip.ParseAddr(strings.TrimSpace(address))
+			if err != nil {
+				continue
+			}
+			for _, port := range svc.Spec.Ports {
+				released[port.Protocol].Delete(serviceVIPAddress{ip: ip, port: port.Port})
 			}
 		}
 	}

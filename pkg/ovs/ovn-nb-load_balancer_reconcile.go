@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -77,9 +78,13 @@ func (c *OVNNbClient) ReconcileLoadBalancers(reconciliation LoadBalancerReconcil
 // A stale snapshot returns an error so the caller can recheck VIP ownership.
 func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
 	desired := cloneLoadBalancer(observed)
+	releasedEndpoints := make(set.Set[netip.AddrPort], len(vips))
 	for _, vip := range vips {
 		delete(desired.Vips, vip)
 		delete(desired.ExternalIDs, localExternalVIPKeyPrefix+vip)
+		if endpoint, err := netip.ParseAddrPort(vip); err == nil {
+			releasedEndpoints.Insert(endpoint)
+		}
 	}
 	if len(desired.Vips) == len(observed.Vips) && len(desired.ExternalIDs) == len(observed.ExternalIDs) {
 		return nil
@@ -107,7 +112,13 @@ func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBala
 			return logFmt("guard health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
 		}
 		guards = append(guards, waitOps...)
-		if !slices.Contains(vips, hc.Vip) {
+		var released bool
+		if endpoint, err := netip.ParseAddrPort(hc.Vip); err == nil {
+			released = releasedEndpoints.Contains(endpoint)
+		} else {
+			released = slices.Contains(vips, hc.Vip)
+		}
+		if !released {
 			desired.HealthCheck = append(desired.HealthCheck, uuid)
 		}
 	}

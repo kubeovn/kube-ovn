@@ -882,6 +882,88 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 	}
 }
 
+func TestReleasedServiceVIPCleanupMatchesIPv6Addresses(t *testing.T) {
+	const (
+		legacyLB = "cluster-tcp-loadbalancer"
+		shortIP  = "2001:db8::10"
+		longIP   = "2001:0db8:0000:0000:0000:0000:0000:0010"
+		backend  = "[2001:db8::20]:8080"
+	)
+	for _, tc := range []struct {
+		name      string
+		legacyIP  string
+		ingressIP string
+	}{
+		{name: "claim with another spelling", legacyIP: shortIP, ingressIP: longIP},
+		{name: "release with another spelling", legacyIP: longIP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nb, oldSvc, _ := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+			oldSvc.ResourceVersion = "1"
+			oldSvc.Spec.ClusterIP, oldSvc.Spec.ClusterIPs = shortIP, []string{shortIP}
+			ctrl.config.ClusterTCPLoadBalancer = legacyLB
+			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+			require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacyLB}}))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+
+			vip := util.JoinHostPort(tc.legacyIP, 80)
+			markerOnlyVIP := util.JoinHostPort(tc.legacyIP, 81)
+			otherVIP := util.JoinHostPort(tc.legacyIP, 82)
+			require.NoError(t, nb.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, vip, backend))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, otherVIP, backend))
+			require.NoError(t, nb.SetLoadBalancerExternalIDs(legacyLB, map[string]string{localExternalVIPKeyPrefix + markerOnlyVIP: "node"}))
+			healthCheckVIP := util.JoinHostPort(shortIP, 80)
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, healthCheckVIP, nil))
+			_, healthCheck, err := nb.GetLoadBalancerHealthCheck(legacyLB, healthCheckVIP, false)
+			require.NoError(t, err)
+			require.NotNil(t, healthCheck)
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, otherVIP, nil))
+
+			external := oldSvc.DeepCopy()
+			external.ResourceVersion = "2"
+			external.Spec.Type = corev1.ServiceTypeExternalName
+			external.Spec.ClusterIP, external.Spec.ClusterIPs = "", nil
+			external.Spec.ExternalName = "example.com"
+			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, services.Add(external))
+			if tc.ingressIP != "" {
+				replacement := oldSvc.DeepCopy()
+				replacement.Name, replacement.UID = "new-owner", "new-owner-uid"
+				replacement.Spec.Type = corev1.ServiceTypeLoadBalancer
+				replacement.Spec.ClusterIP, replacement.Spec.ClusterIPs = "2001:db8::30", []string{"2001:db8::30"}
+				replacement.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: tc.ingressIP}}
+				require.NoError(t, services.Add(replacement))
+			}
+			ctrl.servicesLister = corelisters.NewServiceLister(services)
+			ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-ipv6-released-vip", nil)
+			t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+			ctrl.enqueueUpdateService(oldSvc, external)
+			require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+			update, shutdown := ctrl.updateServiceQueue.Get()
+			require.False(t, shutdown)
+			defer ctrl.updateServiceQueue.Done(update)
+			require.NoError(t, ctrl.handleUpdateService(update))
+
+			lb, err := nb.GetLoadBalancer(legacyLB, false)
+			require.NoError(t, err)
+			require.Equal(t, backend, lb.Vips[otherVIP])
+			_, otherHealthCheck, err := nb.GetLoadBalancerHealthCheck(legacyLB, otherVIP, false)
+			require.NoError(t, err)
+			require.NotNil(t, otherHealthCheck)
+			if tc.ingressIP == "" {
+				require.NotContains(t, lb.Vips, vip)
+				require.NotContains(t, lb.ExternalIDs, localExternalVIPKeyPrefix+markerOnlyVIP)
+				require.NotContains(t, lb.HealthCheck, healthCheck.UUID)
+			} else {
+				require.Equal(t, backend, lb.Vips[vip])
+				require.Equal(t, "node", lb.ExternalIDs[localExternalVIPKeyPrefix+markerOnlyVIP])
+				require.Contains(t, lb.HealthCheck, healthCheck.UUID)
+			}
+		})
+	}
+}
+
 type serviceLBReadClient struct {
 	*ovs.OVNNbClient
 	beforeRead func(string) error
