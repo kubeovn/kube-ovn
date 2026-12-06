@@ -784,16 +784,24 @@ func TestEndpointSliceReconcileSkipsServicesWithoutOVNLoadBalancers(t *testing.T
 }
 
 func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
-	for _, oldType := range []corev1.ServiceType{corev1.ServiceTypeExternalName, corev1.ServiceTypeClusterIP} {
-		t.Run(string(oldType), func(t *testing.T) {
-			ctrl, nbClient, oldSvc, endpoints := serviceLBReconcileFixture(t, oldType, false)
+	for _, tc := range []struct {
+		name       string
+		oldType    corev1.ServiceType
+		reassigned bool
+	}{
+		{name: "ExternalName update", oldType: corev1.ServiceTypeExternalName},
+		{name: "ClusterIP released", oldType: corev1.ServiceTypeClusterIP},
+		{name: "ClusterIP reassigned", oldType: corev1.ServiceTypeClusterIP, reassigned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nbClient, oldSvc, endpoints := serviceLBReconcileFixture(t, tc.oldType, false)
 			const (
 				vipFromAnnotation = "172.19.0.100:80"
 				clusterVIP        = "10.96.0.10:80"
 				unrelatedPortVIP  = "10.96.0.10:82"
 				backend           = "10.0.0.9:8080"
 			)
-			if oldType == corev1.ServiceTypeClusterIP {
+			if tc.oldType == corev1.ServiceTypeClusterIP {
 				require.NoError(t, ctrl.reconcileServiceEndpointSlices(oldSvc, endpoints))
 			} else {
 				oldSvc.Spec.ClusterIP = ""
@@ -839,6 +847,11 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 			update, shutdown := ctrl.updateServiceQueue.Get()
 			require.False(t, shutdown)
 			defer ctrl.updateServiceQueue.Done(update)
+			if tc.reassigned {
+				replacement := oldSvc.DeepCopy()
+				replacement.Name, replacement.UID = "new-owner", "new-owner-uid"
+				require.NoError(t, services.Add(replacement))
+			}
 			require.NoError(t, ctrl.handleUpdateService(update))
 
 			for _, name := range []string{legacy.Status.TCPLoadBalancer, legacy.Status.TCPSessionLoadBalancer} {
@@ -846,7 +859,7 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, backend, lb.Vips[vipFromAnnotation])
 				require.Equal(t, backend, lb.Vips[unrelatedPortVIP])
-				if oldType == corev1.ServiceTypeExternalName {
+				if tc.oldType == corev1.ServiceTypeExternalName || tc.reassigned {
 					require.Equal(t, backend, lb.Vips[clusterVIP])
 				} else {
 					require.NotContains(t, lb.Vips, clusterVIP)

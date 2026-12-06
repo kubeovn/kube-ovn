@@ -869,13 +869,26 @@ func TestHandleUpdateHeadlessServiceDoesNotReadLegacyLoadBalancer(t *testing.T) 
 			Ports:     []v1.ServicePort{{Name: "http", Port: 80, Protocol: v1.ProtocolTCP}},
 		},
 	}
-	fakeCtrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*v1.Service{svc}})
-	require.NoError(t, err)
-	ctrl := fakeCtrl.fakeController
-	ctrl.svcKeyMutex = keymutex.NewHashed(0)
-	ctrl.config.EnableOvnLB = true
+	for _, tc := range []struct {
+		name string
+		vpcs []*kubeovnv1.Vpc
+	}{
+		{name: "VPC absent"},
+		{name: "legacy LB configured", vpcs: []*kubeovnv1.Vpc{{
+			Name: util.DefaultVpc, Status: kubeovnv1.VpcStatus{TCPLoadBalancer: "cluster-tcp-loadbalancer"},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeCtrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*v1.Service{svc}, Vpcs: tc.vpcs})
+			require.NoError(t, err)
+			ctrl := fakeCtrl.fakeController
+			ctrl.svcKeyMutex = keymutex.NewHashed(0)
+			ctrl.config.EnableOvnLB = true
 
-	require.NoError(t, ctrl.handleUpdateService(&updateSvcObject{key: "default/headless"}))
+			// The strict OVN mock fails the test if the update reads a load balancer.
+			require.NoError(t, ctrl.handleUpdateService(&updateSvcObject{key: "default/headless"}))
+		})
+	}
 }
 
 func TestHandleUpdateServiceExternalTrafficPolicyChangeRequeuesEndpointReconcileAfterCleanup(t *testing.T) {

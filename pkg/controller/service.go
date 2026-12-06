@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -399,9 +400,25 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 		return fmt.Errorf("get VPC %s for released Service VIP cleanup: %w", update.previousVPC, err)
 	}
 
-	regular, session := c.legacyVpcLoadBalancerNames(vpc)
+	vipsByProtocol := make(map[v1.Protocol]set.Set[string])
 	for _, port := range update.oldPorts {
-		for _, name := range []string{regular[port.Protocol], session[port.Protocol]} {
+		if vipsByProtocol[port.Protocol] == nil {
+			vipsByProtocol[port.Protocol] = set.Of[string]()
+		}
+		for _, ip := range update.releasedVIPIPs {
+			vipsByProtocol[port.Protocol].Insert(util.JoinHostPort(ip, port.Port))
+		}
+	}
+	if err := c.excludeClaimedServiceVIPs(update.previousVPC, vipsByProtocol); err != nil {
+		return err
+	}
+
+	regular, session := c.legacyVpcLoadBalancerNames(vpc)
+	for protocol, vips := range vipsByProtocol {
+		if len(vips) == 0 {
+			continue
+		}
+		for _, name := range []string{regular[protocol], session[protocol]} {
 			if name == "" {
 				continue
 			}
@@ -413,8 +430,7 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 			if lb == nil {
 				continue
 			}
-			for _, ip := range update.releasedVIPIPs {
-				vip := util.JoinHostPort(ip, port.Port)
+			for vip := range vips.All() {
 				if _, exists := lb.Vips[vip]; !exists {
 					continue
 				}
@@ -422,6 +438,35 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 					klog.Error(err)
 					return fmt.Errorf("delete released VIP %s from legacy load balancer %s: %w", vip, name, err)
 				}
+			}
+		}
+	}
+	return nil
+}
+
+// excludeClaimedServiceVIPs keeps VIPs another Service may still use while its scoped load balancers converge.
+func (c *Controller) excludeClaimedServiceVIPs(vpcName string, released map[v1.Protocol]set.Set[string]) error {
+	services, err := c.servicesLister.List(labels.Everything())
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("list Services for released VIP cleanup in VPC %s: %w", vpcName, err)
+	}
+	for _, svc := range services {
+		svcVPC := serviceVPCName(svc, "")
+		if svc.Spec.Type == v1.ServiceTypeExternalName || (svcVPC != "" && svcVPC != vpcName) {
+			continue
+		}
+		ips := append(util.ServiceClusterIPs(*svc), getVipIps(svc)...)
+		if svc.Spec.Type == v1.ServiceTypeLoadBalancer {
+			for _, ingress := range svc.Status.LoadBalancer.Ingress {
+				if ingress.IP != "" {
+					ips = append(ips, ingress.IP)
+				}
+			}
+		}
+		for _, port := range svc.Spec.Ports {
+			for _, ip := range ips {
+				released[port.Protocol].Delete(util.JoinHostPort(strings.TrimSpace(ip), port.Port))
 			}
 		}
 	}
