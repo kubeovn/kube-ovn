@@ -125,7 +125,7 @@ func ParseFlags() *Configuration {
 		argEnablePprof           = pflag.Bool("enable-pprof", false, "Enable pprof")
 		argPprofPort             = pflag.Int32("pprof-port", 10665, "The port to get profiling data")
 		argSecureServing         = pflag.Bool("secure-serving", false, "Enable secure serving")
-		argMacLearningFallback   = pflag.Bool("mac-learning-fallback", false, "Fallback to the legacy MAC learning mode")
+		argMacLearningFallback   = pflag.Bool("mac-learning-fallback", true, "Fallback to the legacy MAC learning mode")
 
 		argsNetworkType              = pflag.String("network-type", util.NetworkTypeGeneve, "Tunnel encapsulation protocol in overlay networks")
 		argsDefaultProviderName      = pflag.String("default-provider-name", "provider", "The vlan or vxlan type default provider interface name")

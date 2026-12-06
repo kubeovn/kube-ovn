@@ -235,6 +235,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends openvswitch-common
           command -v ovsdb-tool
 
+      - name: Check MAC learning fallback installer defaults
+        run: bash dist/images/install-mac-learning_test.sh
+
       - name: Unit test
         run: |
           python3 hack/test-ovn-db-check.py
