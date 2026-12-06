@@ -187,11 +187,6 @@ type endpointSliceServiceProfile struct {
 	distributedLocal     bool
 }
 
-type serviceLoadBalancerSet struct {
-	current  map[v1.Protocol]string
-	previous map[v1.Protocol]string
-}
-
 type endpointSliceReconcileContext struct {
 	service                    *v1.Service
 	endpointSlices             []*discoveryv1.EndpointSlice
@@ -199,7 +194,7 @@ type endpointSliceReconcileContext struct {
 	vpcName                    string
 	subnetName                 string
 	profile                    endpointSliceServiceProfile
-	loadBalancers              serviceLoadBalancerSet
+	loadBalancers              map[v1.Protocol]string
 	scopedLBAttachments        []ovs.LoadBalancerAttachment
 	scopedLBAttachmentsApplied bool
 	desiredScopedVIPs          map[string]set.Set[string]
@@ -211,7 +206,6 @@ type serviceEndpointVIPState struct {
 	port         v1.ServicePort
 	lbVip        string
 	lb           string
-	oldLB        string
 	vip          string
 	backends     []string
 	mapping      IPPortMapping
@@ -271,19 +265,16 @@ func (c *Controller) reconcileServiceEndpointSlices(svc *v1.Service, endpointSli
 		return fmt.Errorf("get vpc %s: %w", vpcName, err)
 	}
 	reconcileCtx := &endpointSliceReconcileContext{
-		service:        svc,
-		endpointSlices: endpointSlices,
-		vpc:            vpc,
-		vpcName:        vpcName,
-		subnetName:     subnetName,
-		profile:        profile,
-		loadBalancers: serviceLoadBalancerSet{
-			current:  make(map[v1.Protocol]string),
-			previous: make(map[v1.Protocol]string),
-		},
+		service:           svc,
+		endpointSlices:    endpointSlices,
+		vpc:               vpc,
+		vpcName:           vpcName,
+		subnetName:        subnetName,
+		profile:           profile,
+		loadBalancers:     make(map[v1.Protocol]string),
 		desiredScopedVIPs: make(map[string]set.Set[string]),
 	}
-	if _, ok := c.OVNNbClient.(resourceLoadBalancerClient); ok && serviceUsesScopedLB(svc) {
+	if _, ok := c.OVNNbClient.(resourceLoadBalancerClient); ok {
 		reconcileCtx.lbReconciliation = newServiceLoadBalancerReconciliation(svc)
 	}
 	if err := c.prepareServiceScopedLoadBalancers(reconcileCtx); err != nil {
@@ -432,22 +423,11 @@ func (c *Controller) replaceEndpointSliceSecondaryIPs(svc *v1.Service, endpointS
 	return nil
 }
 
-func serviceLoadBalancers(vpc *kubeovnv1.Vpc, affinity v1.ServiceAffinity) serviceLoadBalancerSet {
-	regular, session := vpcLoadBalancerNames(vpc)
-	if affinity == v1.ServiceAffinityClientIP {
-		return serviceLoadBalancerSet{current: session, previous: regular}
-	}
-	return serviceLoadBalancerSet{current: regular, previous: session}
-}
-
 func (c *Controller) prepareServiceScopedLoadBalancers(reconcileCtx *endpointSliceReconcileContext) error {
 	if reconcileCtx.lbReconciliation != nil {
 		return c.planServiceScopedLoadBalancers(reconcileCtx)
 	}
 	svc := reconcileCtx.service
-	if !serviceUsesScopedLB(svc) {
-		return nil
-	}
 	protocols := make(set.Set[v1.Protocol], len(svc.Spec.Ports))
 	for _, port := range svc.Spec.Ports {
 		protocols[port.Protocol] = struct{}{}
@@ -461,7 +441,7 @@ func (c *Controller) prepareServiceScopedLoadBalancers(reconcileCtx *endpointSli
 				return err
 			}
 			lbNames = append(lbNames, lbName)
-			reconcileCtx.loadBalancers.current[protocol] = lbName
+			reconcileCtx.loadBalancers[protocol] = lbName
 		}
 		return c.reconcileResourceScopedLoadBalancerAttachments(svc, reconcileCtx.vpcName, reconcileCtx.subnetName, lbNames...)
 	}
@@ -476,13 +456,13 @@ func (c *Controller) prepareServiceScopedLoadBalancers(reconcileCtx *endpointSli
 			}
 			lbNames = append(lbNames, lbName)
 			if family == "" {
-				reconcileCtx.loadBalancers.current[protocol] = lbName
+				reconcileCtx.loadBalancers[protocol] = lbName
 			}
 		}
 	}
 	externalProtocols := make(set.Set[v1.Protocol])
 	for _, trafficClass := range reconcileCtx.profile.trafficClasses {
-		if trafficClass != serviceLBExternalTraffic || !serviceUsesScopedLB(svc) {
+		if trafficClass != serviceLBExternalTraffic {
 			continue
 		}
 		for _, port := range svc.Spec.Ports {
@@ -543,12 +523,11 @@ func (c *Controller) clearServiceExternalTrafficLocalMarkers(reconcileCtx *endpo
 		return nil
 	}
 	svc := reconcileCtx.service
-	for _, lbs := range []map[v1.Protocol]string{reconcileCtx.loadBalancers.current, reconcileCtx.loadBalancers.previous} {
-		if err := c.clearLoadBalancerVIPExternalTrafficLocal(svc, lbs[v1.ProtocolTCP], lbs[v1.ProtocolUDP], lbs[v1.ProtocolSCTP]); err != nil {
-			return err
-		}
+	lbs := reconcileCtx.loadBalancers
+	if err := c.clearLoadBalancerVIPExternalTrafficLocal(svc, lbs[v1.ProtocolTCP], lbs[v1.ProtocolUDP], lbs[v1.ProtocolSCTP]); err != nil {
+		return err
 	}
-	if svc.Spec.Type == v1.ServiceTypeLoadBalancer && serviceUsesScopedLB(svc) {
+	if svc.Spec.Type == v1.ServiceTypeLoadBalancer {
 		families := serviceScopedExternalLBFamilies(svc)
 		for _, family := range families {
 			var external [3]string
@@ -588,8 +567,7 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 	state := &serviceEndpointVIPState{
 		port:         port,
 		lbVip:        lbVip,
-		lb:           reconcileCtx.loadBalancers.current[port.Protocol],
-		oldLB:        reconcileCtx.loadBalancers.previous[port.Protocol],
+		lb:           reconcileCtx.loadBalancers[port.Protocol],
 		vip:          util.JoinHostPort(lbVip, port.Port),
 		trafficClass: serviceLBTrafficClassForVIP(profile.trafficClasses, lbVip),
 	}
@@ -597,12 +575,8 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 	state.distributed = profile.distributedLocal && !isExternalVIP
 	state.template = serviceUsesTemplateLB(svc) && !isExternalVIP
 	state.healthCheck = profile.healthCheckVIPs[lbVip]
-	if isExternalVIP && serviceUsesScopedLB(svc) {
+	if isExternalVIP {
 		state.lb = serviceScopedExternalLBName(svc, port.Protocol, lbVip)
-	} else if isExternalVIP {
-		shared := serviceLoadBalancers(reconcileCtx.vpc, svc.Spec.SessionAffinity)
-		state.lb = shared.current[port.Protocol]
-		state.oldLB = shared.previous[port.Protocol]
 	}
 
 	if isExternalVIP && serviceUsesExternalLocalTemplate(svc) {
@@ -613,7 +587,7 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 		state.lb = serviceScopedLBNameForTrafficClassAndFamily(svc, port.Protocol, serviceLBInternalTraffic, strings.ToLower(util.CheckProtocol(lbVip)))
 		return nil
 	}
-	if !isExternalVIP && serviceUsesScopedLB(svc) {
+	if !isExternalVIP {
 		families := serviceScopedInternalLBFamilies(svc)
 		if len(families) > 1 || (len(families) == 1 && families[0] != "") {
 			family := strings.ToLower(util.CheckProtocol(lbVip))
@@ -708,12 +682,10 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 		}
 	}
 	reconcileCtx.scopedLBAttachmentsApplied = len(reconcileCtx.scopedLBAttachments) != 0
-	if serviceUsesScopedLB(svc) {
-		if reconcileCtx.desiredScopedVIPs[state.lb] == nil {
-			reconcileCtx.desiredScopedVIPs[state.lb] = make(set.Set[string])
-		}
-		reconcileCtx.desiredScopedVIPs[state.lb][state.vip] = struct{}{}
+	if reconcileCtx.desiredScopedVIPs[state.lb] == nil {
+		reconcileCtx.desiredScopedVIPs[state.lb] = make(set.Set[string])
 	}
+	reconcileCtx.desiredScopedVIPs[state.lb][state.vip] = struct{}{}
 	return nil
 }
 
@@ -731,11 +703,6 @@ func (c *Controller) deleteServiceEndpointVIP(reconcileCtx *endpointSliceReconci
 	if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(state.lb, state.vip); err != nil {
 		return fmt.Errorf("delete ip port mapping for vip %s from load balancer %s: %w", state.vip, state.lb, err)
 	}
-	if state.oldLB != "" {
-		if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(state.oldLB, state.vip); err != nil {
-			return fmt.Errorf("delete ip port mapping for vip %s from old load balancer %s: %w", state.vip, state.oldLB, err)
-		}
-	}
 	return nil
 }
 
@@ -747,8 +714,8 @@ func (c *Controller) finishServiceEndpointSliceReconcile(reconcileCtx *endpointS
 		}
 	}
 	if len(reconcileCtx.scopedLBAttachments) != 0 && !reconcileCtx.scopedLBAttachmentsApplied {
-		lbNames := make([]string, 0, len(reconcileCtx.loadBalancers.current))
-		for _, name := range reconcileCtx.loadBalancers.current {
+		lbNames := make([]string, 0, len(reconcileCtx.loadBalancers))
+		for _, name := range reconcileCtx.loadBalancers {
 			if name != "" {
 				lbNames = append(lbNames, name)
 			}
@@ -765,9 +732,6 @@ func (c *Controller) finishServiceEndpointSliceReconcile(reconcileCtx *endpointS
 	}
 	if reconcileCtx.lbReconciliation != nil {
 		return c.cleanupLegacyVpcLoadBalancers(reconcileCtx.vpc)
-	}
-	if !serviceUsesScopedLB(svc) {
-		return c.deleteServiceScopedLoadBalancers(svc)
 	}
 	if err := c.cleanupServiceScopedLBVIPs(svc, reconcileCtx.desiredScopedVIPs); err != nil {
 		return err

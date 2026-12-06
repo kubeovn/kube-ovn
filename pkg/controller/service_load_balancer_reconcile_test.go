@@ -746,15 +746,41 @@ func TestServiceLoadBalancerExternalRejectWithDistributedInternalTraffic(t *test
 	require.Empty(t, internal.Vips)
 }
 
-func TestHeadlessLoadBalancerDoesNotFallBackToLegacyLoadBalancer(t *testing.T) {
-	ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeLoadBalancer, false)
-	svc.Spec.ClusterIP = corev1.ClusterIPNone
-	svc.Spec.ClusterIPs = nil
+func TestEndpointSliceReconcileSkipsServicesWithoutOVNLoadBalancers(t *testing.T) {
+	for _, serviceType := range []corev1.ServiceType{corev1.ServiceTypeClusterIP, corev1.ServiceTypeLoadBalancer, corev1.ServiceTypeExternalName} {
+		t.Run(string(serviceType), func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeLoadBalancer, false)
+			svc.Spec.Type = serviceType
+			svc.Spec.ClusterIP = corev1.ClusterIPNone
+			svc.Spec.ClusterIPs = nil
+			if serviceType != corev1.ServiceTypeLoadBalancer {
+				svc.Status.LoadBalancer.Ingress = nil
+			}
+			if serviceType == corev1.ServiceTypeExternalName {
+				svc.Spec.ClusterIP = ""
+				svc.Spec.ExternalName = "example.com"
+				svc.Annotations[util.RouterLBRuleVipsAnnotation] = "172.19.0.100"
+			}
 
-	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
-	lbs, err := nbClient.ListLoadBalancers(nil)
-	require.NoError(t, err)
-	require.Empty(t, lbs)
+			const legacyLB = "cluster-tcp-loadbalancer"
+			vpc, err := ctrl.vpcsLister.Get("vpc")
+			require.NoError(t, err)
+			vpc = vpc.DeepCopy()
+			vpc.Status.TCPLoadBalancer = legacyLB
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(vpc))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(indexer)
+			require.NoError(t, nbClient.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nbClient.LoadBalancerAddVip(legacyLB, "172.19.0.100:80", "10.0.0.9:8080"))
+			before, err := nbClient.ListLoadBalancers(nil)
+			require.NoError(t, err)
+
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			after, err := nbClient.ListLoadBalancers(nil)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
 }
 
 func TestRuleServiceLoadBalancersAreAtomic(t *testing.T) {
