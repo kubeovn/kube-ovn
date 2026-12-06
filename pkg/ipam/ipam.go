@@ -239,6 +239,21 @@ func (ipam *IPAM) ReleaseAddressByNic(podName, nicName, subnetName string) {
 	releaseAddressByNic(ipam.Subnets, podName, nicName, subnetName)
 }
 
+// ReleasePodAddressByNicIfOwned releases the pod's exclusive NIC allocation and
+// returns the affected subnets. Allocation may have fallen back to another subnet.
+func (ipam *IPAM) ReleasePodAddressByNicIfOwned(podName, nicName string) []string {
+	ipam.mutex.Lock()
+	defer ipam.mutex.Unlock()
+
+	var released []string
+	for name, subnet := range ipam.Subnets {
+		if subnet.releaseAddressByNicIfOwned(podName, nicName) {
+			released = append(released, name)
+		}
+	}
+	return released
+}
+
 func releaseAddressByNic(subnets map[string]*Subnet, podName, nicName, subnetName string) {
 	if subnetName != "" {
 		if subnet, ok := subnets[subnetName]; ok {

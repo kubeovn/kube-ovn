@@ -1661,10 +1661,22 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				continue
 			}
 			ipCR, err := c.ipsLister.Get(portName)
-			if err != nil {
-				if k8serrors.IsNotFound(err) {
+			if k8serrors.IsNotFound(err) {
+				if isStsPod || isVMPod {
 					continue
 				}
+				// FIXME: Pod cleanup can free a same-name VIP's allocation through a shared
+				// NIC key, or a static reserved IP through shared owner and NIC keys.
+				// The existing IP CR cleanup path can also release VIP allocations and
+				// reserved IPs whose IP CRs have not yet been marked as reserved.
+				for _, subnetName := range c.ipam.ReleasePodAddressByNicIfOwned(podKey, portName) {
+					changed = true
+					released = append(released, fmt.Sprintf("ipam=%s subnet=%s", portName, subnetName))
+					c.enqueueSubnetStatus(subnetName, "Pod")
+				}
+				continue
+			}
+			if err != nil {
 				klog.Errorf("failed to get ip %s, %v", portName, err)
 				return err
 			}
