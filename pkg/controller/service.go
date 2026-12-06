@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -35,6 +36,7 @@ type updateSvcObject struct {
 	newPorts                 []v1.ServicePort
 	releasedVIPIPs           []string
 	previousVPC              string
+	previousScopedService    *v1.Service
 	oldTrafficDistribution   bool
 	oldExternalLocalTemplate bool
 }
@@ -171,9 +173,15 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	}
 
 	var ipsToDel []string
-	for _, oldClusterIP := range oldClusterIps {
-		if !slices.Contains(newClusterIps, oldClusterIP) {
-			ipsToDel = append(ipsToDel, oldClusterIP)
+	var previousScopedService *v1.Service
+	if !serviceUsesScopedLB(newSvc) {
+		for _, oldClusterIP := range oldClusterIps {
+			if !slices.Contains(newClusterIps, oldClusterIP) {
+				ipsToDel = append(ipsToDel, oldClusterIP)
+			}
+		}
+		if serviceUsesScopedLB(oldSvc) && serviceScopedLBOwner(oldSvc).kind == serviceLBOwnerKind {
+			previousScopedService = oldSvc
 		}
 	}
 
@@ -186,6 +194,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 		newPorts:                 newSvc.Spec.Ports,
 		releasedVIPIPs:           ipsToDel,
 		previousVPC:              serviceVPCName(oldSvc, c.config.ClusterRouter),
+		previousScopedService:    previousScopedService,
 		oldTrafficDistribution:   serviceUsesTrafficDistribution(oldSvc),
 		oldExternalLocalTemplate: serviceUsesExternalLocalTemplate(oldSvc),
 	}
@@ -344,28 +353,48 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 	klog.Infof("handle update service %s", key)
 
 	svc, err := c.servicesLister.Services(namespace).Get(name)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
+	if err != nil && !k8serrors.IsNotFound(err) {
 		klog.Error(err)
 		return err
 	}
+	if c.config.EnableOvnLB {
+		if err := c.updateServiceLoadBalancers(svc, svcObject); err != nil {
+			return err
+		}
+		// A later Service update or deletion can overtake the queued release.
+		if len(svcObject.releasedVIPIPs) != 0 {
+			if err := c.deleteReleasedServiceVIPs(svcObject); err != nil {
+				return err
+			}
+		}
+	}
+	if svc == nil {
+		return nil
+	}
+	return c.updatePodLbSvcWorkload(svc, svcObject, key)
+}
+
+func (c *Controller) updateServiceLoadBalancers(svc *v1.Service, update *updateSvcObject) error {
 	_, atomicLBs := c.OVNNbClient.(resourceLoadBalancerClient)
-	if !c.config.EnableOvnLB {
-		return c.updatePodLbSvcWorkload(svc, svcObject, key)
+	if previous := update.previousScopedService; atomicLBs && previous != nil && (svc == nil || svc.UID != previous.UID) {
+		if err := c.deleteServiceScopedLoadBalancers(previous); err != nil {
+			return err
+		}
+	}
+	if svc == nil {
+		return nil
 	}
 	if atomicLBs && !serviceUsesScopedLB(svc) {
 		if err := c.deleteServiceScopedLoadBalancers(svc); err != nil {
 			return err
 		}
 	}
-	if svcObject.oldTrafficDistribution && (!serviceUsesTrafficDistribution(svc) || serviceUsesDistributedLB(svc)) && (!atomicLBs || !serviceUsesScopedLB(svc)) {
+	if update.oldTrafficDistribution && (!serviceUsesTrafficDistribution(svc) || serviceUsesDistributedLB(svc)) && (!atomicLBs || !serviceUsesScopedLB(svc)) {
 		if err := c.cleanupServiceTrafficDistributionState(svc); err != nil {
 			return err
 		}
 	}
-	if svcObject.oldExternalLocalTemplate && !serviceUsesExternalLocalTemplate(svc) && (!atomicLBs || !serviceUsesScopedLB(svc)) {
+	if update.oldExternalLocalTemplate && !serviceUsesExternalLocalTemplate(svc) && (!atomicLBs || !serviceUsesScopedLB(svc)) {
 		if err := c.cleanupServiceExternalLocalTemplateState(svc); err != nil {
 			return err
 		}
@@ -374,20 +403,14 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 		// A priority reconcile may run before Local-to-Cluster cleanup completes.
 		// Requeue after cleanup so the literal external VIP is restored even when
 		// that earlier reconcile observed the old external-local template state.
-		c.enqueueEndpointSliceService(key, svc)
+		c.enqueueEndpointSliceService(update.key, svc)
 		if err := c.checkServiceLBIPBelongToSubnet(svc); err != nil {
 			klog.Error(err)
 			return err
 		}
 	}
 
-	if !serviceUsesScopedLB(svc) && len(svcObject.releasedVIPIPs) != 0 {
-		if err := c.deleteReleasedServiceVIPs(svcObject); err != nil {
-			return err
-		}
-	}
-
-	return c.updatePodLbSvcWorkload(svc, svcObject, key)
+	return nil
 }
 
 func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
@@ -409,15 +432,9 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 			vipsByProtocol[port.Protocol].Insert(util.JoinHostPort(ip, port.Port))
 		}
 	}
-	if err := c.excludeClaimedServiceVIPs(update.previousVPC, vipsByProtocol); err != nil {
-		return err
-	}
-
+	loadBalancers := make(map[v1.Protocol][]*ovnnb.LoadBalancer, len(vipsByProtocol))
 	regular, session := c.legacyVpcLoadBalancerNames(vpc)
-	for protocol, vips := range vipsByProtocol {
-		if len(vips) == 0 {
-			continue
-		}
+	for protocol := range vipsByProtocol {
 		for _, name := range []string{regular[protocol], session[protocol]} {
 			if name == "" {
 				continue
@@ -433,7 +450,25 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 			if lb.Protocol == nil && protocol != v1.ProtocolTCP || lb.Protocol != nil && !strings.EqualFold(*lb.Protocol, string(protocol)) {
 				continue
 			}
-			if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, slices.Sorted(vips.All())); err != nil {
+			loadBalancers[protocol] = append(loadBalancers[protocol], lb)
+		}
+	}
+	if len(loadBalancers) == 0 {
+		return nil
+	}
+
+	// Keep the OVN snapshots from before the Service ownership check so the
+	// conditional delete also detects an OVN change made after that check.
+	if err := c.excludeClaimedServiceVIPs(update.previousVPC, vipsByProtocol); err != nil {
+		return err
+	}
+	for protocol, lbs := range loadBalancers {
+		vips := slices.Sorted(vipsByProtocol[protocol].All())
+		if len(vips) == 0 {
+			continue
+		}
+		for _, lb := range lbs {
+			if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, vips); err != nil {
 				return err
 			}
 		}
