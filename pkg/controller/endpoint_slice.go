@@ -251,6 +251,9 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 }
 
 func (c *Controller) reconcileServiceEndpointSlices(svc *v1.Service, endpointSlices []*discoveryv1.EndpointSlice) error {
+	if !serviceUsesScopedLB(svc) {
+		return nil
+	}
 	profile, err := c.endpointSliceServiceProfile(svc)
 	if err != nil || len(profile.lbVips) == 0 {
 		return err

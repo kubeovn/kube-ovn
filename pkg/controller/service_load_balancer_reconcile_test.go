@@ -746,6 +746,17 @@ func TestServiceLoadBalancerExternalRejectWithDistributedInternalTraffic(t *test
 	require.Empty(t, internal.Vips)
 }
 
+func TestHeadlessLoadBalancerDoesNotFallBackToLegacyLoadBalancer(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeLoadBalancer, false)
+	svc.Spec.ClusterIP = corev1.ClusterIPNone
+	svc.Spec.ClusterIPs = nil
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	lbs, err := nbClient.ListLoadBalancers(nil)
+	require.NoError(t, err)
+	require.Empty(t, lbs)
+}
+
 func TestRuleServiceLoadBalancersAreAtomic(t *testing.T) {
 	for _, kind := range []string{switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
 		t.Run(kind, func(t *testing.T) {
