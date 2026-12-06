@@ -61,8 +61,10 @@ func ValidateNoDefaultEIPExternalNad(nad *nadv1.NetworkAttachmentDefinition) err
 	if nad == nil {
 		return errors.New("external NetworkAttachmentDefinition is nil")
 	}
+	// An empty config makes Multus load a node-local CNI config file, which may use
+	// the kube-ovn CNI or an IPAM plugin and cannot be inspected here.
 	if strings.TrimSpace(nad.Spec.Config) == "" {
-		return nil
+		return fmt.Errorf("noDefaultEIP: true requires external NetworkAttachmentDefinition %s/%s to set an inline L2-only config; an empty config loads a node-local CNI config that cannot be validated, so set spec.config without ipam or set noDefaultEIP: false", nad.Namespace, nad.Name)
 	}
 
 	netCfg, err := LoadDelegateNetConf([]byte(nad.Spec.Config))

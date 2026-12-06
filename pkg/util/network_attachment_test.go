@@ -428,8 +428,9 @@ func TestValidateNoDefaultEIPExternalNad(t *testing.T) {
 			wantErrPart: `uses "kube-ovn" CNI`,
 		},
 		{
-			name: "empty config (file-backed multus config) is allowed",
-			nad:  makeNad(""),
+			name:        "empty config (file-backed multus config) is rejected",
+			nad:         makeNad(""),
+			wantErrPart: "requires external NetworkAttachmentDefinition kube-system/ovn-vpc-external-network to set an inline L2-only config",
 		},
 		{
 			name:        "invalid json is rejected",
