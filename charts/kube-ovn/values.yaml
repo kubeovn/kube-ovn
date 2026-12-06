@@ -135,7 +135,7 @@ func:
   ENABLE_ANP: false
   ENABLE_DNS_NAME_RESOLVER: false
   # Enable fallback to the legacy MAC learning mode.
-  MAC_LEARNING_FALLBACK: false
+  MAC_LEARNING_FALLBACK: true
   SET_GENEVE_TX_OFF: false
   SET_VXLAN_TX_OFF: false
   HOST_TUNNEL_SRC: false
