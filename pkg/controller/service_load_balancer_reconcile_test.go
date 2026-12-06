@@ -1026,6 +1026,104 @@ func TestReleasedServiceVIPCleanupFailureDoesNotRetainScopedLoadBalancers(t *tes
 	require.Empty(t, remaining)
 }
 
+func TestReleasedServiceVIPCleanupPreservesRecreatedService(t *testing.T) {
+	ctrl, nb, oldSvc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(oldSvc, endpoints))
+	oldOwner := serviceScopedLBOwner(oldSvc)
+	oldLBs, err := nb.ListLoadBalancers(oldOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, oldLBs)
+
+	oldSvc.ResourceVersion = "1"
+	external := oldSvc.DeepCopy()
+	external.ResourceVersion = "2"
+	external.Spec.Type = corev1.ServiceTypeExternalName
+	external.Spec.ClusterIP, external.Spec.ClusterIPs = "", nil
+	external.Spec.ExternalName = "example.com"
+	ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-recreated-service-vip", nil)
+	t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+	ctrl.enqueueUpdateService(oldSvc, external)
+	require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+
+	recreated := oldSvc.DeepCopy()
+	recreated.UID = "recreated-service-uid"
+	recreated.ResourceVersion = "3"
+	// A different protocol gives the replacement its own LB name while the old rows still exist.
+	recreated.Spec.Ports = []corev1.ServicePort{{Name: "sctp", Protocol: corev1.ProtocolSCTP, Port: 90}}
+	services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, services.Add(recreated))
+	ctrl.servicesLister = corelisters.NewServiceLister(services)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(recreated, nil))
+	newOwner := serviceScopedLBOwner(recreated)
+	newLBs, err := nb.ListLoadBalancers(newOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, newLBs)
+
+	update, shutdown := ctrl.updateServiceQueue.Get()
+	require.False(t, shutdown)
+	defer ctrl.updateServiceQueue.Done(update)
+	require.NoError(t, ctrl.handleUpdateService(update))
+
+	remainingOld, err := nb.ListLoadBalancers(oldOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.Empty(t, remainingOld)
+	remainingNew, err := nb.ListLoadBalancers(newOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.ElementsMatch(t, newLBs, remainingNew)
+}
+
+func TestServiceUpdatePreservesRuleLoadBalancersWithoutVIPAnnotation(t *testing.T) {
+	for _, kind := range []string{switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
+		t.Run(kind, func(t *testing.T) {
+			ctrl, nb, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+			svc.Name = generateSvcName("rule")
+			annotation := util.SwitchLBRuleVipsAnnotation
+			if kind == routerLBRuleLBOwnerKind {
+				svc.Name = generateRlrSvcName("rule")
+				annotation = util.RouterLBRuleVipsAnnotation
+			}
+			setServiceScopedLBOwner(svc, kind, "rule", "rule-uid")
+			svc.Spec.ClusterIP, svc.Spec.ClusterIPs = corev1.ClusterIPNone, nil
+			svc.Annotations[util.ServiceHealthCheck] = "false"
+			svc.Annotations[annotation] = "10.96.0.10"
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			ruleLBs, err := nb.ListLoadBalancers(serviceScopedLBOwner(svc).ownsLoadBalancer)
+			require.NoError(t, err)
+			require.NotEmpty(t, ruleLBs)
+
+			const legacyLB = "cluster-tcp-loadbalancer"
+			ctrl.config.ClusterTCPLoadBalancer = legacyLB
+			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+			require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacyLB}}))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+			require.NoError(t, nb.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, "10.96.0.10:80", "10.0.0.9:8080"))
+			before, err := nb.ListLoadBalancers(nil)
+			require.NoError(t, err)
+
+			svc.ResourceVersion = "1"
+			updated := svc.DeepCopy()
+			updated.ResourceVersion = "2"
+			delete(updated.Annotations, annotation)
+			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, services.Add(updated))
+			ctrl.servicesLister = corelisters.NewServiceLister(services)
+			ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-rule-service-vip", nil)
+			t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+			ctrl.enqueueUpdateService(svc, updated)
+			require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+			update, shutdown := ctrl.updateServiceQueue.Get()
+			require.False(t, shutdown)
+			defer ctrl.updateServiceQueue.Done(update)
+			require.NoError(t, ctrl.handleUpdateService(update))
+
+			remaining, err := nb.ListLoadBalancers(nil)
+			require.NoError(t, err)
+			require.ElementsMatch(t, before, remaining)
+		})
+	}
+}
+
 func TestRuleServiceLoadBalancersAreAtomic(t *testing.T) {
 	for _, kind := range []string{switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
 		t.Run(kind, func(t *testing.T) {

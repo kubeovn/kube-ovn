@@ -174,13 +174,15 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 
 	var ipsToDel []string
 	var previousScopedService *v1.Service
-	if !serviceUsesScopedLB(newSvc) {
+	// Only an ordinary Service update can release its VIPs. Rule controllers
+	// manage the VIPs advertised through their generated Services.
+	if !serviceUsesScopedLB(newSvc) && serviceScopedLBOwner(oldSvc).kind == serviceLBOwnerKind {
 		for _, oldClusterIP := range oldClusterIps {
 			if !slices.Contains(newClusterIps, oldClusterIP) {
 				ipsToDel = append(ipsToDel, oldClusterIP)
 			}
 		}
-		if serviceUsesScopedLB(oldSvc) && serviceScopedLBOwner(oldSvc).kind == serviceLBOwnerKind {
+		if serviceUsesScopedLB(oldSvc) {
 			previousScopedService = oldSvc
 		}
 	}
@@ -384,22 +386,23 @@ func (c *Controller) updateServiceLoadBalancers(svc *v1.Service, update *updateS
 	if svc == nil {
 		return nil
 	}
-	if atomicLBs && !serviceUsesScopedLB(svc) {
+	scoped := serviceUsesScopedLB(svc)
+	if atomicLBs && !scoped && serviceScopedLBOwner(svc).kind == serviceLBOwnerKind {
 		if err := c.deleteServiceScopedLoadBalancers(svc); err != nil {
 			return err
 		}
 	}
-	if update.oldTrafficDistribution && (!serviceUsesTrafficDistribution(svc) || serviceUsesDistributedLB(svc)) && (!atomicLBs || !serviceUsesScopedLB(svc)) {
+	if update.oldTrafficDistribution && (!serviceUsesTrafficDistribution(svc) || serviceUsesDistributedLB(svc)) && (!atomicLBs || !scoped) {
 		if err := c.cleanupServiceTrafficDistributionState(svc); err != nil {
 			return err
 		}
 	}
-	if update.oldExternalLocalTemplate && !serviceUsesExternalLocalTemplate(svc) && (!atomicLBs || !serviceUsesScopedLB(svc)) {
+	if update.oldExternalLocalTemplate && !serviceUsesExternalLocalTemplate(svc) && (!atomicLBs || !scoped) {
 		if err := c.cleanupServiceExternalLocalTemplateState(svc); err != nil {
 			return err
 		}
 	}
-	if serviceUsesScopedLB(svc) {
+	if scoped {
 		// A priority reconcile may run before Local-to-Cluster cleanup completes.
 		// Requeue after cleanup so the literal external VIP is restored even when
 		// that earlier reconcile observed the old external-local template state.
