@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -33,6 +32,8 @@ type updateSvcObject struct {
 	key                      string
 	oldPorts                 []v1.ServicePort
 	newPorts                 []v1.ServicePort
+	releasedVIPIPs           []string
+	previousVPC              string
 	oldTrafficDistribution   bool
 	oldExternalLocalTemplate bool
 }
@@ -178,15 +179,12 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	key := cache.MetaObjectToName(newSvc).String()
 	klog.V(3).Infof("enqueue update service %s", key)
 
-	if len(ipsToDel) != 0 {
-		ipsToDelStr := strings.Join(ipsToDel, ",")
-		key = strings.Join([]string{key, ipsToDelStr}, "#")
-	}
-
 	updateSvc := &updateSvcObject{
 		key:                      key,
 		oldPorts:                 oldSvc.Spec.Ports,
 		newPorts:                 newSvc.Spec.Ports,
+		releasedVIPIPs:           ipsToDel,
+		previousVPC:              serviceVPCName(oldSvc, c.config.ClusterRouter),
 		oldTrafficDistribution:   serviceUsesTrafficDistribution(oldSvc),
 		oldExternalLocalTemplate: serviceUsesExternalLocalTemplate(oldSvc),
 	}
@@ -333,14 +331,6 @@ func (c *Controller) deleteOvnLbServiceVips(service *vpcService) error {
 
 func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 	key := svcObject.key
-	keys := strings.Split(key, "#")
-	key = keys[0]
-	var ipsToDel []string
-	if len(keys) == 2 {
-		ipsToDelStr := keys[1]
-		ipsToDel = strings.Split(ipsToDelStr, ",")
-	}
-
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		klog.Error(err)
@@ -390,137 +380,52 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 		}
 	}
 
-	if !serviceUsesScopedLB(svc) && (svc.Spec.Type != v1.ServiceTypeExternalName || len(ipsToDel) != 0) {
-		ips := getVipIps(svc)
-
-		vpcName := svc.Annotations[util.VpcAnnotation]
-		if vpcName == "" {
-			vpcName = c.config.ClusterRouter
-		}
-		vpc, err := c.vpcsLister.Get(vpcName)
-		if err != nil {
-			klog.Errorf("failed to get vpc %s of lb, %v", vpcName, err)
+	if !serviceUsesScopedLB(svc) && len(svcObject.releasedVIPIPs) != 0 {
+		if err := c.deleteReleasedServiceVIPs(svcObject); err != nil {
 			return err
-		}
-
-		tcpLb, udpLb, sctpLb := vpc.Status.TCPLoadBalancer, vpc.Status.UDPLoadBalancer, vpc.Status.SctpLoadBalancer
-		oTCPLb, oUDPLb, oSctpLb := vpc.Status.TCPSessionLoadBalancer, vpc.Status.UDPSessionLoadBalancer, vpc.Status.SctpSessionLoadBalancer
-		if svc.Spec.SessionAffinity == v1.ServiceAffinityClientIP {
-			tcpLb, udpLb, sctpLb, oTCPLb, oUDPLb, oSctpLb = oTCPLb, oUDPLb, oSctpLb, tcpLb, udpLb, sctpLb
-		}
-
-		var tcpVips, udpVips, sctpVips []string
-		for _, port := range svc.Spec.Ports {
-			for _, ip := range ips {
-				switch port.Protocol {
-				case v1.ProtocolTCP:
-					tcpVips = append(tcpVips, util.JoinHostPort(ip, port.Port))
-				case v1.ProtocolUDP:
-					udpVips = append(udpVips, util.JoinHostPort(ip, port.Port))
-				case v1.ProtocolSCTP:
-					sctpVips = append(sctpVips, util.JoinHostPort(ip, port.Port))
-				}
-			}
-		}
-
-		var (
-			needUpdateEndpointQueue = false
-			ignoreHealthCheck       = true
-		)
-
-		wasReleased := func(vip, ip string, protocol v1.Protocol) bool {
-			if !slices.Contains(ipsToDel, ip) {
-				return false
-			}
-			if svc.Spec.Type != v1.ServiceTypeExternalName {
-				return true
-			}
-			return slices.ContainsFunc(svcObject.oldPorts, func(port v1.ServicePort) bool {
-				return port.Protocol == protocol && util.JoinHostPort(ip, port.Port) == vip
-			})
-		}
-
-		// for service update
-		updateVip := func(protocol v1.Protocol, lbName, oLbName string, svcVips []string) error {
-			if len(lbName) == 0 {
-				return nil
-			}
-
-			lb, err := c.OVNNbClient.GetLoadBalancer(lbName, false)
-			if err != nil {
-				klog.Errorf("failed to get LB %s: %v", lbName, err)
-				return err
-			}
-			lbVIPs := maps.Clone(lb.Vips)
-			klog.V(3).Infof("existing vips of LB %s: %v", lbName, lbVIPs)
-			for _, vip := range svcVips {
-				if err := c.OVNNbClient.LoadBalancerDeleteVip(oLbName, vip, ignoreHealthCheck); err != nil {
-					klog.Errorf("failed to delete vip %s from LB %s: %v", vip, oLbName, err)
-					return err
-				}
-
-				if _, ok := lbVIPs[vip]; !ok {
-					klog.Infof("add vip %s to LB %s", vip, lbName)
-					needUpdateEndpointQueue = true
-				}
-			}
-			for vip := range lbVIPs {
-				if ip := parseVipAddr(vip); (slices.Contains(ips, ip) && !slices.Contains(svcVips, vip)) || wasReleased(vip, ip, protocol) {
-					klog.Infof("remove stale vip %s from LB %s", vip, lbName)
-					if err := c.OVNNbClient.LoadBalancerDeleteVip(lbName, vip, ignoreHealthCheck); err != nil {
-						klog.Errorf("failed to delete vip %s from LB %s: %v", vip, lbName, err)
-						return err
-					}
-				}
-			}
-
-			if len(oLbName) == 0 {
-				return nil
-			}
-
-			oLb, err := c.OVNNbClient.GetLoadBalancer(oLbName, false)
-			if err != nil {
-				klog.Errorf("failed to get LB %s: %v", oLbName, err)
-				return err
-			}
-			oLbVIPs := maps.Clone(oLb.Vips)
-			klog.V(3).Infof("existing vips of LB %s: %v", oLbName, oLbVIPs)
-			for vip := range oLbVIPs {
-				if ip := parseVipAddr(vip); slices.Contains(ips, ip) || wasReleased(vip, ip, protocol) {
-					klog.Infof("remove stale vip %s from LB %s", vip, oLbName)
-					if err = c.OVNNbClient.LoadBalancerDeleteVip(oLbName, vip, ignoreHealthCheck); err != nil {
-						klog.Errorf("failed to delete vip %s from LB %s: %v", vip, oLbName, err)
-						return err
-					}
-				}
-			}
-			return nil
-		}
-
-		if err = updateVip(v1.ProtocolTCP, tcpLb, oTCPLb, tcpVips); err != nil {
-			klog.Error(err)
-			return err
-		}
-		if err = updateVip(v1.ProtocolUDP, udpLb, oUDPLb, udpVips); err != nil {
-			klog.Error(err)
-			return err
-		}
-		if err = updateVip(v1.ProtocolSCTP, sctpLb, oSctpLb, sctpVips); err != nil {
-			klog.Error(err)
-			return err
-		}
-
-		if err := c.checkServiceLBIPBelongToSubnet(svc); err != nil {
-			klog.Error(err)
-			return err
-		}
-
-		if needUpdateEndpointQueue {
-			c.enqueueEndpointSliceService(key, svc)
 		}
 	}
 
 	return c.updatePodLbSvcWorkload(svc, svcObject, key)
+}
+
+func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
+	vpc, err := c.vpcsLister.Get(update.previousVPC)
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("get VPC %s for released Service VIP cleanup: %w", update.previousVPC, err)
+	}
+
+	regular, session := c.legacyVpcLoadBalancerNames(vpc)
+	for _, port := range update.oldPorts {
+		for _, name := range []string{regular[port.Protocol], session[port.Protocol]} {
+			if name == "" {
+				continue
+			}
+			lb, err := c.OVNNbClient.GetLoadBalancer(name, true)
+			if err != nil {
+				klog.Error(err)
+				return fmt.Errorf("get legacy load balancer %s for released Service VIP cleanup: %w", name, err)
+			}
+			if lb == nil {
+				continue
+			}
+			for _, ip := range update.releasedVIPIPs {
+				vip := util.JoinHostPort(ip, port.Port)
+				if _, exists := lb.Vips[vip]; !exists {
+					continue
+				}
+				if err := c.OVNNbClient.LoadBalancerDeleteVip(name, vip, true); err != nil {
+					klog.Error(err)
+					return fmt.Errorf("delete released VIP %s from legacy load balancer %s: %w", vip, name, err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // updatePodLbSvcWorkload reconciles the forwarding Deployment/Pod of a LoadBalancer Service. It is

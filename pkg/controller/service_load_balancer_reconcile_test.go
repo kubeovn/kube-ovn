@@ -805,6 +805,11 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 				TCPLoadBalancer: "cluster-tcp-loadbalancer", TCPSessionLoadBalancer: "cluster-tcp-session-loadbalancer",
 				UDPLoadBalancer: "cluster-udp-loadbalancer",
 			}}
+			ctrl.config.ClusterTCPLoadBalancer = legacy.Status.TCPLoadBalancer
+			ctrl.config.ClusterTCPSessionLoadBalancer = legacy.Status.TCPSessionLoadBalancer
+			ctrl.config.ClusterUDPLoadBalancer = legacy.Status.UDPLoadBalancer
+			ctrl.config.ClusterUDPSessionLoadBalancer = "cluster-udp-session-loadbalancer"
+			legacy.Status.UDPSessionLoadBalancer = ctrl.config.ClusterUDPSessionLoadBalancer
 			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			require.NoError(t, vpcs.Add(legacy))
 			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
@@ -822,6 +827,7 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 			newSvc.Spec.ClusterIPs = nil
 			newSvc.Spec.ExternalName = "new.example.com"
 			newSvc.Annotations[util.RouterLBRuleVipsAnnotation] = "172.19.0.100"
+			newSvc.Annotations[util.VpcAnnotation] = "new-vpc"
 			oldSvc.ResourceVersion, newSvc.ResourceVersion = "1", "2"
 			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 			require.NoError(t, services.Add(newSvc))

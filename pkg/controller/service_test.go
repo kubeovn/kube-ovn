@@ -861,6 +861,23 @@ func TestHandleUpdateServiceScopedLoadBalancerAnnotatesExternalSubnet(t *testing
 	require.Equal(t, subnetName, got.Annotations[util.ServiceExternalIPFromSubnetAnnotation])
 }
 
+func TestHandleUpdateHeadlessServiceDoesNotReadLegacyLoadBalancer(t *testing.T) {
+	svc := &v1.Service{
+		Name: "headless", Namespace: metav1.NamespaceDefault,
+		Spec: v1.ServiceSpec{
+			ClusterIP: v1.ClusterIPNone,
+			Ports:     []v1.ServicePort{{Name: "http", Port: 80, Protocol: v1.ProtocolTCP}},
+		},
+	}
+	fakeCtrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*v1.Service{svc}})
+	require.NoError(t, err)
+	ctrl := fakeCtrl.fakeController
+	ctrl.svcKeyMutex = keymutex.NewHashed(0)
+	ctrl.config.EnableOvnLB = true
+
+	require.NoError(t, ctrl.handleUpdateService(&updateSvcObject{key: "default/headless"}))
+}
+
 func TestHandleUpdateServiceExternalTrafficPolicyChangeRequeuesEndpointReconcileAfterCleanup(t *testing.T) {
 	svc := &v1.Service{
 		Name:      "lb-svc",
