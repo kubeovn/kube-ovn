@@ -790,6 +790,7 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 			const (
 				vipFromAnnotation = "172.19.0.100:80"
 				clusterVIP        = "10.96.0.10:80"
+				unrelatedPortVIP  = "10.96.0.10:82"
 				backend           = "10.0.0.9:8080"
 			)
 			if oldType == corev1.ServiceTypeClusterIP {
@@ -802,6 +803,7 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 			}
 			legacy := &kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{
 				TCPLoadBalancer: "cluster-tcp-loadbalancer", TCPSessionLoadBalancer: "cluster-tcp-session-loadbalancer",
+				UDPLoadBalancer: "cluster-udp-loadbalancer",
 			}}
 			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			require.NoError(t, vpcs.Add(legacy))
@@ -810,7 +812,10 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 				require.NoError(t, nbClient.CreateLoadBalancer(name, "tcp"))
 				require.NoError(t, nbClient.LoadBalancerAddVip(name, vipFromAnnotation, backend))
 				require.NoError(t, nbClient.LoadBalancerAddVip(name, clusterVIP, backend))
+				require.NoError(t, nbClient.LoadBalancerAddVip(name, unrelatedPortVIP, backend))
 			}
+			require.NoError(t, nbClient.CreateLoadBalancer(legacy.Status.UDPLoadBalancer, "udp"))
+			require.NoError(t, nbClient.LoadBalancerAddVip(legacy.Status.UDPLoadBalancer, clusterVIP, backend))
 			newSvc := oldSvc.DeepCopy()
 			newSvc.Spec.Type = corev1.ServiceTypeExternalName
 			newSvc.Spec.ClusterIP = ""
@@ -834,12 +839,16 @@ func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
 				lb, err := nbClient.GetLoadBalancer(name, false)
 				require.NoError(t, err)
 				require.Equal(t, backend, lb.Vips[vipFromAnnotation])
+				require.Equal(t, backend, lb.Vips[unrelatedPortVIP])
 				if oldType == corev1.ServiceTypeExternalName {
 					require.Equal(t, backend, lb.Vips[clusterVIP])
 				} else {
 					require.NotContains(t, lb.Vips, clusterVIP)
 				}
 			}
+			udpLB, err := nbClient.GetLoadBalancer(legacy.Status.UDPLoadBalancer, false)
+			require.NoError(t, err)
+			require.Equal(t, backend, udpLB.Vips[clusterVIP])
 			owned, err := nbClient.ListLoadBalancers(serviceScopedLBOwner(oldSvc).ownsLoadBalancer)
 			require.NoError(t, err)
 			require.Empty(t, owned)
