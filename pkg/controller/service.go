@@ -390,7 +390,7 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 		}
 	}
 
-	if !serviceUsesScopedLB(svc) {
+	if !serviceUsesScopedLB(svc) && (svc.Spec.Type != v1.ServiceTypeExternalName || len(ipsToDel) != 0) {
 		ips := getVipIps(svc)
 
 		vpcName := svc.Annotations[util.VpcAnnotation]
@@ -505,21 +505,6 @@ func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
 
 		if needUpdateEndpointQueue {
 			c.enqueueEndpointSliceService(key, svc)
-		}
-		// add the svc key which has the same vip
-		vip, ok := svc.Annotations[util.SwitchLBRuleVipsAnnotation]
-		if ok && vip != "" {
-			allSlrs, err := c.switchLBRuleLister.List(labels.Everything())
-			if err != nil {
-				klog.Error(err)
-				return err
-			}
-			for _, slr := range allSlrs {
-				if slr.Spec.Vip == vip {
-					slrKey := fmt.Sprintf("%s/slr-%s", slr.Spec.Namespace, slr.Name)
-					c.enqueueEndpointSliceService(slrKey)
-				}
-			}
 		}
 	}
 
@@ -687,6 +672,9 @@ func (c *Controller) handleAddService(key string) error {
 }
 
 func getVipIps(svc *v1.Service) []string {
+	if svc.Spec.Type == v1.ServiceTypeExternalName {
+		return nil
+	}
 	var ips []string
 	if vip, ok := svc.Annotations[util.SwitchLBRuleVipsAnnotation]; ok {
 		for ip := range strings.SplitSeq(vip, ",") {
