@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cnf/structhash"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -88,9 +89,15 @@ func (c *Controller) syncSecurityGroup() error {
 		return err
 	}
 	for _, sg := range sgs {
+		validationErr := c.validateSgRule(sg.DeepCopy())
+		// Upgrade existing base ACLs even when legacy rules fail validation.
+		repairMissing := validationErr == nil || strings.Contains(validationErr.Error(), "failed to get remote sg")
+		if err := c.syncSgBaseACLs(sg.Name, repairMissing); err != nil {
+			return fmt.Errorf("sync base ACLs for security group %s: %w", sg.Name, err)
+		}
 		// Invalid legacy objects must not prevent the controller from starting.
-		if err := c.validateSgRule(sg.DeepCopy()); err != nil {
-			klog.Errorf("skip syncing invalid security group %s: %v", sg.Name, err)
+		if validationErr != nil {
+			klog.Errorf("skip syncing invalid security group %s: %v", sg.Name, validationErr)
 			continue
 		}
 		lost, err := c.securityGroupLostACL(sg)
@@ -376,11 +383,72 @@ func (c *Controller) createSgDenyAllACL(sgName string) error {
 	return c.createMissingSecurityGroupACLs(pgName, acls...)
 }
 
+func (c *Controller) syncSgBaseACLs(sgName string, repairMissing bool) error {
+	if c.OVNNbTables == nil {
+		return nil
+	}
+	c.sgKeyMutex.LockKey(sgName)
+	defer func() { _ = c.sgKeyMutex.UnlockKey(sgName) }()
+
+	pgName := ovs.GetSgPortGroupName(sgName)
+	pg, err := c.getPortGroup(pgName, true)
+	if err != nil || pg == nil {
+		return err
+	}
+	rows, err := c.listParentACLs(pg.ACLs, pgName, "", map[string]string{"vendor": util.CniTypeName})
+	if err != nil {
+		return err
+	}
+	const legacyPriority = 2005
+	existing := make(map[string]*ovnnb.ACL, len(rows))
+	for i := range rows {
+		acl := &rows[i]
+		if acl.Action == ovnnb.ACLActionAllowRelated {
+			existing[aclIdentity(acl)] = acl
+		}
+	}
+
+	aclTable := c.OVNNbTables.Table(&ovnnb.ACL{})
+	var operations []ovsdb.Operation
+	var missing []*ovnnb.ACL
+	for _, direction := range []ovnnb.ACLDirection{ovnnb.ACLDirectionToLport, ovnnb.ACLDirectionFromLport} {
+		for _, desired := range securityGroupBaseACLs(pgName, direction) {
+			if existing[aclIdentity(desired)] != nil {
+				continue
+			}
+			legacy := *desired
+			legacy.Priority = legacyPriority
+			old := existing[aclIdentity(&legacy)]
+			if old == nil {
+				if repairMissing {
+					missing = append(missing, desired)
+				}
+				continue
+			}
+			updated := &ovnnb.ACL{UUID: old.UUID, Priority: desired.Priority}
+			ops, err := aclTable.UpdateOps(old, updated, &updated.Priority)
+			if err != nil {
+				return err
+			}
+			operations = append(operations, ops...)
+		}
+	}
+	createOps, err := c.createPortGroupACLTable(pg, missing...)
+	if err != nil {
+		return err
+	}
+	return c.transactOps(&ovnnb.ACL{}, "sg-base-acls-sync", append(operations, createOps...)...)
+}
+
 func (c *Controller) createSgBaseACL(sgName string, direction ovnnb.ACLDirection) error {
 	if c.OVNNbTables == nil {
 		return c.OVNNbClient.CreateSgBaseACL(sgName, direction)
 	}
 	pgName := ovs.GetSgPortGroupName(sgName)
+	return c.createMissingSecurityGroupACLs(pgName, securityGroupBaseACLs(pgName, direction)...)
+}
+
+func securityGroupBaseACLs(pgName string, direction ovnnb.ACLDirection) []*ovnnb.ACL {
 	portDirection := "outport"
 	dhcpv4Src, dhcpv4Dst := "67", "68"
 	dhcpv6Src, dhcpv6Dst := "547", "546"
@@ -404,7 +472,7 @@ func (c *Controller) createSgBaseACL(sgName string, direction ovnnb.ACLDirection
 			acls = append(acls, securityGroupACL(pgName, direction, util.SecurityGroupBasePriority, match, ovnnb.ACLActionAllowRelated, util.ConvertSGTierToOvnTier(tier)))
 		}
 	}
-	return c.createMissingSecurityGroupACLs(pgName, acls...)
+	return acls
 }
 
 func (c *Controller) updateSgACL(sg *kubeovnv1.SecurityGroup, direction ovnnb.ACLDirection) error {
