@@ -115,12 +115,14 @@ func subnetRuntimePhaseWriteOperation(
 			return SubnetIPAMDeleteOperation
 		}
 		return SubnetIPAMRegisterOperation
+	case legacycontroller.SubnetRuntimeOVNPreparePhase, legacycontroller.SubnetRuntimeOVNFinishPhase:
+		return SubnetOVNAllocateOperation
 	case legacycontroller.SubnetRuntimeDeleteCleanupPhase:
 		return SubnetOVNCleanupOperation
 	case legacycontroller.SubnetRuntimeDeleteFinalizerPhase:
 		return SubnetFinalizerRemoveOperation
 	default:
-		return SubnetWriteOperation(operation)
+		return ""
 	}
 }
 
@@ -187,257 +189,10 @@ func (a *SubnetControllerWriterAdapter) InstallRuntimeWriters() error {
 	if !ok {
 		return errors.New("subnet controller writer backend does not expose IPAM mutation writer")
 	}
-	statusWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet) error {
-		return (&subnetStatusWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}).PatchStatus(subnet)
-	}
-	gatewayMACWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, gatewayMAC string) error {
-		if subnet == nil {
-			return errors.New("subnet gateway MAC writer requires a Subnet")
-		}
-		current, err := getSubnet(ctx, a.Reader, subnet.Name, subnetStatusWriteTimeout)
-		if err != nil {
-			return err
-		}
-		if err := (&subnetStatusWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}).PatchGatewayMAC(current, gatewayMAC); err != nil {
-			return err
-		}
-		subnet.ObjectMeta = *current.ObjectMeta.DeepCopy()
-		subnet.Status = *current.Status.DeepCopy()
-		return nil
-	}
-	ipStatusWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet) error {
-		if subnet == nil {
-			return errors.New("subnet IP status writer requires a Subnet")
-		}
-		current, err := getSubnet(ctx, a.Reader, subnet.Name, subnetStatusWriteTimeout)
-		if err != nil {
-			return err
-		}
-		desired := current.DeepCopy()
-		desired.Status.V4AvailableIPs = subnet.Status.V4AvailableIPs.Clone()
-		desired.Status.V4AvailableIPRange = subnet.Status.V4AvailableIPRange
-		desired.Status.V4UsingIPs = subnet.Status.V4UsingIPs.Clone()
-		desired.Status.V4UsingIPRange = subnet.Status.V4UsingIPRange
-		desired.Status.V6AvailableIPs = subnet.Status.V6AvailableIPs.Clone()
-		desired.Status.V6AvailableIPRange = subnet.Status.V6AvailableIPRange
-		desired.Status.V6UsingIPs = subnet.Status.V6UsingIPs.Clone()
-		desired.Status.V6UsingIPRange = subnet.Status.V6UsingIPRange
-		if err := (&subnetStatusWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}).PatchStatus(desired); err != nil {
-			return err
-		}
-		subnet.ObjectMeta = *desired.ObjectMeta.DeepCopy()
-		return nil
-	}
-	finalizerWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, remove bool) (*kubeovnv1.Subnet, error) {
-		writer := &subnetFinalizerWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}
-		updated := subnet.DeepCopy()
-		var err error
-		if remove {
-			err = writer.RemoveFinalizer(updated)
-		} else {
-			err = writer.AddFinalizer(updated)
-		}
-		return updated, err
-	}
-	domainWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeDomainOperation, apply func(context.Context) error) error {
-		if apply == nil {
-			return errors.New("subnet runtime domain operation is not configured")
-		}
-		allocationAllowed := subnet.DeletionTimestamp.IsZero()
-		snapshot, err := NewSubnetWriteSnapshot(subnet, allocationAllowed)
-		if err != nil {
-			return err
-		}
-		writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
-		sideEffectOperation := SubnetWriteOperation(operation)
-		return writer.Execute(snapshot, sideEffectOperation, SubnetSideEffectPlan{
-			Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
-				return nil, apply(ctx)
-			},
-		})
-	}
-	phaseWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeDomainOperation, phase legacycontroller.SubnetRuntimePhase, apply func(context.Context) error) error {
-		if subnet == nil {
-			return errors.New("subnet runtime phase requires a Subnet")
-		}
-		if apply == nil {
-			return errors.New("subnet runtime phase operation is not configured")
-		}
-		snapshot, err := NewSubnetWriteSnapshot(subnet, subnet.DeletionTimestamp.IsZero())
-		if err != nil {
-			return err
-		}
-		writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
-		if err := writer.Execute(snapshot, subnetRuntimePhaseWriteOperation(operation, phase), SubnetSideEffectPlan{
-			Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
-				return nil, apply(ctx)
-			},
-		}); err != nil {
-			return fmt.Errorf("subnet %s runtime phase %s: %w", subnet.Name, phase, err)
-		}
-		return nil
-	}
-	ovnMutationWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeOVNMutationOperation, apply func(context.Context) error) error {
-		if subnet == nil {
-			return errors.New("subnet OVN mutation writer requires a Subnet")
-		}
-		if apply == nil {
-			return errors.New("subnet OVN mutation operation is not configured")
-		}
-		allocationAllowed := subnet.DeletionTimestamp.IsZero()
-		snapshot, err := NewSubnetWriteSnapshot(subnet, allocationAllowed)
-		if err != nil {
-			return err
-		}
-		writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
-		if a.ovnMarker == nil {
-			return writer.Execute(snapshot, SubnetWriteOperation(operation), SubnetSideEffectPlan{
-				Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
-					return nil, apply(ctx)
-				},
-			})
-		}
-		return writer.Execute(snapshot, SubnetWriteOperation(operation), SubnetSideEffectPlan{
-			Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
-				identity, ok := SubnetMutationIdentityFromContext(ctx)
-				if !ok || identity.WriterEpoch == "" {
-					return nil, ErrSubnetWriterEpochUnavailable
-				}
-				intent, err := a.subnetOVNMutationIntent(ctx, subnet, snapshot)
-				if err != nil {
-					return nil, err
-				}
-				key := subnetOVNMutationKeyForIntent(snapshot, SubnetWriteOperation(operation), intent)
-				key, err = a.validateSubnetOVNMutationAdmission(ctx, snapshot, key, intent)
-				if err != nil {
-					return nil, err
-				}
-				marker := SubnetOVNOwnerMarker{Key: key, Owner: SubnetOVNOwner{
-					Token: a.ovnToken.Add(1), SubnetUID: identity.UID, Generation: identity.Generation,
-					ResourceVersion: identity.ResourceVersion, WriterEpoch: identity.WriterEpoch,
-				}}
-				if pending, found, err := a.ovnMarker.Read(ctx, key); err != nil {
-					return nil, err
-				} else if found {
-					if pending.Owner.SubnetUID != identity.UID || pending.Owner.Generation != identity.Generation || pending.Owner.WriterEpoch != identity.WriterEpoch {
-						return nil, ErrSubnetOVNMarkerChanged
-					}
-					if pending.Owner.ResourceVersion != identity.ResourceVersion {
-						replacement := pending
-						replacement.Owner.ResourceVersion = identity.ResourceVersion
-						if err := a.ovnMarker.Rebind(ctx, pending, replacement); err != nil {
-							return nil, err
-						}
-						pending = replacement
-					}
-					marker = pending
-				}
-				var receipt SubnetOVNMutationReceipt
-				if a.ovnReceipts != nil {
-					marker, receipt, err = prepareSubnetOVNReceipt(ctx, a.ovnReceipts, marker, identity, intent)
-					if err != nil {
-						return nil, err
-					}
-				}
-				if err := a.ovnMarker.Acquire(ctx, marker); err != nil {
-					return nil, err
-				}
-				markerReceipt := &subnetOVNMarkerReceipt{backend: a.ovnMarker, marker: marker, identity: identity}
-				if err := apply(ctx); err != nil {
-					return markerReceipt, err
-				}
-				if a.ovnReceipts != nil {
-					if err := finalizeSubnetOVNReceipt(ctx, a.ovnReceipts, marker, receipt, a.ovnMarker.Release); err != nil {
-						return markerReceipt, err
-					}
-				} else if err := a.ovnMarker.Release(ctx, marker); err != nil {
-					return markerReceipt, err
-				}
-				return nil, nil
-			},
-			RequireReceiptIdentity: true,
-			RetainReceiptOnError:   true,
-		})
-	}
-	virtualPortWriter := func(ctx context.Context, name string) error {
-		if err := a.Gate.WaitForRecovery(ctx); err != nil {
-			return err
-		}
-		current, err := getSubnet(ctx, a.Reader, name, subnetStatusWriteTimeout)
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-		if !current.DeletionTimestamp.IsZero() {
-			return nil
-		}
-		snapshot, err := NewSubnetWriteSnapshot(current, false)
-		if err != nil {
-			return err
-		}
-		if err := a.Gate.Validate(ctx, snapshot, current, SubnetOVNVirtualPortOperation); err != nil {
-			return err
-		}
-		// Re-read immediately before the backend call so a delayed queue key
-		// cannot use an object replaced after the first admission check.
-		latest, err := getSubnet(ctx, a.Reader, name, subnetStatusWriteTimeout)
-		if err != nil {
-			return err
-		}
-		if err := snapshot.Validate(latest, SubnetOVNVirtualPortOperation); err != nil {
-			return err
-		}
-		return virtualPortBackend.SyncSubnetVirtualPort(ctx, latest)
-	}
-	ipamMutationWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeIPAMMutationOperation, apply func(context.Context) error) error {
-		if subnet == nil {
-			return errors.New("subnet IPAM mutation writer requires a Subnet")
-		}
-		if apply == nil {
-			return errors.New("subnet IPAM mutation operation is not configured")
-		}
-		allocationAllowed := subnet.DeletionTimestamp.IsZero()
-		snapshot, err := NewSubnetWriteSnapshot(subnet, allocationAllowed)
-		if err != nil {
-			return err
-		}
-		var sideEffectOperation SubnetWriteOperation
-		switch operation {
-		case legacycontroller.SubnetRuntimeIPAMRegisterOperation:
-			sideEffectOperation = SubnetIPAMRegisterOperation
-		case legacycontroller.SubnetRuntimeIPAMDeleteOperation:
-			sideEffectOperation = SubnetIPAMDeleteOperation
-		case legacycontroller.SubnetRuntimeIPAMAllocateAddressOperation:
-			sideEffectOperation = SubnetIPAMAddressAllocateOperation
-		case legacycontroller.SubnetRuntimeIPAMReleaseAddressOperation:
-			sideEffectOperation = SubnetIPAMAddressReleaseOperation
-		default:
-			return fmt.Errorf("unsupported Subnet IPAM mutation operation %q", operation)
-		}
-		writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
-		return writer.Execute(snapshot, sideEffectOperation, SubnetSideEffectPlan{
-			Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
-				return nil, apply(ctx)
-			},
-		})
-	}
-	if err := installer.SetSubnetRuntimeWriters(statusWriter, ipStatusWriter, gatewayMACWriter, finalizerWriter, domainWriter, domainWriter); err != nil {
-		return err
-	}
-	if phaseInstaller, ok := a.Backend.(subnetRuntimePhaseWriterInstaller); ok {
-		if err := phaseInstaller.SetSubnetRuntimePhaseWriter(phaseWriter); err != nil {
-			return err
-		}
-	}
-	if ovnInstaller, ok := a.Backend.(subnetRuntimeOVNMutationWriterInstaller); ok {
-		if err := ovnInstaller.SetSubnetRuntimeOVNMutationWriter(ovnMutationWriter); err != nil {
-			return err
-		}
-	}
-	if err := ipamMutationInstaller.SetSubnetRuntimeIPAMMutationWriter(ipamMutationWriter); err != nil {
-		return err
+	phaseInstaller, hasPhaseWriter := a.Backend.(subnetRuntimePhaseWriterInstaller)
+	ovnInstaller, hasOVNWriter := a.Backend.(subnetRuntimeOVNMutationWriterInstaller)
+	if hasOVNWriter && !hasPhaseWriter {
+		return errors.New("subnet controller OVN mutation writer requires a phase writer")
 	}
 	addressInstaller, ok := a.Backend.(subnetRuntimeIPAMAddressWriterInstaller)
 	if !ok {
@@ -451,69 +206,340 @@ func (a *SubnetControllerWriterAdapter) InstallRuntimeWriters() error {
 	if addressBackend == nil {
 		return errors.New("subnet controller writer typed IPAM address backend is not configured")
 	}
-	if a.ipamAdapter != nil {
-		if err := addressInstaller.SetSubnetRuntimeIPAMAddressWriter(a.typedIPAMAddressWriter(a.ipamAdapter)); err != nil {
+	if err := installer.SetSubnetRuntimeWriters(a.writeStatus, a.writeIPStatus, a.writeGatewayMAC, a.writeFinalizer, a.writeDomain, a.writeDomain); err != nil {
+		return err
+	}
+	if hasPhaseWriter {
+		if err := phaseInstaller.SetSubnetRuntimePhaseWriter(a.writePhase); err != nil {
 			return err
 		}
-		return virtualPortInstaller.SetSubnetRuntimeVirtualPortWriter(virtualPortWriter)
+	}
+	if hasOVNWriter {
+		if err := ovnInstaller.SetSubnetRuntimeOVNMutationWriter(a.writeOVNMutation); err != nil {
+			return err
+		}
+	}
+	if err := ipamMutationInstaller.SetSubnetRuntimeIPAMMutationWriter(a.writeIPAMMutation); err != nil {
+		return err
 	}
 	addressWriter := func(ctx context.Context, subnet *kubeovnv1.Subnet, request legacycontroller.SubnetRuntimeIPAMAddressRequest) (legacycontroller.SubnetRuntimeIPAMAddressResult, error) {
-		if subnet == nil {
-			return legacycontroller.SubnetRuntimeIPAMAddressResult{}, errors.New("subnet IPAM address writer requires a Subnet")
-		}
-		snapshot, err := NewSubnetWriteSnapshot(subnet, subnet.DeletionTimestamp.IsZero())
-		if err != nil {
-			return legacycontroller.SubnetRuntimeIPAMAddressResult{}, err
-		}
-		if request.SubnetName != "" && request.SubnetName != snapshot.Name {
-			return legacycontroller.SubnetRuntimeIPAMAddressResult{}, fmt.Errorf("subnet IPAM address request targets Subnet %q while snapshot is %q", request.SubnetName, snapshot.Name)
-		}
-		request.SubnetName = snapshot.Name
-		operation := SubnetWriteOperation(request.Operation)
-		writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
-		var result legacycontroller.SubnetRuntimeIPAMAddressResult
-		_, err = writer.executePlan(snapshot, operation, SubnetSideEffectPlan{
-			Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
-				switch request.Operation {
-				case legacycontroller.SubnetRuntimeIPAMAllocateAddressOperation:
-					if existing, found, err := addressBackend.ExistingSubnetRuntimeIPAMAddress(ctx, request.PodName, request.NICName, request.SubnetName); err != nil {
-						return nil, err
-					} else if found {
-						result = existing
-						return nil, nil
-					}
-					if request.RequestedIP != "" {
-						result, err = addressBackend.AllocateSubnetRuntimeIPAMStatic(ctx, request.PodName, request.NICName, request.RequestedIP, request.MAC, request.SubnetName, request.CheckConflict)
-					} else {
-						result, err = addressBackend.AllocateSubnetRuntimeIPAMRandom(ctx, request.PodName, request.NICName, request.SubnetName, request.PoolName, request.SkippedAddrs, request.CheckConflict)
-					}
-					return nil, err
-				case legacycontroller.SubnetRuntimeIPAMReleaseAddressOperation:
-					if request.NICName == "" {
-						return nil, addressBackend.ReleaseSubnetRuntimeIPAMByPod(ctx, request.PodName, request.SubnetName)
-					}
-					nicName := request.NICName
-					expectedV4, expectedV6, expectedMAC := request.ExpectedV4, request.ExpectedV6, request.ExpectedMAC
-					if expectedV4 == "" && expectedV6 == "" && expectedMAC == "" {
-						existing, found, readErr := addressBackend.ExistingSubnetRuntimeIPAMAddress(ctx, request.PodName, nicName, request.SubnetName)
-						if readErr != nil || !found {
-							return nil, readErr
-						}
-						expectedV4, expectedV6, expectedMAC = existing.V4, existing.V6, existing.MAC
-					}
-					err = addressBackend.ReleaseSubnetRuntimeIPAMByNicIfMatches(ctx, request.PodName, nicName, request.SubnetName, expectedV4, expectedV6, expectedMAC)
-					return nil, err
-				default:
-					return nil, fmt.Errorf("unsupported Subnet IPAM address operation %q", request.Operation)
-				}
-			},
-		})
-		return result, err
+		return a.writeIPAMAddress(ctx, addressBackend, subnet, request)
+	}
+	if a.ipamAdapter != nil {
+		addressWriter = a.typedIPAMAddressWriter(a.ipamAdapter)
 	}
 	if err := addressInstaller.SetSubnetRuntimeIPAMAddressWriter(addressWriter); err != nil {
 		return err
 	}
-	return virtualPortInstaller.SetSubnetRuntimeVirtualPortWriter(virtualPortWriter)
+	return virtualPortInstaller.SetSubnetRuntimeVirtualPortWriter(func(ctx context.Context, name string) error {
+		return a.writeVirtualPort(ctx, virtualPortBackend, name)
+	})
+}
+
+func (a *SubnetControllerWriterAdapter) writeStatus(ctx context.Context, subnet *kubeovnv1.Subnet) error {
+	return (&subnetStatusWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}).PatchStatus(subnet)
+}
+
+func (a *SubnetControllerWriterAdapter) writeGatewayMAC(ctx context.Context, subnet *kubeovnv1.Subnet, gatewayMAC string) error {
+	if subnet == nil {
+		return errors.New("subnet gateway MAC writer requires a Subnet")
+	}
+	updated := subnet.DeepCopy()
+	if err := (&subnetStatusWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}).PatchGatewayMAC(updated, gatewayMAC); err != nil {
+		return err
+	}
+	subnet.ObjectMeta = *updated.ObjectMeta.DeepCopy()
+	subnet.Status.GatewayMAC = updated.Status.GatewayMAC
+	return nil
+}
+
+func (a *SubnetControllerWriterAdapter) writeIPStatus(ctx context.Context, subnet *kubeovnv1.Subnet) error {
+	if subnet == nil {
+		return errors.New("subnet IP status writer requires a Subnet")
+	}
+	writer := &subnetStatusWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}
+	current, err := writer.current(subnet)
+	if err != nil {
+		return err
+	}
+	desired := current.DeepCopy()
+	desired.Status.V4AvailableIPs = subnet.Status.V4AvailableIPs.Clone()
+	desired.Status.V4AvailableIPRange = subnet.Status.V4AvailableIPRange
+	desired.Status.V4UsingIPs = subnet.Status.V4UsingIPs.Clone()
+	desired.Status.V4UsingIPRange = subnet.Status.V4UsingIPRange
+	desired.Status.V6AvailableIPs = subnet.Status.V6AvailableIPs.Clone()
+	desired.Status.V6AvailableIPRange = subnet.Status.V6AvailableIPRange
+	desired.Status.V6UsingIPs = subnet.Status.V6UsingIPs.Clone()
+	desired.Status.V6UsingIPRange = subnet.Status.V6UsingIPRange
+	if err := writer.PatchStatus(desired); err != nil {
+		return err
+	}
+	subnet.ObjectMeta = *desired.ObjectMeta.DeepCopy()
+	return nil
+}
+
+func (a *SubnetControllerWriterAdapter) writeFinalizer(ctx context.Context, subnet *kubeovnv1.Subnet, remove bool) (*kubeovnv1.Subnet, error) {
+	writer := &subnetFinalizerWriter{ctx: ctx, client: a.Client, reader: a.Reader, gate: a.Gate}
+	updated := subnet.DeepCopy()
+	var err error
+	if remove {
+		err = writer.RemoveFinalizer(updated)
+	} else {
+		err = writer.AddFinalizer(updated)
+	}
+	return updated, err
+}
+
+func (a *SubnetControllerWriterAdapter) writeDomain(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeDomainOperation, apply func(context.Context) error) error {
+	if apply == nil {
+		return errors.New("subnet runtime domain operation is not configured")
+	}
+	allocationAllowed := subnet.DeletionTimestamp.IsZero()
+	snapshot, err := NewSubnetWriteSnapshot(subnet, allocationAllowed)
+	if err != nil {
+		return err
+	}
+	writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
+	sideEffectOperation := SubnetWriteOperation(operation)
+	return writer.Execute(snapshot, sideEffectOperation, SubnetSideEffectPlan{
+		Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
+			return nil, apply(ctx)
+		},
+	})
+}
+
+func (a *SubnetControllerWriterAdapter) writePhase(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeDomainOperation, phase legacycontroller.SubnetRuntimePhase, apply func(context.Context) error) error {
+	if subnet == nil {
+		return errors.New("subnet runtime phase requires a Subnet")
+	}
+	if apply == nil {
+		return errors.New("subnet runtime phase operation is not configured")
+	}
+	snapshot, err := NewSubnetWriteSnapshot(subnet, subnet.DeletionTimestamp.IsZero())
+	if err != nil {
+		return err
+	}
+	writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
+	if err := writer.Execute(snapshot, subnetRuntimePhaseWriteOperation(operation, phase), SubnetSideEffectPlan{
+		Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
+			return nil, apply(ctx)
+		},
+	}); err != nil {
+		return fmt.Errorf("subnet %s runtime phase %s: %w", subnet.Name, phase, err)
+	}
+	return nil
+}
+
+func (a *SubnetControllerWriterAdapter) writeOVNMutation(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeOVNMutationOperation, apply func(context.Context) error) error {
+	if subnet == nil {
+		return errors.New("subnet OVN mutation writer requires a Subnet")
+	}
+	if apply == nil {
+		return errors.New("subnet OVN mutation operation is not configured")
+	}
+	allocationAllowed := subnet.DeletionTimestamp.IsZero()
+	snapshot, err := NewSubnetWriteSnapshot(subnet, allocationAllowed)
+	if err != nil {
+		return err
+	}
+	writeOperation := SubnetWriteOperation(operation)
+	finishPhase := operation == legacycontroller.SubnetRuntimeOVNFinishMutationOperation
+	if finishPhase {
+		writeOperation = SubnetOVNAllocateOperation
+	}
+	writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
+	if a.ovnMarker == nil {
+		return writer.Execute(snapshot, writeOperation, SubnetSideEffectPlan{
+			Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
+				return nil, apply(ctx)
+			},
+		})
+	}
+	return writer.Execute(snapshot, writeOperation, SubnetSideEffectPlan{
+		Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
+			identity, ok := SubnetMutationIdentityFromContext(ctx)
+			if !ok || identity.WriterEpoch == "" {
+				return nil, ErrSubnetWriterEpochUnavailable
+			}
+			intent := subnetOVNFinishIntent(snapshot)
+			if !finishPhase {
+				var err error
+				intent, err = a.subnetOVNMutationIntent(ctx, subnet, snapshot)
+				if err != nil {
+					return nil, err
+				}
+			}
+			key := subnetOVNMutationKeyForIntent(snapshot, writeOperation, intent)
+			key, err = a.validateSubnetOVNMutationAdmission(ctx, snapshot, key, intent)
+			if err != nil {
+				return nil, err
+			}
+			marker := SubnetOVNOwnerMarker{Key: key, Owner: SubnetOVNOwner{
+				Token: a.ovnToken.Add(1), SubnetUID: identity.UID, Generation: identity.Generation,
+				ResourceVersion: identity.ResourceVersion, WriterEpoch: identity.WriterEpoch,
+			}}
+			if pending, found, err := a.ovnMarker.Read(ctx, key); err != nil {
+				return nil, err
+			} else if found {
+				if pending.Owner.SubnetUID != identity.UID || pending.Owner.Generation != identity.Generation || pending.Owner.WriterEpoch != identity.WriterEpoch {
+					return nil, ErrSubnetOVNMarkerChanged
+				}
+				if pending.Owner.ResourceVersion != identity.ResourceVersion {
+					replacement := pending
+					replacement.Owner.ResourceVersion = identity.ResourceVersion
+					if err := a.ovnMarker.Rebind(ctx, pending, replacement); err != nil {
+						return nil, err
+					}
+					pending = replacement
+				}
+				marker = pending
+			}
+			var receipt SubnetOVNMutationReceipt
+			if a.ovnReceipts != nil {
+				marker, receipt, err = prepareSubnetOVNReceipt(ctx, a.ovnReceipts, marker, identity, intent)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := a.ovnMarker.Acquire(ctx, marker); err != nil {
+				return nil, err
+			}
+			markerReceipt := &subnetOVNMarkerReceipt{backend: a.ovnMarker, marker: marker, identity: identity}
+			if err := apply(ctx); err != nil {
+				return markerReceipt, err
+			}
+			if a.ovnReceipts != nil {
+				if err := finalizeSubnetOVNReceipt(ctx, a.ovnReceipts, marker, receipt, a.ovnMarker.Release); err != nil {
+					return markerReceipt, err
+				}
+			} else if err := a.ovnMarker.Release(ctx, marker); err != nil {
+				return markerReceipt, err
+			}
+			return nil, nil
+		},
+		RequireReceiptIdentity: true,
+		RetainReceiptOnError:   true,
+	})
+}
+
+func (a *SubnetControllerWriterAdapter) writeVirtualPort(ctx context.Context, virtualPortBackend SubnetVirtualPortBackend, name string) error {
+	if err := a.Gate.WaitForRecovery(ctx); err != nil {
+		return err
+	}
+	current, err := getSubnet(ctx, a.Reader, name, subnetStatusWriteTimeout)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !current.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	snapshot, err := NewSubnetWriteSnapshot(current, false)
+	if err != nil {
+		return err
+	}
+	if err := a.Gate.Validate(ctx, snapshot, current, SubnetOVNVirtualPortOperation); err != nil {
+		return err
+	}
+	// Re-read immediately before the backend call so a delayed queue key
+	// cannot use an object replaced after the first admission check.
+	latest, err := getSubnet(ctx, a.Reader, name, subnetStatusWriteTimeout)
+	if err != nil {
+		return err
+	}
+	if err := snapshot.Validate(latest, SubnetOVNVirtualPortOperation); err != nil {
+		return err
+	}
+	return virtualPortBackend.SyncSubnetVirtualPort(ctx, latest)
+}
+
+func (a *SubnetControllerWriterAdapter) writeIPAMMutation(ctx context.Context, subnet *kubeovnv1.Subnet, operation legacycontroller.SubnetRuntimeIPAMMutationOperation, apply func(context.Context) error) error {
+	if subnet == nil {
+		return errors.New("subnet IPAM mutation writer requires a Subnet")
+	}
+	if apply == nil {
+		return errors.New("subnet IPAM mutation operation is not configured")
+	}
+	allocationAllowed := subnet.DeletionTimestamp.IsZero()
+	snapshot, err := NewSubnetWriteSnapshot(subnet, allocationAllowed)
+	if err != nil {
+		return err
+	}
+	var sideEffectOperation SubnetWriteOperation
+	switch operation {
+	case legacycontroller.SubnetRuntimeIPAMRegisterOperation:
+		sideEffectOperation = SubnetIPAMRegisterOperation
+	case legacycontroller.SubnetRuntimeIPAMDeleteOperation:
+		sideEffectOperation = SubnetIPAMDeleteOperation
+	case legacycontroller.SubnetRuntimeIPAMAllocateAddressOperation:
+		sideEffectOperation = SubnetIPAMAddressAllocateOperation
+	case legacycontroller.SubnetRuntimeIPAMReleaseAddressOperation:
+		sideEffectOperation = SubnetIPAMAddressReleaseOperation
+	default:
+		return fmt.Errorf("unsupported Subnet IPAM mutation operation %q", operation)
+	}
+	writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
+	return writer.Execute(snapshot, sideEffectOperation, SubnetSideEffectPlan{
+		Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
+			return nil, apply(ctx)
+		},
+	})
+}
+
+func (a *SubnetControllerWriterAdapter) writeIPAMAddress(ctx context.Context, addressBackend legacycontroller.SubnetRuntimeIPAMAddressBackend, subnet *kubeovnv1.Subnet, request legacycontroller.SubnetRuntimeIPAMAddressRequest) (legacycontroller.SubnetRuntimeIPAMAddressResult, error) {
+	if subnet == nil {
+		return legacycontroller.SubnetRuntimeIPAMAddressResult{}, errors.New("subnet IPAM address writer requires a Subnet")
+	}
+	snapshot, err := NewSubnetWriteSnapshot(subnet, subnet.DeletionTimestamp.IsZero())
+	if err != nil {
+		return legacycontroller.SubnetRuntimeIPAMAddressResult{}, err
+	}
+	if request.SubnetName != "" && request.SubnetName != snapshot.Name {
+		return legacycontroller.SubnetRuntimeIPAMAddressResult{}, fmt.Errorf("subnet IPAM address request targets Subnet %q while snapshot is %q", request.SubnetName, snapshot.Name)
+	}
+	request.SubnetName = snapshot.Name
+	operation := SubnetWriteOperation(request.Operation)
+	writer := &subnetSideEffectWriter{ctx: ctx, reader: a.Reader, gate: a.Gate}
+	var result legacycontroller.SubnetRuntimeIPAMAddressResult
+	_, err = writer.executePlan(snapshot, operation, SubnetSideEffectPlan{
+		Apply: func(ctx context.Context) (SubnetSideEffectReceipt, error) {
+			switch request.Operation {
+			case legacycontroller.SubnetRuntimeIPAMAllocateAddressOperation:
+				if existing, found, err := addressBackend.ExistingSubnetRuntimeIPAMAddress(ctx, request.PodName, request.NICName, request.SubnetName); err != nil {
+					return nil, err
+				} else if found {
+					result = existing
+					return nil, nil
+				}
+				if request.RequestedIP != "" {
+					result, err = addressBackend.AllocateSubnetRuntimeIPAMStatic(ctx, request.PodName, request.NICName, request.RequestedIP, request.MAC, request.SubnetName, request.CheckConflict)
+				} else {
+					result, err = addressBackend.AllocateSubnetRuntimeIPAMRandom(ctx, request.PodName, request.NICName, request.SubnetName, request.PoolName, request.SkippedAddrs, request.CheckConflict)
+				}
+				return nil, err
+			case legacycontroller.SubnetRuntimeIPAMReleaseAddressOperation:
+				if request.NICName == "" {
+					return nil, addressBackend.ReleaseSubnetRuntimeIPAMByPod(ctx, request.PodName, request.SubnetName)
+				}
+				nicName := request.NICName
+				expectedV4, expectedV6, expectedMAC := request.ExpectedV4, request.ExpectedV6, request.ExpectedMAC
+				if expectedV4 == "" && expectedV6 == "" && expectedMAC == "" {
+					existing, found, readErr := addressBackend.ExistingSubnetRuntimeIPAMAddress(ctx, request.PodName, nicName, request.SubnetName)
+					if readErr != nil || !found {
+						return nil, readErr
+					}
+					expectedV4, expectedV6, expectedMAC = existing.V4, existing.V6, existing.MAC
+				}
+				err = addressBackend.ReleaseSubnetRuntimeIPAMByNicIfMatches(ctx, request.PodName, nicName, request.SubnetName, expectedV4, expectedV6, expectedMAC)
+				return nil, err
+			default:
+				return nil, fmt.Errorf("unsupported Subnet IPAM address operation %q", request.Operation)
+			}
+		},
+	})
+	return result, err
 }
 
 func (a *SubnetControllerWriterAdapter) validateSubnetOVNMutationAdmission(ctx context.Context, snapshot SubnetWriteSnapshot, key SubnetOVNMutationKey, intent SubnetOVNMutationIntent) (SubnetOVNMutationKey, error) {
@@ -539,6 +565,9 @@ func (a *SubnetControllerWriterAdapter) validateSubnetOVNMutationAdmission(ctx c
 						return SubnetOVNMutationKey{}, ErrSubnetOVNReceiptChanged
 					}
 					currentReceipt = true
+					continue
+				}
+				if receipt.Key.Operation == SubnetOVNAllocateOperation && key.Operation == SubnetOVNAllocateOperation && receipt.Intent.FinishPhase && !intent.FinishPhase {
 					continue
 				}
 				if !snapshot.Deleting && receipt.Key.Operation == key.Operation && receipt.Phase == SubnetOVNReceiptPhaseActive && isCoarseOrLegacySubnetOVNMutationKey(receipt.Key, snapshot.Generation) {
@@ -584,8 +613,13 @@ func (a *SubnetControllerWriterAdapter) validateSubnetOVNMutationAdmission(ctx c
 		if err != nil {
 			return SubnetOVNMutationKey{}, err
 		}
+		finishKey := subnetOVNMutationKeyForIntent(snapshot, SubnetOVNAllocateOperation, subnetOVNFinishIntent(snapshot))
 		for _, marker := range markers {
 			if marker.Owner.Generation == snapshot.Generation && marker.Key != effectiveKey {
+				if marker.Key.Operation == SubnetOVNAllocateOperation && effectiveKey.Operation == SubnetOVNAllocateOperation &&
+					marker.Key == finishKey && !intent.FinishPhase {
+					continue
+				}
 				if snapshot.Deleting && effectiveKey.Operation == SubnetOVNCleanupOperation && marker.Key.Operation == SubnetOVNAllocateOperation {
 					continue
 				}
@@ -615,7 +649,7 @@ func (a *SubnetControllerWriterAdapter) typedIPAMAddressWriter(adapter *subnetIP
 			if request.RequestedIP != "" {
 				v4, v6, mac, _, err = adapter.AllocateStaticWithContext(ctx, snapshot, request.PodName, request.NICName, request.RequestedIP, request.MAC, request.SubnetName, request.CheckConflict)
 			} else {
-				v4, v6, mac, _, err = adapter.AllocateRandomWithContext(ctx, snapshot, request.PodName, request.NICName, request.PoolName)
+				v4, v6, mac, _, err = adapter.AllocateRandomWithContextAndOptions(ctx, snapshot, request.PodName, request.NICName, request.PoolName, request.SkippedAddrs, request.CheckConflict)
 			}
 			return legacycontroller.SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}, err
 		case legacycontroller.SubnetRuntimeIPAMReleaseAddressOperation:

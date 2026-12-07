@@ -7,6 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	legacycontroller "github.com/kubeovn/kube-ovn/pkg/controller"
+	"github.com/kubeovn/kube-ovn/pkg/ipam"
 )
 
 type subnetRuntimeIPAMBackend struct {
@@ -72,7 +73,13 @@ func (b *subnetRuntimeIPAMBackend) BindIdentity(ctx context.Context, snapshot Su
 	if !ok {
 		return ErrSubnetIPAMRecoveryUnavailable
 	}
-	return binder.BindSubnetRuntimeIPAMIdentity(ctx, snapshot.Name, string(snapshot.UID))
+	err := binder.BindSubnetRuntimeIPAMIdentity(ctx, snapshot.Name, string(snapshot.UID))
+	if errors.Is(err, ipam.ErrNoSubnet) {
+		// New Subnets can arrive after the startup IPAM inventory was built.
+		// Recovery still checks durable records before registration proceeds.
+		return nil
+	}
+	return err
 }
 
 func (b *subnetRuntimeIPAMBackend) ListExisting(ctx context.Context, snapshot SubnetWriteSnapshot) ([]subnetIPAMAllocation, error) {
@@ -102,17 +109,17 @@ func (b *subnetRuntimeIPAMBackend) ListExisting(ctx context.Context, snapshot Su
 	return result, nil
 }
 
-func (b *subnetRuntimeIPAMBackend) AllocateRandom(ctx context.Context, podName, nicName, subnetName, poolName string) (subnetIPAMAddress, error) {
-	result, err := b.backend.AllocateSubnetRuntimeIPAMRandom(ctx, podName, nicName, subnetName, poolName, nil, true)
+func (b *subnetRuntimeIPAMBackend) AllocateRandomWithOptions(ctx context.Context, podName, nicName, subnetName, poolName string, skippedAddrs []string, checkConflict bool) (subnetIPAMAddress, error) {
+	result, err := b.backend.AllocateSubnetRuntimeIPAMRandom(ctx, podName, nicName, subnetName, poolName, skippedAddrs, checkConflict)
 	return subnetIPAMAddress{v4: result.V4, v6: result.V6, mac: result.MAC}, err
 }
 
-func (b *subnetRuntimeIPAMBackend) AllocateRandomOwned(ctx context.Context, allocation subnetIPAMAllocation, poolName string) (subnetIPAMAddress, error) {
+func (b *subnetRuntimeIPAMBackend) AllocateRandomOwnedWithOptions(ctx context.Context, allocation subnetIPAMAllocation, poolName string, skippedAddrs []string, checkConflict bool) (subnetIPAMAddress, error) {
 	if b.owned == nil {
 		return subnetIPAMAddress{}, ErrSubnetIPAMRecoveryUnavailable
 	}
 	owner := legacycontroller.SubnetRuntimeIPAMOwner{Token: allocation.token, SubnetUID: allocation.uid, Generation: allocation.identity.Generation, ResourceVersion: allocation.identity.ResourceVersion, WriterEpoch: allocation.identity.WriterEpoch}
-	result, err := b.owned.AllocateSubnetRuntimeIPAMRandomOwned(ctx, allocation.key.pod, allocation.key.nic, allocation.key.subnet, poolName, nil, true, owner)
+	result, err := b.owned.AllocateSubnetRuntimeIPAMRandomOwned(ctx, allocation.key.pod, allocation.key.nic, allocation.key.subnet, poolName, skippedAddrs, checkConflict, owner)
 	return subnetIPAMAddress{v4: result.V4, v6: result.V6, mac: result.MAC}, err
 }
 

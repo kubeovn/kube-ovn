@@ -419,32 +419,66 @@ func (c *Controller) handleSubnetFinalizerWithContext(ctx context.Context, subne
 	}
 
 	if !subnet.DeletionTimestamp.IsZero() {
-		// Normal reconciliation stops during deletion. Disable the OVN querier
-		// before releasing its IP, including while other IPs hold the finalizer.
-		// The IP deletion event refreshes usage before the next finalizer check.
-		if !subnet.Spec.EnableMulticastSnoop && subnet.Status.McastQuerierIP != "" {
-			if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-				return subnet, false, err
-			}
-			if err := c.handleMcastQuerierChange(subnet); err != nil {
-				return subnet, false, err
-			}
-			subnet = subnet.DeepCopy()
-			if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-				return subnet, false, err
-			}
-			if _, err := c.releaseMcastQuerierIPWithContext(ctx, subnet); err != nil {
-				return subnet, false, err
-			}
-		}
-		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-			return subnet, false, err
-		}
-		if err := c.deleteSubnetHealthCheckVipWithContext(ctx, subnet); err != nil {
+		if err := c.cleanupTerminatingSubnetDependents(ctx, subnet, false); err != nil {
 			return subnet, false, err
 		}
 	}
+	return c.removeSubnetFinalizerWithContext(ctx, subnet)
+}
 
+func (c *Controller) cleanupTerminatingSubnetDependents(ctx context.Context, subnet *kubeovnv1.Subnet, runtimeCleanup bool) error {
+	// Disable the OVN querier before releasing its IP, even when other IPs
+	// still hold the finalizer. Their deletion events requeue the Subnet.
+	querierName := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+	if runtimeCleanup {
+		querier, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, querierName, metav1.GetOptions{})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil && !subnetOwnsAuxiliaryIP(subnet, querier) {
+			return fmt.Errorf("querier IP %s is not owned by Subnet %s", querierName, subnet.Name)
+		}
+		if err == nil || subnet.Status.McastQuerierIP != "" {
+			if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+				return err
+			}
+			if err := c.disableSubnetMulticast(subnet.Name); err != nil {
+				return err
+			}
+		}
+		if err == nil {
+			options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: new(querier.UID), ResourceVersion: new(querier.ResourceVersion)}}
+			if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(ctx, querierName, options); err != nil && !k8serrors.IsNotFound(err) {
+				return err
+			}
+		}
+		if err := c.releaseSubnetRuntimeIPAMByNic(ctx, subnet, querierName, querierName, subnet.Name); err != nil {
+			return err
+		}
+	} else if !subnet.Spec.EnableMulticastSnoop && subnet.Status.McastQuerierIP != "" {
+		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+			return err
+		}
+		if err := c.disableSubnetMulticast(subnet.Name); err != nil {
+			return err
+		}
+		if _, err := c.releaseMcastQuerierIPWithContext(ctx, subnet.DeepCopy()); err != nil {
+			return err
+		}
+	}
+	return c.deleteSubnetHealthCheckVipWithContext(ctx, subnet)
+}
+
+func subnetOwnsAuxiliaryIP(subnet *kubeovnv1.Subnet, ip *kubeovnv1.IP) bool {
+	if ip.Spec.Subnet != subnet.Name || ip.Spec.PodName != ip.Name {
+		return false
+	}
+	return slices.ContainsFunc(ip.OwnerReferences, func(owner metav1.OwnerReference) bool {
+		return owner.Kind == util.KindSubnet && owner.Name == subnet.Name && owner.UID == subnet.UID
+	})
+}
+
+func (c *Controller) removeSubnetFinalizerWithContext(ctx context.Context, subnet *kubeovnv1.Subnet) (*kubeovnv1.Subnet, bool, error) {
 	if readyToRemoveFinalizer(subnet) {
 		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 			return subnet, false, err
@@ -743,53 +777,7 @@ func (c *Controller) ReconcileSubnetRuntimeWithGate(ctx context.Context, subnet 
 		return ErrSubnetRuntimeAllocationNotAllowed
 	}
 	if !subnet.DeletionTimestamp.IsZero() {
-		preflightDelete := func(ctx context.Context) error {
-			preflightLive, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
-			if err == nil {
-				if err := validateSubnetRuntimeDeleteTarget(subnet, preflightLive); err != nil {
-					return err
-				}
-			} else if !k8serrors.IsNotFound(err) {
-				return err
-			}
-			if err := c.handleDeleteSubnetWithContext(ctx, subnet); err != nil {
-				return err
-			}
-			if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-				return err
-			}
-			return nil
-		}
-		deleteFinalizer := func(ctx context.Context) error {
-			// The legacy delete queue and the add/update path normally converge on
-			// handleSubnetFinalizer independently. Runtime mode has no such second
-			// worker, so the fenced writer must perform the finalizer gate itself
-			// after data-plane cleanup has completed.
-			live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
-			if k8serrors.IsNotFound(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if err := validateSubnetRuntimeDeleteTarget(subnet, live); err != nil {
-				return err
-			}
-			_, _, err = c.handleSubnetFinalizerWithContext(ctx, live)
-			return err
-		}
-		if c.subnetRuntimePhaseWriter == nil {
-			return c.runSubnetRuntimeDomainWriters(ctx, subnet, func(ctx context.Context) error {
-				if err := preflightDelete(ctx); err != nil {
-					return err
-				}
-				return deleteFinalizer(ctx)
-			})
-		}
-		if err := c.runSubnetRuntimePhase(ctx, subnet, SubnetRuntimeDeleteCleanupPhase, preflightDelete); err != nil {
-			return err
-		}
-		return c.runSubnetRuntimePhase(ctx, subnet, SubnetRuntimeDeleteFinalizerPhase, deleteFinalizer)
+		return c.reconcileDeletingSubnetRuntime(ctx, subnet)
 	}
 	reconcile := func(ctx context.Context) error {
 		c.subnetKeyMutex.LockKey(subnet.Name)
@@ -802,6 +790,90 @@ func (c *Controller) ReconcileSubnetRuntimeWithGate(ctx context.Context, subnet 
 		return c.runSubnetRuntimeDomainWriters(ctx, subnet, reconcile)
 	}
 	return reconcile(ctx)
+}
+
+var errSubnetRuntimeDeletionBlocked = errors.New("subnet still has IPs in use")
+
+func (c *Controller) reconcileDeletingSubnetRuntime(ctx context.Context, subnet *kubeovnv1.Subnet) error {
+	cleanup := func(ctx context.Context) error {
+		live, err := c.readSubnetRuntimeDeleteTarget(ctx, subnet)
+		if err != nil {
+			return err
+		}
+		if live != nil && c.subnetRuntimePhaseWriter != nil {
+			if err := c.cleanupTerminatingSubnetDependents(ctx, live, true); err != nil {
+				return err
+			}
+			projected, err := c.projectTerminatingSubnetUsage(live)
+			if err != nil {
+				return err
+			}
+			if !readyToRemoveFinalizer(projected) {
+				return errSubnetRuntimeDeletionBlocked
+			}
+		}
+		return c.handleDeleteSubnetWithContext(ctx, subnet)
+	}
+	if c.subnetRuntimePhaseWriter == nil {
+		return c.runSubnetRuntimeDomainWriters(ctx, subnet, func(ctx context.Context) error {
+			if err := cleanup(ctx); err != nil {
+				return err
+			}
+			live, err := c.readSubnetRuntimeDeleteTarget(ctx, subnet)
+			if err != nil || live == nil {
+				return err
+			}
+			_, _, err = c.handleSubnetFinalizerWithContext(ctx, live)
+			return err
+		})
+	}
+	if err := c.runSubnetRuntimePhase(ctx, subnet, SubnetRuntimeDeleteCleanupPhase, cleanup); err != nil {
+		if errors.Is(err, errSubnetRuntimeDeletionBlocked) && ctx.Err() == nil {
+			return nil
+		}
+		return err
+	}
+	live, err := c.readSubnetRuntimeDeleteTarget(ctx, subnet)
+	if err != nil || live == nil {
+		return err
+	}
+	return c.runSubnetRuntimePhase(ctx, live, SubnetRuntimeDeleteFinalizerPhase, func(ctx context.Context) error {
+		projected, err := c.projectTerminatingSubnetUsage(live)
+		if err != nil {
+			return err
+		}
+		_, _, err = c.removeSubnetFinalizerWithContext(ctx, projected)
+		return err
+	})
+}
+
+func (c *Controller) readSubnetRuntimeDeleteTarget(ctx context.Context, subnet *kubeovnv1.Subnet) (*kubeovnv1.Subnet, error) {
+	live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSubnetRuntimeDeleteTarget(subnet, live); err != nil {
+		return nil, err
+	}
+	return live, nil
+}
+
+func (c *Controller) projectTerminatingSubnetUsage(subnet *kubeovnv1.Subnet) (*kubeovnv1.Subnet, error) {
+	if subnet.Spec.CIDRBlock == "" {
+		return subnet, nil
+	}
+	u2o := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
+	projected, err := c.projectSubnetStatusIPWithIgnoredOwnedIP(subnet, u2o)
+	if err != nil {
+		return nil, err
+	}
+	// The usage projection already excludes the owned U2O IP by object
+	// identity. The legacy status-based numerical exemption is unnecessary.
+	projected.Status.U2OInterconnectionIP = ""
+	return projected, nil
 }
 
 // runSubnetRuntimeDomainWriters gives the explicit runtime OVN and IPAM
@@ -872,7 +944,10 @@ func (c *Controller) runSubnetRuntimePhase(ctx context.Context, subnet *kubeovnv
 		return phaseOperation(ctx)
 	}
 	mutationOperation := SubnetRuntimeOVNAllocateMutationOperation
-	if operationKind == SubnetRuntimeOVNCleanupOperation {
+	switch phase {
+	case SubnetRuntimeOVNFinishPhase:
+		mutationOperation = SubnetRuntimeOVNFinishMutationOperation
+	case SubnetRuntimeDeleteCleanupPhase:
 		mutationOperation = SubnetRuntimeOVNCleanupMutationOperation
 	}
 	return c.subnetRuntimeOVNMutationWriter(ctx, subnet, mutationOperation, phaseOperation)
@@ -1220,6 +1295,7 @@ const (
 	SubnetRuntimeIPAMAllocateOperation        SubnetRuntimeDomainOperation      = "ipam-allocate"
 	SubnetRuntimeIPAMReleaseOperation         SubnetRuntimeDomainOperation      = "ipam-release"
 	SubnetRuntimeOVNAllocateMutationOperation SubnetRuntimeOVNMutationOperation = "ovn-allocate"
+	SubnetRuntimeOVNFinishMutationOperation   SubnetRuntimeOVNMutationOperation = "ovn-finish"
 	SubnetRuntimeOVNCleanupMutationOperation  SubnetRuntimeOVNMutationOperation = "ovn-cleanup"
 )
 
@@ -1335,7 +1411,14 @@ func (c *Controller) ListSubnetRuntimeIPAMAddresses(ctx context.Context, subnetN
 	}
 	allocations := c.ipam.ListSubnetAddressAllocations(subnetName)
 	result := make([]SubnetRuntimeIPAMAddressAllocation, 0, len(allocations))
+	querier := fmt.Sprintf(util.McastQuerierName, subnetName)
 	for _, allocation := range allocations {
+		vpc, hasSubnetSuffix := strings.CutSuffix(allocation.NICName, "-"+subnetName)
+		isU2O := hasSubnetSuffix && allocation.PodName == fmt.Sprintf(util.U2OInterconnName, vpc, subnetName)
+		isQuerier := allocation.PodName == querier && allocation.NICName == querier
+		if !isU2O && !isQuerier {
+			continue
+		}
 		result = append(result, SubnetRuntimeIPAMAddressAllocation{
 			SubnetUID: allocation.SubnetUID,
 			PodName:   allocation.PodName,
@@ -1594,6 +1677,9 @@ func (c *Controller) RecoverSubnetRuntime(ctx context.Context, subnet *kubeovnv1
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
 	}
+	if !subnet.DeletionTimestamp.IsZero() {
+		return nil
+	}
 	var u2oMAC *string
 	if subnet.Status.U2OInterconnectionIP != "" {
 		if subnet.Status.U2OInterconnectionMAC != "" {
@@ -1611,7 +1697,13 @@ func (c *Controller) RecoverSubnetRuntime(ctx context.Context, subnet *kubeovnv1
 		}
 	}
 	if err := c.runSubnetRuntimeIPAMMutation(ctx, subnet, SubnetRuntimeIPAMRegisterOperation, func(context.Context) error {
-		return c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps)
+		if err := c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps); err != nil {
+			return err
+		}
+		if subnet.UID != "" {
+			return c.ipam.BindSubnetUID(subnet.Name, string(subnet.UID))
+		}
+		return nil
 	}); err != nil {
 		return fmt.Errorf("failed to recover subnet %s in IPAM: %w", subnet.Name, err)
 	}
@@ -1666,33 +1758,7 @@ func (c *Controller) reconcileSubnetObjectWithPhase(ctx context.Context, cachedS
 		return c.recordResourceError(cachedSubnet, "FormatSubnetFailed", err)
 	}
 
-	// A missing, conflicting or unprocessed VLAN must not prevent deletion.
-	// Keep the IP usage refresh and finalizer checks below for occupied subnets.
-	if subnet.DeletionTimestamp.IsZero() {
-		err = c.validateSubnetVlan(subnet)
-	}
-	if err != nil {
-		if errors.Is(err, errVlanNotReady) {
-			// vlan hasn't been processed yet, requeue silently without
-			// marking the subnet as failed
-			klog.Infof("deferring subnet %s: %v", cachedSubnet.Name, err)
-			return err
-		}
-		err = fmt.Errorf("failed to validate vlan for subnet %s, %w", cachedSubnet.Name, err)
-		klog.Error(err)
-		if patchErr := c.patchSubnetStatusWithContext(ctx, subnet, "ValidateSubnetVlanFailed", err.Error()); patchErr != nil {
-			klog.Error(patchErr)
-			return c.recordResourceError(subnet, "UpdateStatusFailed", patchErr)
-		}
-		return err
-	}
-
-	if err = util.ValidateSubnet(*subnet); err != nil {
-		klog.Errorf("failed to validate subnet %s, %v", subnet.Name, err)
-		if patchErr := c.patchSubnetStatusWithContext(ctx, subnet, "ValidateLogicalSwitchFailed", err.Error()); patchErr != nil {
-			klog.Error(patchErr)
-			return c.recordResourceError(subnet, "UpdateStatusFailed", patchErr)
-		}
+	if err := c.validateSubnetForReconcile(ctx, subnet); err != nil {
 		return err
 	}
 	if err = phase(subnet, SubnetRuntimeValidationPhase, func(ctx context.Context) error {
@@ -1702,17 +1768,14 @@ func (c *Controller) reconcileSubnetObjectWithPhase(ctx context.Context, cachedS
 		return c.recordResourceError(subnet, "UpdateStatusFailed", err)
 	}
 
+	if err := phase(subnet, SubnetRuntimeIPAMPhase, func(ctx context.Context) error {
+		return c.registerReconciledSubnetInIPAM(ctx, subnet)
+	}); err != nil {
+		klog.Error(err)
+		return c.recordResourceError(subnet, "UpdateIPAMFailed", err)
+	}
 	if subnet.Spec.CIDRBlock != "" {
-		if err := phase(subnet, SubnetRuntimeIPAMPhase, func(ctx context.Context) error {
-			return c.runSubnetRuntimeIPAMMutation(ctx, subnet, SubnetRuntimeIPAMRegisterOperation, func(context.Context) error {
-				return c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps)
-			})
-		}); err != nil {
-			klog.Error(err)
-			return c.recordResourceError(subnet, "UpdateIPAMFailed", err)
-		}
-
-		// availableIPStr valued from ipam, so leave update subnet.status after ipam process
+		// Available ranges come from IPAM, so write them after registration.
 		updatedSubnet, err := c.calcSubnetStatusIPWithContext(ctx, subnet)
 		if err != nil {
 			klog.Errorf("calculate subnet %s used ip failed, %v", cachedSubnet.Name, err)
@@ -1720,18 +1783,6 @@ func (c *Controller) reconcileSubnetObjectWithPhase(ctx context.Context, cachedS
 		}
 		subnet = updatedSubnet
 	} else {
-		// Mac-only subnet (underlay without CIDR, BYO-DHCP / external DHCP). Register a
-		// lightweight IPAM entry so MAC allocations are tracked and the GC does not
-		// clean the subnet's mac-only IP/LSP resources. It has no IP ranges, so there
-		// is no subnet IP status to calculate.
-		if err := phase(subnet, SubnetRuntimeIPAMPhase, func(ctx context.Context) error {
-			return c.runSubnetRuntimeIPAMMutation(ctx, subnet, SubnetRuntimeIPAMRegisterOperation, func(context.Context) error {
-				return c.ipam.AddOrUpdateSubnet(subnet.Name, "", "", nil)
-			})
-		}); err != nil {
-			klog.Error(err)
-			return c.recordResourceError(subnet, "UpdateIPAMFailed", err)
-		}
 		klog.Infof("registered mac-only subnet %s in IPAM (no cidrBlock, BYO-DHCP / external DHCP)", subnet.Name)
 	}
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
@@ -1776,6 +1827,50 @@ func (c *Controller) reconcileSubnetObjectWithPhase(ctx context.Context, cachedS
 	}
 	return phase(subnet, SubnetRuntimeOVNFinishPhase, func(ctx context.Context) error {
 		return c.finishOvnSubnetReconcile(ctx, subnet, vpc)
+	})
+}
+
+func (c *Controller) validateSubnetForReconcile(ctx context.Context, subnet *kubeovnv1.Subnet) error {
+	// A missing, conflicting or unprocessed VLAN must not prevent deletion.
+	// Keep the IP usage refresh and finalizer checks below for occupied subnets.
+	var err error
+	if subnet.DeletionTimestamp.IsZero() {
+		err = c.validateSubnetVlan(subnet)
+	}
+	if err != nil {
+		if errors.Is(err, errVlanNotReady) {
+			// vlan hasn't been processed yet, requeue silently without
+			// marking the subnet as failed
+			klog.Infof("deferring subnet %s: %v", subnet.Name, err)
+			return err
+		}
+		err = fmt.Errorf("failed to validate vlan for subnet %s, %w", subnet.Name, err)
+		klog.Error(err)
+		if patchErr := c.patchSubnetStatusWithContext(ctx, subnet, "ValidateSubnetVlanFailed", err.Error()); patchErr != nil {
+			klog.Error(patchErr)
+			return c.recordResourceError(subnet, "UpdateStatusFailed", patchErr)
+		}
+		return err
+	}
+
+	if err := util.ValidateSubnet(*subnet); err != nil {
+		klog.Errorf("failed to validate subnet %s, %v", subnet.Name, err)
+		if patchErr := c.patchSubnetStatusWithContext(ctx, subnet, "ValidateLogicalSwitchFailed", err.Error()); patchErr != nil {
+			klog.Error(patchErr)
+			return c.recordResourceError(subnet, "UpdateStatusFailed", patchErr)
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Controller) registerReconciledSubnetInIPAM(ctx context.Context, subnet *kubeovnv1.Subnet) error {
+	return c.runSubnetRuntimeIPAMMutation(ctx, subnet, SubnetRuntimeIPAMRegisterOperation, func(context.Context) error {
+		// A mac-only subnet still tracks allocations for garbage collection.
+		if subnet.Spec.CIDRBlock == "" {
+			return c.ipam.AddOrUpdateSubnet(subnet.Name, "", "", nil)
+		}
+		return c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps)
 	})
 }
 
@@ -3209,13 +3304,14 @@ func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeov
 	var err error
 	allocated := false
 	if subnet.Spec.U2OInterconnectionIP == "" && (subnet.Status.U2OInterconnectionIP == "" || subnet.Status.U2OInterconnectionMAC == "") {
-		_, _, _, hadAllocation := c.ipam.GetPodAddressByNic(u2oInterconnName, u2oInterconnLrpName, subnet.Name)
+		previousV4, previousV6, previousMAC, hadAllocation := c.ipam.GetPodAddressByNic(u2oInterconnName, u2oInterconnLrpName, subnet.Name)
 		v4ip, v6ip, mac, err = c.acquireIPAddressWithContext(ctx, subnet, subnet.Name, u2oInterconnName, u2oInterconnLrpName)
 		if err != nil {
 			klog.Errorf("failed to acquire underlay to overlay interconnection ip address for subnet %s, %v", subnet.Name, err)
 			return "", "", "", err
 		}
-		allocated = !hadAllocation
+		allocated = !hadAllocation || (c.subnetRuntimeIPAMAddressWriter != nil &&
+			(previousV4 != v4ip || previousV6 != v6ip || previousMAC != mac))
 	} else if subnet.Spec.U2OInterconnectionIP != "" &&
 		(subnet.Status.U2OInterconnectionIP != subnet.Spec.U2OInterconnectionIP || subnet.Status.U2OInterconnectionMAC == "") {
 		_, _, _, hadAllocation := c.ipam.GetPodAddressByNic(u2oInterconnName, u2oInterconnLrpName, subnet.Name)
@@ -3308,13 +3404,14 @@ func (c *Controller) acquireMcastQuerierIPWithContext(ctx context.Context, subne
 	allocated := false
 
 	if subnet.Status.McastQuerierIP == "" || subnet.Status.McastQuerierMAC == "" {
-		_, _, _, hadAllocation := c.ipam.GetPodAddressByNic(mcastQuerierLspName, mcastQuerierLspName, subnet.Name)
+		previousV4, previousV6, previousMAC, hadAllocation := c.ipam.GetPodAddressByNic(mcastQuerierLspName, mcastQuerierLspName, subnet.Name)
 		v4ip, v6ip, mac, err = c.acquireIPAddressWithContext(ctx, subnet, subnet.Name, mcastQuerierLspName, mcastQuerierLspName)
 		if err != nil {
 			klog.Errorf("failed to acquire mcast querier ip address for subnet %s, %v", subnet.Name, err)
 			return isMcastQuerierChanged, err
 		}
-		allocated = !hadAllocation
+		allocated = !hadAllocation || (c.subnetRuntimeIPAMAddressWriter != nil &&
+			(previousV4 != v4ip || previousV6 != v6ip || previousMAC != mac))
 	}
 
 	if v4ip != "" || v6ip != "" {
@@ -3380,7 +3477,13 @@ func (c *Controller) releaseMcastQuerierIPWithContext(ctx context.Context, subne
 				return isMcastQuerierChanged, err
 			}
 		}
-		if err := c.releaseSubnetRuntimeIPAMByPod(ctx, subnet, mcastQuerierLspName, subnet.Name); err != nil {
+		var err error
+		if c.subnetRuntimeIPAMAddressWriter != nil {
+			err = c.releaseSubnetRuntimeIPAMByNic(ctx, subnet, mcastQuerierLspName, mcastQuerierLspName, subnet.Name)
+		} else {
+			err = c.releaseSubnetRuntimeIPAMByPod(ctx, subnet, mcastQuerierLspName, subnet.Name)
+		}
+		if err != nil {
 			return isMcastQuerierChanged, err
 		}
 		subnet.Status.McastQuerierIP = ""
@@ -4626,36 +4729,40 @@ func (c *Controller) handleMcastQuerierChange(subnet *kubeovnv1.Subnet) error {
 			klog.Errorf("enable logical switch multicast snoop %s: %v", subnet.Name, err)
 			return err
 		}
-	} else {
-		lss, err := c.OVNNbClient.ListLogicalSwitch(false, func(ls *ovnnb.LogicalSwitch) bool {
-			return ls.Name == subnet.Name
-		})
-		if err != nil {
-			klog.Errorf("failed to list logical switch %s: %v", subnet.Name, err)
-			return err
-		}
-		if len(lss) == 0 {
-			klog.Warningf("logical switch %s not found, skipping multicast snoop cleanup", subnet.Name)
-			return nil
-		}
+		return nil
+	}
+	return c.disableSubnetMulticast(subnet.Name)
+}
 
-		multicastSnoopFlag := map[string]string{
-			"mcast_snoop":   lss[0].OtherConfig["mcast_snoop"],
-			"mcast_querier": lss[0].OtherConfig["mcast_querier"],
-			"mcast_ip4_src": lss[0].OtherConfig["mcast_ip4_src"],
-			"mcast_eth_src": lss[0].OtherConfig["mcast_eth_src"],
-		}
-		mcastQuerierLspName := fmt.Sprintf(util.McastQuerierName, subnet.Name)
-		if err := c.OVNNbClient.LogicalSwitchUpdateOtherConfig(subnet.Name, ovsdb.MutateOperationDelete, multicastSnoopFlag); err != nil {
-			klog.Errorf("disable logical switch multicast snoop %s: %v", subnet.Name, err)
-			return err
-		}
+func (c *Controller) disableSubnetMulticast(name string) error {
+	lss, err := c.OVNNbClient.ListLogicalSwitch(false, func(ls *ovnnb.LogicalSwitch) bool {
+		return ls.Name == name
+	})
+	if err != nil {
+		klog.Errorf("failed to list logical switch %s: %v", name, err)
+		return err
+	}
+	if len(lss) == 0 {
+		klog.Warningf("logical switch %s not found, skipping multicast snoop cleanup", name)
+		return nil
+	}
 
-		if err := c.OVNNbClient.DeleteLogicalSwitchPort(mcastQuerierLspName); err != nil {
-			err = fmt.Errorf("failed to delete mcast querier lsp %s: %w", mcastQuerierLspName, err)
-			klog.Error(err)
-			return err
-		}
+	multicastSnoopFlag := map[string]string{
+		"mcast_snoop":   lss[0].OtherConfig["mcast_snoop"],
+		"mcast_querier": lss[0].OtherConfig["mcast_querier"],
+		"mcast_ip4_src": lss[0].OtherConfig["mcast_ip4_src"],
+		"mcast_eth_src": lss[0].OtherConfig["mcast_eth_src"],
+	}
+	mcastQuerierLspName := fmt.Sprintf(util.McastQuerierName, name)
+	if err := c.OVNNbClient.LogicalSwitchUpdateOtherConfig(name, ovsdb.MutateOperationDelete, multicastSnoopFlag); err != nil {
+		klog.Errorf("disable logical switch multicast snoop %s: %v", name, err)
+		return err
+	}
+
+	if err := c.OVNNbClient.DeleteLogicalSwitchPort(mcastQuerierLspName); err != nil {
+		err = fmt.Errorf("failed to delete mcast querier lsp %s: %w", mcastQuerierLspName, err)
+		klog.Error(err)
+		return err
 	}
 	return nil
 }

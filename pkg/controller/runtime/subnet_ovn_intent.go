@@ -23,10 +23,14 @@ type SubnetOVNMutationIntent struct {
 	LogicalRouterNetworks []string `json:"logicalRouterNetworks,omitempty"`
 	GatewayMAC            string   `json:"gatewayMAC,omitempty"`
 	RequirePatchPorts     bool     `json:"requirePatchPorts,omitzero"`
+	FinishPhase           bool     `json:"finishPhase,omitzero"`
 }
 
 func (i SubnetOVNMutationIntent) valid() error {
 	if i.LogicalSwitchName == "" || i.Generation < 0 {
+		return ErrSubnetOVNReceiptInvalid
+	}
+	if i.FinishPhase && i.RequirePatchPorts {
 		return ErrSubnetOVNReceiptInvalid
 	}
 	if !i.RequirePatchPorts && (i.LogicalRouterName != "" || i.LogicalRouterPortName != "" ||
@@ -45,13 +49,13 @@ func (i SubnetOVNMutationIntent) equal(other SubnetOVNMutationIntent) bool {
 	return i.LogicalSwitchName == other.LogicalSwitchName && i.Generation == other.Generation &&
 		i.LogicalRouterName == other.LogicalRouterName && i.LogicalRouterPortName == other.LogicalRouterPortName &&
 		i.LogicalSwitchPortName == other.LogicalSwitchPortName && slices.Equal(leftNetworks, rightNetworks) &&
-		i.GatewayMAC == other.GatewayMAC && i.RequirePatchPorts == other.RequirePatchPorts
+		i.GatewayMAC == other.GatewayMAC && i.RequirePatchPorts == other.RequirePatchPorts && i.FinishPhase == other.FinishPhase
 }
 
 func (i SubnetOVNMutationIntent) isZero() bool {
 	return i.LogicalSwitchName == "" && i.Generation == 0 && i.LogicalRouterName == "" &&
 		i.LogicalRouterPortName == "" && i.LogicalSwitchPortName == "" && len(i.LogicalRouterNetworks) == 0 &&
-		i.GatewayMAC == "" && !i.RequirePatchPorts
+		i.GatewayMAC == "" && !i.RequirePatchPorts && !i.FinishPhase
 }
 
 func (i SubnetOVNMutationIntent) hash() string {
@@ -70,6 +74,10 @@ func (i SubnetOVNMutationIntent) hash() string {
 
 func subnetOVNMutationIntentForSnapshot(snapshot SubnetWriteSnapshot) SubnetOVNMutationIntent {
 	return SubnetOVNMutationIntent{LogicalSwitchName: snapshot.Name, Generation: snapshot.Generation}
+}
+
+func subnetOVNFinishIntent(snapshot SubnetWriteSnapshot) SubnetOVNMutationIntent {
+	return SubnetOVNMutationIntent{LogicalSwitchName: snapshot.Name, Generation: snapshot.Generation, FinishPhase: true}
 }
 
 func subnetOVNMutationIntentFromLegacy(intent legacycontroller.SubnetRuntimeOVNMutationIntent, generation int64) SubnetOVNMutationIntent {

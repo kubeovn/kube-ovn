@@ -256,10 +256,10 @@ func TestSubnetRuntimePhaseRoutesOVNMutationWriter(t *testing.T) {
 			wantOperation: SubnetRuntimeOVNAllocateMutationOperation,
 		},
 		{
-			name:          "OVN finish uses allocation mutation",
+			name:          "OVN finish uses a distinct mutation",
 			phase:         SubnetRuntimeOVNFinishPhase,
 			wantMutation:  true,
-			wantOperation: SubnetRuntimeOVNAllocateMutationOperation,
+			wantOperation: SubnetRuntimeOVNFinishMutationOperation,
 		},
 		{
 			name:          "delete cleanup uses cleanup mutation",
@@ -580,6 +580,112 @@ func TestReleaseU2OIPWithContextOnlyReleasesU2ONIC(t *testing.T) {
 	require.False(t, targetFound)
 	_, _, _, otherFound := controller.ipam.GetPodAddressByNic(podName, otherNIC, subnetName)
 	require.True(t, otherFound)
+}
+
+func TestAcquireSubnetRuntimeIPAddressExcludesNodeAddresses(t *testing.T) {
+	t.Parallel()
+
+	subnet := &kubeovnv1.Subnet{
+		Name: "subnet-a", Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: "10.0.0.0/24"},
+	}
+	node := &corev1.Node{
+		Name: "node-a", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Nodes: []*corev1.Node{node}})
+	require.NoError(t, err)
+	controller := fake.fakeController
+	controller.config.ClusterRouter = subnet.Spec.Vpc
+	controller.subnetRuntimeIPAMAddressWriter = func(_ context.Context, _ *kubeovnv1.Subnet, request SubnetRuntimeIPAMAddressRequest) (SubnetRuntimeIPAMAddressResult, error) {
+		require.Equal(t, []string{"10.0.0.2"}, request.SkippedAddrs)
+		return SubnetRuntimeIPAMAddressResult{V4: "10.0.0.3"}, nil
+	}
+	address, _, _, err := controller.acquireIPAddressWithContext(t.Context(), subnet, subnet.Name, "querier", "querier")
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.3", address)
+}
+
+func TestAcquireMcastQuerierCompensatesReplacementOnIPCRFailure(t *testing.T) {
+	t.Parallel()
+
+	subnet := &kubeovnv1.Subnet{
+		Name: "subnet-a", Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, Protocol: kubeovnv1.ProtocolIPv4, CIDRBlock: "10.0.0.0/24"},
+	}
+	node := &corev1.Node{
+		Name: "node-a", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Nodes: []*corev1.Node{node}})
+	require.NoError(t, err)
+	controller := fake.fakeController
+	controller.config.ClusterRouter = subnet.Spec.Vpc
+	querier := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+	require.NoError(t, controller.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, "10.0.0.1", nil))
+	_, _, _, err = controller.ipam.GetStaticAddress(querier, querier, "10.0.0.2", nil, subnet.Name, true)
+	require.NoError(t, err)
+	controller.subnetRuntimeIPAMAddressWriter = func(_ context.Context, _ *kubeovnv1.Subnet, request SubnetRuntimeIPAMAddressRequest) (SubnetRuntimeIPAMAddressResult, error) {
+		if request.Operation == SubnetRuntimeIPAMReleaseAddressOperation {
+			controller.ipam.ReleaseAddressByNic(querier, querier, subnet.Name)
+			return SubnetRuntimeIPAMAddressResult{}, nil
+		}
+		if _, _, _, found := controller.ipam.GetPodAddressByNic(querier, querier, subnet.Name); found {
+			return SubnetRuntimeIPAMAddressResult{}, ovnipam.ErrConflict
+		}
+		ipv4, ipv6, mac, err := controller.ipam.GetStaticAddress(querier, querier, "10.0.0.3", nil, subnet.Name, true)
+		return SubnetRuntimeIPAMAddressResult{V4: ipv4, V6: ipv6, MAC: mac}, err
+	}
+	createErr := errors.New("IP creation failed")
+	api, ok := controller.config.KubeOvnClient.(*kubeovnfake.Clientset)
+	require.True(t, ok)
+	api.PrependReactor("create", "ips", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, createErr
+	})
+	changed, err := controller.acquireMcastQuerierIPWithContext(t.Context(), subnet)
+	require.ErrorIs(t, err, createErr)
+	require.False(t, changed)
+	_, _, _, found := controller.ipam.GetPodAddressByNic(querier, querier, subnet.Name)
+	require.False(t, found, "retain neither the rejected candidate nor the unpublished replacement")
+}
+
+func TestTerminatingSubnetUsageExcludesOwnedU2OIPWithoutStatus(t *testing.T) {
+	t.Parallel()
+
+	subnet := &kubeovnv1.Subnet{
+		Name: "subnet-a", UID: "subnet-uid", DeletionTimestamp: new(metav1.Now()),
+		Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: "10.0.0.0/24", Protocol: kubeovnv1.ProtocolIPv4},
+	}
+	name := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
+	owned := &kubeovnv1.IP{
+		Name: name, OwnerReferences: []metav1.OwnerReference{{Kind: util.KindSubnet, Name: subnet.Name, UID: subnet.UID}},
+		Spec: kubeovnv1.IPSpec{PodName: name, Subnet: subnet.Name, V4IPAddress: "10.0.0.2"},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, IPs: []*kubeovnv1.IP{owned}})
+	require.NoError(t, err)
+	controller := fake.fakeController
+	projected, err := controller.projectTerminatingSubnetUsage(subnet)
+	require.NoError(t, err)
+	require.True(t, readyToRemoveFinalizer(projected))
+
+	foreign := owned.DeepCopy()
+	foreign.OwnerReferences[0].UID = "different-subnet"
+	require.NoError(t, controller.ipIndexer.Update(foreign))
+	projected, err = controller.projectTerminatingSubnetUsage(subnet)
+	require.NoError(t, err)
+	require.False(t, readyToRemoveFinalizer(projected))
+}
+
+func TestRecoverTerminatingSubnetSkipsAllocation(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeController(t)
+	controller := fake.fakeController
+	controller.subnetRuntimeIPAMMutationWriter = func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeIPAMMutationOperation, func(context.Context) error) error {
+		t.Fatal("terminating recovery must not register or allocate a subnet")
+		return nil
+	}
+	subnet := &kubeovnv1.Subnet{
+		Name: "terminating-subnet", DeletionTimestamp: new(metav1.Now()),
+		Status: kubeovnv1.SubnetStatus{U2OInterconnectionIP: "10.0.0.2"},
+	}
+	require.NoError(t, controller.RecoverSubnetRuntime(t.Context(), subnet))
 }
 
 func TestValidateSubnetRuntimeDeleteTarget(t *testing.T) {

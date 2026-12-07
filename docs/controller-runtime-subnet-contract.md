@@ -177,9 +177,12 @@ deletion, an allocation receipt confirmed `Absent` is a tombstone terminal
 state and is removed with its marker. An active cleanup receipt is releasable only after
 `Absent` is confirmed. A receipt already in `Releasing` follows the same
 operation-specific terminal state before its marker and record are removed.
-Resolver errors and `Unknown` or pending states retain the receipt and any
-existing marker and fail closed, so a restart cannot issue a duplicate mutation
-or release ownership prematurely. The ConfigMap and OVSDB steps remain a
+Resolver errors and `Unknown` retain the receipt and marker and block replay.
+An active cleanup receipt with confirmed pending rows may retry through the
+same marker. A releasing cleanup receipt still requires readback of absence.
+OVN finish has a distinct receipt and does not infer route or ACL completion
+from switch or patch-port readback. A pending finish replays under the retained
+marker until the callback succeeds and moves the receipt to `Releasing`. The ConfigMap and OVSDB steps remain a
 retryable saga and are not a two-phase commit. A memory OVN owner-marker CAS
 seam is also available for tests. The queued virtual-port parent worker
 is also wired through a runtime hook: it reads the Subnet with the uncached API reader,
@@ -226,8 +229,8 @@ This read does not make the API check and OVN/IPAM mutation atomic. Changes
 after the GET still require backend identity/ownership fencing and recovery;
 the reader alone does not provide those guarantees.
 
-`SubnetSideEffectPlan` accepts only those four
-OVN/IPAM operations. A failed apply can be compensated only when the adapter
+`SubnetSideEffectPlan` accepts the explicit status, finalizer, OVN, and IPAM
+operations used by runtime reconciliation. A failed apply can be compensated only when the adapter
 returns a receipt for a confirmed mutation owned by this attempt. No-op and
 uncommitted outcomes return no receipt. A committed-but-canceled outcome is
 resolved by bounded backend readback; when the address is confirmed, the
@@ -303,6 +306,11 @@ mode invokes the Controller's owner-aware IPAM facade and keeps this receipt
 adapter available for a later split.
 
 ## Readiness and deletion gates
+
+The runtime deletion phase releases Subnet-owned querier and health-check
+resources and projects current address usage before removing the switch and
+IPAM state. Finalizer removal uses a fresh snapshot of the same terminating
+Subnet and performs only the metadata change.
 
 The following cases remain legacy-owned in the default modes and must be
 covered during the `subnet-writer` rollout and further hardening:

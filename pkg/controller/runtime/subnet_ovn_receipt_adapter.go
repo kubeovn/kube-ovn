@@ -86,12 +86,20 @@ func (a *SubnetControllerWriterAdapter) resolveSubnetOVNReceipt(ctx context.Cont
 	if a == nil || a.ovnResolver == nil {
 		return SubnetOVNMutationStateUnknown, ErrSubnetOVNResolverMissing
 	}
+	// Switch and patch-port readback only proves prepare. Finishing can
+	// change routes and ACLs even when every prepare row already exists.
+	if receipt.Intent.FinishPhase && !snapshot.Deleting {
+		if receipt.Phase == SubnetOVNReceiptPhaseReleasing {
+			return SubnetOVNMutationStateCommitted, nil
+		}
+		return SubnetOVNMutationStatePending, ErrSubnetOVNResolverPending
+	}
 	state, err := a.ovnResolver.ResolveSubnetOVNMutation(ctx, snapshot, receipt.Key, receipt)
 	if err != nil {
 		return SubnetOVNMutationStateUnknown, err
 	}
 	if err := validateSubnetOVNMutationState(state); err != nil {
-		return SubnetOVNMutationStateUnknown, err
+		return state, err
 	}
 	return state, nil
 }
@@ -162,7 +170,12 @@ func (a *SubnetControllerWriterAdapter) rebindSubnetOVNReceiptForRecovery(ctx co
 
 func (a *SubnetControllerWriterAdapter) recoverSubnetOVNReceipt(ctx context.Context, snapshot SubnetWriteSnapshot, receipt SubnetOVNMutationReceipt) error {
 	state, err := a.resolveSubnetOVNReceipt(ctx, snapshot, receipt)
-	if err != nil {
+	// A partial cleanup or unacknowledged finish can replay under the same
+	// active receipt without treating the existing OVN rows as completion.
+	keepDeletionAllocation := snapshot.Deleting && receipt.Key.Operation == SubnetOVNAllocateOperation
+	retryPending := state == SubnetOVNMutationStatePending && (keepDeletionAllocation ||
+		receipt.Phase == SubnetOVNReceiptPhaseActive && (snapshot.Deleting || receipt.Intent.FinishPhase))
+	if err != nil && !retryPending {
 		return err
 	}
 	marker, found, err := a.ovnMarker.Read(ctx, receipt.Key)
@@ -174,7 +187,6 @@ func (a *SubnetControllerWriterAdapter) recoverSubnetOVNReceipt(ctx context.Cont
 		return a.releaseRecoveredSubnetOVNReceipt(ctx, receipt, marker, found)
 	}
 	if receipt.Phase == SubnetOVNReceiptPhaseReleasing {
-		keepDeletionAllocation := snapshot.Deleting && receipt.Key.Operation == SubnetOVNAllocateOperation
 		if canRelease {
 			return a.releaseRecoveredSubnetOVNReceipt(ctx, receipt, marker, found)
 		}

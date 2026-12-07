@@ -3,6 +3,7 @@ package controllerruntime
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -175,7 +176,7 @@ var _ subnetIPAMReceiptLister = (*memorySubnetIPAMReceiptStore)(nil)
 // transaction and uncertain-commit semantics before it can be wired in.
 type subnetIPAMBackend interface {
 	ExistingAllocation(ctx context.Context, subnetName, podName, nicName string) (subnetIPAMAddress, bool, error)
-	AllocateRandom(ctx context.Context, podName, nicName, subnetName, poolName string) (subnetIPAMAddress, error)
+	AllocateRandomWithOptions(ctx context.Context, podName, nicName, subnetName, poolName string, skippedAddrs []string, checkConflict bool) (subnetIPAMAddress, error)
 	// Recover returns durable allocations for the Subnet snapshot. A backend
 	// that cannot provide durable recovery must fail closed rather than allow a
 	// new adapter instance to mutate IPAM without fencing old receipts.
@@ -203,7 +204,7 @@ type subnetIPAMIdentityBinder interface {
 type subnetIPAMOwnedBackend interface {
 	OwnerFencingEnabled() bool
 	ExistingAllocationOwner(context.Context, string, string, string) (subnetIPAMAllocation, bool, error)
-	AllocateRandomOwned(context.Context, subnetIPAMAllocation, string) (subnetIPAMAddress, error)
+	AllocateRandomOwnedWithOptions(context.Context, subnetIPAMAllocation, string, []string, bool) (subnetIPAMAddress, error)
 	AllocateStaticOwned(context.Context, subnetIPAMAllocation, string, *string, bool) (subnetIPAMAddress, error)
 	BindOwnerIfUnowned(context.Context, subnetIPAMAllocation) error
 	RebindOwner(context.Context, subnetIPAMAllocation, subnetIPAMAllocation) error
@@ -215,6 +216,11 @@ func ownedSubnetIPAMBackend(backend subnetIPAMBackend) (subnetIPAMOwnedBackend, 
 		return nil, false
 	}
 	return owned, true
+}
+
+func (address subnetIPAMAddress) isSkipped(skippedAddrs []string) bool {
+	return (address.v4 != "" && slices.Contains(skippedAddrs, address.v4)) ||
+		(address.v6 != "" && slices.Contains(skippedAddrs, address.v6))
 }
 
 type subnetIPAMAddress struct {
@@ -262,11 +268,11 @@ func (b *transactionalSubnetIPAMBackend) ListExisting(ctx context.Context, snaps
 	return result, nil
 }
 
-func (b *transactionalSubnetIPAMBackend) AllocateRandom(ctx context.Context, podName, nicName, subnetName, poolName string) (subnetIPAMAddress, error) {
+func (b *transactionalSubnetIPAMBackend) AllocateRandomWithOptions(ctx context.Context, podName, nicName, subnetName, poolName string, skippedAddrs []string, checkConflict bool) (subnetIPAMAddress, error) {
 	var address subnetIPAMAddress
 	err := b.ipam.WithTransactionContext(ctx, func(tx *ipam.Transaction) error {
 		var err error
-		address.v4, address.v6, address.mac, err = tx.GetRandomAddress(podName, nicName, nil, subnetName, poolName, nil, true)
+		address.v4, address.v6, address.mac, err = tx.GetRandomAddress(podName, nicName, nil, subnetName, poolName, skippedAddrs, checkConflict)
 		return err
 	})
 	return address, err
@@ -313,7 +319,7 @@ type subnetIPAMAllocation struct {
 func validSubnetIPAMRecoveryIdentity(identity SubnetMutationIdentity, snapshot SubnetWriteSnapshot) bool {
 	return identity == (SubnetMutationIdentity{}) ||
 		(identity.Validate() == nil && identity.WriterEpoch != "" && identity.Name == snapshot.Name && identity.UID == snapshot.UID &&
-			identity.Generation == snapshot.Generation && identity.ResourceVersion == snapshot.ResourceVersion &&
+			(identity.Generation == snapshot.Generation || snapshot.Deleting && identity.Generation < snapshot.Generation) &&
 			identity.Operation == SubnetIPAMAddressAllocateOperation)
 }
 
@@ -492,7 +498,7 @@ func (a *subnetIPAMAdapter) Recover(ctx context.Context, snapshot SubnetWriteSna
 			rollbackCtx, cancel := subnetIPAMRecoveryContext(ctx)
 			for _, candidate := range append(remembered, allocation) {
 				if !existing[candidate.key] {
-					_ = a.store.Delete(rollbackCtx, candidate)
+					err = errors.Join(err, a.store.Delete(rollbackCtx, candidate))
 				}
 			}
 			cancel()
@@ -509,28 +515,27 @@ func (a *subnetIPAMAdapter) Recover(ctx context.Context, snapshot SubnetWriteSna
 // transaction. Existing allocations are returned as a no-op without a
 // compensation receipt.
 func (a *subnetIPAMAdapter) AllocateRandom(snapshot SubnetWriteSnapshot, podName, nicName, poolName string) (string, string, string, SubnetSideEffectReceipt, error) {
-	return a.allocateRandom(a.writer.ctx, snapshot, podName, nicName, SubnetIPAMAllocateOperation,
-		func(ctx context.Context) (subnetIPAMAddress, error) {
-			return a.backend.AllocateRandom(ctx, podName, nicName, snapshot.Name, poolName)
-		}, func(ctx context.Context, allocation subnetIPAMAllocation) (subnetIPAMAddress, error) {
-			owned, ok := ownedSubnetIPAMBackend(a.backend)
-			if !ok {
-				return subnetIPAMAddress{}, ErrSubnetIPAMRecoveryUnavailable
-			}
-			return owned.AllocateRandomOwned(ctx, allocation, poolName)
-		})
+	return a.allocateRandomWithOptions(a.writer.ctx, snapshot, podName, nicName, poolName, SubnetIPAMAllocateOperation, nil, true)
 }
 
 func (a *subnetIPAMAdapter) AllocateRandomWithContext(ctx context.Context, snapshot SubnetWriteSnapshot, podName, nicName, poolName string) (string, string, string, SubnetSideEffectReceipt, error) {
-	return a.allocateRandom(ctx, snapshot, podName, nicName, SubnetIPAMAddressAllocateOperation,
+	return a.AllocateRandomWithContextAndOptions(ctx, snapshot, podName, nicName, poolName, nil, true)
+}
+
+func (a *subnetIPAMAdapter) AllocateRandomWithContextAndOptions(ctx context.Context, snapshot SubnetWriteSnapshot, podName, nicName, poolName string, skippedAddrs []string, checkConflict bool) (string, string, string, SubnetSideEffectReceipt, error) {
+	return a.allocateRandomWithOptions(ctx, snapshot, podName, nicName, poolName, SubnetIPAMAddressAllocateOperation, skippedAddrs, checkConflict)
+}
+
+func (a *subnetIPAMAdapter) allocateRandomWithOptions(ctx context.Context, snapshot SubnetWriteSnapshot, podName, nicName, poolName string, operation SubnetWriteOperation, skippedAddrs []string, checkConflict bool) (string, string, string, SubnetSideEffectReceipt, error) {
+	return a.allocateAddress(ctx, snapshot, podName, nicName, operation, skippedAddrs,
 		func(ctx context.Context) (subnetIPAMAddress, error) {
-			return a.backend.AllocateRandom(ctx, podName, nicName, snapshot.Name, poolName)
+			return a.backend.AllocateRandomWithOptions(ctx, podName, nicName, snapshot.Name, poolName, skippedAddrs, checkConflict)
 		}, func(ctx context.Context, allocation subnetIPAMAllocation) (subnetIPAMAddress, error) {
 			owned, ok := ownedSubnetIPAMBackend(a.backend)
 			if !ok {
 				return subnetIPAMAddress{}, ErrSubnetIPAMRecoveryUnavailable
 			}
-			return owned.AllocateRandomOwned(ctx, allocation, poolName)
+			return owned.AllocateRandomOwnedWithOptions(ctx, allocation, poolName, skippedAddrs, checkConflict)
 		})
 }
 
@@ -542,7 +547,7 @@ func (a *subnetIPAMAdapter) AllocateStaticWithContext(ctx context.Context, snaps
 	if !ok {
 		return "", "", "", nil, ErrSubnetIPAMRecoveryUnavailable
 	}
-	return a.allocateRandom(ctx, snapshot, podName, nicName, SubnetIPAMAddressAllocateOperation,
+	return a.allocateAddress(ctx, snapshot, podName, nicName, SubnetIPAMAddressAllocateOperation, nil,
 		func(ctx context.Context) (subnetIPAMAddress, error) {
 			return backend.AllocateStatic(ctx, podName, nicName, requestedIP, mac, subnetName, checkConflict)
 		}, func(ctx context.Context, allocation subnetIPAMAllocation) (subnetIPAMAddress, error) {
@@ -554,7 +559,7 @@ func (a *subnetIPAMAdapter) AllocateStaticWithContext(ctx context.Context, snaps
 		})
 }
 
-func (a *subnetIPAMAdapter) allocateRandom(ctx context.Context, snapshot SubnetWriteSnapshot, podName, nicName string, operation SubnetWriteOperation, allocate func(context.Context) (subnetIPAMAddress, error), allocateOwned func(context.Context, subnetIPAMAllocation) (subnetIPAMAddress, error)) (string, string, string, SubnetSideEffectReceipt, error) {
+func (a *subnetIPAMAdapter) allocateAddress(ctx context.Context, snapshot SubnetWriteSnapshot, podName, nicName string, operation SubnetWriteOperation, skippedAddrs []string, allocate func(context.Context) (subnetIPAMAddress, error), allocateOwned func(context.Context, subnetIPAMAllocation) (subnetIPAMAddress, error)) (string, string, string, SubnetSideEffectReceipt, error) {
 	if allocate == nil {
 		return "", "", "", nil, errors.New("subnet IPAM allocation function is not configured")
 	}
@@ -591,10 +596,18 @@ func (a *subnetIPAMAdapter) allocateRandom(ctx context.Context, snapshot SubnetW
 			return nil, err
 		}
 		if noOp {
-			if _, found, err := a.store.Lookup(ctx, key); err != nil {
+			_, found, err := a.store.Lookup(ctx, key)
+			if err != nil {
 				return nil, err
-			} else if !found {
+			}
+			if !found {
 				return nil, ErrSubnetIPAMRecoveryUnsafe
+			}
+			if allocation.address.isSkipped(skippedAddrs) {
+				// Releasing before obtaining a replacement would leave the caller
+				// without an address when the pool has no safe candidate. Keep the
+				// owner and let the caller report the conflict for a later retry.
+				return nil, ipam.ErrConflict
 			}
 			return nil, nil
 		}
@@ -609,42 +622,7 @@ func (a *subnetIPAMAdapter) allocateRandom(ctx context.Context, snapshot SubnetW
 			if !errors.Is(err, ipam.ErrTransactionCommittedUncertain) {
 				return nil, err
 			}
-			uncertainErr := err
-			// The transaction may have committed before observing cancellation.
-			// Read back without the canceled context before publishing a receipt;
-			// otherwise the committed address would have no owner to recover.
-			readCtx, cancel := subnetIPAMRecoveryContext(ctx)
-			defer cancel()
-			var found bool
-			allocation.address, found, err = a.backend.ExistingAllocation(readCtx, snapshot.Name, podName, nicName)
-			if err != nil {
-				return nil, errors.Join(uncertainErr, err)
-			}
-			if !found {
-				return nil, uncertainErr
-			}
-			if owned, ok := ownedSubnetIPAMBackend(a.backend); ok {
-				var recovered subnetIPAMAllocation
-				recovered, found, err = owned.ExistingAllocationOwner(readCtx, snapshot.Name, podName, nicName)
-				if err != nil {
-					return nil, errors.Join(uncertainErr, err)
-				}
-				if !found || recovered.token != allocation.token || recovered.identity != allocation.identity {
-					return nil, errors.Join(uncertainErr, ErrSubnetIPAMReceiptChanged)
-				}
-				allocation.address = recovered.address
-			} else {
-				allocation.token = a.next.Add(1)
-			}
-			receipt := &subnetIPAMReceipt{adapter: a, allocation: allocation}
-			if err := a.store.Remember(readCtx, allocation); err != nil {
-				releaseErr := a.backend.ReleaseIfMatches(readCtx, allocation)
-				if releaseErr == nil {
-					releaseErr = a.store.Delete(readCtx, allocation)
-				}
-				return nil, errors.Join(uncertainErr, err, releaseErr)
-			}
-			return receipt, uncertainErr
+			return a.confirmUncertainAllocation(ctx, &allocation, err)
 		}
 		receipt := &subnetIPAMReceipt{adapter: a, allocation: allocation}
 		if err := a.store.Remember(ctx, allocation); err != nil {
@@ -672,6 +650,46 @@ func (a *subnetIPAMAdapter) allocateRandom(ctx context.Context, snapshot SubnetW
 	return allocation.address.v4, allocation.address.v6, allocation.address.mac, receipt, nil
 }
 
+func (a *subnetIPAMAdapter) confirmUncertainAllocation(ctx context.Context, allocated *subnetIPAMAllocation, uncertainErr error) (SubnetSideEffectReceipt, error) {
+	allocation := *allocated
+	// The transaction may have committed before observing cancellation.
+	// Read back without the canceled context before publishing a receipt;
+	// otherwise the committed address would have no owner to recover.
+	readCtx, cancel := subnetIPAMRecoveryContext(ctx)
+	defer cancel()
+	address, found, err := a.backend.ExistingAllocation(readCtx, allocation.key.subnet, allocation.key.pod, allocation.key.nic)
+	if err != nil {
+		return nil, errors.Join(uncertainErr, err)
+	}
+	if !found {
+		return nil, uncertainErr
+	}
+	allocation.address = address
+	if owned, ok := ownedSubnetIPAMBackend(a.backend); ok {
+		var recovered subnetIPAMAllocation
+		recovered, found, err = owned.ExistingAllocationOwner(readCtx, allocation.key.subnet, allocation.key.pod, allocation.key.nic)
+		if err != nil {
+			return nil, errors.Join(uncertainErr, err)
+		}
+		if !found || recovered.token != allocation.token || recovered.identity != allocation.identity {
+			return nil, errors.Join(uncertainErr, ErrSubnetIPAMReceiptChanged)
+		}
+		allocation.address = recovered.address
+	} else {
+		allocation.token = a.next.Add(1)
+	}
+	receipt := &subnetIPAMReceipt{adapter: a, allocation: allocation}
+	if err := a.store.Remember(readCtx, allocation); err != nil {
+		releaseErr := a.backend.ReleaseIfMatches(readCtx, allocation)
+		if releaseErr == nil {
+			releaseErr = a.store.Delete(readCtx, allocation)
+		}
+		return nil, errors.Join(uncertainErr, err, releaseErr)
+	}
+	*allocated = allocation
+	return receipt, uncertainErr
+}
+
 func (a *subnetIPAMAdapter) writerForContext(ctx context.Context) *subnetSideEffectWriter {
 	if ctx == nil {
 		ctx = context.Background()
@@ -690,7 +708,14 @@ func (a *subnetIPAMAdapter) ReleaseByNicWithContext(ctx context.Context, snapsho
 				return nil, err
 			}
 			if !found {
-				return nil, ErrSubnetIPAMRecoveryUnsafe
+				_, allocated, err := a.backend.ExistingAllocation(ctx, snapshot.Name, podName, nicName)
+				if err != nil {
+					return nil, err
+				}
+				if allocated {
+					return nil, ErrSubnetIPAMRecoveryUnsafe
+				}
+				return nil, nil
 			}
 			if identity, ok := SubnetMutationIdentityFromContext(ctx); !ok || !sameSubnetResourceIdentity(stored.identity, identity) {
 				return nil, ErrSubnetIPAMReceiptStale
@@ -701,7 +726,7 @@ func (a *subnetIPAMAdapter) ReleaseByNicWithContext(ctx context.Context, snapsho
 					return nil, err
 				}
 				if !found {
-					return nil, ipam.ErrAddressOwnershipChanged
+					return nil, a.releaseClaim(ctx, stored)
 				}
 				expectedV4, expectedV6, expectedMAC = address.v4, address.v6, address.mac
 			}
@@ -785,7 +810,7 @@ func sameSubnetIPAMAllocationOwner(left, right subnetIPAMAllocation) bool {
 
 func sameSubnetResourceIdentity(left, right SubnetMutationIdentity) bool {
 	return left.Name == right.Name && left.UID == right.UID && left.Generation == right.Generation &&
-		left.ResourceVersion == right.ResourceVersion && left.WriterEpoch == right.WriterEpoch
+		left.WriterEpoch == right.WriterEpoch
 }
 
 func (a *subnetIPAMAdapter) releaseClaim(ctx context.Context, allocation subnetIPAMAllocation) error {

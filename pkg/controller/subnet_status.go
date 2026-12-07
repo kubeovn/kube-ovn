@@ -239,6 +239,10 @@ func (c *Controller) calculateUsingIPs(subnet *kubeovnv1.Subnet, podUsedIPs []*k
 }
 
 func (c *Controller) projectSubnetStatusIP(subnet *kubeovnv1.Subnet) (*kubeovnv1.Subnet, error) {
+	return c.projectSubnetStatusIPWithIgnoredOwnedIP(subnet, "")
+}
+
+func (c *Controller) projectSubnetStatusIPWithIgnoredOwnedIP(subnet *kubeovnv1.Subnet, ignoredIP string) (*kubeovnv1.Subnet, error) {
 	if err := util.CheckCidrs(subnet.Spec.CIDRBlock); err != nil {
 		return nil, err
 	}
@@ -252,7 +256,7 @@ func (c *Controller) projectSubnetStatusIP(subnet *kubeovnv1.Subnet) (*kubeovnv1
 	}
 	podUsedIPs := make([]*kubeovnv1.IP, 0, len(ipObjs))
 	for _, obj := range ipObjs {
-		if ip, ok := obj.(*kubeovnv1.IP); ok {
+		if ip, ok := obj.(*kubeovnv1.IP); ok && (ip.Name != ignoredIP || !subnetOwnsAuxiliaryIP(subnet, ip)) {
 			podUsedIPs = append(podUsedIPs, ip)
 		}
 	}
@@ -340,6 +344,7 @@ func (c *Controller) calcSubnetStatusIPWithContext(ctx context.Context, subnet *
 		if err := c.subnetRuntimeIPStatusWriter(ctx, projected); err != nil {
 			return nil, err
 		}
+		subnet.ObjectMeta = *projected.ObjectMeta.DeepCopy()
 		subnet.Status = *projected.Status.DeepCopy()
 		return subnet, nil
 	}

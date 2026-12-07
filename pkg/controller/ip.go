@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -383,7 +385,24 @@ func (c *Controller) acquireIPAddress(subnetName, name, nicName string) (string,
 
 func (c *Controller) acquireIPAddressWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, subnetName, name, nicName string) (string, string, string, error) {
 	var skippedAddrs []string
+	if subnet != nil && c.subnetRuntimeIPAMAddressWriter != nil {
+		// Screen node addresses before publishing a durable allocation owner.
+		nodes, err := c.subnetIPConflictNodes(subnet)
+		if err != nil {
+			return "", "", "", err
+		}
+		for _, node := range nodes {
+			ipv4, ipv6 := util.GetNodeInternalIP(*node)
+			if ipv4 != "" {
+				skippedAddrs = append(skippedAddrs, ipv4)
+			}
+			if ipv6 != "" {
+				skippedAddrs = append(skippedAddrs, ipv6)
+			}
+		}
+	}
 	checkConflict := true
+	retriedRejectedAddress := false
 	for {
 		result, err := c.runSubnetRuntimeIPAMAddressMutation(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
 			Operation:     SubnetRuntimeIPAMAllocateAddressOperation,
@@ -396,6 +415,16 @@ func (c *Controller) acquireIPAddressWithContext(ctx context.Context, subnet *ku
 			v4, v6, mac, err := c.ipam.GetRandomAddress(name, nicName, nil, subnetName, "", skippedAddrs, checkConflict)
 			return SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}, err
 		})
+		if errors.Is(err, ipam.ErrConflict) && subnet != nil && c.subnetRuntimeIPAMAddressWriter != nil && !retriedRejectedAddress {
+			released, releaseErr := c.releaseUnpublishedSubnetIP(ctx, subnet, name, nicName, skippedAddrs)
+			if releaseErr != nil {
+				return "", "", "", errors.Join(err, releaseErr)
+			}
+			if released {
+				retriedRejectedAddress = true
+				continue
+			}
+		}
 		if err != nil {
 			klog.Error(err)
 			return "", "", "", err
@@ -419,6 +448,26 @@ func (c *Controller) acquireIPAddressWithContext(ctx context.Context, subnet *ku
 			skippedAddrs = append(skippedAddrs, v6ip)
 		}
 	}
+}
+
+// releaseUnpublishedSubnetIP retires a rejected candidate only if it never
+// reached the IP API. Published allocations retain their existing owner.
+func (c *Controller) releaseUnpublishedSubnetIP(ctx context.Context, subnet *kubeovnv1.Subnet, name, nicName string, skippedAddrs []string) (bool, error) {
+	if len(skippedAddrs) == 0 {
+		return false, nil
+	}
+	ipv4, ipv6, mac, found := c.ipam.GetPodAddressByNic(name, nicName, subnet.Name)
+	if !found || !slices.Contains(skippedAddrs, ipv4) && !slices.Contains(skippedAddrs, ipv6) {
+		return false, nil
+	}
+	if _, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, name, metav1.GetOptions{}); !k8serrors.IsNotFound(err) {
+		return false, err
+	}
+	_, err := c.subnetRuntimeIPAMAddressWriter(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
+		Operation: SubnetRuntimeIPAMReleaseAddressOperation, SubnetName: subnet.Name,
+		PodName: name, NICName: nicName, ExpectedV4: ipv4, ExpectedV6: ipv6, ExpectedMAC: mac,
+	})
+	return err == nil, err
 }
 
 func (c *Controller) acquireStaticIPAddress(subnetName, name, nicName, ip string, macPointer *string) (string, string, string, error) {

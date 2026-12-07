@@ -468,9 +468,11 @@ func TestSubnetControllerWriterAdapterWritersSyncResourceVersion(t *testing.T) {
 	require.NotEqual(t, oldResourceVersion, projected.ResourceVersion)
 
 	oldResourceVersion = projected.ResourceVersion
+	projected.Status.U2OInterconnectionIP = "192.168.1.2"
 	require.NoError(t, backend.gatewayMAC(t.Context(), projected, "00:11:22:33:44:55"))
 	require.NotEqual(t, oldResourceVersion, projected.ResourceVersion)
 	require.Equal(t, "00:11:22:33:44:55", projected.Status.GatewayMAC)
+	require.Equal(t, "192.168.1.2", projected.Status.U2OInterconnectionIP)
 	applyCalls := 0
 	require.NoError(t, backend.ovn(t.Context(), projected, legacycontroller.SubnetRuntimeOVNAllocateOperation, func(context.Context) error {
 		applyCalls++
@@ -501,6 +503,44 @@ func TestSubnetControllerWriterAdapterWritersSyncResourceVersion(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 3, mutationCalls)
+}
+
+func TestSubnetControllerWriterAdapterRejectsStalePartialStatus(t *testing.T) {
+	t.Parallel()
+
+	for _, change := range []struct {
+		name  string
+		apply func(*kubeovnv1.Subnet)
+	}{
+		{name: "replacement UID", apply: func(subnet *kubeovnv1.Subnet) { subnet.UID = "replacement" }},
+		{name: "new generation", apply: func(subnet *kubeovnv1.Subnet) { subnet.Generation++ }},
+		{name: "new resource version", apply: func(subnet *kubeovnv1.Subnet) { subnet.ResourceVersion = "2" }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			stale := testSubnet("")
+			stale.UID = "original"
+			stale.Generation = 1
+			stale.ResourceVersion = "1"
+			live := stale.DeepCopy()
+			change.apply(live)
+			api := fake.NewClientBuilder().WithScheme(newRuntimeClient(t).Scheme()).
+				WithStatusSubresource(live).WithObjects(live).Build()
+			backend := &installingSubnetDataPlaneBackend{}
+			adapter := &SubnetControllerWriterAdapter{
+				Backend: backend, Client: api, Reader: api,
+				Gate: SubnetWriterGate{Recovery: func(context.Context) error { return nil }},
+			}
+			require.NoError(t, adapter.InstallRuntimeWriters())
+
+			stale.Status.V4AvailableIPs = internal.NewBigInt(2)
+			require.True(t, apierrors.IsConflict(backend.ipStatus(t.Context(), stale)))
+			require.True(t, apierrors.IsConflict(backend.gatewayMAC(t.Context(), stale, "00:11:22:33:44:55")))
+
+			current := &kubeovnv1.Subnet{}
+			require.NoError(t, api.Get(t.Context(), client.ObjectKeyFromObject(live), current))
+			require.Equal(t, live.Status, current.Status)
+		})
+	}
 }
 
 func TestSubnetControllerWriterAdapterRequiresIntentProviderForOVNMarker(t *testing.T) {
@@ -903,6 +943,67 @@ func TestSubnetControllerWriterAdapterPersistsOVNReceiptLifecycle(t *testing.T) 
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, SubnetOVNReceiptPhaseActive, receipt.Phase)
+}
+
+func TestSubnetControllerWriterAdapterResumesPendingOVNPhase(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		deleting  bool
+		operation legacycontroller.SubnetRuntimeOVNMutationOperation
+	}{
+		{name: "cleanup", deleting: true, operation: legacycontroller.SubnetRuntimeOVNCleanupMutationOperation},
+		{name: "finish", operation: legacycontroller.SubnetRuntimeOVNFinishMutationOperation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			subnet := testSubnet("")
+			subnet.UID = "subnet-uid"
+			subnet.Generation = 3
+			if tc.deleting {
+				subnet.DeletionTimestamp = new(metav1.Now())
+				subnet.Finalizers = []string{"test.kubeovn.io/finalizer"}
+			}
+			api := newRuntimeClient(t, subnet)
+			backend := &installingSubnetDataPlaneBackend{}
+			markers := newMemorySubnetOVNMarkerBackend()
+			receipts := newMemorySubnetOVNMutationReceiptStore()
+			adapter := &SubnetControllerWriterAdapter{
+				Backend: backend, Client: api, Reader: api,
+				Gate:      SubnetWriterGate{Recovery: func(context.Context) error { return nil }, Fence: staticSubnetWriterFence{}},
+				ovnMarker: markers, ovnReceipts: receipts, ovnResolver: committedSubnetOVNResolver(),
+			}
+			if tc.deleting {
+				adapter.ovnResolver = testSubnetOVNMutationResolver{state: SubnetOVNMutationStatePending, force: true}
+			}
+			require.NoError(t, adapter.InstallRuntimeWriters())
+			applyErr := errors.New("interrupted OVN phase")
+			require.ErrorIs(t, backend.ovnMutation(t.Context(), subnet, tc.operation, func(context.Context) error { return applyErr }), applyErr)
+			pending, err := receipts.List(t.Context(), subnet.Name)
+			require.NoError(t, err)
+			require.Len(t, pending, 1)
+			require.Equal(t, SubnetOVNReceiptPhaseActive, pending[0].Phase)
+
+			snapshot, err := NewSubnetWriteSnapshot(subnet, !tc.deleting)
+			require.NoError(t, err)
+			require.NoError(t, adapter.RecoverSubnet(t.Context(), snapshot))
+			if !tc.deleting {
+				// Retrying reconciliation first runs prepare again while finish is pending.
+				require.NoError(t, backend.ovnMutation(t.Context(), subnet, legacycontroller.SubnetRuntimeOVNAllocateMutationOperation, func(context.Context) error { return nil }))
+			}
+			require.NoError(t, backend.ovnMutation(t.Context(), subnet, tc.operation, func(ctx context.Context) error {
+				marker, found, err := markers.Read(ctx, pending[0].Key)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, pending[0].Token, marker.Owner.Token)
+				return nil
+			}))
+			remaining, err := receipts.List(t.Context(), subnet.Name)
+			require.NoError(t, err)
+			require.Empty(t, remaining)
+		})
+	}
 }
 
 func TestSubnetControllerWriterAdapterRetainsReleasingOVNReceipt(t *testing.T) {

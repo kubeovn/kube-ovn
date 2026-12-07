@@ -34,6 +34,10 @@ func (b *ownedFakeSubnetIPAMBackend) AllocateRandomOwned(_ context.Context, allo
 	return subnetIPAMAddress{v4: "192.0.2.1", v6: "2001:db8::1", mac: "00:00:5e:00:53:01"}, nil
 }
 
+func (b *ownedFakeSubnetIPAMBackend) AllocateRandomOwnedWithOptions(ctx context.Context, allocation subnetIPAMAllocation, poolName string, _ []string, _ bool) (subnetIPAMAddress, error) {
+	return b.AllocateRandomOwned(ctx, allocation, poolName)
+}
+
 func (b *ownedFakeSubnetIPAMBackend) AllocateStaticOwned(_ context.Context, allocation subnetIPAMAllocation, _ string, _ *string, _ bool) (subnetIPAMAddress, error) {
 	return b.AllocateRandomOwned(context.Background(), allocation, "")
 }
@@ -92,6 +96,29 @@ func TestSubnetIPAMAdapterAllocatesTransactionAndCompensatesByReceipt(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, replacementReceipt)
 	require.Error(t, receipt.Compensate(context.Background()), "receipt replay must be stale")
+}
+
+func TestSubnetIPAMAdapterRandomAllocationSkipsExcludedInitialAddress(t *testing.T) {
+	adapter, snapshot := newSubnetIPAMAdapterTest(t)
+	v4, _, _, receipt, err := adapter.AllocateRandomWithContextAndOptions(t.Context(), snapshot, "pod", "nic", "", []string{"10.0.0.1"}, true)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.2", v4)
+	require.NotNil(t, receipt)
+}
+
+func TestSubnetIPAMAdapterRandomAllocationKeepsSkippedExistingAddress(t *testing.T) {
+	adapter, snapshot := newSubnetIPAMAdapterTest(t)
+	v4, _, _, receipt, err := adapter.AllocateRandomWithContext(t.Context(), snapshot, "pod", "nic", "")
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+
+	_, _, _, retryReceipt, err := adapter.AllocateRandomWithContextAndOptions(t.Context(), snapshot, "pod", "nic", "", []string{v4}, true)
+	require.ErrorIs(t, err, ipam.ErrConflict)
+	require.Nil(t, retryReceipt)
+	currentV4, _, _, found := adapterIPAM(t, adapter).GetPodAddressByNic("pod", "nic", snapshot.Name)
+	require.True(t, found)
+	require.Equal(t, v4, currentV4)
+	require.NoError(t, receipt.Compensate(t.Context()))
 }
 
 func TestSubnetIPAMAdapterOwnedAllocationUsesSameOwnerAsReceipt(t *testing.T) {
@@ -848,7 +875,7 @@ func (b *fakeSubnetIPAMBackend) ExistingAllocation(ctx context.Context, subnetNa
 	return subnetIPAMAddress{v4: "192.0.2.1", v6: "2001:db8::1", mac: "00:00:5e:00:53:01"}, true, nil
 }
 
-func (b *fakeSubnetIPAMBackend) AllocateRandom(ctx context.Context, podName, nicName, subnetName, poolName string) (subnetIPAMAddress, error) {
+func (b *fakeSubnetIPAMBackend) AllocateRandomWithOptions(ctx context.Context, podName, nicName, subnetName, poolName string, _ []string, _ bool) (subnetIPAMAddress, error) {
 	b.ctx = ctx
 	b.key = subnetIPAMKey{subnet: subnetName, pod: podName, nic: nicName}
 	b.poolName = poolName

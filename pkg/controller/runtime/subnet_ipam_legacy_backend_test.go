@@ -2,6 +2,7 @@ package controllerruntime
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,13 @@ func (b *ownedSubnetIPAMBackendStub) ListSubnetRuntimeIPAMOwnedAddresses(context
 	return nil, nil
 }
 
-func (b *ownedSubnetIPAMBackendStub) AllocateSubnetRuntimeIPAMRandomOwned(context.Context, string, string, string, string, []string, bool, legacycontroller.SubnetRuntimeIPAMOwner) (legacycontroller.SubnetRuntimeIPAMAddressResult, error) {
+func (b *ownedSubnetIPAMBackendStub) AllocateSubnetRuntimeIPAMRandomOwned(_ context.Context, podName, nicName, _, poolName string, skippedAddrs []string, checkConflict bool, owner legacycontroller.SubnetRuntimeIPAMOwner) (legacycontroller.SubnetRuntimeIPAMAddressResult, error) {
+	b.lastPodName = podName
+	b.lastNICName = nicName
+	b.lastPoolName = poolName
+	b.lastSkipped = slices.Clone(skippedAddrs)
+	b.lastConflict = checkConflict
+	b.owner = owner
 	return b.allocateResult, nil
 }
 
@@ -98,4 +105,26 @@ func TestSubnetRuntimeIPAMBackendPassesOwnerToRelease(t *testing.T) {
 		Generation: allocation.identity.Generation, ResourceVersion: allocation.identity.ResourceVersion,
 		WriterEpoch: allocation.identity.WriterEpoch,
 	}, owned.releaseOwner)
+}
+
+func TestSubnetRuntimeIPAMBackendPassesRandomOptionsToOwnedAllocation(t *testing.T) {
+	owned := &ownedSubnetIPAMBackendStub{
+		allocateResult: legacycontroller.SubnetRuntimeIPAMAddressResult{V4: "10.0.0.3"},
+	}
+	store := newMemorySubnetIPAMReceiptStore()
+	backend, err := newStrictSubnetRuntimeIPAMBackend(owned, store)
+	require.NoError(t, err)
+	writer, _, _, snapshot := newSubnetSideEffectWriterAPI(t, false)
+	adapter, err := newSubnetIPAMAdapterWithBackendAndStore(writer, backend, store)
+	require.NoError(t, err)
+
+	v4, _, _, receipt, err := adapter.AllocateRandomWithContextAndOptions(t.Context(), snapshot, "pod", "nic", "pool", []string{"10.0.0.1", "10.0.0.2"}, false)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.3", v4)
+	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, owned.lastSkipped)
+	require.False(t, owned.lastConflict)
+	require.Equal(t, "pool", owned.lastPoolName)
+	require.Equal(t, "nic", owned.lastNICName)
+	require.NotZero(t, owned.owner.Token)
+	require.Equal(t, receipt.(*subnetIPAMReceipt).allocation.token, owned.owner.Token)
 }
