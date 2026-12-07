@@ -119,12 +119,21 @@ func (t *localportTestEnvironment) checkLogicalPort(subnetName string, present b
 	}
 }
 
+func (t *localportTestEnvironment) clearNeighbor(vip string) {
+	ginkgo.GinkgoHelper()
+	_, stderr, err := docker.Exec(t.containerID, nil, "sh", "-c", "ip neigh del "+vip+" 2>/dev/null || true")
+	if err != nil {
+		framework.Logf("Clearing the neighbor entry for %s: %v (%s)", vip, err, stderr)
+	}
+}
+
 func (t *localportTestEnvironment) checkTraffic() string {
 	ginkgo.GinkgoHelper()
 	vip := t.service.Status.LoadBalancer.Ingress[0].IP
 	var vipNode string
 	// The legacy helper identifies the leader by its physical NIC MAC. This
 	// mode uses an independent MAC, so verify the leader and local backend here.
+	t.clearNeighbor(vip)
 	checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
 	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
@@ -143,7 +152,10 @@ func (t *localportTestEnvironment) checkTraffic() string {
 		}
 		vipNode = announcingNodes[0]
 		output, stderr, err := docker.Exec(t.containerID, nil, "ip", "neigh", "show", vip)
-		framework.ExpectNoError(err, "reading the neighbor entry for %s: %s", vip, stderr)
+		if err != nil {
+			framework.Logf("Reading the neighbor entry for %s: %v (%s)", vip, err, stderr)
+			return false, nil
+		}
 		return strings.Contains(string(output), "lladdr "+t.macs[vipNode]+" "), nil
 	}, "external client should learn the single announcing speaker's MAC")
 	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
