@@ -221,6 +221,32 @@ func TestGcLoadBalancerKeepsLegacyRowWhenDnatAppearsAfterList(t *testing.T) {
 	}
 }
 
+func TestGcLoadBalancerContinuesAfterLegacyVpcStatusConflict(t *testing.T) {
+	const vpcName, lbName = "vpc1", "vpc-vpc1-tcp-load"
+	vpc := vipAttachTestVpc(vpcName, lbName)
+	vpc.ResourceVersion = "7"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.EnableOvnLB = true
+	client := kubeovnfake.NewSimpleClientset(vpc)
+	c.config.KubeOvnClient = client
+	client.PrependReactor("patch", "vpcs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patch := action.(k8stesting.PatchAction)
+		require.Equal(t, "status", patch.GetSubresource())
+		require.JSONEq(t, `{"metadata":{"resourceVersion":"7"},"status":{"tcpLoadBalancer":""}}`, string(patch.GetPatch()))
+		return true, nil, k8serrors.NewConflict(kubeovnv1.Resource("vpcs"), vpcName, errors.New("VPC changed"))
+	})
+	fc.mockOvnClient.EXPECT().DeleteChassisTemplateVariables(gomock.Any()).Return(nil)
+	fc.mockOvnClient.EXPECT().GetLoadBalancer(lbName, true).Return(nil, nil)
+	fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).Return(nil, nil)
+
+	require.NoError(t, c.gcLoadBalancer())
+	current, err := client.KubeovnV1().Vpcs().Get(t.Context(), vpcName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, lbName, current.Status.TCPLoadBalancer)
+}
+
 func TestGcLoadBalancerWhenOvnLBDisabledDeletesOwnedOrphans(t *testing.T) {
 	const (
 		vpcName    = "vpc1"

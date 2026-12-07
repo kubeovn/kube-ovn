@@ -624,7 +624,8 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 	if ownerUID != "" && ovs.LoadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(owner, vpcName, lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s is owned by another object", dnatName)
 	}
-	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
+	claimOwner := ownerUID != "" && !dnatLoadBalancerOwns(owner, vpcName, lb)
+	wait, err := dnatLoadBalancerSnapshotWait(lb, claimOwner)
 	if err != nil {
 		return err
 	}
@@ -640,11 +641,11 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 	}}
 	vip := net.JoinHostPort(externalIP, externalPort)
 	backend := net.JoinHostPort(internalIP, internalPort)
+	if claimOwner {
+		ops = append(ops, dnatLoadBalancerSwitchClaimOp(lb), setDnatLoadBalancerExternalIDs(lb.UUID, dnatLoadBalancerExternalIDs(owner, vpcName)))
+	}
 	// Update only this VIP. Other VIPs may change independently of ownership.
 	ops = append(ops, setDnatLoadBalancerMapEntry(lb.UUID, "vips", vip, backend))
-	if ownerUID != "" && !dnatLoadBalancerOwns(owner, vpcName, lb) {
-		ops = append(ops, setDnatLoadBalancerExternalIDs(lb.UUID, dnatLoadBalancerExternalIDs(owner, vpcName)))
-	}
 	if strings.EqualFold(protocol, "udp") {
 		ops = append(ops, setDnatLoadBalancerMapEntry(lb.UUID, "options", "ct_flush", "true"))
 	}
@@ -673,12 +674,29 @@ func (c *Controller) ensureDnatLoadBalancerOwner(dnat *kubeovnv1.OvnDnatRule, vp
 	if ovs.LoadBalancerHasOwnerMetadata(lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s is owned by another object", dnat.Name)
 	}
-	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
+	wait, err := dnatLoadBalancerSnapshotWait(lb, true)
 	if err != nil {
 		return err
 	}
-	return c.transactDnatLoadBalancer("dnat-lb-owner", dnat.Name, wait,
+	return c.transactDnatLoadBalancer("dnat-lb-owner", dnat.Name, wait, dnatLoadBalancerSwitchClaimOp(lb),
 		setDnatLoadBalancerExternalIDs(lb.UUID, dnatLoadBalancerExternalIDs(dnat, vpcName)))
+}
+
+// An empty row can be detached from switches when claimed. A populated row
+// may still serve switch traffic and must have no switch references before the claim.
+func dnatLoadBalancerSwitchClaimOp(lb *ovnnb.LoadBalancer) ovsdb.Operation {
+	uuid := ovsdb.OvsSet{GoSet: []any{ovsdb.UUID{GoUUID: lb.UUID}}}
+	where := []ovsdb.Condition{ovsdb.NewCondition("load_balancer", ovsdb.ConditionIncludes, uuid)}
+	if len(lb.Vips) == 0 {
+		return ovsdb.Operation{
+			Op: ovsdb.OperationMutate, Table: ovnnb.LogicalSwitchTable, Where: where,
+			Mutations: []ovsdb.Mutation{*ovsdb.NewMutation("load_balancer", ovsdb.MutateOperationDelete, uuid)},
+		}
+	}
+	return ovsdb.Operation{
+		Op: ovsdb.OperationWait, Table: ovnnb.LogicalSwitchTable, Timeout: new(0), Where: where,
+		Columns: []string{"_uuid"}, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{},
+	}
 }
 
 func setDnatLoadBalancerExternalIDs(uuid string, externalIDs map[string]string) ovsdb.Operation {
@@ -871,16 +889,19 @@ func dnatLoadBalancerSnapshotWait(lb *ovnnb.LoadBalancer, matchVIPs bool) (ovsdb
 		ovsdb.NewCondition("external_ids", ovsdb.ConditionEqual, observedIDs),
 		ovsdb.NewCondition("protocol", ovsdb.ConditionEqual, protocol),
 	}
+	columns := []string{"_uuid"}
+	row := ovsdb.Row{"_uuid": uuid}
 	if matchVIPs {
 		observedVIPs, err := ovsdb.NewOvsMap(lb.Vips)
 		if err != nil {
 			return ovsdb.Operation{}, err
 		}
-		where = append(where, ovsdb.NewCondition("vips", ovsdb.ConditionEqual, observedVIPs))
+		columns = append(columns, "vips")
+		row["vips"] = observedVIPs
 	}
 	return ovsdb.Operation{
 		Op: ovsdb.OperationWait, Table: ovnnb.LoadBalancerTable, Timeout: new(0), Where: where,
-		Columns: []string{"_uuid"}, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{{"_uuid": uuid}},
+		Columns: columns, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{row},
 	}, nil
 }
 

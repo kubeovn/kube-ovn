@@ -750,6 +750,10 @@ func (c *Controller) gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys set.Set[string
 			}
 		}
 		if err := c.cleanupLegacyVpcLoadBalancers(vpc); err != nil {
+			if k8serrors.IsConflict(err) {
+				klog.Warningf("preserving newer VPC %s status after legacy load balancer cleanup conflict: %v", vpc.Name, err)
+				continue
+			}
 			return err
 		}
 	}

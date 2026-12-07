@@ -90,6 +90,64 @@ func TestAddDnatRule_RecordsObjectOwner(t *testing.T) {
 	require.Equal(t, dnatLoadBalancerExternalIDs(dnat, dnat.Spec.Vpc), lb.ExternalIDs)
 }
 
+func TestDnatOwnershipRespectsLegacySwitchReferences(t *testing.T) {
+	const vpc, name, subnet = "test-vpc", "vpc-test-vpc-tcp-load", "test-subnet"
+	const serviceVIP, backend = "10.96.0.10:80", "10.0.0.2:8080"
+	dnat := &kubeovnv1.OvnDnatRule{Name: name, UID: "dnat-uid", Spec: kubeovnv1.OvnDnatRuleSpec{Vpc: vpc}}
+	for _, tc := range []struct {
+		name      string
+		backfill  bool
+		populated bool
+	}{
+		{name: "add with live VIP", populated: true},
+		{name: "backfill with live VIP", populated: true, backfill: true},
+		{name: "add with empty row"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nb := newDnatDeletionController(t, dnat)
+			require.NoError(t, nb.CreateLogicalRouter(vpc))
+			require.NoError(t, nb.CreateBareLogicalSwitch(subnet))
+			require.NoError(t, nb.CreateLoadBalancer(name, "tcp"))
+			if tc.populated {
+				require.NoError(t, nb.LoadBalancerAddVip(name, serviceVIP, backend))
+			}
+			require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(subnet, ovsdb.MutateOperationInsert, name))
+
+			claim := func() error {
+				if tc.backfill {
+					return ctrl.ensureDnatLoadBalancerOwner(dnat, vpc)
+				}
+				return ctrl.AddDnatRule(vpc, name, "10.0.0.10", "10.0.1.5", "2222", "22", "tcp", string(dnat.UID))
+			}
+			if tc.populated {
+				require.ErrorContains(t, claim(), "timed out")
+				lb, err := nb.GetLoadBalancer(name, false)
+				require.NoError(t, err)
+				require.False(t, ovs.LoadBalancerHasOwnerMetadata(lb))
+				require.Equal(t, map[string]string{serviceVIP: backend}, lb.Vips)
+				ls, err := nb.GetLogicalSwitch(subnet, false)
+				require.NoError(t, err)
+				require.Equal(t, []string{lb.UUID}, ls.LoadBalancer)
+				require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(subnet, ovsdb.MutateOperationDelete, name))
+			}
+
+			require.NoError(t, claim())
+			lb, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+			require.True(t, dnatLoadBalancerOwns(dnat, vpc, lb))
+			ls, err := nb.GetLogicalSwitch(subnet, false)
+			require.NoError(t, err)
+			require.Empty(t, ls.LoadBalancer)
+			if !tc.backfill {
+				require.Equal(t, "10.0.1.5:22", lb.Vips["10.0.0.10:2222"])
+				router, err := nb.GetLogicalRouter(vpc, false)
+				require.NoError(t, err)
+				require.Equal(t, []string{lb.UUID}, router.LoadBalancer)
+			}
+		})
+	}
+}
+
 func TestHandleDelOvnDnatRule_PreservesDifferentObjectOwner(t *testing.T) {
 	t.Parallel()
 
