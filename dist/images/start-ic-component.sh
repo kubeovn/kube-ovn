@@ -10,6 +10,8 @@ esac
 # Reuse IC recovery helpers without running the legacy all-in-one entrypoint.
 # shellcheck disable=SC1091
 source /kube-ovn/start-ic-db.sh
+# shellcheck disable=SC1091
+source /kube-ovn/ovn-db-runtime.sh
 
 ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
 
@@ -105,52 +107,20 @@ function start_ic_database {
         fi
     fi
 
-    # Remove a previous instance before binding the shared client and cluster
-    # ports. This matters during a component-only restart because all pod
-    # containers share the process namespace.
-    local stop_command="stop_ic_${db_type}_ovsdb"
-    "$ovn_ctl" "$stop_command" >/dev/null 2>&1 || true
-
     echo "starting IC ${db_type} database with component-local lifecycle"
     # shellcheck disable=SC2086
     "$ovn_ctl" $args "start_ic_${db_type}_ovsdb" "${extra_args[@]}"
 }
 
-function ic_database_is_running {
-    "$ovn_ctl" "status_ic_$1" | grep -Eq '^running(/|$)'
-}
-
-function wait_for_local_process {
-    local db_type="$1"
-    for _ in {1..60}; do
-        if ic_database_is_running "$db_type"; then
-            break
-        fi
-        sleep 1
-    done
-    if ! ic_database_is_running "$db_type"; then
-        echo "${component} process did not become ready" >&2
-        exit 1
-    fi
-    while ic_database_is_running "$db_type"; do
-        sleep 5
-    done
-    echo "${component} process exited" >&2
-    exit 1
-}
-
 case "$component" in
-nb)
-    ovn_db_pre_start ic_nb
-    start_ic_database nb
+nb|sb)
+    db_socket="/var/run/ovn/ovn_ic_${component}_db.ctl"
+    db_pidfile="/var/run/ovn/ovn_ic_${component}_db.pid"
+    prepare_database_runtime "$db_socket" "$db_pidfile"
+    ovn_db_pre_start "ic_$component"
+    start_ic_database "$component"
     chmod 600 /etc/ovn/* 2>/dev/null || true
-    wait_for_local_process nb
-    ;;
-sb)
-    ovn_db_pre_start ic_sb
-    start_ic_database sb
-    chmod 600 /etc/ovn/* 2>/dev/null || true
-    wait_for_local_process sb
+    wait_for_local_process "IC ${component}" database_pidfile "$db_pidfile" running
     ;;
 manager)
     chmod 600 /etc/ovn/* 2>/dev/null || true
@@ -162,12 +132,12 @@ manager)
     fi
 
     for _ in {1..60}; do
-        if ic_database_is_running nb; then
+        if database_pidfile /var/run/ovn/ovn_ic_nb_db.pid running; then
             break
         fi
         sleep 1
     done
-    ic_database_is_running nb || {
+    database_pidfile /var/run/ovn/ovn_ic_nb_db.pid running || {
         echo "IC NB did not become ready for compatibility initialization" >&2
         exit 1
     }

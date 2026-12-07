@@ -13,6 +13,8 @@ esac
 
 # shellcheck disable=SC1091
 source /kube-ovn/start-db.sh
+# shellcheck disable=SC1091
+source /kube-ovn/ovn-db-runtime.sh
 
 ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
 nb_unix_db=unix:/var/run/ovn/ovnnb_db.sock
@@ -30,56 +32,6 @@ function db_name_for {
     sb) echo OVN_Southbound ;;
     *) echo "invalid database component: $1" >&2; return 2 ;;
     esac
-}
-
-function database_pidfile {
-    # ovsdb-server holds a POSIX lock on its pidfile for its lifetime.
-    python3 - "$@" <<'PYCODE'
-import errno
-import fcntl
-import os
-import sys
-import time
-
-path, action = sys.argv[1:]
-deadline = time.monotonic() + 5
-try:
-    while True:
-        with open(path, "r+") as pidfile:
-            try:
-                fcntl.lockf(pidfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                if action == "running":
-                    sys.exit(0)
-            else:
-                if action == "running":
-                    sys.exit(1)
-                if os.path.samestat(os.fstat(pidfile.fileno()), os.stat(path)):
-                    os.unlink(path)
-                    break
-        if time.monotonic() >= deadline:
-            sys.exit(f"Timed out waiting to clear {path}")
-        time.sleep(0.1)
-except FileNotFoundError:
-    sys.exit(1 if action == "running" else 0)
-PYCODE
-}
-
-function prepare_database_runtime {
-    local socket="$1"
-    local pidfile="$2"
-
-    # Only the database behind this role's control socket may be stopped.
-    # A numeric PID in a hostPath file can refer to a different pod process.
-    if [[ -S "$socket" ]] && ovn-appctl -T 5 -t "$socket" version >/dev/null 2>&1; then
-        ovn-appctl -T 5 -t "$socket" exit || return 1
-    fi
-
-    # Remove only an unlocked pidfile so ovn-ctl cannot skip startup when its
-    # stale PID happens to refer to another ovsdb-server.
-    database_pidfile "$pidfile" clear
 }
 
 function start_database {
@@ -180,25 +132,6 @@ function start_database {
     fi
 }
 
-function wait_for_local_process {
-    echo "waiting for ${component} process"
-    for _ in {1..60}; do
-        if "$@" >/dev/null 2>&1; then
-            break
-        fi
-        sleep 1
-    done
-    if ! "$@" >/dev/null 2>&1; then
-        echo "${component} process did not become ready" >&2
-        exit 1
-    fi
-    while "$@" >/dev/null 2>&1; do
-        sleep 5
-    done
-    echo "${component} process exited" >&2
-    exit 1
-}
-
 function wait_for_databases {
     # The databases share the runtime directory with northd. Use their local
     # sockets so startup does not depend on client listeners or DNS search paths.
@@ -218,7 +151,7 @@ nb|sb)
     start_database "$component"
     chmod 600 /etc/ovn/* 2>/dev/null || true
     ovn-appctl -t "$db_socket" ovsdb-server/memory-trim-on-compaction on || true
-    wait_for_local_process database_pidfile "$db_pidfile" running
+    wait_for_local_process "$component" database_pidfile "$db_pidfile" running
     ;;
 northd)
     wait_for_databases
@@ -233,7 +166,7 @@ northd)
     fi
     # shellcheck disable=SC2086
     "$ovn_ctl" $northd_args start_northd
-    wait_for_local_process "$ovn_ctl" status_northd
+    wait_for_local_process northd "$ovn_ctl" status_northd
     ;;
 manager)
     chmod 600 /etc/ovn/* 2>/dev/null || true

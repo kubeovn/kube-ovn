@@ -26,11 +26,6 @@ check_cluster_status() {
 
 case "$component" in
 nb|sb)
-    if ! /usr/share/ovn/scripts/ovn-ctl "status_ic_$component" | grep -Eq '^running(/|$)'; then
-        echo "IC ${component} database is not running"
-        exit 1
-    fi
-
     db_name=OVN_IC_Northbound
     if [[ "$component" == sb ]]; then
         db_name=OVN_IC_Southbound
@@ -39,7 +34,7 @@ nb|sb)
     ctl_socket="/var/run/ovn/ovn_ic_${component}_db.ctl"
     if ovsdb-tool db-is-standalone "$db_file"; then
         storage=$(ovn-appctl -t "$ctl_socket" ovsdb-server/get-db-storage-status "$db_name")
-        if [[ "$storage" == *inconsistent* ]]; then
+        if [[ -z "$storage" || "$storage" == *inconsistent* ]]; then
             echo "${db_name} health check failed: ${storage}"
             exit 1
         fi

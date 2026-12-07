@@ -28,29 +28,23 @@ check_cluster_status() {
 }
 
 case "$component" in
-nb)
-    if ovsdb-tool db-is-standalone /etc/ovn/ovnnb_db.db; then
-        storage=$(ovn-appctl -t /var/run/ovn/ovnnb_db.ctl ovsdb-server/get-db-storage-status OVN_Northbound)
+nb|sb)
+    db_name=OVN_Northbound
+    if [[ "$component" == sb ]]; then
+        db_name=OVN_Southbound
+    fi
+    db_file="/etc/ovn/ovn${component}_db.db"
+    ctl_socket="/var/run/ovn/ovn${component}_db.ctl"
+    if ovsdb-tool db-is-standalone "$db_file"; then
+        storage=$(ovn-appctl -t "$ctl_socket" ovsdb-server/get-db-storage-status "$db_name")
         if [[ -z "$storage" || "$storage" == *inconsistent* ]]; then
-            echo "nb health check failed: inconsistent storage"
+            echo "${db_name} health check failed: invalid storage status: ${storage}"
             exit 1
         fi
     else
-        check_cluster_status OVN_Northbound /var/run/ovn/ovnnb_db.ctl
+        check_cluster_status "$db_name" "$ctl_socket"
     fi
-    exit
-    ;;
-sb)
-    if ovsdb-tool db-is-standalone /etc/ovn/ovnsb_db.db; then
-        storage=$(ovn-appctl -t /var/run/ovn/ovnsb_db.ctl ovsdb-server/get-db-storage-status OVN_Southbound)
-        if [[ -z "$storage" || "$storage" == *inconsistent* ]]; then
-            echo "sb health check failed: inconsistent storage"
-            exit 1
-        fi
-    else
-        check_cluster_status OVN_Southbound /var/run/ovn/ovnsb_db.ctl
-    fi
-    exit
+    exit 0
     ;;
 northd)
     ovn-ctl status_northd

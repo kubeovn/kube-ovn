@@ -13,59 +13,34 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatabaseModeTest(unittest.TestCase):
-    def test_ic_component_probe_checks_process_and_storage(self):
-        for component in ("nb", "sb"):
-            for process_status, storage, expected in (
-                ("running/active", "consistent", True),
-                ("running/", "consistent", True),
-                ("running", "consistent", True),
-                ("not-running", "consistent", False),
-                ("running/active", "inconsistent", False),
-                ("running/active", "", False),
-            ):
-                with self.subTest(component=component, status=process_status, storage=storage):
+    def test_ic_component_probe_requires_storage_status(self):
+        for component, db_name in (("nb", "OVN_IC_Northbound"), ("sb", "OVN_IC_Southbound")):
+            for storage, expected in (("consistent", 0), ("inconsistent", 1), ("", 1), ("unreachable", 1)):
+                with self.subTest(component=component, storage=storage):
                     script = (ROOT / "dist/images/ovn-ic-healthcheck.sh").read_text()
-                    script = script.replace("/usr/share/ovn/scripts/ovn-ctl", "ovn-ctl")
-                    stubs = '''ovn-ctl() {
-    [[ "$1" == "status_ic_$OVN_IC_COMPONENT" ]] || return 1
-    echo "$PROCESS_STATUS"
-}
-ovsdb-tool() {
+                    stubs = '''ovsdb-tool() {
     [[ "$1" == db-is-standalone && "$2" == "/etc/ovn/ovn_ic_${OVN_IC_COMPONENT}_db.db" ]]
 }
 ovn-appctl() {
     [[ "$1" == -t && "$2" == "/var/run/ovn/ovn_ic_${OVN_IC_COMPONENT}_db.ctl" &&
         "$3" == ovsdb-server/get-db-storage-status && "$4" == "$DB_NAME" &&
-        -n "$STORAGE_STATUS" ]] || return 1
+        "$STORAGE_STATUS" != unreachable ]] || return 1
     echo "$STORAGE_STATUS"
 }
 '''
-                    env = dict(os.environ, OVN_IC_COMPONENT=component,
-                               NODE_IPS="192.0.2.1", PROCESS_STATUS=process_status,
-                               STORAGE_STATUS=storage, DB_NAME={
-                                   "nb": "OVN_IC_Northbound", "sb": "OVN_IC_Southbound",
-                               }[component])
+                    env = dict(os.environ, OVN_IC_COMPONENT=component, STORAGE_STATUS=storage, DB_NAME=db_name)
                     result = subprocess.run(["bash", "-c", stubs + script], env=env,
                                             capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_ic_database_uses_tls_listener_when_enabled(self):
-        script = (ROOT / "dist/images/start-ic-component.sh").read_text()
-        start_database = script[script.index("function start_ic_database"):script.index("function ic_database_is_running")]
-        stubs = '''
-ovn_ctl=stub_ovn_ctl
-stub_ovn_ctl() { printf '%s\\n' "$*"; }
-format_ovsdb_addr() { printf '[%s]' "$1"; }
-component_ssl_args() { :; }
-'''
         for component, port in (("nb", 6645), ("sb", 6646)):
             for ssl in (False, True):
                 with self.subTest(component=component, ssl=ssl):
-                    env = dict(os.environ, ENABLE_SSL=str(ssl).lower(), NODE_IPS="", DB_ADDR="2001:db8::1")
-                    result = subprocess.run(["bash", "-c", stubs + start_database + f"start_ic_database {component}"],
-                                            env=env, capture_output=True, text=True, timeout=10, check=True)
-                    self.assertEqual(f"--remote=pssl:{port}:[2001:db8::1]" in result.stdout, ssl)
-                    self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in result.stdout, not ssl)
+                    result, commands, _ = self.run_start("", ssl, component=component, ic=True)
+                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                    self.assertEqual(f"--remote=pssl:{port}:[192.0.2.1]" in commands, ssl)
+                    self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in commands, not ssl)
 
     def run_healthcheck(self, addresses, databases, component="all", socket_ready=True):
         with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
@@ -127,7 +102,7 @@ esac
             return result, log.read_text()
 
     def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
-                  previous_socket_ready=None):
+                  previous_socket_ready=None, ic=False):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -151,12 +126,13 @@ case "$name" in
             done
         fi
         for db in nb sb; do
-            if [[ " $* " == *" start_${db}_ovsdb "* && -e "$TEST_RUN_DIR/ovn${db}_db.pid" ]]; then
-                echo "startup saw a stale $db pidfile" >&2
-                exit 76
-            fi
-            if [[ " $* " == *" start_${db}_ovsdb "* && ! -e "$TEST_DB_DIR/ovn${db}_db.db" ]]; then
-                echo clustered > "$TEST_DB_DIR/ovn${db}_db.db"
+            if [[ " $* " == *" start_${TEST_DB_COMMAND_PREFIX}${db}_ovsdb "* ]]; then
+                if [[ -e "$TEST_RUN_DIR/${TEST_DB_FILE_PREFIX}${db}_db.pid" ]]; then
+                    echo "startup saw a stale $db pidfile" >&2
+                    exit 76
+                fi
+                file="$TEST_DB_DIR/${TEST_DB_FILE_PREFIX}${db}_db.db"
+                [[ -e "$file" ]] || echo clustered > "$file"
             fi
         done
         if [[ "$*" == stop_northd && "${STOP_BEFORE_RECOVERY:-}" == true ]]; then
@@ -199,24 +175,27 @@ esac
                 "/etc/ovn": str(db_dir),
                 "/var/run/ovn": str(run_dir),
             }
-            for name in ("start-db.sh", "start-ovn-component.sh"):
+            startup_scripts = ("start-ic-db.sh", "start-ic-component.sh") if ic else ("start-db.sh", "start-ovn-component.sh")
+            for name in (*startup_scripts, "ovn-db-runtime.sh"):
                 script = (ROOT / "dist/images" / name).read_text()
                 for old, new in replacements.items():
                     script = script.replace(old, new)
                 (bin_dir / name).write_text(script)
-            startup = bin_dir / ("start-db.sh" if component == "all" else "start-ovn-component.sh")
+            startup = bin_dir / startup_scripts[0 if component == "all" else 1]
+            db_file_prefix = "ovn_ic_" if ic else "ovn"
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                        COMMAND_LOG=str(log), TEST_DB_DIR=str(db_dir), NODE_IPS=addresses,
-                       TEST_RUN_DIR=str(run_dir), TEST_DB_PEER=peer,
-                       TEST_DB_LEADER=str(leader).lower(), OVN_CENTRAL_COMPONENT=component,
+                       TEST_RUN_DIR=str(run_dir), TEST_DB_PEER=peer, TEST_DB_FILE_PREFIX=db_file_prefix,
+                       TEST_DB_COMMAND_PREFIX="ic_" if ic else "", TEST_DB_LEADER=str(leader).lower(),
+                       OVN_CENTRAL_COMPONENT=component, OVN_IC_COMPONENT=component,
                        POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        DEBUG_WRAPPER="valgrind", PREVIOUS_SOCKET_READY=str(previous_socket_ready).lower(),
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
             with socket.socket(socket.AF_UNIX) as control:
                 if previous_socket_ready is not None:
-                    (run_dir / f"ovn{component}_db.pid").write_text("303\n")
-                    control.bind(str(run_dir / f"ovn{component}_db.ctl"))
+                    (run_dir / f"{db_file_prefix}{component}_db.pid").write_text("303\n")
+                    control.bind(str(run_dir / f"{db_file_prefix}{component}_db.ctl"))
                 result = subprocess.run(["bash", str(startup)], env=env,
                                         capture_output=True, text=True, timeout=10)
             after = {p.name: p.read_text() for p in db_dir.iterdir()}
@@ -313,37 +292,42 @@ esac
             self.assertEqual(after, databases)
 
     def test_split_database_shuts_down_only_through_its_control_socket(self):
-        for component in ("nb", "sb"):
-            for socket_ready in (False, True):
-                with self.subTest(component=component, socket_ready=socket_ready):
-                    result, commands, _ = self.run_start("192.0.2.1,192.0.2.2", component=component,
-                                                         previous_socket_ready=socket_ready)
-                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-                    self.assertNotRegex(commands, r"stop_(nb|sb)_ovsdb")
-                    exit_commands = [line for line in commands.splitlines() if line.endswith(" exit")]
-                    if socket_ready:
-                        self.assertEqual(len(exit_commands), 1)
-                        self.assertRegex(exit_commands[0], rf"^ovn-appctl -T 5 -t \S+/ovn{component}_db\.ctl exit$")
-                    else:
-                        self.assertEqual(exit_commands, [])
-                    self.assertIn(f"start_{component}_ovsdb", commands)
-                    self.assertIn("sleep 1\n", commands)
-                    self.assertNotIn("sleep 5\n", commands)
+        for ic, file_prefix, command_prefix in ((False, "ovn", ""), (True, "ovn_ic_", "ic_")):
+            for component in ("nb", "sb"):
+                for socket_ready in (False, True):
+                    with self.subTest(ic=ic, component=component, socket_ready=socket_ready):
+                        result, commands, _ = self.run_start("192.0.2.1,192.0.2.2", component=component,
+                                                             previous_socket_ready=socket_ready, ic=ic)
+                        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                        self.assertNotRegex(commands, r"stop_(ic_)?(nb|sb)_ovsdb")
+                        exits = [line for line in commands.splitlines() if line.endswith(" exit")]
+                        if socket_ready:
+                            self.assertEqual(len(exits), 1)
+                            self.assertRegex(exits[0], rf"^ovn-appctl -T 5 -t \S+/{file_prefix}{component}_db\.ctl exit$")
+                        else:
+                            self.assertEqual(exits, [])
+                        self.assertIn(f"start_{command_prefix}{component}_ovsdb", commands)
+                        self.assertIn("sleep 1\n", commands)
+                        self.assertNotIn("sleep 5\n", commands)
 
     def test_database_supervision_detects_pidfile_lock_release(self):
-        script = (ROOT / "dist/images/start-ovn-component.sh").read_text()
-        pidfile_function = script[script.index("function database_pidfile"):script.index("function prepare_database_runtime")]
+        script = ROOT / "dist/images/ovn-db-runtime.sh"
+        check = 'source "$1"; database_pidfile "$2" running'
         with tempfile.TemporaryDirectory() as tmp:
             pid_path = Path(tmp) / "ovnsb_db.pid"
             with pid_path.open("w") as pidfile:
                 pidfile.write("303\n")
                 pidfile.flush()
                 fcntl.lockf(pidfile, fcntl.LOCK_EX)
-                result = subprocess.run(["bash", "-c", pidfile_function + 'database_pidfile "$1" running',
-                                         "bash", pid_path], timeout=5)
+                result = subprocess.run(["bash", "-c", check, "bash", script, pid_path], timeout=5)
                 self.assertEqual(result.returncode, 0)
-            result = subprocess.run(["bash", "-c", pidfile_function + 'database_pidfile "$1" running',
-                                     "bash", pid_path], timeout=5)
+                clear = 'source "$1"; database_pidfile "$2" clear'
+                result = subprocess.run(["bash", "-c", clear, "bash", script, pid_path],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Timed out waiting to clear", result.stderr)
+                self.assertTrue(pid_path.exists())
+            result = subprocess.run(["bash", "-c", check, "bash", script, pid_path], timeout=5)
             self.assertEqual(result.returncode, 1)
 
     def test_split_database_probes_require_a_responding_control_socket(self):
