@@ -406,6 +406,26 @@ func (c *Controller) initClusterRouter() error {
 	return nil
 }
 
+// restoreSubnetQuerierIP rebuilds the allocation that the durable receipt
+// verifies during runtime recovery. The IP CR may precede the Subnet status.
+func (c *Controller) restoreSubnetQuerierIP(subnet *kubeovnv1.Subnet) error {
+	name := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+	ip, err := c.ipsLister.Get(name)
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read Subnet %s querier IP: %w", subnet.Name, err)
+	}
+	if !subnetOwnsAuxiliaryIP(subnet, ip) {
+		return nil
+	}
+	if _, _, _, err := c.ipam.GetStaticAddress(name, name, ip.Spec.IPAddress, &ip.Spec.MacAddress, subnet.Name, true); err != nil {
+		return fmt.Errorf("restore Subnet %s querier IP %s: %w", subnet.Name, ip.Name, err)
+	}
+	return nil
+}
+
 func (c *Controller) InitIPAM() error {
 	start := time.Now()
 	subnets, err := c.subnetsLister.List(labels.Everything())
@@ -464,6 +484,11 @@ func (c *Controller) InitIPAM() error {
 				klog.Errorf("failed to init subnet %q u2o interconnection ip to ipam %v", subnet.Name, err)
 			}
 		}
+		if strictSubnetWriterRecovery {
+			if err := c.restoreSubnetQuerierIP(subnet); err != nil {
+				return err
+			}
+		}
 	}
 
 	ippools, err := c.ippoolLister.List(labels.Everything())
@@ -490,16 +515,14 @@ func (c *Controller) InitIPAM() error {
 		klog.Errorf("failed to list IPs: %v", err)
 		return err
 	}
-
 	for _, ip := range ips {
 		if !ip.DeletionTimestamp.IsZero() {
 			klog.Infof("enqueue update for removing finalizer to delete ip %s", ip.Name)
 			c.updateIPQueue.Add(ip.Name)
 			continue
 		}
-		// recover sts and kubevirt vm ip, other ip recover in later pod loop
-		if ip.Spec.PodType != util.KindStatefulSet &&
-			ip.Spec.PodType != util.KindVirtualMachine {
+		// Recover StatefulSet and VM IPs. Other Pod IPs use the Pod loop below.
+		if ip.Spec.PodType != util.KindStatefulSet && ip.Spec.PodType != util.KindVirtualMachine {
 			continue
 		}
 

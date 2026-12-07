@@ -29,7 +29,8 @@ func newSubnetStatusEventFanout() *subnetStatusEventFanout {
 }
 
 func newSubnetStatusEventFanoutForConfig(config *Configuration) *subnetStatusEventFanout {
-	if config == nil || config.ControllerRuntimeMode != ControllerRuntimeModeSubnetStatus {
+	if config == nil || (config.ControllerRuntimeMode != ControllerRuntimeModeSubnetStatus &&
+		config.ControllerRuntimeMode != ControllerRuntimeModeSubnetWriter) {
 		return nil
 	}
 	return newSubnetStatusEventFanout()
@@ -104,28 +105,23 @@ func (c *Controller) SubscribeSubnetStatusEvents(ctx context.Context, subscriber
 	return c.subnetStatusEvents.subscribe(ctx, subscriber)
 }
 
+// RequeueTerminatingSubnet sends a usage change for a terminating Subnet to
+// the runtime lifecycle queue after its status consumer confirms deletion.
+func (c *Controller) RequeueTerminatingSubnet(name string) {
+	c.enqueueSubnetReconcile(name)
+}
+
 func (c *Controller) enqueueSubnetStatus(name, sourceKind string) {
-	if controllerRuntimeSubnetWriterEnabled(c.config) {
-		if c.subnetRuntimeEvents != nil {
-			c.subnetRuntimeEvents.publish(name)
-		}
-		return
+	if !controllerRuntimeSubnetWriterEnabled(c.config) {
+		c.updateSubnetStatusQueue.Add(name)
 	}
-	c.updateSubnetStatusQueue.Add(name)
 	c.subnetStatusEvents.publish(name, sourceKind)
 }
 
 func (c *Controller) enqueueSubnetStatusAfter(name, sourceKind string, delay time.Duration) {
-	if controllerRuntimeSubnetWriterEnabled(c.config) {
-		if c.subnetRuntimeEvents == nil || name == "" {
-			return
-		}
-		time.AfterFunc(delay, func() {
-			c.subnetRuntimeEvents.publish(name)
-		})
-		return
+	if !controllerRuntimeSubnetWriterEnabled(c.config) {
+		c.updateSubnetStatusQueue.AddAfter(name, delay)
 	}
-	c.updateSubnetStatusQueue.AddAfter(name, delay)
 	if c.subnetStatusEvents == nil || name == "" {
 		return
 	}

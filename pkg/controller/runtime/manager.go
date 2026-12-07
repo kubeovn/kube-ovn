@@ -127,7 +127,7 @@ func setupSubnetShadowReconciler(mgr ctrl.Manager) error {
 	return (&SubnetShadowReconciler{Reader: mgr.GetAPIReader()}).SetupWithManager(mgr)
 }
 
-func setupSubnetStatusReconciler(mgr ctrl.Manager, backend *controller.Controller) error {
+func setupSubnetStatusReconciler(mgr ctrl.Manager, backend *controller.Controller, writerGate *SubnetWriterGate) error {
 	if mgr == nil {
 		return errors.New("controller-runtime manager is nil")
 	}
@@ -138,6 +138,14 @@ func setupSubnetStatusReconciler(mgr ctrl.Manager, backend *controller.Controlle
 		Reader:    mgr.GetAPIReader(),
 		Events:    NewLegacySubnetStatusEventSource(backend),
 		Projector: NewSubnetStatusCalculatorProjector(backend.CalculateSubnetStatusIP),
+	}
+	if writerGate != nil {
+		reconciler.writerForContext = func(ctx context.Context) SubnetStatusWriter {
+			return &subnetStatusWriter{ctx: ctx, client: mgr.GetClient(), reader: mgr.GetAPIReader(), gate: *writerGate}
+		}
+		reconciler.waitForRecovery = writerGate.WaitForRecovery
+		reconciler.onTerminating = backend.RequeueTerminatingSubnet
+		reconciler.refreshIPPoolUse = backend.EnqueueSubnetIPPoolStatus
 	}
 	return reconciler.SetupWithManager(mgr)
 }
@@ -241,7 +249,7 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 		}
 	}
 	if config.ControllerRuntimeMode == controller.ControllerRuntimeModeSubnetStatus {
-		if err := setupSubnetStatusReconciler(mgr, backend); err != nil {
+		if err := setupSubnetStatusReconciler(mgr, backend, nil); err != nil {
 			return err
 		}
 	}
@@ -258,6 +266,11 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 		}
 		defer fence.Stop()
 		if err := backend.SetSubnetRuntimeFence(fence.Check); err != nil {
+			return err
+		}
+		if err := setupSubnetStatusReconciler(mgr, backend, &SubnetWriterGate{
+			Recovery: backend.WaitForSubnetRuntimeRecovery, Fence: fence,
+		}); err != nil {
 			return err
 		}
 		if config.KubeClient == nil || config.PodNamespace == "" {

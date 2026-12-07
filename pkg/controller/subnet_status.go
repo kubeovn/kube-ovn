@@ -146,6 +146,20 @@ func (c *Controller) recordSubnetGatewayMACWithContext(ctx context.Context, subn
 	return nil
 }
 
+// EnqueueSubnetIPPoolStatus refreshes usage for pools that belong to the Subnet.
+func (c *Controller) EnqueueSubnetIPPoolStatus(subnetName string) error {
+	pools, err := c.ippoolLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("list IPPools for Subnet %s: %w", subnetName, err)
+	}
+	for _, pool := range pools {
+		if pool.Spec.Subnet == subnetName {
+			c.updateIPPoolStatusQueue.Add(pool.Name)
+		}
+	}
+	return nil
+}
+
 func (c *Controller) handleUpdateSubnetStatus(key string) error {
 	c.subnetKeyMutex.LockKey(key)
 	defer func() { _ = c.subnetKeyMutex.UnlockKey(key) }()
@@ -160,15 +174,9 @@ func (c *Controller) handleUpdateSubnetStatus(key string) error {
 	}
 	subnet := cachedSubnet.DeepCopy()
 
-	ippools, err := c.ippoolLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list ippool: %v", err)
+	if err := c.EnqueueSubnetIPPoolStatus(subnet.Name); err != nil {
+		klog.Error(err)
 		return c.recordResourceError(subnet, "ListIPPoolsFailed", err)
-	}
-	for _, p := range ippools {
-		if p.Spec.Subnet == subnet.Name {
-			c.updateIPPoolStatusQueue.Add(p.Name)
-		}
 	}
 
 	if subnet.Spec.CIDRBlock != "" {

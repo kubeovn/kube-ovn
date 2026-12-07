@@ -839,6 +839,7 @@ func TestSubnetRouteOwnershipForLiveSuccessors(t *testing.T) {
 	deleting := metav1.Now()
 	base := &kubeovnv1.Subnet{
 		Name: "subnet-a",
+		UID:  "old-subnet",
 		Spec: kubeovnv1.SubnetSpec{Vpc: "vpc-a", CIDRBlock: "10.0.0.0/24,fd00::/64", Gateway: "10.0.0.1,fd00::1", RouteTable: "100"},
 	}
 
@@ -850,6 +851,11 @@ func TestSubnetRouteOwnershipForLiveSuccessors(t *testing.T) {
 		{
 			name:      "live successor",
 			candidate: &kubeovnv1.Subnet{Name: "subnet-b", Spec: base.Spec},
+			want:      subnetRouteOwnership{policyV4: true, policyV6: true, staticV4: true, staticV6: true},
+		},
+		{
+			name:      "same name with a replacement UID",
+			candidate: &kubeovnv1.Subnet{Name: base.Name, UID: "replacement-subnet", Spec: base.Spec},
 			want:      subnetRouteOwnership{policyV4: true, policyV6: true, staticV4: true, staticV6: true},
 		},
 		{

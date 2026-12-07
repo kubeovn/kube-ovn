@@ -201,6 +201,11 @@ type SubnetStatusReconciler struct {
 	Events    SubnetStatusEventSource
 	Projector SubnetStatusProjector
 	Writer    SubnetStatusWriter
+
+	waitForRecovery  func(context.Context) error
+	writerForContext func(context.Context) SubnetStatusWriter
+	onTerminating    func(string)
+	refreshIPPoolUse func(string) error
 }
 
 // SubnetStatusWriter is optional in the observer mode and required only by
@@ -211,7 +216,7 @@ type SubnetStatusWriter interface {
 }
 
 // SetupWithManager registers the status-only queue and explicit event source.
-// Only the opt-in subnet-status mode calls this during migration.
+// The opt-in subnet-status and subnet-writer modes use this queue.
 func (r *SubnetStatusReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if mgr == nil {
 		return ErrSubnetStatusManagerMissing
@@ -255,11 +260,14 @@ func (r *SubnetStatusReconciler) eventSource() source.TypedSource[SubnetStatusRe
 	})
 }
 
-// Reconcile consumes one normalized queue key. A deleted Subnet is already
-// converged for this read-only path and therefore does not retry.
+// Reconcile consumes one status queue key. Observer metrics exclude writer
+// mode, where the projection can produce a status patch.
 func (r *SubnetStatusReconciler) Reconcile(ctx context.Context, request SubnetStatusRequest) (ctrl.Result, error) {
 	started := time.Now()
 	outcome, err := r.observeStatus(ctx, request)
+	if r.writerForContext != nil || r.Writer != nil {
+		return ctrl.Result{}, err
+	}
 	if err != nil {
 		outcome = "error"
 		if apierrors.IsConflict(err) {

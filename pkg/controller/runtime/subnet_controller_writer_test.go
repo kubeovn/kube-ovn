@@ -3,6 +3,7 @@ package controllerruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -953,6 +954,7 @@ func TestSubnetControllerWriterAdapterResumesPendingOVNPhase(t *testing.T) {
 		deleting  bool
 		operation legacycontroller.SubnetRuntimeOVNMutationOperation
 	}{
+		{name: "prepare", operation: legacycontroller.SubnetRuntimeOVNAllocateMutationOperation},
 		{name: "cleanup", deleting: true, operation: legacycontroller.SubnetRuntimeOVNCleanupMutationOperation},
 		{name: "finish", operation: legacycontroller.SubnetRuntimeOVNFinishMutationOperation},
 	} {
@@ -974,7 +976,7 @@ func TestSubnetControllerWriterAdapterResumesPendingOVNPhase(t *testing.T) {
 				Gate:      SubnetWriterGate{Recovery: func(context.Context) error { return nil }, Fence: staticSubnetWriterFence{}},
 				ovnMarker: markers, ovnReceipts: receipts, ovnResolver: committedSubnetOVNResolver(),
 			}
-			if tc.deleting {
+			if tc.operation != legacycontroller.SubnetRuntimeOVNFinishMutationOperation {
 				adapter.ovnResolver = testSubnetOVNMutationResolver{state: SubnetOVNMutationStatePending, force: true}
 			}
 			require.NoError(t, adapter.InstallRuntimeWriters())
@@ -988,7 +990,7 @@ func TestSubnetControllerWriterAdapterResumesPendingOVNPhase(t *testing.T) {
 			snapshot, err := NewSubnetWriteSnapshot(subnet, !tc.deleting)
 			require.NoError(t, err)
 			require.NoError(t, adapter.RecoverSubnet(t.Context(), snapshot))
-			if !tc.deleting {
+			if tc.operation == legacycontroller.SubnetRuntimeOVNFinishMutationOperation {
 				// Retrying reconciliation first runs prepare again while finish is pending.
 				require.NoError(t, backend.ovnMutation(t.Context(), subnet, legacycontroller.SubnetRuntimeOVNAllocateMutationOperation, func(context.Context) error { return nil }))
 			}
@@ -1429,6 +1431,53 @@ func TestSubnetControllerWriterAdapterDeleteUsesMarkerOnlyRecovery(t *testing.T)
 	_, found, err = markerBackend.Read(t.Context(), key)
 	require.NoError(t, err)
 	require.False(t, found, "successful delete cleanup must resolve the cleanup marker")
+}
+
+func TestSubnetControllerWriterAdapterRecoversMissingIPAMDuringDeletion(t *testing.T) {
+	for _, tombstone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tombstone=%t", tombstone), func(t *testing.T) {
+			subnet := testSubnet("")
+			subnet.UID = "subnet-uid"
+			subnet.Generation = 3
+			subnet.ResourceVersion = "7"
+			subnet.DeletionTimestamp = new(metav1.Now())
+			subnet.Finalizers = []string{"test.kubeovn.io/finalizer"}
+			snapshot, err := NewSubnetDeleteSnapshot(subnet)
+			require.NoError(t, err)
+			allocation := testDurableSubnetIPAMAllocation()
+			allocation.key.subnet = snapshot.Name
+			allocation.uid = string(snapshot.UID)
+			allocation.identity = SubnetMutationIdentity{
+				Name: snapshot.Name, UID: snapshot.UID, Generation: snapshot.Generation,
+				ResourceVersion: "6", Operation: SubnetIPAMAddressAllocateOperation, WriterEpoch: "previous-epoch",
+			}
+			store := newMemorySubnetIPAMReceiptStore()
+			require.NoError(t, store.Remember(t.Context(), allocation))
+			ipamBackend, err := newSubnetRuntimeIPAMBackend(&recordingSubnetIPAMAddressBackend{}, store)
+			require.NoError(t, err)
+			gate := SubnetWriterGate{Recovery: func(context.Context) error { return nil }, Fence: staticSubnetWriterFence{}}
+			var objects []client.Object
+			if !tombstone {
+				objects = append(objects, subnet)
+			}
+			api := newRuntimeClient(t, objects...)
+			ipamAdapter, err := newSubnetIPAMAdapterWithBackendAndStore(&subnetSideEffectWriter{ctx: t.Context(), reader: api, gate: gate}, ipamBackend, store)
+			require.NoError(t, err)
+			require.ErrorIs(t, ipamAdapter.Recover(t.Context(), snapshot), ErrSubnetIPAMRecoveryUnsafe)
+			backend := &recordingSubnetDataPlaneBackend{}
+			adapter := &SubnetControllerWriterAdapter{Backend: backend, Reader: api, Gate: gate, ipamAdapter: ipamAdapter}
+			if tombstone {
+				require.NoError(t, adapter.ReconcileDeletedSubnet(t.Context(), snapshot))
+				require.Equal(t, 1, backend.reconcile)
+			} else {
+				require.NoError(t, adapter.RecoverSubnet(t.Context(), snapshot))
+				require.Equal(t, 1, backend.recover)
+			}
+			_, found, err := store.Lookup(t.Context(), allocation.key)
+			require.NoError(t, err)
+			require.False(t, found)
+		})
+	}
 }
 
 func TestSubnetControllerWriterAdapterDeleteRebindsSameGenerationAllocateReceipt(t *testing.T) {

@@ -168,3 +168,14 @@ func ownedSubnetConditions(conditions []kubeovnv1.Condition) []kubeovnv1.Conditi
 	}
 	return owned
 }
+
+func copySubnetIPStatus(desired, source *kubeovnv1.SubnetStatus) {
+	desired.V4AvailableIPs = source.V4AvailableIPs.Clone()
+	desired.V4AvailableIPRange = source.V4AvailableIPRange
+	desired.V4UsingIPs = source.V4UsingIPs.Clone()
+	desired.V4UsingIPRange = source.V4UsingIPRange
+	desired.V6AvailableIPs = source.V6AvailableIPs.Clone()
+	desired.V6AvailableIPRange = source.V6AvailableIPRange
+	desired.V6UsingIPs = source.V6UsingIPs.Clone()
+	desired.V6UsingIPRange = source.V6UsingIPRange
+}

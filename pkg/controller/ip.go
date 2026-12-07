@@ -402,7 +402,6 @@ func (c *Controller) acquireIPAddressWithContext(ctx context.Context, subnet *ku
 		}
 	}
 	checkConflict := true
-	retriedRejectedAddress := false
 	for {
 		result, err := c.runSubnetRuntimeIPAMAddressMutation(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
 			Operation:     SubnetRuntimeIPAMAllocateAddressOperation,
@@ -415,13 +414,12 @@ func (c *Controller) acquireIPAddressWithContext(ctx context.Context, subnet *ku
 			v4, v6, mac, err := c.ipam.GetRandomAddress(name, nicName, nil, subnetName, "", skippedAddrs, checkConflict)
 			return SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}, err
 		})
-		if errors.Is(err, ipam.ErrConflict) && subnet != nil && c.subnetRuntimeIPAMAddressWriter != nil && !retriedRejectedAddress {
+		if errors.Is(err, ipam.ErrConflict) && subnet != nil && c.subnetRuntimeIPAMAddressWriter != nil {
 			released, releaseErr := c.releaseUnpublishedSubnetIP(ctx, subnet, name, nicName, skippedAddrs)
 			if releaseErr != nil {
 				return "", "", "", errors.Join(err, releaseErr)
 			}
 			if released {
-				retriedRejectedAddress = true
 				continue
 			}
 		}

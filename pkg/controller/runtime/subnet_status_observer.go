@@ -37,6 +37,11 @@ func init() {
 // calculator's snapshot still identifies the same active Subnet revision.
 // These observations do not provide an atomic snapshot of informer/IPAM inputs.
 func (r *SubnetStatusReconciler) observeStatus(ctx context.Context, request SubnetStatusRequest) (string, error) {
+	if r.waitForRecovery != nil {
+		if err := r.waitForRecovery(ctx); err != nil {
+			return "", err
+		}
+	}
 	subnet, err := r.readStatusSubnet(ctx, request)
 	if apierrors.IsNotFound(err) {
 		return "not_found", nil
@@ -45,7 +50,22 @@ func (r *SubnetStatusReconciler) observeStatus(ctx context.Context, request Subn
 		return "", err
 	}
 	if !subnet.DeletionTimestamp.IsZero() {
+		if r.onTerminating != nil {
+			r.onTerminating(request.Name)
+		}
 		return "terminating", nil
+	}
+	if r.refreshIPPoolUse != nil {
+		if err := r.refreshIPPoolUse(request.Name); err != nil {
+			return "", err
+		}
+	}
+	writer := r.Writer
+	if r.writerForContext != nil {
+		writer = r.writerForContext(ctx)
+	}
+	if writer != nil && subnet.Spec.CIDRBlock == "" {
+		return "match", nil
 	}
 	projection, err := r.projectStatusForSubnet(ctx, subnet)
 	if err != nil {
@@ -59,6 +79,9 @@ func (r *SubnetStatusReconciler) observeStatus(ctx context.Context, request Subn
 		return "", fmt.Errorf("confirm subnet %s status observation: %w", request.Name, err)
 	}
 	if !current.DeletionTimestamp.IsZero() {
+		if r.onTerminating != nil {
+			r.onTerminating(request.Name)
+		}
 		return "terminating", nil
 	}
 	if err := projection.Snapshot.validateCurrent(current); err != nil {
@@ -70,10 +93,10 @@ func (r *SubnetStatusReconciler) observeStatus(ctx context.Context, request Subn
 	if sameSubnetIPStatus(&current.Status, &projection.Status) {
 		return "match", nil
 	}
-	if r.Writer != nil {
+	if writer != nil {
 		desired := current.DeepCopy()
-		desired.Status = *projection.Status.DeepCopy()
-		if err := r.Writer.PatchStatus(desired); err != nil {
+		copySubnetIPStatus(&desired.Status, &projection.Status)
+		if err := writer.PatchStatus(desired); err != nil {
 			return "", err
 		}
 	}

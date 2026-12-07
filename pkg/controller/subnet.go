@@ -383,7 +383,11 @@ func (c *Controller) deleteSubnetHealthCheckVipWithContext(ctx context.Context, 
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
 	}
-	if err := c.config.KubeOvnClient.KubeovnV1().Vips().Delete(ctx, subnet.Name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+	options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+		UID:             new(vip.UID),
+		ResourceVersion: new(vip.ResourceVersion),
+	}}
+	if err := c.config.KubeOvnClient.KubeovnV1().Vips().Delete(ctx, subnet.Name, options); err != nil && !k8serrors.IsNotFound(err) {
 		return fmt.Errorf("delete health check vip %s: %w", subnet.Name, err)
 	}
 	return nil
@@ -447,6 +451,9 @@ func (c *Controller) cleanupTerminatingSubnetDependents(ctx context.Context, sub
 			}
 		}
 		if err == nil {
+			if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+				return err
+			}
 			options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: new(querier.UID), ResourceVersion: new(querier.ResourceVersion)}}
 			if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(ctx, querierName, options); err != nil && !k8serrors.IsNotFound(err) {
 				return err
@@ -623,7 +630,8 @@ func subnetRouteOwnershipForLiveSuccessors(subnet *kubeovnv1.Subnet, subnets []*
 	v4CIDR, v6CIDR := util.SplitStringIP(subnet.Spec.CIDRBlock)
 	v4Gateway, v6Gateway := util.SplitStringIP(subnet.Spec.Gateway)
 	for _, candidate := range subnets {
-		if candidate.Name == subnet.Name || !candidate.DeletionTimestamp.IsZero() ||
+		if (candidate.Name == subnet.Name && (candidate.UID == subnet.UID || candidate.UID == "" || subnet.UID == "")) ||
+			!candidate.DeletionTimestamp.IsZero() ||
 			candidate.Spec.Vpc != subnet.Spec.Vpc || !subnetManagesCustomVPCRoutes(candidate) {
 			continue
 		}
@@ -781,7 +789,11 @@ func (c *Controller) ReconcileSubnetRuntimeWithGate(ctx context.Context, subnet 
 	}
 	reconcile := func(ctx context.Context) error {
 		c.subnetKeyMutex.LockKey(subnet.Name)
-		defer func() { _ = c.subnetKeyMutex.UnlockKey(subnet.Name) }()
+		defer func() {
+			if unlockErr := c.subnetKeyMutex.UnlockKey(subnet.Name); unlockErr != nil {
+				klog.Errorf("failed to unlock Subnet %s: %v", subnet.Name, unlockErr)
+			}
+		}()
 		return c.reconcileSubnetObjectWithPhase(ctx, subnet, func(ctx context.Context, current *kubeovnv1.Subnet, phase SubnetRuntimePhase, operation func(context.Context) error) error {
 			return c.runSubnetRuntimePhase(ctx, current, phase, operation)
 		})
@@ -812,7 +824,7 @@ func (c *Controller) reconcileDeletingSubnetRuntime(ctx context.Context, subnet 
 				return errSubnetRuntimeDeletionBlocked
 			}
 		}
-		return c.handleDeleteSubnetWithContext(ctx, subnet)
+		return c.handleDeleteSubnetWithContext(ctx, subnet, true)
 	}
 	if c.subnetRuntimePhaseWriter == nil {
 		return c.runSubnetRuntimeDomainWriters(ctx, subnet, func(ctx context.Context) error {
@@ -2184,22 +2196,29 @@ func (c *Controller) handleDeleteLogicalSwitchForSubnetWithContext(ctx context.C
 }
 
 func (c *Controller) handleDeleteSubnet(subnet *kubeovnv1.Subnet) (err error) {
-	return c.handleDeleteSubnetWithContext(context.Background(), subnet)
+	return c.handleDeleteSubnetWithContext(context.Background(), subnet, false)
 }
 
 // handleDeleteSubnetWithContext is the context-aware deletion path used by
 // the fenced runtime writer. The legacy queue keeps the wrapper above, while
 // runtime deletion rechecks cancellation and durable ownership before each
 // externally visible side effect.
-func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *kubeovnv1.Subnet) (err error) {
+func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, runtimeWriter bool) (err error) {
 	c.subnetKeyMutex.LockKey(subnet.Name)
-	defer func() { _ = c.subnetKeyMutex.UnlockKey(subnet.Name) }()
+	defer func() {
+		if unlockErr := c.subnetKeyMutex.UnlockKey(subnet.Name); unlockErr != nil {
+			klog.Errorf("failed to unlock Subnet %s: %v", subnet.Name, unlockErr)
+		}
+	}()
 	checkDeleteTarget := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 			return err
+		}
+		if !runtimeWriter {
+			return nil
 		}
 		live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
 		if err == nil {
@@ -2212,6 +2231,15 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 	}
 	if err := checkDeleteTarget(); err != nil {
 		return err
+	}
+	if !runtimeWriter {
+		live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil && live.UID != subnet.UID {
+			return c.deleteSubnetRoutesWithReplacement(subnet, live)
+		}
 	}
 	defer func() {
 		if err != nil {
@@ -2248,11 +2276,8 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 	if err := checkDeleteTarget(); err != nil {
 		return err
 	}
-	if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(ctx, u2oInterconnName, metav1.DeleteOptions{}); err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to delete ip %s, %v", u2oInterconnName, err)
-			return err
-		}
+	if err := c.deleteSubnetAuxiliaryIP(ctx, subnet, u2oInterconnName, runtimeWriter); err != nil {
+		return err
 	}
 	if err := checkDeleteTarget(); err != nil {
 		return err
@@ -2330,6 +2355,24 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 	c.recordResourceEvent(subnet, v1.EventTypeNormal, "DeleteSuccess", fmt.Sprintf("Subnet %s deleted successfully", subnet.Name))
 
 	return nil
+}
+
+// A legacy tombstone can retire its custom VPC routes after name reuse.
+// Named resources still belong to the replacement's reconcile.
+func (c *Controller) deleteSubnetRoutesWithReplacement(subnet, replacement *kubeovnv1.Subnet) error {
+	if subnet.Spec.Vpc == c.config.ClusterRouter {
+		return nil
+	}
+	others, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		return err
+	}
+	others = slices.DeleteFunc(others, func(candidate *kubeovnv1.Subnet) bool { return candidate.Name == replacement.Name })
+	ownership := subnetRouteOwnershipForLiveSuccessors(subnet, append(others, replacement))
+	if err := c.deleteStaticRouteForU2OInterconnExcept(subnet, ownership.staticV4, ownership.staticV6); err != nil {
+		return err
+	}
+	return c.deleteCustomVPCPolicyRoutesForSubnetExcept(subnet, ownership.policyV4, ownership.policyV6)
 }
 
 func (c *Controller) updateVlanStatusForSubnetDeletionWithContext(ctx context.Context, vlan *kubeovnv1.Vlan, subnet string) error {
@@ -3372,14 +3415,37 @@ func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeov
 	return v4ip, v6ip, mac, nil
 }
 
+func (c *Controller) deleteSubnetAuxiliaryIP(ctx context.Context, subnet *kubeovnv1.Subnet, name string, requireOwner bool) error {
+	ips := c.config.KubeOvnClient.KubeovnV1().IPs()
+	options := metav1.DeleteOptions{}
+	if requireOwner {
+		ip, err := ips.Get(ctx, name, metav1.GetOptions{})
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get IP %s: %w", name, err)
+		}
+		if !subnetOwnsAuxiliaryIP(subnet, ip) {
+			return fmt.Errorf("IP %s is not owned by Subnet %s", name, subnet.Name)
+		}
+		options.Preconditions = &metav1.Preconditions{UID: new(ip.UID), ResourceVersion: new(ip.ResourceVersion)}
+	}
+	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+		return err
+	}
+	if err := ips.Delete(ctx, name, options); err != nil && !k8serrors.IsNotFound(err) {
+		return fmt.Errorf("delete IP %s: %w", name, err)
+	}
+	return nil
+}
+
 func (c *Controller) releaseU2OIPWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, u2oInterconnName string) error {
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
 	}
 	klog.Infof("release underlay to overlay interconnection ip address %s for subnet %s", subnet.Status.U2OInterconnectionIP, subnet.Name)
-	err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(ctx, u2oInterconnName, metav1.DeleteOptions{})
-	if err != nil && !k8serrors.IsNotFound(err) {
-		klog.Errorf("failed to delete ip %s, %v", u2oInterconnName, err)
+	if err := c.deleteSubnetAuxiliaryIP(ctx, subnet, u2oInterconnName, c.subnetRuntimeIPAMAddressWriter != nil); err != nil {
 		return err
 	}
 	u2oInterconnLrpName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
@@ -3471,11 +3537,8 @@ func (c *Controller) releaseMcastQuerierIPWithContext(ctx context.Context, subne
 	if subnet.Status.McastQuerierIP != "" {
 		mcastQuerierLspName := fmt.Sprintf(util.McastQuerierName, subnet.Name)
 		klog.Infof("release mcast querier ip address %s for subnet %s", subnet.Status.McastQuerierIP, subnet.Name)
-		if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(ctx, mcastQuerierLspName, metav1.DeleteOptions{}); err != nil {
-			if !k8serrors.IsNotFound(err) {
-				klog.Errorf("failed to delete ip %s, %v", mcastQuerierLspName, err)
-				return isMcastQuerierChanged, err
-			}
+		if err := c.deleteSubnetAuxiliaryIP(ctx, subnet, mcastQuerierLspName, c.subnetRuntimeIPAMAddressWriter != nil); err != nil {
+			return isMcastQuerierChanged, err
 		}
 		var err error
 		if c.subnetRuntimeIPAMAddressWriter != nil {

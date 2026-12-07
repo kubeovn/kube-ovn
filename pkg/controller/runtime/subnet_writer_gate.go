@@ -47,6 +47,8 @@ type SubnetWriteSnapshot struct {
 	Finalizers        []string
 	Deleting          bool
 	AllocationAllowed bool
+	// Set by the writer after its uncached API read confirms deletion or termination.
+	deletionConfirmed bool
 }
 
 // NewSubnetWriteSnapshot captures the API identity and spec together with the

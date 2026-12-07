@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -343,4 +345,78 @@ func TestInitIPAMLegacyModeToleratesSubnetRegistrationFailure(t *testing.T) {
 	// Subnet that was never admitted to IPAM.
 	require.NoError(t, controller.InitIPAM())
 	require.NotContains(t, controller.ipam.Subnets, subnet.Name)
+}
+
+func TestInitIPAMSubnetWriterRestoresOwnedQuerierBeforeStatus(t *testing.T) {
+	t.Parallel()
+	for _, wantOwned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("owned=%t", wantOwned), func(t *testing.T) {
+			t.Parallel()
+			subnet := &kubeovnv1.Subnet{
+				Name: "subnet", UID: "subnet-uid",
+				Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/29", Gateway: "10.0.0.1", EnableMulticastSnoop: true},
+			}
+			name := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+			querier := &kubeovnv1.IP{
+				Name:            name,
+				OwnerReferences: []metav1.OwnerReference{{Kind: util.KindSubnet, Name: subnet.Name, UID: subnet.UID}},
+				Spec:            kubeovnv1.IPSpec{PodName: name, Subnet: subnet.Name, IPAddress: "10.0.0.2", MacAddress: "00:00:00:00:00:22"},
+			}
+			if !wantOwned {
+				querier.OwnerReferences[0].UID = "previous-subnet"
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets: []*kubeovnv1.Subnet{subnet}, IPs: []*kubeovnv1.IP{querier},
+			})
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.config.ControllerRuntimeMode = ControllerRuntimeModeSubnetWriter
+			c.ipam = ipam.NewIPAM()
+			require.NoError(t, c.InitIPAM())
+			v4, _, mac, found := c.ipam.GetPodAddressByNic(name, name, subnet.Name)
+			require.Equal(t, wantOwned, found)
+			if wantOwned {
+				require.Equal(t, querier.Spec.IPAddress, v4)
+				require.Equal(t, querier.Spec.MacAddress, mac)
+			}
+		})
+	}
+}
+
+func TestRuntimeSubnetAuxiliaryIPDeleteChecksOwnerAndRevision(t *testing.T) {
+	t.Parallel()
+	subnet := &kubeovnv1.Subnet{Name: "subnet", UID: "subnet-uid"}
+	name := fmt.Sprintf(util.U2OInterconnName, "vpc", subnet.Name)
+	for _, owned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("owned=%t", owned), func(t *testing.T) {
+			t.Parallel()
+			ip := &kubeovnv1.IP{
+				Name: name, UID: "ip-uid", ResourceVersion: "7",
+				OwnerReferences: []metav1.OwnerReference{{Kind: util.KindSubnet, Name: subnet.Name, UID: subnet.UID}},
+				Spec:            kubeovnv1.IPSpec{PodName: name, Subnet: subnet.Name},
+			}
+			if !owned {
+				ip.OwnerReferences[0].UID = "replacement-subnet"
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			api := c.config.KubeOvnClient.(*kubeovnfake.Clientset)
+			deletes := 0
+			api.PrependReactor("delete", "ips", func(action ktesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				options := action.(ktesting.DeleteAction).GetDeleteOptions()
+				require.Equal(t, &metav1.Preconditions{UID: new(ip.UID), ResourceVersion: new(ip.ResourceVersion)}, options.Preconditions)
+				return true, nil, k8serrors.NewConflict(kubeovnv1.Resource("ips"), ip.Name, errors.New("IP was replaced"))
+			})
+			err = c.deleteSubnetAuxiliaryIP(t.Context(), subnet, ip.Name, true)
+			if owned {
+				require.True(t, k8serrors.IsConflict(err), err)
+				require.Equal(t, 1, deletes)
+			} else {
+				require.ErrorContains(t, err, "is not owned by Subnet")
+				require.Zero(t, deletes)
+			}
+		})
+	}
 }

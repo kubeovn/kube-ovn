@@ -186,7 +186,7 @@ func (b *subnetRuntimeIPAMBackend) Recover(ctx context.Context, snapshot SubnetW
 			return nil, err
 		}
 		if !found || current != allocation.address {
-			if !found && allocation.phase == subnetIPAMReceiptPhaseReleasing {
+			if !found && (allocation.phase == subnetIPAMReceiptPhaseReleasing || snapshot.deletionConfirmed) {
 				if err := lister.Delete(ctx, allocation); err != nil {
 					return nil, err
 				}

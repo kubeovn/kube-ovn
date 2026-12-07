@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -37,26 +36,13 @@ func TestEnqueueSubnetReconcileRoutesWriterEvents(t *testing.T) {
 	require.Equal(t, 0, c.addOrUpdateSubnetQueue.Len())
 }
 
-func TestEnqueueSubnetStatusAfterRoutesWriterEvents(t *testing.T) {
+func TestRequeueTerminatingSubnetRoutesWriterEvents(t *testing.T) {
 	c := &Controller{
 		config:              &Configuration{ControllerRuntimeMode: ControllerRuntimeModeSubnetWriter},
 		subnetRuntimeEvents: newSubnetRuntimeEventFanout(),
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	events := make(chan string, 1)
-	unsubscribe := c.SubscribeSubnetRuntimeEvents(ctx, func(name string) {
-		events <- name
-	})
-	defer unsubscribe()
-
-	c.enqueueSubnetStatusAfter("subnet-a", "VIP", 10*time.Millisecond)
-	select {
-	case event := <-events:
-		require.Equal(t, "subnet-a", event)
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for delayed writer runtime fan-out")
-	}
+	c.RequeueTerminatingSubnet("subnet-a")
+	require.Contains(t, c.subnetRuntimeEvents.pending, "subnet-a")
 }
 
 func TestSubnetRuntimeEventFanoutUnsubscribeStopsEvents(t *testing.T) {

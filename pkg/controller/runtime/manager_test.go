@@ -74,13 +74,13 @@ func TestSetupSubnetShadowReconciler(t *testing.T) {
 }
 
 func TestSetupSubnetStatusReconcilerRequiresBackend(t *testing.T) {
-	require.EqualError(t, setupSubnetStatusReconciler(nil, nil), "controller-runtime manager is nil")
+	require.EqualError(t, setupSubnetStatusReconciler(nil, nil, nil), "controller-runtime manager is nil")
 
 	mgr, err := NewManager(&controller.Configuration{
 		KubeRestConfig: &rest.Config{Host: "https://127.0.0.1"},
 	})
 	require.NoError(t, err)
-	require.EqualError(t, setupSubnetStatusReconciler(mgr, nil), "subnet status runtime backend is nil")
+	require.EqualError(t, setupSubnetStatusReconciler(mgr, nil, nil), "subnet status runtime backend is nil")
 }
 
 func TestNewSubnetWriterOVNResolverUsesControllerNBProvider(t *testing.T) {

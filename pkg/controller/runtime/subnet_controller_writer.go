@@ -263,14 +263,7 @@ func (a *SubnetControllerWriterAdapter) writeIPStatus(ctx context.Context, subne
 		return err
 	}
 	desired := current.DeepCopy()
-	desired.Status.V4AvailableIPs = subnet.Status.V4AvailableIPs.Clone()
-	desired.Status.V4AvailableIPRange = subnet.Status.V4AvailableIPRange
-	desired.Status.V4UsingIPs = subnet.Status.V4UsingIPs.Clone()
-	desired.Status.V4UsingIPRange = subnet.Status.V4UsingIPRange
-	desired.Status.V6AvailableIPs = subnet.Status.V6AvailableIPs.Clone()
-	desired.Status.V6AvailableIPRange = subnet.Status.V6AvailableIPRange
-	desired.Status.V6UsingIPs = subnet.Status.V6UsingIPs.Clone()
-	desired.Status.V6UsingIPRange = subnet.Status.V6UsingIPRange
+	copySubnetIPStatus(&desired.Status, &subnet.Status)
 	if err := writer.PatchStatus(desired); err != nil {
 		return err
 	}
@@ -674,6 +667,19 @@ func (a *SubnetControllerWriterAdapter) RecoverSubnet(ctx context.Context, snaps
 		return err
 	}
 	if a.ipamAdapter != nil {
+		if snapshot.Deleting {
+			if a.Reader == nil {
+				return ErrSubnetRuntimeReaderMissing
+			}
+			current, err := getSubnet(ctx, a.Reader, snapshot.Name, subnetSideEffectReadTimeout)
+			if err != nil {
+				return err
+			}
+			if err := a.Gate.Validate(ctx, snapshot, current, SubnetIPAMReleaseOperation); err != nil {
+				return err
+			}
+			snapshot.deletionConfirmed = true
+		}
 		if err := a.ipamAdapter.Recover(ctx, snapshot); err != nil {
 			return err
 		}
@@ -870,26 +876,34 @@ func (a *SubnetControllerWriterAdapter) ReconcileDeletedSubnet(ctx context.Conte
 	if !snapshot.Deleting {
 		return errors.New("subnet delete snapshot is not terminating")
 	}
-	if a.Reader != nil {
-		live := &kubeovnv1.Subnet{}
-		if err := a.Reader.Get(ctx, client.ObjectKey{Name: snapshot.Name}, live); err == nil {
-			if live.UID != snapshot.UID {
-				return apierrors.NewConflict(schema.GroupResource{Group: kubeovnv1.SchemeGroupVersion.Group, Resource: "subnets"}, snapshot.Name, errors.New("replacement subnet has a different UID"))
-			}
-			return errors.New("deleting subnet snapshot still has a live API object")
-		} else if !apierrors.IsNotFound(err) {
-			return err
-		}
+	if a.Reader == nil {
+		return ErrSubnetRuntimeReaderMissing
 	}
 	if err := a.Gate.WaitForRecovery(ctx); err != nil {
 		return err
 	}
+	live, err := getSubnet(ctx, a.Reader, snapshot.Name, subnetSideEffectReadTimeout)
+	if err == nil {
+		if live.UID != snapshot.UID {
+			return apierrors.NewConflict(schema.GroupResource{Group: kubeovnv1.SchemeGroupVersion.Group, Resource: "subnets"}, snapshot.Name, errors.New("replacement subnet has a different UID"))
+		}
+		return errors.New("deleting subnet snapshot still has a live API object")
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	snapshot.deletionConfirmed = true
 	markers, err := a.recoverSubnetOVNMarkers(ctx, snapshot)
 	if err != nil {
 		return err
 	}
 	if err := a.recoverSubnetOVNReceipts(ctx, snapshot); err != nil {
 		return err
+	}
+	if a.ipamAdapter != nil {
+		if err := a.ipamAdapter.Recover(ctx, snapshot); err != nil {
+			return err
+		}
 	}
 	if err := a.reconcileRuntime(ctx, snapshot, snapshot.AllocationAllowed); err != nil {
 		return err

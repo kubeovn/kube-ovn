@@ -32,6 +32,10 @@ and startup Subnet syncs, and routes one runtime reconcile through the
 Controller's status, finalizer, IPAM, and OVN domain path. Its manager-owned
 Subnet queue also watches ProviderNetwork changes and fans them out through the
 VLAN-to-Subnet dependency map so readiness recovery causes an immediate retry.
+IP, Pod, VIP, EIP, and NAT usage events use a separate queue in `subnet-writer`.
+For an active Subnet, that queue patches only IP usage and ranges through the
+same recovery and Lease gates. For a terminating Subnet, it wakes lifecycle
+cleanup so address removal can unblock finalizer removal.
 
 The event source returns an idempotent bridge handle. A controller-runtime
 source start reuses one active legacy subscription for the same context, while
@@ -178,8 +182,9 @@ state and is removed with its marker. An active cleanup receipt is releasable on
 `Absent` is confirmed. A receipt already in `Releasing` follows the same
 operation-specific terminal state before its marker and record are removed.
 Resolver errors and `Unknown` retain the receipt and marker and block replay.
-An active cleanup receipt with confirmed pending rows may retry through the
-same marker. A releasing cleanup receipt still requires readback of absence.
+An active prepare or cleanup receipt with confirmed pending rows can replay
+under the same marker. The next apply must still match the durable intent.
+A releasing cleanup receipt still requires readback of absence.
 OVN finish has a distinct receipt and does not infer route or ACL completion
 from switch or patch-port readback. A pending finish replays under the retained
 marker until the callback succeeds and moves the receipt to `Releasing`. The ConfigMap and OVSDB steps remain a
@@ -267,7 +272,11 @@ old receipt therefore cannot compensate after a restart; failure to compare
 and update the durable record fails closed. A `releasing` receipt is pending
 work: recovery removes it when the backend allocation is gone, or rebinds it
 to the current epoch so release can be retried when the allocation remains.
-An active receipt whose backend allocation is missing fails closed.
+An active receipt whose backend allocation is missing fails closed for a live
+Subnet. After the API confirms the same Subnet is terminating or has been
+deleted, recovery can discard its matching receipt if IPAM confirms the
+allocation is absent. Startup restores the multicast querier tuple
+from its Subnet-owned IP CR, including when the Subnet status was never written.
 Allocations discovered directly from IPAM without a durable receipt are legacy
 ownership and are published with `Remember` before further mutation is admitted.
 `IPAM.WithTransactionContext` checks cancellation before and after the atomic

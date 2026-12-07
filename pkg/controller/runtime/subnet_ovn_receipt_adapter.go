@@ -170,11 +170,11 @@ func (a *SubnetControllerWriterAdapter) rebindSubnetOVNReceiptForRecovery(ctx co
 
 func (a *SubnetControllerWriterAdapter) recoverSubnetOVNReceipt(ctx context.Context, snapshot SubnetWriteSnapshot, receipt SubnetOVNMutationReceipt) error {
 	state, err := a.resolveSubnetOVNReceipt(ctx, snapshot, receipt)
-	// A partial cleanup or unacknowledged finish can replay under the same
-	// active receipt without treating the existing OVN rows as completion.
+	// Active phases can replay under their existing receipt and marker.
+	// Releasing receipts still require the operation's terminal readback.
 	keepDeletionAllocation := snapshot.Deleting && receipt.Key.Operation == SubnetOVNAllocateOperation
 	retryPending := state == SubnetOVNMutationStatePending && (keepDeletionAllocation ||
-		receipt.Phase == SubnetOVNReceiptPhaseActive && (snapshot.Deleting || receipt.Intent.FinishPhase))
+		receipt.Phase == SubnetOVNReceiptPhaseActive)
 	if err != nil && !retryPending {
 		return err
 	}
