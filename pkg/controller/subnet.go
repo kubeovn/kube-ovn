@@ -1687,64 +1687,85 @@ func (c *Controller) syncDistributedSubnetPortGroupMembers(subnet string) error 
 		return fmt.Errorf("list pods for subnet %s: %w", subnet, err)
 	}
 	for _, pod := range pods {
-		if !isPodAlive(pod) || pod.Spec.NodeName == "" {
+		if err := c.syncPodPortGroupMembers(subnet, pod.Namespace, pod.Name, groupsByPort); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) syncPodPortGroupMembers(subnet, namespace, name string, groupsByPort map[string]sets.Set[string]) error {
+	// The pod list is a snapshot too. Serialize with the pod worker and reread the
+	// pod, or a pod rescheduled since the list puts its retained LSP back into the
+	// old node's port group.
+	key := namespace + "/" + name
+	c.podKeyMutex.LockKey(key)
+	defer func() { _ = c.podKeyMutex.UnlockKey(key) }()
+
+	pod, err := c.podsLister.Pods(namespace).Get(name)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get pod %s: %w", key, err)
+	}
+	if !isPodAlive(pod) || pod.Spec.NodeName == "" {
+		return nil
+	}
+
+	podNets, err := c.getPodKubeovnNets(pod)
+	if err != nil {
+		klog.Errorf("failed to get pod nets for %s: %v", key, err)
+		return nil
+	}
+
+	target := getOverlaySubnetsPortGroupName(subnet, pod.Spec.NodeName)
+	podName := c.getNameByPod(pod)
+	ports := make([]string, 0, len(podNets))
+	var portsByOldGroup map[string][]string
+	for _, podNet := range podNets {
+		provider := podNet.ProviderName
+		if !isOvnSubnet(podNet.Subnet) || pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)] == "" ||
+			pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] != subnet {
 			continue
 		}
-
-		podNets, err := c.getPodKubeovnNets(pod)
+		port := ovs.PodNameToPortName(podName, pod.Namespace, provider)
+		lsp, err := c.OVNNbClient.GetLogicalSwitchPort(port, true)
 		if err != nil {
-			klog.Errorf("failed to get pod nets for %s/%s: %v", pod.Namespace, pod.Name, err)
+			return err
+		}
+		if lsp == nil {
+			klog.Errorf("lsp %s does not exist for pod %s/%s", port, pod.Namespace, pod.Name)
 			continue
 		}
 
-		target := getOverlaySubnetsPortGroupName(subnet, pod.Spec.NodeName)
-		podName := c.getNameByPod(pod)
-		ports := make([]string, 0, len(podNets))
-		var portsByOldGroup map[string][]string
-		for _, podNet := range podNets {
-			provider := podNet.ProviderName
-			if !isOvnSubnet(podNet.Subnet) || pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)] == "" ||
-				pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] != subnet {
+		groups := groupsByPort[lsp.UUID]
+		for group := range groups {
+			if group == target {
 				continue
 			}
-			port := ovs.PodNameToPortName(podName, pod.Namespace, provider)
-			lsp, err := c.OVNNbClient.GetLogicalSwitchPort(port, true)
-			if err != nil {
-				return err
+			if portsByOldGroup == nil {
+				portsByOldGroup = make(map[string][]string)
 			}
-			if lsp == nil {
-				klog.Errorf("lsp %s does not exist for pod %s/%s", port, pod.Namespace, pod.Name)
-				continue
-			}
-
-			groups := groupsByPort[lsp.UUID]
-			for group := range groups {
-				if group == target {
-					continue
-				}
-				if portsByOldGroup == nil {
-					portsByOldGroup = make(map[string][]string)
-				}
-				portsByOldGroup[group] = append(portsByOldGroup[group], port)
-			}
-			ports = append(ports, port)
-			// The add below must succeed before the next Pod can use this
-			// index. VM launchers can share an LSP across Pods.
-			if len(groups) != 1 || !groups.Has(target) {
-				groupsByPort[lsp.UUID] = sets.New(target)
-			}
+			portsByOldGroup[group] = append(portsByOldGroup[group], port)
 		}
-		for group, oldPorts := range portsByOldGroup {
-			if err := c.OVNNbClient.PortGroupRemovePorts(group, oldPorts...); err != nil {
-				return fmt.Errorf("remove ports %v from port group %s: %w", oldPorts, group, err)
-			}
+		ports = append(ports, port)
+		// The add below must succeed before the next Pod can use this
+		// index. VM launchers can share an LSP across Pods.
+		if len(groups) != 1 || !groups.Has(target) {
+			groupsByPort[lsp.UUID] = sets.New(target)
 		}
-		// Reassert the target even if the monitor snapshot already has
-		// these members. Skipping this write could leave a port unassigned.
-		if len(ports) != 0 {
-			if err := c.OVNNbClient.PortGroupAddPorts(target, ports...); err != nil {
-				return fmt.Errorf("add ports %v to port group %s: %w", ports, target, err)
-			}
+	}
+	for group, oldPorts := range portsByOldGroup {
+		if err := c.OVNNbClient.PortGroupRemovePorts(group, oldPorts...); err != nil {
+			return fmt.Errorf("remove ports %v from port group %s: %w", oldPorts, group, err)
+		}
+	}
+	// Reassert the target even if the monitor snapshot already has
+	// these members. Skipping this write could leave a port unassigned.
+	if len(ports) != 0 {
+		if err := c.OVNNbClient.PortGroupAddPorts(target, ports...); err != nil {
+			return fmt.Errorf("add ports %v to port group %s: %w", ports, target, err)
 		}
 	}
 	return nil
