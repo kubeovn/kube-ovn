@@ -110,9 +110,6 @@ func (c *Controller) enqueueDelVpc(obj any) {
 }
 
 func (c *Controller) handleDelVpc(vpc *kubeovnv1.Vpc) (retErr error) {
-	if c.isDistributedFollower() {
-		return nil
-	}
 	if !c.ownsGlobalState() {
 		return nil
 	}
@@ -177,9 +174,6 @@ func (c *Controller) handleDelVpc(vpc *kubeovnv1.Vpc) (retErr error) {
 }
 
 func (c *Controller) handleUpdateVpcStatus(key string) (retErr error) {
-	if c.isDistributedFollower() {
-		return nil
-	}
 	if !c.ownsGlobalState() {
 		return nil
 	}
@@ -278,9 +272,6 @@ func (c *Controller) GenVpcLoadBalancer(vpcKey string) *VpcLoadBalancer {
 }
 
 func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
-	if c.isDistributedFollower() {
-		return nil
-	}
 	if !c.ownsGlobalState() {
 		return nil
 	}
@@ -1340,7 +1331,7 @@ func (c *Controller) deleteVpcRouter(lr string) error {
 }
 
 func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
-	if c.isDistributedFollower() {
+	if !c.ownsGlobalState() {
 		return nil
 	}
 	cachedSubnet, err := c.subnetsLister.Get(subnet)
@@ -1432,7 +1423,7 @@ func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
 }
 
 func (c *Controller) handleDeleteVpcStaticRoute(key string) error {
-	if c.isDistributedFollower() {
+	if !c.ownsGlobalState() {
 		return nil
 	}
 	vpc, err := c.vpcsLister.Get(key)
@@ -1468,7 +1459,7 @@ func (c *Controller) handleDeleteVpcStaticRoute(key string) error {
 }
 
 func (c *Controller) handleDelVpcExternalSubnet(key, subnet string) error {
-	if c.isDistributedFollower() {
+	if !c.ownsGlobalState() {
 		return nil
 	}
 	lspName := fmt.Sprintf("%s-%s", subnet, key)

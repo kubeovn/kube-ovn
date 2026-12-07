@@ -126,6 +126,9 @@ func forwardIPPoolQueue[T comparable](ctx context.Context, ingress workqueue.Typ
 // ReconcileIPPool is the migration backend. It uses the same IPAM, OVN clients
 // and per-pool lock as the legacy workers, with a live API read before dispatch.
 func (c *Controller) ReconcileIPPool(ctx context.Context, request IPPoolRequest) error {
+	if !c.ownsGlobalState() {
+		return nil
+	}
 	if err := c.waitForIPPoolRuntimeRecovery(ctx); err != nil {
 		return err
 	}

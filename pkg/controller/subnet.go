@@ -662,14 +662,6 @@ func (c *Controller) updateSubnetDHCPOption(ctx context.Context, subnet *kubeovn
 		return nil
 	}
 
-	if needRouter {
-		lrpName := fmt.Sprintf("%s-%s", vpc.Status.Router, subnet.Name)
-		if err := c.OVNNbClient.UpdateLogicalRouterPortRA(lrpName, subnet.Spec.IPv6RAConfigs, subnet.Spec.EnableIPv6RA); err != nil {
-			klog.Errorf("update ipv6 ra configs for logical router port %s, %v", lrpName, err)
-			return err
-		}
-	}
-
 	if subnet.Status.DHCPv4OptionsUUID != dhcpOptionsUUIDs.DHCPv4OptionsUUID || subnet.Status.DHCPv6OptionsUUID != dhcpOptionsUUIDs.DHCPv6OptionsUUID {
 		subnet.Status.DHCPv4OptionsUUID = dhcpOptionsUUIDs.DHCPv4OptionsUUID
 		subnet.Status.DHCPv6OptionsUUID = dhcpOptionsUUIDs.DHCPv6OptionsUUID
@@ -1045,8 +1037,12 @@ func (c *Controller) prepareDistributedSubnet(subnet *kubeovnv1.Subnet, vpc *kub
 	if c.distributedICClient == nil {
 		return errors.New("distributed interconnect client is not initialized")
 	}
+	clusterUID, err := c.distributedClusterUID()
+	if err != nil {
+		return err
+	}
 	for _, subnetPlan := range plan.Subnets {
-		if err := c.distributedICClient.EnsureTransitSwitch(subnetPlan.TransitSwitchName, subnetPlan.CIDR); err != nil {
+		if err := c.distributedICClient.EnsureTransitSwitch(subnetPlan.TransitSwitchName, subnetPlan.CIDR, clusterUID); err != nil {
 			return err
 		}
 	}
@@ -1092,7 +1088,7 @@ func (c *Controller) distributedPlan(subnet *kubeovnv1.Subnet, vpc *kubeovnv1.Vp
 		Zones:        []string{c.config.DistributedZone},
 	}
 	for _, item := range subnets {
-		if item.Spec.Vpc != subnet.Spec.Vpc || item.Spec.Vlan != "" || !isOvnSubnet(item) || item.Spec.CIDRBlock == "" {
+		if item.Spec.Vpc != subnet.Spec.Vpc || !needsDistributedTransitSwitch(item) {
 			continue
 		}
 		itemUID := string(item.UID)

@@ -48,13 +48,6 @@ func (c *Controller) updateNatOutgoingPolicyRulesStatus(subnet *kubeovnv1.Subnet
 	return nil
 }
 
-func (c *Controller) patchSubnetStatus(subnet *kubeovnv1.Subnet, reason, errStr string) error {
-	if !c.ownsGlobalState() {
-		return nil
-	}
-	return c.patchSubnetStatusWithContext(context.Background(), subnet, reason, errStr)
-}
-
 func (c *Controller) patchSubnetStatusWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, reason, errStr string) error {
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err

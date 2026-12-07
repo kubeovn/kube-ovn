@@ -106,7 +106,7 @@ func (c *Controller) enqueueUpdateNamespace(oldObj, newObj any) {
 }
 
 func (c *Controller) handleAddNamespace(key string) error {
-	if c.isDistributedFollower() {
+	if !c.ownsGlobalState() {
 		return nil
 	}
 	c.nsKeyMutex.LockKey(key)

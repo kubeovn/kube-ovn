@@ -247,9 +247,9 @@ func (c *OVNNbClient) createLogicalSwitchPortIfNotExists(lsName string, lsp *ovn
 	return created, nil
 }
 
-// CreateLogicalSwitchSwitchPort creates one side of an OVN interconnect switch
+// CreateLogicalSwitchPeerPort creates one side of an OVN interconnect switch
 // link. The peer side is rendered independently in the other logical switch.
-func (c *OVNNbClient) CreateLogicalSwitchSwitchPort(lsName, lspName, peerName string) error {
+func (c *OVNNbClient) CreateLogicalSwitchPeerPort(lsName, lspName, peerName, requestedChassis string) error {
 	existingLsp, err := c.GetLogicalSwitchPort(lspName, true)
 	if err != nil {
 		return err
@@ -262,10 +262,15 @@ func (c *OVNNbClient) CreateLogicalSwitchSwitchPort(lsName, lspName, peerName st
 		Addresses:   []string{"unknown"},
 		ExternalIDs: map[string]string{LogicalSwitchKey: lsName},
 	}
+	applyLSPOption(lsp, "requested-chassis", requestedChassis)
 	if existingLsp != nil {
 		if existingLsp.ExternalIDs[LogicalSwitchKey] == lsName && existingLsp.Type == lsp.Type &&
 			existingLsp.Peer != nil && *existingLsp.Peer == peerName {
-			return nil
+			if existingLsp.Options["requested-chassis"] == requestedChassis {
+				return nil
+			}
+			applyLSPOption(existingLsp, "requested-chassis", requestedChassis)
+			return c.UpdateLogicalSwitchPort(existingLsp, &existingLsp.Options)
 		}
 		ops, deleteErr := c.DeleteLogicalSwitchPortOp(existingLsp.ExternalIDs[LogicalSwitchKey], existingLsp.UUID)
 		if deleteErr != nil {

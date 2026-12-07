@@ -20,6 +20,26 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+func (suite *OvnClientTestSuite) Test_CreateLogicalSwitchPeerPort() {
+	t := suite.T()
+	nb := suite.ovnNBClient
+	const ls = "test-peer-transit"
+	const port = "test-peer-transit-to-leaf"
+	const peer = "test-peer-leaf-to-transit"
+	require.NoError(t, nb.CreateBareLogicalSwitch(ls))
+	require.NoError(t, nb.CreateLogicalSwitchPeerPort(ls, port, peer, ""))
+	initial, err := nb.GetLogicalSwitchPort(port, false)
+	require.NoError(t, err)
+	require.NotContains(t, initial.Options, "requested-chassis")
+
+	require.NoError(t, nb.CreateLogicalSwitchPeerPort(ls, port, peer, "node-a"))
+	updated, err := nb.GetLogicalSwitchPort(port, false)
+	require.NoError(t, err)
+	require.Equal(t, initial.UUID, updated.UUID)
+	require.Equal(t, "node-a", updated.Options["requested-chassis"])
+	require.Equal(t, new(peer), updated.Peer)
+}
+
 func (suite *OvnClientTestSuite) testCreateLogicalSwitchPort() {
 	t := suite.T()
 	t.Parallel()

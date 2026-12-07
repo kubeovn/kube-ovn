@@ -56,20 +56,27 @@ to rename a shared central NB.
 
 Set `distributed.externalInterconnect=true` only after provisioning independent
 NB/SB databases, `ovn-northd`, and `ovn-ic` on every node, plus the shared IC
-NB/SB databases and their interconnect connectivity. This chart does not
-provision that infrastructure. Local endpoints must resolve to the database
+NB/SB databases and their interconnect connectivity. Label each participating
+node `ovn.kubernetes.io/ic-gw=true` so its local chassis is advertised to IC.
+The transit-side port requests the chassis by its Kubernetes node name. This
+chart does not provision the databases or interconnect processes. Local endpoints must resolve to the database
 of the current node (for example a loopback address), never a shared Service.
 All NB/SB/IC NB endpoints and the gateway owner are required. The legacy
-central `ovn-ic-controller` is omitted in distributed mode.
+central `ovn-ic-controller` is omitted in distributed mode. Keep the legacy
+per-zone Subnet workers enabled. The cluster-wide `subnet-writer` mode
+cannot reconcile each zone’s local database.
 
 Distributed transit switches carry a dedicated vendor and `distributed-cidr`
 marker instead of the gateway transport `subnet` field. The legacy IC gateway
 renderer cannot allocate transport addresses from the user's Pod CIDR.
-Garbage collection preserves transit switches derived from live VPC/Subnet
-identities.
+When garbage collection is enabled, the owner removes orphaned IC rows tagged
+with the UID of its `kube-system` namespace. It checks live VPC and Subnet
+identities before removing a row. Rows without this cluster tag are preserved.
+OVN-IC removes the local mirrors after their shared rows are deleted.
 
-The owner allocates all Pod and node join addresses and writes shared
-annotations and IP CRs. Each zone materializes only ports for its own node;
+The owner allocates Pod, node join, and ordinary VIP addresses and writes
+shared annotations and IP CRs. Each zone restores its local VIP ports from
+the recorded allocations. Each zone materializes only ports for its own node;
 remote endpoints remain managed by OVN-IC. Fully allocated local Pods are
 reconciled again after restart to rebuild lost local NB ports. DHCP rows are
 always resolved in the local NB; followers never publish their UUIDs into
@@ -80,7 +87,11 @@ routes. Hotplug and custom per-Pod north gateways are not supported in this
 experimental topology.
 
 IP allocation remains global. A per-zone controller must never independently
-allocate from the same pool, or two pods can receive the same address. Service
-load-balancer, NetworkPolicy, NAT, and gateway failover need additional
-distributed renderers because the existing Kube-OVN implementations assume
-that all logical switch ports are visible in one NB database.
+allocate from the same pool, or two pods can receive the same address. Use a
+dedicated test cluster without resources managed by the legacy Service
+load balancer, SwitchLBRule VIP, NetworkPolicy, NAT, VPC DNS, or VPC egress
+gateway controllers. Their renderers are disabled in this topology. Complete
+cleanup of any legacy resources, including their finalizers, using the central
+controller before changing the topology. SecurityGroup rendering uses local
+ports, so group membership rules across zones still require a distributed
+implementation. Gateway failover is outside this experimental mode.

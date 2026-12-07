@@ -9,7 +9,7 @@ import (
 // leaf-to-transit link. Keeping this interface narrow makes the renderer
 // testable without an OVSDB server.
 type SwitchLinkClient interface {
-	CreateLogicalSwitchSwitchPort(lsName, lspName, peerName string) error
+	CreateLogicalSwitchPeerPort(lsName, lspName, peerName, requestedChassis string) error
 }
 
 // RenderZone connects every planned subnet leaf in zoneUID to its dedicated
@@ -31,10 +31,11 @@ func RenderZone(client SwitchLinkClient, plan Plan, zoneUID string) error {
 		}
 		leafPort := zone.LeafToTransitPort
 		transitPort := zone.TransitToLeafPort
-		if err := client.CreateLogicalSwitchSwitchPort(zone.LeafSwitchName, leafPort, transitPort); err != nil {
+		if err := client.CreateLogicalSwitchPeerPort(zone.LeafSwitchName, leafPort, transitPort, ""); err != nil {
 			return fmt.Errorf("connect subnet %q leaf to transit switch: %w", subnet.SubnetUID, err)
 		}
-		if err := client.CreateLogicalSwitchSwitchPort(zone.TransitSwitchName, transitPort, leafPort); err != nil {
+		// The transit-side binding publishes this zone's gateway chassis to IC-SB.
+		if err := client.CreateLogicalSwitchPeerPort(zone.TransitSwitchName, transitPort, leafPort, zoneUID); err != nil {
 			return fmt.Errorf("connect subnet %q transit switch to leaf: %w", subnet.SubnetUID, err)
 		}
 	}

@@ -67,7 +67,7 @@ esac
 	t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("DIST_IC_FIXTURE", fixture)
 	client := LegacyClient{OvnTimeout: 1, OvnICNbAddress: "tcp:127.0.0.1:16641"}
-	require.NoError(t, client.EnsureTransitSwitch("dist-ts-user", "10.0.0.0/24"))
+	require.NoError(t, client.EnsureTransitSwitch("dist-ts-user", "10.0.0.0/24", "cluster-uid"))
 	switches, err := client.GetTs()
 	require.NoError(t, err)
 	require.Equal(t, []string{"ts-gateway"}, switches)
@@ -75,6 +75,7 @@ esac
 	require.NoError(t, err)
 	args := string(raw)
 	require.Contains(t, args, `external_ids:distributed-cidr="10.0.0.0/24"`)
+	require.Contains(t, args, `external_ids:distributed-cluster="cluster-uid"`)
 	require.False(t, strings.Contains(args, "external_ids:subnet="))
 	require.Contains(t, args, "remove\nTransit_Switch\ndist-ts-user\nexternal_ids\nsubnet")
 }

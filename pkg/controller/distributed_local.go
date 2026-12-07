@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/controller/distributed"
@@ -19,10 +21,6 @@ func (c *Controller) ownsGlobalState() bool {
 
 func (c *Controller) isLocalNode(node string) bool {
 	return c.config == nil || !c.config.EnableDistributedSharedSubnet || node == c.config.DistributedZone
-}
-
-func (c *Controller) isDistributedFollower() bool {
-	return c.config != nil && c.config.EnableDistributedSharedSubnet && !c.ownsGlobalState()
 }
 
 func (c *Controller) isDistributedSharedSubnetEnabled() bool {
@@ -84,30 +82,65 @@ func (c *Controller) distributedPodRoutePatch(pod *corev1.Pod, nets []*kubeovnNe
 	return patch
 }
 
-func (c *Controller) distributedTransitSwitches(subnets []*kubeovnv1.Subnet) (map[string]bool, error) {
-	names := make(map[string]bool)
-	if !c.config.EnableDistributedSharedSubnet {
-		return names, nil
+func needsDistributedTransitSwitch(subnet *kubeovnv1.Subnet) bool {
+	return isOvnSubnet(subnet) && subnet.Spec.Vlan == "" && subnet.Spec.CIDRBlock != ""
+}
+
+func (c *Controller) distributedClusterUID() (string, error) {
+	ns, err := c.namespacesLister.Get(metav1.NamespaceSystem)
+	if err != nil {
+		return "", fmt.Errorf("read distributed cluster identity: %w", err)
 	}
-	for _, subnet := range subnets {
-		if !isOvnSubnet(subnet) || subnet.Spec.Vlan != "" || subnet.Spec.CIDRBlock == "" {
+	return string(ns.UID), nil
+}
+
+func (c *Controller) gcDistributedTransitSwitches() error {
+	if !c.isDistributedSharedSubnetEnabled() || !c.ownsGlobalState() {
+		return nil
+	}
+	clusterUID, err := c.distributedClusterUID()
+	if err != nil {
+		return err
+	}
+	switches, err := c.distributedICClient.ListDistributedTransitSwitches(clusterUID)
+	if err != nil || len(switches) == 0 {
+		return err
+	}
+
+	// Read current Kubernetes identities after listing IC rows so a stale informer
+	// cannot hide a live Subnet that has already been rendered by another zone.
+	api := c.config.KubeOvnClient.KubeovnV1()
+	subnets, err := api.Subnets().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list subnets for distributed transit switch GC: %w", err)
+	}
+	vpcs, err := api.Vpcs().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list VPCs for distributed transit switch GC: %w", err)
+	}
+	vpcUIDs := make(map[string]string, len(vpcs.Items))
+	for _, vpc := range vpcs.Items {
+		vpcUIDs[vpc.Name] = string(vpc.UID)
+	}
+	for i := range subnets.Items {
+		subnet := &subnets.Items[i]
+		if !needsDistributedTransitSwitch(subnet) {
 			continue
 		}
-		vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
-		if err != nil {
-			return nil, err
-		}
-		vpcUID := string(vpc.UID)
+		vpcUID := vpcUIDs[subnet.Spec.Vpc]
 		if vpcUID == "" {
-			vpcUID = vpc.Name
+			// A subnet without a live VPC cannot claim an existing transit row.
+			continue
 		}
-		subnetUID := string(subnet.UID)
-		if subnetUID == "" {
-			subnetUID = subnet.Name
-		}
-		names[distributed.TransitSwitchName(vpcUID, subnetUID)] = true
+		delete(switches, distributed.TransitSwitchName(vpcUID, string(subnet.UID)))
 	}
-	return names, nil
+	for name, uuid := range switches {
+		klog.Infof("delete orphaned distributed transit switch %s", name)
+		if err := c.distributedICClient.DeleteTransitSwitch(uuid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // reconcileSubnetDHCPRows shares one critical section between Pod and Subnet

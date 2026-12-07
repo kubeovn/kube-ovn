@@ -99,7 +99,7 @@ func nftableLbSvcGateway(svc *v1.Service) string {
 // enqueueGwNftableLbService enqueues a Service only while gateway mode is selected. Qualification
 // and cleanup decisions stay in the handler so a Service that stops qualifying releases its rules.
 func (c *Controller) enqueueGwNftableLbService(key string) {
-	if !c.gwNftableLbSvcEnabled() || c.addOrUpdateGwNftableLbSvcQueue == nil || key == "" {
+	if c.isDistributedSharedSubnetEnabled() || !c.gwNftableLbSvcEnabled() || c.addOrUpdateGwNftableLbSvcQueue == nil || key == "" {
 		return
 	}
 	klog.V(3).Infof("enqueue add/update gateway nftable lb service %s", key)
@@ -110,7 +110,7 @@ func (c *Controller) enqueueGwNftableLbService(key string) {
 // are on, or while it still carries the finalizer the feature added. The latter is a Service left
 // over from before the gates were turned off, which the disabled-mode drain has to release.
 func (c *Controller) enqueueGwNftableLbServiceForService(svc *v1.Service) {
-	if c.addOrUpdateGwNftableLbSvcQueue == nil || svc == nil {
+	if c.isDistributedSharedSubnetEnabled() || c.addOrUpdateGwNftableLbSvcQueue == nil || svc == nil {
 		return
 	}
 	if !c.gwNftableLbSvcEnabled() && !hasServiceControllerFinalizer(svc) {

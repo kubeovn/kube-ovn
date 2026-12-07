@@ -30,7 +30,24 @@ import (
 )
 
 func (c *Controller) enqueueAddVirtualIP(obj any) {
-	key := cache.MetaObjectToName(obj.(*kubeovnv1.Vip)).String()
+	vip := obj.(*kubeovnv1.Vip)
+	key := cache.MetaObjectToName(vip).String()
+	if c.isDistributedSharedSubnetEnabled() {
+		if vip.Spec.Type == util.SwitchLBRuleVip {
+			return
+		}
+		if !vip.DeletionTimestamp.IsZero() {
+			c.updateVirtualIPQueue.Add(key)
+			return
+		}
+		// Replay allocated VIPs in every zone after loss of its local NB.
+		if c.canRenderVirtualVip(vip) {
+			c.updateVirtualParentsQueue.Add(key)
+		}
+		if !c.ownsGlobalState() {
+			return
+		}
+	}
 	klog.Infof("enqueue add vip %s", key)
 	c.addVirtualIPQueue.Add(key)
 }
@@ -38,6 +55,11 @@ func (c *Controller) enqueueAddVirtualIP(obj any) {
 func (c *Controller) enqueueUpdateVirtualIP(oldObj, newObj any) {
 	oldVip := oldObj.(*kubeovnv1.Vip)
 	newVip := newObj.(*kubeovnv1.Vip)
+	if c.isDistributedSharedSubnetEnabled() && oldVip.UID != newVip.UID {
+		c.enqueueDelVirtualIP(oldVip)
+		c.enqueueAddVirtualIP(newVip)
+		return
+	}
 	key := cache.MetaObjectToName(newVip).String()
 	if !newVip.DeletionTimestamp.IsZero() ||
 		oldVip.Spec.MacAddress != newVip.Spec.MacAddress ||
@@ -128,6 +150,9 @@ func (c *Controller) needsSwitchLBRuleMacRepair(key string, vip *kubeovnv1.Vip) 
 }
 
 func (c *Controller) handleAddVirtualIP(key string) error {
+	if !c.ownsGlobalState() {
+		return nil
+	}
 	cachedVip, err := c.virtualIpsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -135,6 +160,9 @@ func (c *Controller) handleAddVirtualIP(key string) error {
 		}
 		klog.Error(err)
 		return err
+	}
+	if c.isDistributedSharedSubnetEnabled() && (cachedVip.Spec.Type == util.SwitchLBRuleVip || !cachedVip.DeletionTimestamp.IsZero()) {
+		return nil
 	}
 	needsMacRepair, done, err := c.needsSwitchLBRuleMacRepair(key, cachedVip)
 	if done {
@@ -233,6 +261,10 @@ func (c *Controller) acquireVipAddress(vip *kubeovnv1.Vip, subnet *kubeovnv1.Sub
 }
 
 func (c *Controller) handleUpdateVirtualIP(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		c.virtualIPKeyMutex.LockKey(key)
+		defer func() { _ = c.virtualIPKeyMutex.UnlockKey(key) }()
+	}
 	cachedVip, err := c.virtualIpsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -240,6 +272,15 @@ func (c *Controller) handleUpdateVirtualIP(key string) error {
 		}
 		klog.Error(err)
 		return err
+	}
+	if c.isDistributedSharedSubnetEnabled() && cachedVip.Spec.Type == util.SwitchLBRuleVip {
+		return nil
+	}
+	if !c.ownsGlobalState() {
+		if !cachedVip.DeletionTimestamp.IsZero() {
+			return c.deleteVirtualVipPorts(cachedVip)
+		}
+		return nil
 	}
 	vip := cachedVip.DeepCopy()
 	// should delete
@@ -366,6 +407,14 @@ func (c *Controller) reconcileVipType(vip *kubeovnv1.Vip) error {
 }
 
 func (c *Controller) handleDelVirtualIP(vip *kubeovnv1.Vip) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		if vip.Spec.Type == util.SwitchLBRuleVip {
+			return nil
+		}
+		if err := c.deleteDistributedVirtualVipPorts(vip); err != nil || !c.ownsGlobalState() {
+			return err
+		}
+	}
 	// Cleanup is now handled in handleUpdateVirtualIP before finalizer removal
 	// This function is kept for compatibility with the delete queue
 	klog.V(3).Infof("vip %s cleanup already done in update handler", vip.Name)
@@ -382,6 +431,21 @@ func (c *Controller) handleDelVirtualIP(vip *kubeovnv1.Vip) error {
 	}
 
 	return nil
+}
+
+// Delete snapshots can arrive after a same-name VIP has been rendered. Keep the
+// replacement's port names and remove any obsolete ports from the old VIP.
+func (c *Controller) deleteDistributedVirtualVipPorts(vip *kubeovnv1.Vip) error {
+	c.virtualIPKeyMutex.LockKey(vip.Name)
+	defer func() { _ = c.virtualIPKeyMutex.UnlockKey(vip.Name) }()
+	current, err := c.virtualIpsLister.Get(vip.Name)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	if current != nil && current.UID != vip.UID && c.canRenderVirtualVip(current) {
+		return c.deleteVirtualVipPorts(vip, virtualVipPorts(current)...)
+	}
+	return c.deleteVirtualVipPorts(vip)
 }
 
 // reconcileSwitchLBVipPort makes the subnet router port answer ARP/ND for the vip and
@@ -470,7 +534,16 @@ func (c *Controller) syncSwitchLBVipArpProxy(subnetName string, extraIPs ...stri
 	return nil
 }
 
+func (c *Controller) canRenderVirtualVip(vip *kubeovnv1.Vip) bool {
+	return vip.Spec.Namespace != "" && (vip.Status.V4ip != "" || vip.Status.V6ip != "") &&
+		(!c.isDistributedSharedSubnetEnabled() || (vip.DeletionTimestamp.IsZero() && vip.Spec.Type != util.SwitchLBRuleVip))
+}
+
 func (c *Controller) handleUpdateVirtualParents(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		c.virtualIPKeyMutex.LockKey(key)
+		defer func() { _ = c.virtualIPKeyMutex.UnlockKey(key) }()
+	}
 	cachedVip, err := c.virtualIpsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -480,7 +553,7 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 		return err
 	}
 	// only pods in the same namespace as vip are allowed to use aap
-	if (cachedVip.Status.V4ip == "" && cachedVip.Status.V6ip == "") || cachedVip.Spec.Namespace == "" {
+	if !c.canRenderVirtualVip(cachedVip) {
 		return nil
 	}
 
@@ -535,6 +608,18 @@ func virtualVipPorts(vip *kubeovnv1.Vip) []virtualVipPort {
 }
 
 func (c *Controller) ensureVirtualVipPort(vip *kubeovnv1.Vip, virtualPort virtualVipPort) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		port, err := c.getLogicalSwitchPort(virtualPort.name, true)
+		if err != nil {
+			return err
+		}
+		if port != nil && port.ExternalIDs[logicalSwitchKey] != vip.Spec.Subnet {
+			// An informer relist can discover a replacement VIP before its predecessor's delete runs.
+			if err := c.deleteLogicalSwitchPort(virtualPort.name); err != nil {
+				return err
+			}
+		}
+	}
 	if err := c.createVirtualLogicalSwitchPort(virtualPort.name, vip.Spec.Subnet, virtualPort.ip); err != nil {
 		klog.Errorf("create virtual port with vip %s from logical switch %s: %v", virtualPort.name, vip.Spec.Subnet, err)
 		return err
@@ -575,6 +660,9 @@ func (c *Controller) virtualVipParents(vip *kubeovnv1.Vip) ([]string, set.Set[st
 	var virtualParents []string
 	parentNodes := make(set.Set[string])
 	for _, pod := range pods {
+		if !c.isLocalNode(pod.Spec.NodeName) {
+			continue
+		}
 		if pod.Annotations == nil {
 			// pod has no annotations
 			continue
@@ -662,7 +750,7 @@ func (c *Controller) syncVirtualVipPortGroups(vip *kubeovnv1.Vip, virtualPorts [
 	return nil
 }
 
-func (c *Controller) deleteVirtualVipPorts(vip *kubeovnv1.Vip) error {
+func (c *Controller) deleteVirtualVipPorts(vip *kubeovnv1.Vip, retain ...virtualVipPort) error {
 	portNames := make(set.Set[string])
 	for _, virtualPort := range virtualVipPorts(vip) {
 		portNames[virtualPort.name] = struct{}{}
@@ -695,6 +783,9 @@ func (c *Controller) deleteVirtualVipPorts(vip *kubeovnv1.Vip) error {
 	}
 	slices.Sort(names)
 	for _, name := range names {
+		if slices.ContainsFunc(retain, func(port virtualVipPort) bool { return port.name == name }) {
+			continue
+		}
 		if err := c.deleteLogicalSwitchPort(name); err != nil {
 			klog.Errorf("delete virtual logical switch port %s from logical switch %s: %v", name, vip.Spec.Subnet, err)
 			return err

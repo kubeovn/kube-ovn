@@ -456,6 +456,9 @@ func ParseFlags() (*Configuration, error) {
 		return nil, err
 	}
 	if config.EnableDistributedSharedSubnet {
+		if controllerRuntimeSubnetWriterEnabled(config) {
+			return nil, errors.New("distributed shared subnets require the legacy per-zone Subnet workers")
+		}
 		if config.DistributedZone == "" {
 			return nil, errors.New("--distributed-zone is required with --distributed-shared-subnet")
 		}

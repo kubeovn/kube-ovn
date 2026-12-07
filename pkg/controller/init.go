@@ -32,7 +32,7 @@ import (
 // and is migrated on the next start instead of holding up the whole controller. Every
 // failure is reported so it stays visible.
 func (c *Controller) syncNatUIDLabels() error {
-	if !c.ownsGlobalState() {
+	if c.isDistributedSharedSubnetEnabled() {
 		return nil
 	}
 	ctx := context.Background()
@@ -1106,21 +1106,23 @@ func (c *Controller) syncFinalizers() error {
 		klog.Errorf("failed to sync ippool finalizer: %v", err)
 		return err
 	}
-	if err := c.syncOvnDnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn dnat finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnEipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn eip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnFipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn fip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnSnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn snat finalizer: %v", err)
-		return err
+	if !c.isDistributedSharedSubnetEnabled() {
+		if err := c.syncOvnDnatFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync ovn dnat finalizer: %v", err)
+			return err
+		}
+		if err := c.syncOvnEipFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync ovn eip finalizer: %v", err)
+			return err
+		}
+		if err := c.syncOvnFipFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync ovn fip finalizer: %v", err)
+			return err
+		}
+		if err := c.syncOvnSnatFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync ovn snat finalizer: %v", err)
+			return err
+		}
 	}
 	if err := c.syncQoSPolicyFinalizer(cl); err != nil {
 		klog.Errorf("failed to sync qos policy finalizer: %v", err)
@@ -1136,21 +1138,23 @@ func (c *Controller) syncFinalizers() error {
 		klog.Errorf("failed to sync vip finalizer: %v", err)
 		return err
 	}
-	if err := c.syncIptablesEipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync iptables eip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncIptablesFipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync iptables fip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncIptablesDnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync iptables dnat finalizer: %v", err)
-		return err
-	}
-	if err := c.syncIptablesSnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync iptables snat finalizer: %v", err)
-		return err
+	if !c.isDistributedSharedSubnetEnabled() {
+		if err := c.syncIptablesEipFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync iptables eip finalizer: %v", err)
+			return err
+		}
+		if err := c.syncIptablesFipFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync iptables fip finalizer: %v", err)
+			return err
+		}
+		if err := c.syncIptablesDnatFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync iptables dnat finalizer: %v", err)
+			return err
+		}
+		if err := c.syncIptablesSnatFinalizer(cl); err != nil {
+			klog.Errorf("failed to sync iptables snat finalizer: %v", err)
+			return err
+		}
 	}
 	klog.Info("sync finalizers done")
 	return nil

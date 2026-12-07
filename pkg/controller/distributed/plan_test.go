@@ -6,17 +6,18 @@ import (
 )
 
 type switchLinkCall struct {
-	lsName   string
-	portName string
-	peerName string
+	lsName           string
+	portName         string
+	peerName         string
+	requestedChassis string
 }
 
 type fakeSwitchLinkClient struct {
 	calls []switchLinkCall
 }
 
-func (f *fakeSwitchLinkClient) CreateLogicalSwitchSwitchPort(lsName, lspName, peerName string) error {
-	f.calls = append(f.calls, switchLinkCall{lsName: lsName, portName: lspName, peerName: peerName})
+func (f *fakeSwitchLinkClient) CreateLogicalSwitchPeerPort(lsName, lspName, peerName, requestedChassis string) error {
+	f.calls = append(f.calls, switchLinkCall{lsName: lsName, portName: lspName, peerName: peerName, requestedChassis: requestedChassis})
 	return nil
 }
 
@@ -149,6 +150,9 @@ func TestRenderZoneCreatesBothSwitchPortPeers(t *testing.T) {
 	}
 	if len(client.calls) != 2 {
 		t.Fatalf("switch link operation count = %d, want 2", len(client.calls))
+	}
+	if client.calls[0].requestedChassis != "" || client.calls[1].requestedChassis != "zone-a" {
+		t.Fatalf("only the transit-side port must request the zone chassis: %#v", client.calls)
 	}
 	if client.calls[0].peerName != client.calls[1].portName || client.calls[1].peerName != client.calls[0].portName {
 		t.Fatalf("switch peers are not reciprocal: %#v", client.calls)

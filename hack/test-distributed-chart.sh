@@ -24,6 +24,11 @@ for setting in externalInterconnect=false zone=custom; do
     exit 1
   fi
 done
+if helm "${chartArgs[@]}" --set kube-ovn-controller.controllerRuntimeMode=subnet-writer > "$fixtureDir/error" 2>&1; then
+  echo "The Subnet runtime writer unexpectedly succeeded in distributed mode" >&2
+  exit 1
+fi
+rg -q "requires the legacy per-zone Subnet workers" "$fixtureDir/error"
 helm template default "$repoRoot/charts/kube-ovn" --set MASTER_NODES=127.0.0.1 > "$fixtureDir/default.yaml"
 python3 - "$fixtureDir/rendered.yaml" "$fixtureDir/default.yaml" <<'PYCHART'
 import sys
@@ -59,4 +64,4 @@ _, default, container = controller(sys.argv[2])
 assert default["kind"] == "Deployment", "Default controller must be a Deployment"
 assert not any(argument.startswith("--distributed-shared-subnet=") for argument in container["args"])
 PYCHART
-echo 'Distributed chart: 8 checks passed'
+echo 'Distributed chart: 9 checks passed'

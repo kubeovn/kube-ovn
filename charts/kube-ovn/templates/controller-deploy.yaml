@@ -3,6 +3,9 @@
 {{- fail "distributed.sharedSubnet requires func.ENABLE_IC=true" }}
 {{- end }}
 {{- if .Values.distributed.sharedSubnet }}
+{{- if eq (index .Values "kube-ovn-controller" "controllerRuntimeMode") "subnet-writer" }}
+{{- fail "distributed.sharedSubnet requires the legacy per-zone Subnet workers" }}
+{{- end }}
 {{- if .Values.distributed.zone }}
 {{- fail "distributed.zone must be empty: experimental zones use the node name" }}
 {{- end }}
@@ -108,9 +111,6 @@ spec:
           - --distributed-shared-subnet=true
           - --distributed-gateway-owner={{ .Values.distributed.gatewayOwner }}
           - --ovn-ic-nb-addr={{ .Values.distributed.icNbEndpoint }}
-          {{- if .Values.distributed.zone }}
-          - --distributed-zone={{ .Values.distributed.zone }}
-          {{- end }}
           {{- end }}
           {{- if (index .Values "kube-ovn-controller" "leaderElection" "leaseDuration") }}
           - --leader-elect-lease-duration={{ index .Values "kube-ovn-controller" "leaderElection" "leaseDuration" }}

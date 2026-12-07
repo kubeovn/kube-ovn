@@ -211,7 +211,7 @@ func (c *Controller) handleAddOrUpdateSg(key string, force bool) error {
 	}
 
 	var ingressNeedUpdate, egressNeedUpdate bool
-	if force {
+	if force || c.isDistributedSharedSubnetEnabled() {
 		klog.Infof("force update sg %s", sg.Name)
 		ingressNeedUpdate = true
 		egressNeedUpdate = true
@@ -346,6 +346,9 @@ func (c *Controller) validateSgRules(sg *kubeovnv1.SecurityGroup, rules []kubeov
 }
 
 func (c *Controller) patchSgStatus(sg *kubeovnv1.SecurityGroup) {
+	if !c.ownsGlobalState() {
+		return
+	}
 	bytes, err := sg.Status.Bytes()
 	if err != nil {
 		klog.Error(err)

@@ -84,6 +84,9 @@ func (c *Controller) periodicGC() {
 	if err := c.gcChassis(); err != nil {
 		klog.Errorf("gc chassis error: %v", err)
 	}
+	if err := c.gcDistributedTransitSwitches(); err != nil {
+		klog.Errorf("gc distributed transit switches: %v", err)
+	}
 }
 
 func (c *Controller) gcLogicalRouterPort() error {
@@ -164,12 +167,12 @@ func (c *Controller) gcLogicalSwitch() error {
 		return err
 	}
 
-	transitSwitches, err := c.distributedTransitSwitches(subnets)
-	if err != nil {
-		return err
+	var filter func(*ovnnb.LogicalSwitch) bool
+	if c.isDistributedSharedSubnetEnabled() {
+		// OVN-IC removes its local mirrors after their shared IC NB rows disappear.
+		filter = func(ls *ovnnb.LogicalSwitch) bool { return ls.OtherConfig["interconn-ts"] == "" }
 	}
-
-	lss, err := c.OVNNbClient.ListLogicalSwitchNames(c.config.EnableExternalVpc, nil)
+	lss, err := c.OVNNbClient.ListLogicalSwitchNames(c.config.EnableExternalVpc, filter)
 	if err != nil {
 		klog.Errorf("failed to list logical switch: %v", err)
 		return err
@@ -185,9 +188,6 @@ func (c *Controller) gcLogicalSwitch() error {
 	klog.Infof("logical switch in ovn: %v", lss)
 	klog.Infof("subnet in kubernetes: %v", subnetNames)
 	for _, ls := range lss {
-		if transitSwitches[ls] {
-			continue
-		}
 		if ls == util.InterconnectionSwitch ||
 			ls == util.ExternalGatewaySwitch ||
 			ls == c.config.ExternalGatewaySwitch {

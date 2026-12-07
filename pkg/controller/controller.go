@@ -225,6 +225,7 @@ type Controller struct {
 	updateVirtualIPQueue      workqueue.TypedRateLimitingInterface[string]
 	updateVirtualParentsQueue workqueue.TypedRateLimitingInterface[string]
 	delVirtualIPQueue         workqueue.TypedRateLimitingInterface[*kubeovnv1.Vip]
+	virtualIPKeyMutex         keymutex.KeyMutex
 
 	iptablesEipsLister     kubeovnlister.IptablesEIPLister
 	iptablesEipSynced      cache.InformerSynced
@@ -649,6 +650,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		updateVirtualIPQueue:      newTypedRateLimitingQueue[string]("UpdateVirtualIP", nil),
 		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
 		delVirtualIPQueue:         newTypedRateLimitingQueue[*kubeovnv1.Vip]("DeleteVirtualIP", nil),
+		virtualIPKeyMutex:         keymutex.NewHashed(numKeyLocks),
 
 		iptablesEipsLister:     iptablesEipInformer.Lister(),
 		iptablesEipSynced:      iptablesEipInformer.Informer().HasSynced,
@@ -1370,7 +1372,7 @@ func (c *Controller) run(ctx context.Context, startRuntime RuntimeStarter) {
 		util.LogFatalAndExit(err, "failed to initialize node routes")
 	}
 
-	if !c.isDistributedFollower() {
+	if c.ownsGlobalState() {
 		if err := c.reconcileIPSubnetLabels(context.Background()); err != nil {
 			util.LogFatalAndExit(err, "failed to reconcile IP subnet labels")
 		}
