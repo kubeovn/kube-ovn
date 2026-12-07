@@ -1271,10 +1271,24 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				continue
 			}
 			ipCR, err := c.ipsLister.Get(portName)
-			if err != nil {
-				if k8serrors.IsNotFound(err) {
+			if k8serrors.IsNotFound(err) {
+				if isStsPod || isVMPod {
 					continue
 				}
+				// Confirm the IP CR is absent before releasing the IPAM allocation.
+				ipCR, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), portName, metav1.GetOptions{})
+				if k8serrors.IsNotFound(err) {
+					// FIXME: Pod cleanup can free a same-name VIP's allocation through a shared
+					// NIC key, or a static reserved IP through shared owner and NIC keys.
+					// The existing IP CR cleanup path can also release VIP allocations and
+					// reserved IPs whose IP CRs have not yet been marked as reserved.
+					for _, subnetName := range c.ipam.ReleasePodAddressByNicIfOwned(podKey, portName) {
+						c.updateSubnetStatusQueue.Add(subnetName)
+					}
+					continue
+				}
+			}
+			if err != nil {
 				klog.Errorf("failed to get ip %s, %v", portName, err)
 				return err
 			}
