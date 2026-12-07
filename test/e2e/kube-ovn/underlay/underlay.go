@@ -661,7 +661,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 	})
 
 	framework.ConformanceIt("should release IPAM address after VLAN lookup failure", func() {
-		f.SkipVersionPriorTo(1, 18, "Releasing the allocation after VLAN lookup failure requires the Pod deletion fix")
+		f.SkipVersionPriorTo(1, 15, "Releasing the allocation after VLAN lookup failure requires the Pod deletion fix")
 
 		ginkgo.By("Selecting an underlay CIDR from the Kind docker network")
 		network, err := docker.NetworkInspect(dockerNetworkName)

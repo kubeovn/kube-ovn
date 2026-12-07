@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1764,18 +1765,25 @@ func TestHandleDeletePodReleasesIPAMAddressWithoutIPCR(t *testing.T) {
 	err = fc.fakeController.handleDeletePod("default/test-pod")
 
 	require.NoError(t, err)
-	assert.Empty(t, client.Actions())
+	actions := client.Actions()
+	require.Len(t, actions, 1)
+	require.True(t, actions[0].Matches("get", "ips"))
+	assert.Equal(t, portName, actions[0].(k8stesting.GetAction).GetName())
 	assert.Empty(t, fc.fakeController.ipam.GetPodAddress("default/test-pod"))
 	assertPodEvent(t, fc.fakeController, "Normal PodNetworkReleased", "ipam="+portName, "subnet=subnet-a")
 }
 
-func TestHandleDeletePodUsesInformerForIPCR(t *testing.T) {
+func TestHandleDeletePodChecksAPIServerOnIPCRCacheMiss(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		cacheHit bool
+		reserved bool
+		getErr   error
 	}{
 		{name: "cached Pod IP CR", cacheHit: true},
 		{name: "uncached Pod IP CR"},
+		{name: "uncached reserved IP CR", reserved: true},
+		{name: "API server lookup fails", getErr: k8serrors.NewServiceUnavailable("IP lookup unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod, subnet := podEventFixture()
@@ -1786,7 +1794,7 @@ func TestHandleDeletePodUsesInformerForIPCR(t *testing.T) {
 			}
 			ipCR.Name = portName
 			ipCR.Finalizers = []string{util.KubeOVNControllerFinalizer}
-			ipCR.Labels = map[string]string{util.IPReservedLabel: "false"}
+			ipCR.Labels = map[string]string{util.IPReservedLabel: strconv.FormatBool(tc.reserved)}
 			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 				Pods:    []*corev1.Pod{pod},
 				Subnets: []*kubeovnv1.Subnet{subnet},
@@ -1798,6 +1806,11 @@ func TestHandleDeletePodUsesInformerForIPCR(t *testing.T) {
 				c.ipsLister = kubeovnlister.NewIPLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 			}
 			client := c.config.KubeOvnClient.(*kubeovnfake.Clientset)
+			if tc.getErr != nil {
+				client.PrependReactor("get", "ips", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.getErr
+				})
+			}
 			c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
 			_, _, _, err = c.ipam.GetStaticAddress(podKey, portName, "10.0.0.2", nil, subnet.Name, false)
 			require.NoError(t, err)
@@ -1805,16 +1818,23 @@ func TestHandleDeletePodUsesInformerForIPCR(t *testing.T) {
 			storeDeletingPod(c, pod)
 			client.ClearActions()
 
-			require.NoError(t, c.handleDeletePod(podKey))
-			assert.Empty(t, c.ipam.GetPodAddress(podKey))
+			require.ErrorIs(t, c.handleDeletePod(podKey), tc.getErr)
 			actions := client.Actions()
-			if tc.cacheHit {
-				require.Len(t, actions, 1)
-				require.True(t, actions[0].Matches("delete", "ips"))
-				assert.Equal(t, portName, actions[0].(k8stesting.DeleteAction).GetName())
-			} else {
-				assert.Empty(t, actions)
+			if !tc.cacheHit {
+				require.NotEmpty(t, actions)
+				require.True(t, actions[0].Matches("get", "ips"))
+				assert.Equal(t, portName, actions[0].(k8stesting.GetAction).GetName())
+				actions = actions[1:]
 			}
+			if tc.reserved || tc.getErr != nil {
+				assert.Empty(t, actions)
+				assert.Len(t, c.ipam.GetPodAddress(podKey), 1)
+				return
+			}
+			require.Len(t, actions, 1)
+			require.True(t, actions[0].Matches("delete", "ips"))
+			assert.Equal(t, portName, actions[0].(k8stesting.DeleteAction).GetName())
+			assert.Empty(t, c.ipam.GetPodAddress(podKey))
 		})
 	}
 }
@@ -1874,7 +1894,9 @@ func TestHandleDeletePodPreservesSameNameVIPAfterAllocationFailure(t *testing.T)
 
 	require.NoError(t, fc.fakeController.handleDeletePod("default/app-vip"))
 
-	assert.Empty(t, client.Actions())
+	actions := client.Actions()
+	require.Len(t, actions, 1)
+	assert.True(t, actions[0].Matches("get", "ips"))
 	ipamSubnet := fc.fakeController.ipam.Subnets[subnet.Name]
 	assert.Equal(t, pod.Name, ipamSubnet.V4IPToPod[vipV4])
 	assert.Equal(t, pod.Name, ipamSubnet.MacToPod[vipMac])
