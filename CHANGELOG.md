@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.17.3 (2026-12-07)
+
+ * [ff4605c5d](https://github.com/kubeovn/kube-ovn/commit/ff4605c5d2a30d73ef4ab4eb85526d9c070f2300) release v1.17.3
+ * [fc127a5a7](https://github.com/kubeovn/kube-ovn/commit/fc127a5a7ab6071f7d52a7c850a7cdda24a93959) [release-1.17] fix(controller): reclaim leaked IPAM allocations on pod deletion (#8256)
+ * [95ae3ebbd](https://github.com/kubeovn/kube-ovn/commit/95ae3ebbdd594b5cbf11ee581b519c5774d220ea) [release-1.17] ci: fix Talos KVM setup and registry mirroring (#8253)
+ * [189af2f02](https://github.com/kubeovn/kube-ovn/commit/189af2f02085dd4bad9232374038fa9b66c7c12f) [release-1.17] fix: enable MAC learning fallback by default (#8243)
+ * [d19af227f](https://github.com/kubeovn/kube-ovn/commit/d19af227fc8367ee2ee57a9ae003dfab58503096) [release-1.17] fix(controller): prioritize SecurityGroup base ACLs over user rules (#8237)
+ * [e8eef3bcb](https://github.com/kubeovn/kube-ovn/commit/e8eef3bcb2034bf11f6ead52c2a25cf70b569b66) chore(deps): update module golang.org/x/crypto to v0.60.0 (release-1.17) (#8231)
+ * [538e99a14](https://github.com/kubeovn/kube-ovn/commit/538e99a14ef3ca674a6014d30bff295044deb229) [release-1.17] fix(controller): restore IPv6 addresses of Vips and OvnEips in InitIPAM (#8224)
+ * [69ccf80f3](https://github.com/kubeovn/kube-ovn/commit/69ccf80f32282daf60da1350990eb59d0230116d) [release-1.17] fix(controller): attach vpc-dns to the vpc subnet in non-primary cni mode (#8222)
+ * [1cf1255e8](https://github.com/kubeovn/kube-ovn/commit/1cf1255e8a1e2c19e362c0eb4a6ab2ae54e622d8) [release-1.17] fix(vpc-nat-gw): flush conntrack when deleting a SNAT rule (#8220)
+ * [2e84c0710](https://github.com/kubeovn/kube-ovn/commit/2e84c0710cc971c43995f06fcb6ddb36918c6f79) [release-1.17] fix(cni): restore subnet routes when the gateway returns (#8217)
+ * [3297b4898](https://github.com/kubeovn/kube-ovn/commit/3297b4898e6bba18e38e83bef87845bd6e9a6862) [release-1.17] fix(controller): ignore stale SwitchLBRule delete events (#8215)
+ * [7454d84f3](https://github.com/kubeovn/kube-ovn/commit/7454d84f398f73a98057396fc2de994e30e897a0) [release-1.17] fix: reconcile IP subnet labels on controller upgrade (#8206)
+ * [850691117](https://github.com/kubeovn/kube-ovn/commit/850691117e707c75a7388dfddf08afee7b718c56) fix(controller): remove empty DNAT load balancers (#8092) (#8210)
+ * [6c1902b9c](https://github.com/kubeovn/kube-ovn/commit/6c1902b9c4125653e874038863d0d6ce526e63b7) fix(daemon): parse gateway node entries with strings.Cut for IPv6 (#8197)
+ * [5e5192870](https://github.com/kubeovn/kube-ovn/commit/5e51928708417e196669cbe5907b0c2a39cc9a80) [release-1.17] feat(gateway): bypass conntrack for overlay tunnels (#8189)
+ * [2b5226d61](https://github.com/kubeovn/kube-ovn/commit/2b5226d616f19b55ec7111b930a93f1aa6178459) [release-1.17] fix(controller): delete external gateway switch by configured name (#8185)
+ * [376f25932](https://github.com/kubeovn/kube-ovn/commit/376f259325e89e12b36ef56318b705461e0e2124) [release-1.17] fix(controller): let users configure VPC egress gateway metrics scraping (#8187)
+ * [4a9affc57](https://github.com/kubeovn/kube-ovn/commit/4a9affc57c9bcd18d4f5fc5035822d73036f8dbe) [release-1.17] fix(daemon): set ProviderNetwork NICs unmanaged through an optional NetworkManager helper (#8183)
+ * [ca555b29e](https://github.com/kubeovn/kube-ovn/commit/ca555b29edd7754484e28976826a613bf4868df1) [release-1.17] feat(chart): expose mac learning fallback (#8181)
+ * [4b656d88e](https://github.com/kubeovn/kube-ovn/commit/4b656d88ef6b11d04a824c00e28233f910021c49) [release-1.17] revert(underlay): remove VLAN interface preservation (#8175)
+ * [397f9edfc](https://github.com/kubeovn/kube-ovn/commit/397f9edfcc75d667719b47aa927a0f6b22ae1a48) prepare for next release
+
+### Contributors
+
+ * renovate[bot]
+ * zhangzujian
+ * zhongxie
+ * 张祖建
+
 ## v1.17.2 (2026-11-29)
 
  * [d8827f41c](https://github.com/kubeovn/kube-ovn/commit/d8827f41c98fb2244fd88a7b42abbf6e8ac9a9d7) release v1.17.2
@@ -888,6 +919,34 @@
  * zbb88888
  * zhangzujian
  * zhaoxuan
+ * 张祖建
+
+## v1.16.22 (2026-12-07)
+
+ * [1b1056965](https://github.com/kubeovn/kube-ovn/commit/1b1056965bc16c5e597759fa39e1ae6212c63087) release v1.16.22
+ * [8ad946418](https://github.com/kubeovn/kube-ovn/commit/8ad94641805835f9003da00974a200e247b6fcf5) [release-1.16] fix(controller): reclaim leaked IPAM allocations on pod deletion (#8255)
+ * [ba7d025ba](https://github.com/kubeovn/kube-ovn/commit/ba7d025badee69399da4a1a743617da7d9dfb3e9) [release-1.16] ci: fix Talos KVM setup and registry mirroring (#8252)
+ * [7309684b0](https://github.com/kubeovn/kube-ovn/commit/7309684b0ca8fdcfa130f537b824e83919c952e5) [release-1.16] fix: enable MAC learning fallback by default (#8244)
+ * [848031d81](https://github.com/kubeovn/kube-ovn/commit/848031d81d0556b4e3f877da234d9532263ea01f) [release-1.16] fix(controller): prioritize SecurityGroup base ACLs over user rules (#8238)
+ * [f70f99edd](https://github.com/kubeovn/kube-ovn/commit/f70f99edd3e0075d94ef875ad9258588b6faac42) chore(deps): update module golang.org/x/crypto to v0.60.0 (release-1.16) (#8232)
+ * [8535b5b30](https://github.com/kubeovn/kube-ovn/commit/8535b5b30588b824b7a16ebd18a2eb07d5059151) [release-1.16] fix(controller): attach vpc-dns to the vpc subnet in non-primary cni mode (#8223)
+ * [10671c9aa](https://github.com/kubeovn/kube-ovn/commit/10671c9aa4808d466ac5947a4b0f399e4bf48b70) [release-1.16] fix(vpc-nat-gw): flush conntrack when deleting a SNAT rule (#8221)
+ * [b3fc36979](https://github.com/kubeovn/kube-ovn/commit/b3fc36979da6a8a02c8bd16468a00aec307033c6) [release-1.16] fix(cni): restore subnet routes when the gateway returns (#8218)
+ * [0ee05b227](https://github.com/kubeovn/kube-ovn/commit/0ee05b2278684134187a7d99b9adb51f8511a61a) [release-1.16] fix(controller): ignore stale SwitchLBRule delete events (#8216)
+ * [f69c3e6a8](https://github.com/kubeovn/kube-ovn/commit/f69c3e6a842a32389f0df279d87535046c6add3b) [release-1.16] fix: reconcile IP subnet labels on controller upgrade (#8205)
+ * [cb301db1d](https://github.com/kubeovn/kube-ovn/commit/cb301db1de7be835eb2d1643072016fd091997da) fix(controller): remove empty DNAT load balancers (#8211)
+ * [2e9562213](https://github.com/kubeovn/kube-ovn/commit/2e9562213a1c20d6a78bb057db20af19852c4fba) fix(daemon): parse gateway node entries with strings.Cut for IPv6 (#8198)
+ * [57944f6d1](https://github.com/kubeovn/kube-ovn/commit/57944f6d18855414a6175fe3fe7b30354c55773c) [release-1.16] fix(controller): delete external gateway switch by configured name (#8186)
+ * [e87900b41](https://github.com/kubeovn/kube-ovn/commit/e87900b410079ba5a0cd8ecbc71f628d04164143) [release-1.16] feat(chart): expose mac learning fallback (#8182)
+ * [5b18df035](https://github.com/kubeovn/kube-ovn/commit/5b18df035336f5a7b5311caf1daafc3eaab4a950) [release-1.16] revert(underlay): remove VLAN interface preservation (#8174)
+ * [c01fdddfc](https://github.com/kubeovn/kube-ovn/commit/c01fdddfc6091f53e98564f06f509e60b78de24c) [release-1.16] fix(underlay): wait for localnet patch port before IPv6 DAD (#8169)
+ * [4d6494590](https://github.com/kubeovn/kube-ovn/commit/4d6494590432754a2886135b0f47f6ba1af25724) prepare for next release
+
+### Contributors
+
+ * renovate[bot]
+ * zhangzujian
+ * zhongxie
  * 张祖建
 
 ## v1.16.21 (2026-11-29)
