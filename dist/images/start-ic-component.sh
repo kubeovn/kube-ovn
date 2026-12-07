@@ -131,13 +131,14 @@ manager)
             --isICDBServer=true
     fi
 
+    nb_socket=/var/run/ovn/ovn_ic_nb_db.ctl
     for _ in {1..60}; do
-        if database_pidfile /var/run/ovn/ovn_ic_nb_db.pid running; then
+        if ovn-appctl -T 1 -t "$nb_socket" version >/dev/null 2>&1; then
             break
         fi
         sleep 1
     done
-    database_pidfile /var/run/ovn/ovn_ic_nb_db.pid running || {
+    ovn-appctl -T 1 -t "$nb_socket" version >/dev/null || {
         echo "IC NB did not become ready for compatibility initialization" >&2
         exit 1
     }

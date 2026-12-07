@@ -33,14 +33,29 @@ ovn-appctl() {
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
-    def test_ic_database_uses_tls_listener_when_enabled(self):
+    def test_ic_database_restarts_with_the_configured_listener(self):
         for component, port in (("nb", 6645), ("sb", 6646)):
-            for ssl in (False, True):
-                with self.subTest(component=component, ssl=ssl):
-                    result, commands, _ = self.run_start("", ssl, component=component, ic=True)
-                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-                    self.assertEqual(f"--remote=pssl:{port}:[192.0.2.1]" in commands, ssl)
-                    self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in commands, not ssl)
+            for pod_ip in ("192.0.2.1", "2001:db8::1"):
+                for ssl in (False, True):
+                    with self.subTest(component=component, pod_ip=pod_ip, ssl=ssl):
+                        result, commands, _ = self.run_start("", ssl, component=component, ic=True,
+                                                             pod_ip=pod_ip, previous_socket_ready=True)
+                        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                        self.assertEqual(f"--remote=pssl:{port}:[{pod_ip}]" in commands, ssl)
+                        self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in commands, not ssl)
+                        shutdown = f"/ovn_ic_{component}_db.ctl exit"
+                        self.assertLess(commands.index(shutdown), commands.index(f"start_ic_{component}_ovsdb"))
+
+    def test_ic_manager_waits_for_the_nb_socket(self):
+        for socket_ready in (False, True):
+            with self.subTest(socket_ready=socket_ready):
+                result, commands, _ = self.run_start("", ssl=True, component="manager", ic=True,
+                                                     previous_socket_ready=socket_ready)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertRegex(commands, r"ovn-appctl -T 1 -t \S+/ovn_ic_nb_db\.ctl version")
+                self.assertEqual("ts-add ts" in commands, socket_ready)
+                if socket_ready:
+                    self.assertIn("--private-key=/var/run/tls/key", commands)
 
     def run_healthcheck(self, addresses, databases, component="all", socket_ready=True):
         with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
@@ -102,7 +117,7 @@ esac
             return result, log.read_text()
 
     def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
-                  previous_socket_ready=None, ic=False):
+                  previous_socket_ready=None, ic=False, pod_ip=None):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -158,10 +173,10 @@ case "$name" in
             db=${name#ovn-}
             [[ " $* " == *" --db=unix:$TEST_RUN_DIR/ovn${db%ctl}_db.sock "* ]]
         fi ;;
-    sleep) exit 75 ;;
+    sleep|tail) exit 75 ;;
 esac
 '''
-            for name in ("ovn-ctl", "ovsdb-tool", "ovsdb-client", "ovn-nbctl", "ovn-sbctl", "ovn-appctl", "kube-ovn-leader-checker", "getent", "kube-ovn-tls-reload.sh", "sleep"):
+            for name in ("ovn-ctl", "ovsdb-tool", "ovsdb-client", "ovn-nbctl", "ovn-sbctl", "ovn-ic-nbctl", "ovn-appctl", "kube-ovn-leader-checker", "getent", "kube-ovn-tls-reload.sh", "sleep", "tail"):
                 executable = bin_dir / name
                 executable.write_text(stub)
                 executable.chmod(0o755)
@@ -188,12 +203,13 @@ esac
                        TEST_RUN_DIR=str(run_dir), TEST_DB_PEER=peer, TEST_DB_FILE_PREFIX=db_file_prefix,
                        TEST_DB_COMMAND_PREFIX="ic_" if ic else "", TEST_DB_LEADER=str(leader).lower(),
                        OVN_CENTRAL_COMPONENT=component, OVN_IC_COMPONENT=component,
-                       POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
+                       POD_IP=pod_ip or addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
+                       ENABLE_OVN_LEADER_CHECK="false" if ic and component == "manager" else "true",
                        DEBUG_WRAPPER="valgrind", PREVIOUS_SOCKET_READY=str(previous_socket_ready).lower(),
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
             with socket.socket(socket.AF_UNIX) as control:
-                if previous_socket_ready is not None:
+                if previous_socket_ready is not None and component in ("nb", "sb"):
                     (run_dir / f"{db_file_prefix}{component}_db.pid").write_text("303\n")
                     control.bind(str(run_dir / f"{db_file_prefix}{component}_db.ctl"))
                 result = subprocess.run(["bash", str(startup)], env=env,
