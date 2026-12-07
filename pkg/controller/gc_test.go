@@ -221,6 +221,55 @@ func TestGcLoadBalancerKeepsLegacyRowWhenDnatAppearsAfterList(t *testing.T) {
 	}
 }
 
+func TestGcLoadBalancerRechecksDnatOwnerBeforeDeleting(t *testing.T) {
+	const name, vpc = "ordinary-dnat", "test-vpc"
+	fc, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.EnableOvnLB = true
+	client := c.config.KubeOvnClient.KubeovnV1().OvnDnatRules()
+	// A DNAT can derive its VPC from the target IP before its status records it.
+	dnat := &kubeovnv1.OvnDnatRule{Name: name, UID: "new-uid"}
+	row := ovnnb.LoadBalancer{Name: name, ExternalIDs: dnatLoadBalancerExternalIDs(dnat, vpc)}
+	fc.mockOvnClient.EXPECT().DeleteChassisTemplateVariables(gomock.Any()).Return(nil)
+	fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+		// The rule reaches the API before its informer sees the creation.
+		_, err := client.Create(t.Context(), dnat, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.True(t, filter(&row))
+		return []ovnnb.LoadBalancer{row}, nil
+	})
+	require.NoError(t, c.gcLoadBalancer())
+}
+
+func TestGcLoadBalancerRechecksServiceOwnerBeforeDeleting(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.EnableOvnLB = true
+	svc := &corev1.Service{
+		Name: "service", Namespace: "default", UID: "new-uid",
+		Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"},
+	}
+	row := ovnnb.LoadBalancer{Name: "service-lb", ExternalIDs: map[string]string{
+		"vendor": util.CniTypeName, serviceLBOwnerKindID: serviceLBOwnerKind,
+		serviceLBOwnerExternalID: string(svc.UID), serviceLBNameExternalID: svc.Name,
+		serviceLBNamespaceID: svc.Namespace, serviceLBVersionID: serviceLBVersion,
+	}}
+	orphan := ovnnb.LoadBalancer{Name: "previous-service-lb", ExternalIDs: maps.Clone(row.ExternalIDs)}
+	orphan.ExternalIDs[serviceLBOwnerExternalID] = "old-uid"
+	fc.mockOvnClient.EXPECT().DeleteChassisTemplateVariables(gomock.Any()).Return(nil)
+	fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+		_, err := c.config.KubeClient.CoreV1().Services(svc.Namespace).Create(t.Context(), svc, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.True(t, filter(&row))
+		require.True(t, filter(&orphan))
+		return []ovnnb.LoadBalancer{row, orphan}, nil
+	})
+	fc.mockOvnClient.EXPECT().DeleteLoadBalancerIfUnchanged(&orphan).Return(true, nil)
+	require.NoError(t, c.gcLoadBalancer())
+}
+
 func TestGcLoadBalancerContinuesAfterLegacyVpcStatusConflict(t *testing.T) {
 	const vpcName, lbName = "vpc1", "vpc-vpc1-tcp-load"
 	vpc := vipAttachTestVpc(vpcName, lbName)

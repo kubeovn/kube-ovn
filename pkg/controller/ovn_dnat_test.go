@@ -78,13 +78,13 @@ func TestAddDnatRule_RecordsObjectOwner(t *testing.T) {
 	ctrl, nbClient := newDnatDeletionController(t, dnat)
 	require.NoError(t, nbClient.CreateLogicalRouter(dnat.Spec.Vpc))
 
-	require.NoError(t, ctrl.AddDnatRule(dnat.Spec.Vpc, dnat.Name, "10.0.0.10", "10.0.1.5", "2222", "22", "tcp", string(dnat.UID)))
+	require.NoError(t, ctrl.addDnatRule(dnat.Spec.Vpc, dnat.Name, "tcp", string(dnat.UID), map[string]string{"10.0.0.10:2222": "10.0.1.5:22"}))
 	lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
 	require.NoError(t, err)
 	require.Equal(t, dnatLoadBalancerExternalIDs(dnat, dnat.Spec.Vpc), lb.ExternalIDs)
 
 	// Reconciliation is idempotent and preserves the same ownership identity.
-	require.NoError(t, ctrl.AddDnatRule(dnat.Spec.Vpc, dnat.Name, "10.0.0.10", "10.0.1.5", "2222", "22", "tcp", string(dnat.UID)))
+	require.NoError(t, ctrl.addDnatRule(dnat.Spec.Vpc, dnat.Name, "tcp", string(dnat.UID), map[string]string{"10.0.0.10:2222": "10.0.1.5:22"}))
 	lb, err = nbClient.GetLoadBalancer(dnat.Name, false)
 	require.NoError(t, err)
 	require.Equal(t, dnatLoadBalancerExternalIDs(dnat, dnat.Spec.Vpc), lb.ExternalIDs)
@@ -92,8 +92,11 @@ func TestAddDnatRule_RecordsObjectOwner(t *testing.T) {
 
 func TestDnatOwnershipRespectsLegacySwitchReferences(t *testing.T) {
 	const vpc, name, subnet = "test-vpc", "vpc-test-vpc-tcp-load", "test-subnet"
-	const serviceVIP, backend = "10.96.0.10:80", "10.0.0.2:8080"
-	dnat := &kubeovnv1.OvnDnatRule{Name: name, UID: "dnat-uid", Spec: kubeovnv1.OvnDnatRuleSpec{Vpc: vpc}}
+	const dnatVIP, dnatBackend = "10.0.0.10:2222", "10.0.1.5:22"
+	dnat := &kubeovnv1.OvnDnatRule{
+		Name: name, UID: "dnat-uid",
+		Status: kubeovnv1.OvnDnatRuleStatus{Vpc: vpc, V4Eip: "10.0.0.10", V4Ip: "10.0.1.5", ExternalPort: "2222", InternalPort: "22"},
+	}
 	for _, tc := range []struct {
 		name      string
 		backfill  bool
@@ -109,7 +112,7 @@ func TestDnatOwnershipRespectsLegacySwitchReferences(t *testing.T) {
 			require.NoError(t, nb.CreateBareLogicalSwitch(subnet))
 			require.NoError(t, nb.CreateLoadBalancer(name, "tcp"))
 			if tc.populated {
-				require.NoError(t, nb.LoadBalancerAddVip(name, serviceVIP, backend))
+				require.NoError(t, nb.LoadBalancerAddVip(name, dnatVIP, dnatBackend))
 			}
 			require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(subnet, ovsdb.MutateOperationInsert, name))
 
@@ -117,14 +120,14 @@ func TestDnatOwnershipRespectsLegacySwitchReferences(t *testing.T) {
 				if tc.backfill {
 					return ctrl.ensureDnatLoadBalancerOwner(dnat, vpc)
 				}
-				return ctrl.AddDnatRule(vpc, name, "10.0.0.10", "10.0.1.5", "2222", "22", "tcp", string(dnat.UID))
+				return ctrl.addDnatRule(vpc, name, "tcp", string(dnat.UID), map[string]string{dnatVIP: dnatBackend})
 			}
 			if tc.populated {
 				require.ErrorContains(t, claim(), "timed out")
 				lb, err := nb.GetLoadBalancer(name, false)
 				require.NoError(t, err)
 				require.False(t, ovs.LoadBalancerHasOwnerMetadata(lb))
-				require.Equal(t, map[string]string{serviceVIP: backend}, lb.Vips)
+				require.Equal(t, map[string]string{dnatVIP: dnatBackend}, lb.Vips)
 				ls, err := nb.GetLogicalSwitch(subnet, false)
 				require.NoError(t, err)
 				require.Equal(t, []string{lb.UUID}, ls.LoadBalancer)
@@ -146,6 +149,59 @@ func TestDnatOwnershipRespectsLegacySwitchReferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDnatClaimPreservesUnrecognizedVIPAndBackfillsDualStack(t *testing.T) {
+	t.Parallel()
+
+	const vpc, name = "test-vpc", "vpc-test-vpc-tcp-load"
+	const serviceVIP, serviceBackend = "10.96.0.10:80", "10.0.0.2:8080"
+	dnat := &kubeovnv1.OvnDnatRule{
+		Name: name, UID: "dnat-uid",
+		Status: kubeovnv1.OvnDnatRuleStatus{
+			Vpc: vpc, V4Eip: "10.0.0.10", V6Eip: "fd00::10", V4Ip: "10.0.1.5", V6Ip: "fd00:1::5",
+			ExternalPort: "2222", InternalPort: "22", Ready: true,
+		},
+	}
+	ctrl, nb := newDnatDeletionController(t, dnat)
+	require.NoError(t, nb.CreateLogicalRouter(vpc))
+	require.NoError(t, nb.CreateLoadBalancer(name, "tcp"))
+	require.NoError(t, nb.LogicalRouterUpdateLoadBalancers(vpc, ovsdb.MutateOperationInsert, name))
+	require.NoError(t, nb.CreateBareLogicalSwitch("legacy-subnet"))
+	require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers("legacy-subnet", ovsdb.MutateOperationInsert, name))
+	vips := map[string]string{"10.0.0.10:2222": "10.0.1.5:22", "[fd00::10]:2222": "[fd00:1::5]:22"}
+	for vip, backend := range vips {
+		require.NoError(t, nb.LoadBalancerAddVip(name, vip, backend))
+	}
+	require.NoError(t, nb.LoadBalancerAddVip(name, serviceVIP, serviceBackend))
+	before, err := nb.GetLoadBalancer(name, false)
+	require.NoError(t, err)
+	require.ErrorContains(t, ctrl.addDnatRule(vpc, name, "tcp", string(dnat.UID), vips), serviceVIP)
+	require.ErrorContains(t, ctrl.ensureDnatLoadBalancerOwner(dnat, vpc), serviceVIP)
+	unchanged, err := nb.GetLoadBalancer(name, false)
+	require.NoError(t, err)
+	require.Equal(t, before, unchanged)
+
+	require.NoError(t, nb.LoadBalancerDeleteVip(name, serviceVIP, true))
+	require.ErrorContains(t, ctrl.addDnatRule(vpc, name, "udp", string(dnat.UID), vips), "has protocol tcp")
+	wrongProtocol := dnat.DeepCopy()
+	wrongProtocol.Status.Protocol = "udp"
+	require.ErrorContains(t, ctrl.ensureDnatLoadBalancerOwner(wrongProtocol, vpc), "has protocol tcp")
+	stillAttached, err := nb.GetLogicalSwitch("legacy-subnet", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{before.UUID}, stillAttached.LoadBalancer)
+
+	require.NoError(t, ctrl.ensureDnatLoadBalancerOwner(dnat, vpc))
+	claimed, err := nb.GetLoadBalancer(name, false)
+	require.NoError(t, err)
+	require.True(t, dnatLoadBalancerOwns(dnat, vpc, claimed))
+	require.Equal(t, vips, claimed.Vips)
+	switchRow, err := nb.GetLogicalSwitch("legacy-subnet", false)
+	require.NoError(t, err)
+	require.Empty(t, switchRow.LoadBalancer)
+	router, err := nb.GetLogicalRouter(vpc, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{claimed.UUID}, router.LoadBalancer)
 }
 
 func TestHandleDelOvnDnatRule_PreservesDifferentObjectOwner(t *testing.T) {
@@ -216,14 +272,14 @@ func TestHandleUpdateOvnDnatRule_DeleteRemovesLBAndFinalizer(t *testing.T) {
 	ctrl.OVNNbClient = nbClient
 	ctrl.OVNNbTables = nbClient
 	require.NoError(t, nbClient.CreateLogicalRouter(dnat.Status.Vpc))
-	require.NoError(t, ctrl.AddDnatRule(dnat.Status.Vpc, dnat.Name, dnat.Status.V4Eip, "10.0.1.5", dnat.Status.ExternalPort, "22", "tcp", ""))
-	require.NoError(t, ctrl.AddDnatRule(dnat.Status.Vpc, dnat.Name, dnat.Status.V6Eip, "fd00:1::5", dnat.Status.ExternalPort, "22", "tcp", ""))
+	require.NoError(t, ctrl.addDnatRule(dnat.Status.Vpc, dnat.Name, "tcp", "", map[string]string{net.JoinHostPort(dnat.Status.V4Eip, dnat.Status.ExternalPort): "10.0.1.5:22"}))
+	require.NoError(t, ctrl.addDnatRule(dnat.Status.Vpc, dnat.Name, "tcp", "", map[string]string{net.JoinHostPort(dnat.Status.V6Eip, dnat.Status.ExternalPort): "[fd00:1::5]:22"}))
 	lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
 	require.NoError(t, err)
 	require.Len(t, lb.Vips, 2)
 
 	const otherLB = "other-dnat"
-	require.NoError(t, ctrl.AddDnatRule(dnat.Status.Vpc, otherLB, "10.0.0.11", "10.0.1.6", "80", "8080", "tcp", ""))
+	require.NoError(t, ctrl.addDnatRule(dnat.Status.Vpc, otherLB, "tcp", "", map[string]string{"10.0.0.11:80": "10.0.1.6:8080"}))
 	other, err := nbClient.GetLoadBalancer(otherLB, false)
 	require.NoError(t, err)
 
@@ -551,7 +607,7 @@ func TestHandleUpdateOvnDnatRule_LoadBalancerChangesBeforeCleanup(t *testing.T) 
 	}
 	ctrl, nbClient := newDnatDeletionController(t, dnat)
 	require.NoError(t, nbClient.CreateLogicalRouter(dnat.Status.Vpc))
-	require.NoError(t, ctrl.AddDnatRule(dnat.Status.Vpc, dnat.Name, dnat.Status.V4Eip, "10.0.1.5", dnat.Status.ExternalPort, "22", "tcp", ""))
+	require.NoError(t, ctrl.addDnatRule(dnat.Status.Vpc, dnat.Name, "tcp", "", map[string]string{net.JoinHostPort(dnat.Status.V4Eip, dnat.Status.ExternalPort): "10.0.1.5:22"}))
 	lb, err := nbClient.GetLoadBalancer(dnat.Name, false)
 	require.NoError(t, err)
 

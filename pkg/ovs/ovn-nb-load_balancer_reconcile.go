@@ -91,8 +91,7 @@ func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBala
 	}
 	row := &loadBalancerReconcileRow{original: observed, desired: desired}
 	c.pruneResourceLoadBalancerMappings(row)
-	guards, err := c.Where(observed).Wait(ovsdb.WaitConditionEqual, new(0), observed,
-		&observed.Name, &observed.Protocol, &observed.ExternalIDs, &observed.Vips, &observed.IPPortMappings, &observed.HealthCheck)
+	guards, err := c.loadBalancerSnapshotWait(observed)
 	if err != nil {
 		return logFmt("guard VIP cleanup on load balancer %s: %w", observed.Name, err)
 	}

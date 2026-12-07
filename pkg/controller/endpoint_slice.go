@@ -695,14 +695,17 @@ func (c *Controller) deleteServiceEndpointVIP(reconcileCtx *endpointSliceReconci
 	if reconcileCtx.lbReconciliation != nil {
 		return c.planServiceEndpointVIP(reconcileCtx, state)
 	}
-	if err := c.OVNNbClient.LoadBalancerDeleteVip(state.lb, state.vip, true); err != nil {
-		return fmt.Errorf("delete vip %s from load balancer %s: %w", state.vip, state.lb, err)
+	lb, err := c.OVNNbClient.GetLoadBalancer(state.lb, true)
+	if err != nil {
+		return fmt.Errorf("get load balancer %s for vip %s: %w", state.lb, state.vip, err)
+	}
+	if serviceMayDeleteVIP(reconcileCtx.service, lb) {
+		if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, []string{state.vip}); err != nil {
+			return fmt.Errorf("delete vip %s from load balancer %s: %w", state.vip, state.lb, err)
+		}
 	}
 	if err := c.deleteServiceLBMigrationVIP(reconcileCtx.service, state.port.Protocol, state.lb, state.vip, reconcileCtx.vpc, state.trafficClass); err != nil {
 		return fmt.Errorf("delete migrated vip %s: %w", state.vip, err)
-	}
-	if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(state.lb, state.vip); err != nil {
-		return fmt.Errorf("delete ip port mapping for vip %s from load balancer %s: %w", state.vip, state.lb, err)
 	}
 	return nil
 }

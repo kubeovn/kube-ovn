@@ -12,6 +12,7 @@ import (
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func newResourceLoadBalancerTestClient(t *testing.T) *OVNNbClient {
@@ -142,6 +143,41 @@ func TestReconcileResourceLoadBalancersProtectsLegacyNameCollisions(t *testing.T
 	emptyLegacy, err := nbClient.GetLoadBalancer("empty-legacy", true)
 	require.NoError(t, err)
 	require.Nil(t, emptyLegacy)
+}
+
+func TestLoadBalancerVIPMigrationPreservesConcurrentOwner(t *testing.T) {
+	nb := newResourceLoadBalancerTestClient(t)
+	const target, legacy, sameOwner, foreign, ownerUID = "service", "legacy", "other-service-family", "foreign", "service-uid"
+	const vip, backend = "10.96.0.20:80", "10.0.0.2:8080"
+	owner := map[string]string{LoadBalancerOwnerKindExternalID: "service", LoadBalancerOwnerUIDExternalID: ownerUID}
+	for name, ids := range map[string]map[string]string{
+		target: owner, sameOwner: owner, legacy: {"vendor": util.CniTypeName}, foreign: {"vendor": "other"},
+	} {
+		require.NoError(t, nb.ReconcileLoadBalancer(LoadBalancerConfig{Name: name, Protocol: "tcp", ExternalIDs: ids}))
+		if name != target {
+			require.NoError(t, nb.LoadBalancerAddVip(name, vip, backend))
+		}
+	}
+	candidates := []string{legacy, sameOwner, foreign}
+	var plan loadBalancerMigrationPlan
+	require.NoError(t, nb.planLoadBalancerVIPMigration(&plan, target, vip, []string{backend}, vip, candidates, nil))
+	require.NoError(t, nb.SetLoadBalancerExternalIDs(legacy, map[string]string{
+		LoadBalancerOwnerKindExternalID: "ovndnatrule", LoadBalancerOwnerUIDExternalID: "dnat-uid",
+	}))
+	require.ErrorContains(t, nb.Transact("stale-vip-migration", append(plan.guards, plan.writes...)), "timed out")
+	lb, err := nb.GetLoadBalancer(target, false)
+	require.NoError(t, err)
+	require.Empty(t, lb.Vips)
+
+	require.NoError(t, nb.LoadBalancerMigrateVIP(target, vip, []string{backend}, vip, candidates...))
+	for _, name := range []string{target, legacy, foreign} {
+		lb, err := nb.GetLoadBalancer(name, false)
+		require.NoError(t, err)
+		require.Equal(t, backend, lb.Vips[vip])
+	}
+	lb, err = nb.GetLoadBalancer(sameOwner, false)
+	require.NoError(t, err)
+	require.Empty(t, lb.Vips)
 }
 
 func TestLogicalSwitchLegacyLoadBalancerAttachmentChecksOwnership(t *testing.T) {

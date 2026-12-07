@@ -1013,12 +1013,13 @@ func TestDeleteServiceLBMigrationVIPSkipsMissingLoadBalancers(t *testing.T) {
 	current := serviceScopedLBNameForTrafficClassAndFamily(svc, corev1.ProtocolTCP, serviceLBInternalTraffic, "ipv4")
 	base := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBInternalTraffic)
 	ipv6 := serviceScopedLBNameForTrafficClassAndFamily(svc, corev1.ProtocolTCP, serviceLBInternalTraffic, "ipv6")
+	legacyRow := &ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer, ExternalIDs: map[string]string{}, Vips: map[string]string{"10.96.0.10:80": "10.0.0.2:8080"}, IPPortMappings: map[string]string{}}
 	gomock.InOrder(
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(legacy.TCPLoadBalancer).Return(true, nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerDeleteVip(legacy.TCPLoadBalancer, "10.96.0.10:80", true).Return(nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(legacy.TCPSessLoadBalancer).Return(false, nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(base).Return(false, nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(ipv6).Return(false, nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPLoadBalancer, true).Return(legacyRow, nil),
+		fake.mockOvnClient.EXPECT().DeleteLoadBalancerVIPsIfUnchanged(legacyRow, []string{"10.96.0.10:80"}).Return(nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPSessLoadBalancer, true).Return(nil, nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(base, true).Return(nil, nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(ipv6, true).Return(nil, nil),
 	)
 
 	if err := ctrl.deleteServiceLBMigrationVIP(svc, corev1.ProtocolTCP, current, "10.96.0.10:80", vpc, serviceLBInternalTraffic); err != nil {

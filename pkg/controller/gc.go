@@ -784,11 +784,61 @@ func (c *Controller) deleteGarbageCollectedLoadBalancers(filter func(*ovnnb.Load
 		return err
 	}
 	for i := range lbs {
-		if _, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(&lbs[i]); err != nil {
+		lb := &lbs[i]
+		live, err := c.loadBalancerOwnerPreventsGC(lb)
+		if err != nil {
+			return err
+		}
+		if live {
+			continue
+		}
+		if _, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(lb); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Workers can create an owned row after startup GC lists its informer objects.
+func (c *Controller) loadBalancerOwnerPreventsGC(lb *ovnnb.LoadBalancer) (bool, error) {
+	ids := lb.ExternalIDs
+	name, uid := ids[serviceLBNameExternalID], ids[serviceLBOwnerExternalID]
+	if name == "" || uid == "" {
+		return false, nil
+	}
+	kind := ids[serviceLBOwnerKindID]
+	if kind != dnatLBOwnerKind && !c.config.EnableOvnLB {
+		return false, nil
+	}
+
+	ctx := context.Background()
+	var owner metav1.Object
+	var err error
+	switch kind {
+	case dnatLBOwnerKind:
+		if dnatLoadBalancerExternalIDOwnerKey(lb) == "" {
+			return false, nil
+		}
+		owner, err = c.config.KubeOvnClient.KubeovnV1().OvnDnatRules().Get(ctx, name, metav1.GetOptions{})
+	case serviceLBOwnerKind:
+		owner, err = c.config.KubeClient.CoreV1().Services(ids[serviceLBNamespaceID]).Get(ctx, name, metav1.GetOptions{})
+	case switchLBRuleLBOwnerKind:
+		owner, err = c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(ctx, name, metav1.GetOptions{})
+	case routerLBRuleLBOwnerKind:
+		owner, err = c.config.KubeOvnClient.KubeovnV1().RouterLBRules().Get(ctx, name, metav1.GetOptions{})
+	default:
+		return false, nil
+	}
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get %s %s before garbage collecting load balancer %s: %w", kind, name, lb.Name, err)
+	}
+	if svc, ok := owner.(*corev1.Service); ok {
+		return serviceUsesScopedLB(svc) && serviceOwnsScopedLB(svc, lb), nil
+	}
+	return string(owner.GetUID()) == uid, nil
 }
 
 func (c *Controller) gcAddressSet() error {

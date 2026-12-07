@@ -38,9 +38,9 @@ const (
 	maxOVNLBSessionTimeout   = 65535
 	serviceTemplateVarRoot   = "kube_ovn_svc_"
 
-	serviceLBOwnerKind      = "service"
-	switchLBRuleLBOwnerKind = "switchlbrule"
-	routerLBRuleLBOwnerKind = "routerlbrule"
+	serviceLBOwnerKind      = ovs.LoadBalancerOwnerKindService
+	switchLBRuleLBOwnerKind = ovs.LoadBalancerOwnerKindSwitchLBRule
+	routerLBRuleLBOwnerKind = ovs.LoadBalancerOwnerKindRouterLBRule
 )
 
 type serviceLBOwner struct {
@@ -179,6 +179,10 @@ func (owner serviceLBOwner) ownsLoadBalancer(lb *ovnnb.LoadBalancer) bool {
 
 func serviceOwnsScopedLB(svc *v1.Service, lb *ovnnb.LoadBalancer) bool {
 	return serviceScopedLBOwner(svc).ownsLoadBalancer(lb)
+}
+
+func serviceMayDeleteVIP(svc *v1.Service, lb *ovnnb.LoadBalancer) bool {
+	return lb != nil && !ovs.LoadBalancerHasForeignVendor(lb) && (!ovs.LoadBalancerHasOwnerMetadata(lb) || serviceOwnsScopedLB(svc, lb))
 }
 
 func serviceUsesDistributedLB(svc *v1.Service) bool {
@@ -1079,14 +1083,14 @@ func (c *Controller) deleteServiceLBMigrationVIP(svc *v1.Service, protocol v1.Pr
 			continue
 		}
 		seen[legacyLB] = struct{}{}
-		exists, err := c.OVNNbClient.LoadBalancerExists(legacyLB)
+		lb, err := c.OVNNbClient.GetLoadBalancer(legacyLB, true)
 		if err != nil {
-			return fmt.Errorf("check old load balancer %s for vip %s: %w", legacyLB, vip, err)
+			return fmt.Errorf("get old load balancer %s for vip %s: %w", legacyLB, vip, err)
 		}
-		if !exists {
+		if !serviceMayDeleteVIP(svc, lb) {
 			continue
 		}
-		if err := c.OVNNbClient.LoadBalancerDeleteVip(legacyLB, vip, true); err != nil {
+		if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, []string{vip}); err != nil {
 			return fmt.Errorf("delete vip %s from old load balancer %s: %w", vip, legacyLB, err)
 		}
 	}
