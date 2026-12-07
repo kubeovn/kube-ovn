@@ -43,6 +43,18 @@ const (
 	routerLBRuleLBOwnerKind = "routerlbrule"
 )
 
+func loadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
+	return lb.ExternalIDs[serviceLBOwnerExternalID] != "" ||
+		lb.ExternalIDs[serviceLBOwnerKindID] != "" ||
+		lb.ExternalIDs[serviceLBNameExternalID] != "" ||
+		lb.ExternalIDs[serviceLBVersionID] != ""
+}
+
+func loadBalancerHasForeignVendor(lb *ovnnb.LoadBalancer) bool {
+	vendor := lb.ExternalIDs["vendor"]
+	return vendor != "" && vendor != util.CniTypeName
+}
+
 type serviceLBOwner struct {
 	kind      string
 	namespace string

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -69,6 +70,67 @@ func (c *OVNNbClient) ReconcileLoadBalancers(reconciliation LoadBalancerReconcil
 	}
 	if err := c.Transact("resource-lb-reconcile", ops); err != nil {
 		return fmt.Errorf("reconcile resource load balancers: %w", err)
+	}
+	return nil
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged removes VIPs from an observed load balancer.
+// A stale snapshot returns an error so the caller can recheck VIP ownership.
+func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
+	desired := cloneLoadBalancer(observed)
+	releasedEndpoints := make(set.Set[netip.AddrPort], len(vips))
+	for _, vip := range vips {
+		delete(desired.Vips, vip)
+		delete(desired.ExternalIDs, localExternalVIPKeyPrefix+vip)
+		if endpoint, err := netip.ParseAddrPort(vip); err == nil {
+			releasedEndpoints.Insert(endpoint)
+		}
+	}
+	if len(desired.Vips) == len(observed.Vips) && len(desired.ExternalIDs) == len(observed.ExternalIDs) {
+		return nil
+	}
+	row := &loadBalancerReconcileRow{original: observed, desired: desired}
+	c.pruneResourceLoadBalancerMappings(row)
+	guards, err := c.Where(observed).Wait(ovsdb.WaitConditionEqual, new(0), observed,
+		&observed.Name, &observed.Protocol, &observed.ExternalIDs, &observed.Vips, &observed.IPPortMappings, &observed.HealthCheck)
+	if err != nil {
+		return logFmt("guard VIP cleanup on load balancer %s: %w", observed.Name, err)
+	}
+
+	// Health checks are strong references and OVN collects an unreferenced row.
+	desired.HealthCheck = nil
+	for _, uuid := range observed.HealthCheck {
+		hc := &ovnnb.LoadBalancerHealthCheck{UUID: uuid}
+		if err := c.getResourceLoadBalancerHealthCheck(hc); err != nil {
+			if errors.Is(err, client.ErrNotFound) {
+				return fmt.Errorf("load balancer %s changed during VIP cleanup: health check %s: %w", observed.Name, uuid, err)
+			}
+			return logFmt("get health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
+		}
+		waitOps, err := c.Where(hc).Wait(ovsdb.WaitConditionEqual, new(0), hc, &hc.Vip)
+		if err != nil {
+			return logFmt("guard health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
+		}
+		guards = append(guards, waitOps...)
+		var released bool
+		if endpoint, err := netip.ParseAddrPort(hc.Vip); err == nil {
+			released = releasedEndpoints.Contains(endpoint)
+		} else {
+			released = slices.Contains(vips, hc.Vip)
+		}
+		if !released {
+			desired.HealthCheck = append(desired.HealthCheck, uuid)
+		}
+	}
+	ops, err := c.Where(observed).Update(desired, &desired.ExternalIDs, &desired.Vips, &desired.IPPortMappings, &desired.HealthCheck)
+	if err != nil {
+		return logFmt("plan VIP cleanup on load balancer %s: %w", observed.Name, err)
+	}
+	if err := c.Transact("legacy-lb-vip-cleanup", append(guards, ops...)); err != nil {
+		if _, stale := errors.AsType[*ovsdb.TimedOut](err); stale {
+			return fmt.Errorf("load balancer %s changed during VIP cleanup: %w", observed.Name, err)
+		}
+		return logFmt("delete VIPs from load balancer %s if unchanged: %w", observed.Name, err)
 	}
 	return nil
 }

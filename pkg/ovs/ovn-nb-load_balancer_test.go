@@ -290,6 +290,90 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerIfUnchanged() {
 	require.NoError(t, err)
 }
 
+func (suite *OvnClientTestSuite) testDeleteLoadBalancerVIPsIfUnchanged() {
+	t := suite.T()
+	t.Parallel()
+	nb := suite.ovnNBClient
+	const releasedVIP = "10.96.0.10:80"
+	const otherVIP = "10.96.0.10:81"
+	const backend = "10.0.0.2:8080"
+	for _, change := range []string{"ownership", "backends", "unrelated VIP"} {
+		t.Run(change, func(t *testing.T) {
+			name := "test-delete-observed-vips-" + change
+			require.NoError(t, nb.CreateLoadBalancer(name, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(name, releasedVIP, backend))
+			require.NoError(t, nb.LoadBalancerAddVip(name, otherVIP, backend))
+			observed, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+
+			switch change {
+			case "ownership":
+				require.NoError(t, nb.SetLoadBalancerExternalIDs(name, map[string]string{"owner": "new"}))
+			case "backends":
+				require.NoError(t, nb.LoadBalancerAddVip(name, releasedVIP, "10.0.0.3:8080"))
+			case "unrelated VIP":
+				require.NoError(t, nb.LoadBalancerAddVip(name, "10.96.0.11:80", backend))
+			}
+			before, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+			require.ErrorContains(t, nb.DeleteLoadBalancerVIPsIfUnchanged(observed, []string{releasedVIP}), "changed during VIP cleanup")
+			after, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+
+			require.NoError(t, nb.DeleteLoadBalancerVIPsIfUnchanged(after, []string{releasedVIP}))
+			remaining, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+			delete(before.Vips, releasedVIP)
+			require.Equal(t, before.Vips, remaining.Vips)
+		})
+	}
+
+	for _, change := range []string{"health check changed", "health check removed"} {
+		t.Run(change, func(t *testing.T) {
+			recorder := &transactionRecordingClient{Client: nb.Client}
+			cleanup := &OVNNbClient{Database: table.NewDatabase(recorder, nb.Timeout, table.RetryPolicy{})}
+			name := "test-delete-observed-vips-" + change
+			require.NoError(t, nb.CreateLoadBalancer(name, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(name, releasedVIP, backend))
+			require.NoError(t, nb.LoadBalancerAddVip(name, otherVIP, backend))
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(name, releasedVIP, nil))
+			observed, hc, err := nb.GetLoadBalancerHealthCheck(name, releasedVIP, false)
+			require.NoError(t, err)
+			require.NotNil(t, hc)
+			if change == "health check changed" {
+				hc.Vip = otherVIP
+				recorder.competingOps, err = nb.Where(hc).Update(hc, &hc.Vip)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, nb.LoadBalancerDeleteHealthCheck(name, hc.UUID))
+				require.Eventually(t, func() bool {
+					lb, err := nb.GetLoadBalancer(name, false)
+					return err == nil && len(lb.HealthCheck) == 0
+				}, time.Second, 10*time.Millisecond)
+			}
+
+			err = cleanup.DeleteLoadBalancerVIPsIfUnchanged(observed, []string{releasedVIP})
+			require.ErrorContains(t, err, "changed during VIP cleanup")
+			if change == "health check removed" {
+				require.ErrorIs(t, err, table.ErrNotFound)
+			}
+			current, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+			require.Contains(t, current.Vips, releasedVIP)
+			require.NoError(t, nb.DeleteLoadBalancerVIPsIfUnchanged(current, []string{releasedVIP}))
+			remaining, err := nb.GetLoadBalancer(name, false)
+			require.NoError(t, err)
+			require.Equal(t, map[string]string{otherVIP: backend}, remaining.Vips)
+			if change == "health check changed" {
+				require.Equal(t, []string{hc.UUID}, remaining.HealthCheck)
+			} else {
+				require.Empty(t, remaining.HealthCheck)
+			}
+		})
+	}
+}
+
 func (suite *OvnClientTestSuite) testDeleteLoadBalancer() {
 	t := suite.T()
 	t.Parallel()

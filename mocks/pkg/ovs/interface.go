@@ -1797,6 +1797,20 @@ func (mr *MockLoadBalancerMockRecorder) DeleteLoadBalancerIfUnchanged(observed a
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerIfUnchanged", reflect.TypeOf((*MockLoadBalancer)(nil).DeleteLoadBalancerIfUnchanged), observed)
 }
 
+// DeleteLoadBalancerVIPsIfUnchanged mocks base method.
+func (m *MockLoadBalancer) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLoadBalancerVIPsIfUnchanged", observed, vips)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged indicates an expected call of DeleteLoadBalancerVIPsIfUnchanged.
+func (mr *MockLoadBalancerMockRecorder) DeleteLoadBalancerVIPsIfUnchanged(observed, vips any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerVIPsIfUnchanged", reflect.TypeOf((*MockLoadBalancer)(nil).DeleteLoadBalancerVIPsIfUnchanged), observed, vips)
+}
+
 // DeleteLoadBalancers mocks base method.
 func (m *MockLoadBalancer) DeleteLoadBalancers(filter func(*ovnnb.LoadBalancer) bool) error {
 	m.ctrl.T.Helper()
@@ -4617,6 +4631,20 @@ func (m *MockNbClient) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalance
 func (mr *MockNbClientMockRecorder) DeleteLoadBalancerIfUnchanged(observed any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLoadBalancerIfUnchanged), observed)
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged mocks base method.
+func (m *MockNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLoadBalancerVIPsIfUnchanged", observed, vips)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged indicates an expected call of DeleteLoadBalancerVIPsIfUnchanged.
+func (mr *MockNbClientMockRecorder) DeleteLoadBalancerVIPsIfUnchanged(observed, vips any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerVIPsIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLoadBalancerVIPsIfUnchanged), observed, vips)
 }
 
 // DeleteLoadBalancers mocks base method.
