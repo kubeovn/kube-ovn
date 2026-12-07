@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	kubeinformers "k8s.io/client-go/informers"
@@ -80,7 +81,9 @@ type Controller struct {
 	anpNamePrioMap         map[string]int32
 	bnpPrioNameMap         map[int32]string
 	adminCnpNamePrioMap    map[string]int32
+	adminCnpUIDMap         map[string]types.UID
 	baselineCnpNamePrioMap map[string]int32
+	baselineCnpUIDMap      map[string]types.UID
 	priorityMapMutex       sync.RWMutex
 
 	OVNNbClient ovs.NbClient
@@ -1256,7 +1259,9 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		controller.anpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 		controller.bnpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
 		controller.adminCnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.adminCnpUIDMap = make(map[string]types.UID, maxPriorityPerMap)
 		controller.baselineCnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.baselineCnpUIDMap = make(map[string]types.UID, maxPriorityPerMap)
 	}
 
 	if config.EnableDNSNameResolver {

@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/keymutex"
 	"sigs.k8s.io/network-policy-api/apis/v1beta1"
@@ -131,8 +132,10 @@ func TestCnpDeleteReleasesLastReconciledPriority(t *testing.T) {
 			c.cnpKeyMutex = keymutex.NewHashed(1)
 			c.anpPrioNameMap = make(map[int32]string)
 			c.adminCnpNamePrioMap = make(map[string]int32)
+			c.adminCnpUIDMap = make(map[string]types.UID)
 			c.bnpPrioNameMap = make(map[int32]string)
 			c.baselineCnpNamePrioMap = make(map[string]int32)
+			c.baselineCnpUIDMap = make(map[string]types.UID)
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			c.cnpsLister = cnplister.NewClusterNetworkPolicyLister(indexer)
 
@@ -170,6 +173,7 @@ func TestCnpPriorityCleanupPreservesSameNameAnp(t *testing.T) {
 		anpPrioNameMap:      map[int32]string{10: "shared"},
 		anpNamePrioMap:      map[string]int32{"shared": 10},
 		adminCnpNamePrioMap: map[string]int32{"shared": 10},
+		adminCnpUIDMap:      map[string]types.UID{"shared": "cnp"},
 	}
 	deleted := &v1beta1.ClusterNetworkPolicy{
 		Name: "shared",
@@ -180,4 +184,36 @@ func TestCnpPriorityCleanupPreservesSameNameAnp(t *testing.T) {
 	require.Empty(t, c.adminCnpNamePrioMap)
 	require.Equal(t, map[int32]string{10: "shared"}, c.anpPrioNameMap)
 	require.Equal(t, map[string]int32{"shared": 10}, c.anpNamePrioMap)
+}
+
+func TestCnpIgnoresDeleteForRecreatedPolicy(t *testing.T) {
+	fake := newFakeController(t)
+	c := fake.fakeController
+	c.cnpKeyMutex = keymutex.NewHashed(1)
+	c.anpPrioNameMap = make(map[int32]string)
+	c.bnpPrioNameMap = make(map[int32]string)
+	c.adminCnpNamePrioMap = make(map[string]int32)
+	c.adminCnpUIDMap = make(map[string]types.UID)
+	c.baselineCnpNamePrioMap = make(map[string]int32)
+	c.baselineCnpUIDMap = make(map[string]types.UID)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	c.cnpsLister = cnplister.NewClusterNetworkPolicyLister(indexer)
+
+	deleted := &v1beta1.ClusterNetworkPolicy{
+		Name: "example", UID: "old",
+		Spec: v1beta1.ClusterNetworkPolicySpec{Tier: v1beta1.AdminTier, Priority: 10},
+	}
+	require.NoError(t, c.updateCnpPriorityMapEntries(deleted))
+
+	replacement := deleted.DeepCopy()
+	replacement.UID = "new"
+	replacement.Spec.Tier = v1beta1.BaselineTier
+	replacement.Spec.Priority = 20
+	require.NoError(t, indexer.Add(replacement))
+	require.NoError(t, c.updateCnpPriorityMapEntries(replacement))
+
+	// The old delete event must leave both the replacement index and OVN resources intact.
+	require.NoError(t, c.handleDeleteCnp(deleted))
+	require.Equal(t, replacement.Name, c.bnpPrioNameMap[20])
+	require.Equal(t, int32(20), c.baselineCnpNamePrioMap[replacement.Name])
 }

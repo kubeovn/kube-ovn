@@ -14,6 +14,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -478,6 +479,13 @@ func (c *Controller) handleDeleteCnp(cnp *v1beta1.ClusterNetworkPolicy) error {
 	defer func() { _ = c.cnpKeyMutex.UnlockKey(cnp.Name) }()
 
 	klog.Infof("handle delete cluster network policy %s", cnp.Name)
+
+	// A delete event for an old object must not remove resources for a replacement with the same name.
+	if c.cnpsLister != nil {
+		if current, err := c.cnpsLister.Get(cnp.Name); err == nil && current.UID != "" && cnp.UID != "" && current.UID != cnp.UID {
+			return nil
+		}
+	}
 
 	// Delete the CNP from the priority mapping
 	c.priorityMapMutex.Lock()
@@ -1091,6 +1099,23 @@ func (c *Controller) getCnpPriorityMaps(tier v1beta1.Tier) (map[int32]string, ma
 	}
 }
 
+func (c *Controller) getCnpPriorityUIDMap(tier v1beta1.Tier) (map[string]types.UID, error) {
+	switch tier {
+	case v1beta1.AdminTier:
+		if c.adminCnpUIDMap == nil {
+			c.adminCnpUIDMap = make(map[string]types.UID)
+		}
+		return c.adminCnpUIDMap, nil
+	case v1beta1.BaselineTier:
+		if c.baselineCnpUIDMap == nil {
+			c.baselineCnpUIDMap = make(map[string]types.UID)
+		}
+		return c.baselineCnpUIDMap, nil
+	default:
+		return nil, fmt.Errorf("unknown cnp tier %s", tier)
+	}
+}
+
 // updateCnpPriorityMapEntries updates the entries of a ClusterNetworkPolicy in the priority maps of all tiers
 func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy) error {
 	// Wipe the CNP from all the priority maps (this handles both tier change and priority change)
@@ -1103,6 +1128,10 @@ func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPoli
 	if err != nil {
 		return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
 	}
+	uidMap, err := c.getCnpPriorityUIDMap(cnp.Spec.Tier)
+	if err != nil {
+		return fmt.Errorf("failed to get priority UID map for cnp %s: %w", cnp.Name, err)
+	}
 
 	// Keep ANP/BANP priority entries intact while allowing CNPs in the same
 	// tier to share a priority.
@@ -1110,6 +1139,7 @@ func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPoli
 		priorityNameMap[cnp.Spec.Priority] = cnp.Name
 	}
 	namePriorityMap[cnp.Name] = cnp.Spec.Priority
+	uidMap[cnp.Name] = cnp.UID
 
 	return nil
 }
@@ -1134,12 +1164,20 @@ func (c *Controller) wipeCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy
 		if err != nil {
 			return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
 		}
+		uidMap, err := c.getCnpPriorityUIDMap(tier)
+		if err != nil {
+			return fmt.Errorf("failed to get priority UID map for cnp %s: %w", cnp.Name, err)
+		}
 
 		priority, exists := namePriorityMap[cnp.Name]
 		if !exists {
 			continue
 		}
+		if uid, recorded := uidMap[cnp.Name]; recorded && uid != "" && cnp.UID != "" && uid != cnp.UID {
+			continue
+		}
 		delete(namePriorityMap, cnp.Name)
+		delete(uidMap, cnp.Name)
 
 		// An ANP can have the same name as this CNP and own the shared entry.
 		legacyPriority, hasLegacyEntry := c.anpNamePrioMap[cnp.Name]
@@ -1148,7 +1186,9 @@ func (c *Controller) wipeCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy
 		}
 		if priorityNameMap[priority] == cnp.Name {
 			delete(priorityNameMap, priority)
-			c.restoreCnpPriorityMapEntry(priorityNameMap, namePriorityMap, tier, priority)
+			if err := c.restoreCnpPriorityMapEntry(priorityNameMap, namePriorityMap, uidMap, tier, priority); err != nil {
+				return fmt.Errorf("failed to restore priority map for cnp %s: %w", cnp.Name, err)
+			}
 		}
 	}
 
@@ -1238,21 +1278,23 @@ func (c *Controller) isCnpName(name string, tier v1beta1.Tier) bool {
 	return true
 }
 
-func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, namePriorityMap map[string]int32, tier v1beta1.Tier, priority int32) {
+func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, namePriorityMap map[string]int32, uidMap map[string]types.UID, tier v1beta1.Tier, priority int32) error {
 	if c.cnpsLister == nil {
-		return
+		return nil
 	}
 
 	cnps, err := c.cnpsLister.List(labels.Everything())
 	if err != nil {
-		return
+		return err
 	}
 	for _, cnp := range cnps {
 		if reconciledPriority, exists := namePriorityMap[cnp.Name]; exists && reconciledPriority == priority && cnp.Spec.Tier == tier && cnp.Spec.Priority == priority {
 			priorityNameMap[priority] = cnp.Name
-			return
+			uidMap[cnp.Name] = cnp.UID
+			return nil
 		}
 	}
+	return nil
 }
 
 // checkCnpPriorities enforces exclusive priority ownership for the supplied
