@@ -239,29 +239,14 @@ func (ipam *IPAM) ReleaseAddressByNic(podName, nicName, subnetName string) {
 	releaseAddressByNic(ipam.Subnets, podName, nicName, subnetName)
 }
 
-// ReleaseAddressByNicIfMatches releases a NIC only when its current allocation
-// still matches the address tuple recorded by the object being deleted.
-func (ipam *IPAM) ReleaseAddressByNicIfMatches(podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC string) bool {
+// ReleaseOwnedAddressByNicIfMatches releases one owner's NIC allocation on a
+// subnet when its addresses and any recorded MAC still match.
+func (ipam *IPAM) ReleaseOwnedAddressByNicIfMatches(podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC string) bool {
 	ipam.mutex.Lock()
 	defer ipam.mutex.Unlock()
 
 	subnet, ok := ipam.Subnets[subnetName]
-	if !ok {
-		return false
-	}
-	subnet.Mutex.Lock()
-	defer subnet.Mutex.Unlock()
-
-	if expectedV4 == "" && expectedV6 == "" && expectedMAC == "" {
-		return false
-	}
-	v4, v6, mac, found := subnet.getPodAddressByNic(podName, nicName)
-	if !found || (expectedV4 != "" && v4 != expectedV4) || (expectedV6 != "" && v6 != expectedV6) || (expectedMAC != "" && mac != expectedMAC) {
-		return false
-	}
-	subnet.releaseAddr(podName, nicName)
-	subnet.popPodNic(podName, nicName)
-	return true
+	return ok && subnet.releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4, expectedV6, expectedMAC)
 }
 
 // ReleasePodAddressByNicIfOwned releases the pod's exclusive NIC allocation and

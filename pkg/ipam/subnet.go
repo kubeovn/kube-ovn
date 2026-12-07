@@ -1,6 +1,7 @@
 package ipam
 
 import (
+	"cmp"
 	"fmt"
 	"net"
 	"slices"
@@ -737,6 +738,98 @@ func (s *Subnet) releaseAddressByNicIfOwned(podName, nicName string) bool {
 	s.releaseAddr(podName, nicName)
 	s.popPodNic(podName, nicName)
 	return true
+}
+
+func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4, expectedV6, expectedMAC string) bool {
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+
+	if !slices.Contains(s.PodToNicList[podName], nicName) || (expectedV4 == "" && expectedV6 == "" && expectedMAC == "") {
+		return false
+	}
+	v4, v6, mac := s.V4NicToIP[nicName], s.V6NicToIP[nicName], s.NicToMac[nicName]
+	v4Owners, v6Owners, macOwner := s.V4IPToPod[v4.String()], s.V6IPToPod[v6.String()], s.MacToPod[mac]
+	ownsV4 := v4 != nil && slices.Contains(strings.Split(v4Owners, ","), podName)
+	ownsV6 := v6 != nil && slices.Contains(strings.Split(v6Owners, ","), podName)
+	if !ownsV4 {
+		v4 = nil
+	}
+	if !ownsV6 {
+		v6 = nil
+	}
+	if !matchesAllocatedIP(expectedV4, v4) || !matchesAllocatedIP(expectedV6, v6) ||
+		(expectedMAC != "" && !strings.EqualFold(expectedMAC, mac)) {
+		return false
+	}
+	if !ownsV4 && !ownsV6 && (macOwner != podName || s.V4NicToIP[nicName] != nil || s.V6NicToIP[nicName] != nil) {
+		return false
+	}
+
+	keepV4, v4MACOwner := s.sharedAddressReferences(podName, nicName, mac, s.V4NicToIP, v4Owners)
+	keepV6, v6MACOwner := s.sharedAddressReferences(podName, nicName, mac, s.V6NicToIP, v6Owners)
+	if ownsV4 {
+		s.releaseV4Addr(podName, nicName)
+		if !keepV4 {
+			delete(s.V4NicToIP, nicName)
+		}
+	}
+	if ownsV6 {
+		s.releaseV6Addr(podName, nicName)
+		if !keepV6 {
+			delete(s.V6NicToIP, nicName)
+		}
+	}
+	if s.V4NicToIP[nicName] == nil && s.V6NicToIP[nicName] == nil {
+		delete(s.NicToMac, nicName)
+	}
+	if mac != "" {
+		// The reverse MAC index records one owner even when several NICs use the MAC.
+		if macOwner == podName && !s.hasMACOnOtherNIC(podName, nicName, mac) {
+			macOwner = cmp.Or(v4MACOwner, v6MACOwner)
+		}
+		if macOwner == "" {
+			delete(s.MacToPod, mac)
+		} else {
+			s.MacToPod[mac] = macOwner
+		}
+	}
+	s.popPodNic(podName, nicName)
+	return true
+}
+
+func (s *Subnet) hasMACOnOtherNIC(podName, nicName, mac string) bool {
+	return slices.ContainsFunc(s.PodToNicList[podName], func(other string) bool {
+		return other != nicName && s.NicToMac[other] == mac
+	})
+}
+
+// sharedAddressReferences finds other owners that still use the NIC or MAC.
+// The caller holds the subnet lock.
+func (s *Subnet) sharedAddressReferences(podName, nicName, mac string, addresses map[string]IP, owners string) (bool, string) {
+	var keepNIC bool
+	var macOwner string
+	for owner := range strings.SplitSeq(owners, ",") {
+		if owner == "" || owner == podName {
+			continue
+		}
+		for _, nic := range s.PodToNicList[owner] {
+			if addresses[nic] == nil || !addresses[nic].Equal(addresses[nicName]) {
+				continue
+			}
+			keepNIC = keepNIC || nic == nicName
+			if s.NicToMac[nic] == mac {
+				macOwner = owner
+			}
+		}
+	}
+	return keepNIC, macOwner
+}
+
+func matchesAllocatedIP(expected string, allocated IP) bool {
+	if expected == "" {
+		return allocated == nil
+	}
+	return allocated != nil && net.IP(allocated).Equal(net.ParseIP(expected))
 }
 
 // podOwnsNic requires the caller to hold the subnet lock.

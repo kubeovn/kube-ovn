@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 
@@ -17,9 +18,11 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnclient "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/typed/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnsb"
@@ -509,10 +512,59 @@ func (c *Controller) markAndCleanLSP() error {
 	}
 	ipMap.UnionWith(set.Of(vmLsps...))
 
+	vipsMap, unmanagedVipLsps, err := c.getVIPLSPsForGC()
+	if err != nil {
+		return err
+	}
+	lsps, err := c.OVNNbClient.ListNormalLogicalSwitchPorts(c.config.EnableExternalVpc, nil)
+	if err != nil {
+		klog.Errorf("failed to list logical switch port, %v", err)
+		return err
+	}
+
+	noPodLSP := set.Of[string]()
+	lspMap := make(set.Set[string], len(lsps))
+	for _, lsp := range lsps {
+		lspMap.Insert(lsp.Name)
+		if ipMap.Contains(lsp.Name) || vipsMap.Contains(lsp.Name) {
+			continue
+		}
+		lspKey := cmp.Or(lsp.UUID, lsp.Name)
+		if !lastNoPodLSP.Contains(lspKey) {
+			noPodLSP.Insert(lspKey)
+			continue
+		}
+
+		if vipName, ok := unmanagedVipLsps[lsp.Name]; ok {
+			klog.Warningf("gc logical switch port %s of vip %s: its vip type is no longer supported, "+
+				"only switch_lb_vip keeps a logical switch port", lsp.Name, vipName)
+		}
+		if err := c.gcOrphanLogicalSwitchPort(lsp); err != nil {
+			return err
+		}
+	}
+	c.enqueueMissingNodeLSPs(nodeLspMap, lspMap)
+	lastNoPodLSP = noPodLSP
+
+	for ipName := range ipMap {
+		if lspMap.Contains(ipName) {
+			continue
+		}
+		if _, ok := nodeLspMap[ipName]; ok {
+			continue
+		}
+		klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
+	}
+
+	klog.V(4).Infof("finish to gc logical switch ports")
+	return nil
+}
+
+func (c *Controller) getVIPLSPsForGC() (set.Set[string], map[string]string, error) {
 	vips, err := c.virtualIpsLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list virtual ip, %v", err)
-		return err
+		return nil, nil, err
 	}
 	vipsMap := make(set.Set[string], len(vips))
 	// lsps of vip types kube-ovn no longer manages, reclaimed with an explicit warning
@@ -544,89 +596,129 @@ func (c *Controller) markAndCleanLSP() error {
 			}
 		}
 	}
-	lsps, err := c.OVNNbClient.ListNormalLogicalSwitchPorts(c.config.EnableExternalVpc, nil)
+	return vipsMap, unmanagedVipLsps, nil
+}
+
+func (c *Controller) gcOrphanLogicalSwitchPort(lsp ovnnb.LogicalSwitchPort) error {
+	ctx := context.Background()
+	ips := c.config.KubeOvnClient.KubeovnV1().IPs()
+	ipCR, err := ips.Get(ctx, lsp.Name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		ipCR = nil
+	} else if err != nil {
+		return fmt.Errorf("get ip %s: %w", lsp.Name, err)
+	}
+
+	if ipCR != nil && !ipCRMatchesLSP(ipCR, lsp) {
+		klog.Infof("skip gc ip %s because its logical switch port describes a different allocation", ipCR.Name)
+		ipCR = nil
+	}
+
+	klog.Infof("gc logical switch port %s", lsp.Name)
+	deleted, err := c.OVNNbClient.DeleteLogicalSwitchPortIfUnchanged(&lsp)
 	if err != nil {
-		klog.Errorf("failed to list logical switch port, %v", err)
+		return fmt.Errorf("delete lsp %s: %w", lsp.Name, err)
+	}
+	if !deleted || ipCR == nil {
+		return nil
+	}
+	if ipCR.Labels[util.IPReservedLabel] == "true" {
+		klog.Infof("gc skip reserved ip %s", ipCR.Name)
+		return nil
+	}
+
+	klog.Infof("gc ip %s", ipCR.Name)
+	ipCR, err = deleteOrphanIPCR(ctx, ips, ipCR)
+	if err != nil || ipCR == nil {
 		return err
 	}
+	if ipCR.Spec.Subnet == "" {
+		klog.Errorf("ip %s has no subnet", ipCR.Name)
+		return nil
+	}
+	// The IP controller releases allocations for namespaced IPs with a finalizer.
+	// Release directly for older IP CRs that are deleted without finalization.
+	if ipCR.Spec.Namespace != "" && (slices.Contains(ipCR.Finalizers, util.KubeOVNControllerFinalizer) ||
+		slices.Contains(ipCR.Finalizers, util.DeprecatedFinalizerName)) {
+		return nil
+	}
+	if podKey := lsp.ExternalIDs["pod"]; podKey != "" {
+		c.releaseIPCRAllocation(podKey, ipCR)
+	}
+	return nil
+}
 
-	noPodLSP := set.Of[string]()
-	lspMap := make(set.Set[string], len(lsps))
-	for _, lsp := range lsps {
-		lspMap.Insert(lsp.Name)
-		if ipMap.Contains(lsp.Name) {
-			continue
-		}
-		if vipsMap.Contains(lsp.Name) {
-			// skip gc lsp for switch lb rule
-			continue
-		}
-		if !lastNoPodLSP.Contains(lsp.Name) {
-			noPodLSP.Insert(lsp.Name)
-			continue
-		}
+func ipCRMatchesLSP(ip *kubeovnv1.IP, lsp ovnnb.LogicalSwitchPort) bool {
+	podKey, subnet := lsp.ExternalIDs["pod"], lsp.ExternalIDs[ovs.LogicalSwitchKey]
+	if subnet != "" && ip.Spec.Subnet != "" && subnet != ip.Spec.Subnet {
+		return false
+	}
+	if podKey == "" || ip.Spec.Namespace == "" {
+		return true
+	}
+	if podKey != cache.NewObjectName(ip.Spec.Namespace, ip.Spec.PodName).String() {
+		return false
+	}
 
-		if vipName, ok := unmanagedVipLsps[lsp.Name]; ok {
-			klog.Warningf("gc logical switch port %s of vip %s: its vip type is no longer supported, "+
-				"only switch_lb_vip keeps a logical switch port", lsp.Name, vipName)
+	v4, v6 := ipCRAddresses(ip)
+	for _, address := range lsp.Addresses {
+		mac, addresses, _ := strings.Cut(address, " ")
+		if _, err := net.ParseMAC(mac); err != nil {
+			continue
 		}
-		klog.Infof("gc logical switch port %s", lsp.Name)
-		if err := c.OVNNbClient.DeleteLogicalSwitchPort(lsp.Name); err != nil {
-			klog.Errorf("failed to delete lsp %s: %v", lsp.Name, err)
-			return err
+		if ip.Spec.MacAddress != "" && !strings.EqualFold(mac, ip.Spec.MacAddress) {
+			return false
 		}
-		ipCR, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), lsp.Name, metav1.GetOptions{})
-		if err != nil {
-			if k8serrors.IsNotFound(err) {
-				// ip cr not found, skip lsp gc
+		for value := range strings.FieldsSeq(addresses) {
+			address := net.ParseIP(value)
+			if address == nil {
 				continue
 			}
-			klog.Errorf("failed to get ip %s, %v", lsp.Name, err)
-			return err
+			expected := v6
+			if address.To4() != nil {
+				expected = v4
+			}
+			if expected != "" && !address.Equal(net.ParseIP(expected)) {
+				return false
+			}
 		}
-		if ipCR.Labels[util.IPReservedLabel] != "true" {
-			klog.Infof("gc ip %s", ipCR.Name)
-			if err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(context.Background(), ipCR.Name, metav1.DeleteOptions{}); err != nil {
-				if k8serrors.IsNotFound(err) {
-					// ip cr not found, skip lsp gc
-					continue
-				}
-				klog.Errorf("failed to delete ip %s, %v", ipCR.Name, err)
+	}
+	return true
+}
+
+func deleteOrphanIPCR(ctx context.Context, ips kubeovnclient.IPInterface, observed *kubeovnv1.IP) (*kubeovnv1.IP, error) {
+	var deleted *kubeovnv1.IP
+	current := observed
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if current == nil {
+			var err error
+			current, err = ips.Get(ctx, observed.Name, metav1.GetOptions{})
+			if err != nil {
 				return err
 			}
-			if ipCR.Spec.Subnet == "" {
-				klog.Errorf("ip %s has no subnet", ipCR.Name)
-				// ip cr no subnet, skip lsp gc
-				continue
+			if !sameIPCRAllocation(observed, current) || current.Labels[util.IPReservedLabel] == "true" {
+				return nil
 			}
-			if key := lsp.ExternalIDs["pod"]; key != "" {
-				v4IP, v6IP := ipCR.Spec.V4IPAddress, ipCR.Spec.V6IPAddress
-				if v4IP == "" && v6IP == "" {
-					v4IP, v6IP = util.SplitStringIP(ipCR.Spec.IPAddress)
-				}
-				if !c.ipam.ReleaseAddressByNicIfMatches(key, lsp.Name, ipCR.Spec.Subnet, v4IP, v6IP, ipCR.Spec.MacAddress) {
-					klog.Infof("skip releasing IPAM allocation for %s because its owner or address changed", lsp.Name)
-				}
-			}
-		} else {
-			klog.Infof("gc skip reserved ip %s", ipCR.Name)
 		}
+		options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}}
+		if err := ips.Delete(ctx, current.Name, options); err != nil {
+			current = nil
+			return err
+		}
+		deleted = current
+		return nil
+	})
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return nil, fmt.Errorf("delete ip %s: %w", observed.Name, err)
 	}
-	c.enqueueMissingNodeLSPs(nodeLspMap, lspMap)
-	lastNoPodLSP = noPodLSP
+	return deleted, nil
+}
 
-	for ipName := range ipMap {
-		if lspMap.Contains(ipName) {
-			continue
-		}
-		if _, ok := nodeLspMap[ipName]; ok {
-			continue
-		}
-		klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
-	}
-
-	klog.V(4).Infof("finish to gc logical switch ports")
-	return nil
+func sameIPCRAllocation(a, b *kubeovnv1.IP) bool {
+	v4, v6 := ipCRAddresses(a)
+	otherV4, otherV6 := ipCRAddresses(b)
+	return a.UID == b.UID && a.Spec.Namespace == b.Spec.Namespace && a.Spec.PodName == b.Spec.PodName &&
+		a.Spec.Subnet == b.Spec.Subnet && a.Spec.MacAddress == b.Spec.MacAddress && v4 == otherV4 && v6 == otherV6
 }
 
 func (c *Controller) gcLoadBalancer() error {

@@ -1433,6 +1433,21 @@ func (mr *MockLogicalSwitchPortMockRecorder) DeleteLogicalSwitchPortByUUID(lsNam
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortByUUID", reflect.TypeOf((*MockLogicalSwitchPort)(nil).DeleteLogicalSwitchPortByUUID), lsName, lspUUID)
 }
 
+// DeleteLogicalSwitchPortIfUnchanged mocks base method.
+func (m *MockLogicalSwitchPort) DeleteLogicalSwitchPortIfUnchanged(observed *ovnnb.LogicalSwitchPort) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLogicalSwitchPortIfUnchanged", observed)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteLogicalSwitchPortIfUnchanged indicates an expected call of DeleteLogicalSwitchPortIfUnchanged.
+func (mr *MockLogicalSwitchPortMockRecorder) DeleteLogicalSwitchPortIfUnchanged(observed any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortIfUnchanged", reflect.TypeOf((*MockLogicalSwitchPort)(nil).DeleteLogicalSwitchPortIfUnchanged), observed)
+}
+
 // DeleteLogicalSwitchPorts mocks base method.
 func (m *MockLogicalSwitchPort) DeleteLogicalSwitchPorts(externalIDs map[string]string, filter func(*ovnnb.LogicalSwitchPort) bool) error {
 	m.ctrl.T.Helper()
@@ -4870,6 +4885,21 @@ func (m *MockNbClient) DeleteLogicalSwitchPortByUUID(lsName, lspUUID string) err
 func (mr *MockNbClientMockRecorder) DeleteLogicalSwitchPortByUUID(lsName, lspUUID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortByUUID", reflect.TypeOf((*MockNbClient)(nil).DeleteLogicalSwitchPortByUUID), lsName, lspUUID)
+}
+
+// DeleteLogicalSwitchPortIfUnchanged mocks base method.
+func (m *MockNbClient) DeleteLogicalSwitchPortIfUnchanged(observed *ovnnb.LogicalSwitchPort) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLogicalSwitchPortIfUnchanged", observed)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteLogicalSwitchPortIfUnchanged indicates an expected call of DeleteLogicalSwitchPortIfUnchanged.
+func (mr *MockNbClientMockRecorder) DeleteLogicalSwitchPortIfUnchanged(observed any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLogicalSwitchPortIfUnchanged), observed)
 }
 
 // DeleteLogicalSwitchPorts mocks base method.
