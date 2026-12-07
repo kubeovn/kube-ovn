@@ -297,7 +297,7 @@ func (c *OVNNbClient) resourceLoadBalancerLegacyRow(rows map[string]*loadBalance
 		return row, nil
 	}
 	lb, err := c.GetLoadBalancer(name, true)
-	if err != nil || lb == nil || !LoadBalancerAllowsLegacyCleanup(lb) {
+	if err != nil || lb == nil || !LoadBalancerMayBeLegacy(lb) {
 		return nil, err
 	}
 	row := &loadBalancerReconcileRow{original: lb, desired: cloneLoadBalancer(lb)}

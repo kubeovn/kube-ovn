@@ -447,7 +447,10 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 		}
 	}
 	loadBalancers := make(map[v1.Protocol][]*ovnnb.LoadBalancer, len(vipsByProtocol))
-	regular, session := c.legacyVpcLoadBalancerNames(vpc)
+	regular, session, err := c.legacyVpcLoadBalancerNames(vpc)
+	if err != nil {
+		return err
+	}
 	for protocol := range vipsByProtocol {
 		for _, name := range []string{regular[protocol], session[protocol]} {
 			if name == "" {
@@ -458,7 +461,7 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 				klog.Error(err)
 				return fmt.Errorf("get legacy load balancer %s for released Service VIP cleanup: %w", name, err)
 			}
-			if lb == nil || !ovs.LoadBalancerAllowsLegacyCleanup(lb) {
+			if lb == nil || !ovs.LoadBalancerMayBeLegacy(lb) {
 				continue
 			}
 			if lb.Protocol == nil && protocol != v1.ProtocolTCP || lb.Protocol != nil && !strings.EqualFold(*lb.Protocol, string(protocol)) {

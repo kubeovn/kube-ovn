@@ -878,15 +878,25 @@ func vipAttachSubnets(vip *kubeovnv1.Vip) []string {
 	return normalizeVipAttachSubnets(values)
 }
 
-func (c *Controller) legacyVpcLoadBalancerAttachmentNames(vpc *kubeovnv1.Vpc) []string {
+func (c *Controller) legacyVpcLoadBalancerAttachmentNames(vpc *kubeovnv1.Vpc) ([]string, []string, error) {
+	var legacy, protected []string
 	regular, session := vpcLoadBalancerNames(vpc)
 	names := make([]string, 0, len(regular)+len(session))
 	for _, protocol := range []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP, corev1.ProtocolSCTP} {
 		names = append(names, regular[protocol], session[protocol])
 	}
-	return slices.DeleteFunc(normalizeVipAttachSubnets(names), func(name string) bool {
-		return c.legacyServiceLoadBalancerName(name) == ""
-	})
+	for _, name := range normalizeVipAttachSubnets(names) {
+		claimed, err := c.loadBalancerHasDnatRule(name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if claimed {
+			protected = append(protected, name)
+		} else {
+			legacy = append(legacy, name)
+		}
+	}
+	return legacy, protected, nil
 }
 
 func vipAddresses(vip *kubeovnv1.Vip) []string {
@@ -1027,7 +1037,7 @@ func (c *Controller) hasOtherVipAttachSubnet(vpcName, subnetName, vipName string
 		if err != nil || homeSubnet.Spec.Vpc != vpcName {
 			continue
 		}
-		if slices.Contains(vipAttachSubnets(candidate), subnetName) {
+		if slices.Contains(normalizeVipAttachSubnets(candidate.Spec.AttachSubnets), subnetName) {
 			return true
 		}
 	}
@@ -1068,7 +1078,10 @@ func (c *Controller) reconcileVipAttachSubnets(vip *kubeovnv1.Vip) error {
 		klog.Errorf("failed to get vpc %s for vip %s: %v", homeSubnet.Spec.Vpc, vip.Name, err)
 		return err
 	}
-	legacyLBs := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+	legacyLBs, protectedLBs, err := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+	if err != nil {
+		return err
+	}
 	serviceLBs, err := c.serviceScopedVipLoadBalancerNames(vip)
 	if err != nil {
 		return err
@@ -1080,15 +1093,13 @@ func (c *Controller) reconcileVipAttachSubnets(vip *kubeovnv1.Vip) error {
 		return nil
 	}
 	desired := normalizeVipAttachSubnets(vip.Spec.AttachSubnets)
+	toDetach := slices.DeleteFunc(vipAttachSubnets(vip), func(subnet string) bool {
+		return slices.Contains(desired, subnet)
+	})
+	if err := c.detachVipLoadBalancers(vip, vpc.Name, toDetach, serviceLBs, legacyLBs, protectedLBs); err != nil {
+		return err
+	}
 	if hasLoadBalancers {
-		for _, subnet := range vipAttachSubnets(vip) {
-			if slices.Contains(desired, subnet) || c.hasOtherVipAttachSubnet(vpc.Name, subnet, vip.Name) {
-				continue
-			}
-			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationDelete, serviceLBs, legacyLBs); err != nil {
-				return fmt.Errorf("failed to detach vpc %s load balancers from subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
-			}
-		}
 		for _, subnet := range desired {
 			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationInsert, serviceLBs, legacyLBs); err != nil {
 				return fmt.Errorf("failed to attach vpc %s load balancers to subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
@@ -1133,21 +1144,54 @@ func (c *Controller) detachAllVipAttachSubnets(vip *kubeovnv1.Vip) error {
 		klog.Errorf("failed to get vpc %s for vip %s: %v", homeSubnet.Spec.Vpc, vip.Name, err)
 		return err
 	}
-	legacyLBs := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+	legacyLBs, protectedLBs, err := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+	if err != nil {
+		return err
+	}
 	serviceLBs, err := c.serviceScopedVipLoadBalancerNames(vip)
 	if err != nil {
 		return err
 	}
 	c.enqueueServicesForVip(vip)
-	if len(legacyLBs) == 0 && len(serviceLBs) == 0 {
+	return c.detachVipLoadBalancers(vip, vpc.Name, toDetach, serviceLBs, legacyLBs, protectedLBs)
+}
+
+func (c *Controller) detachVipLoadBalancers(vip *kubeovnv1.Vip, vpcName string, subnets, serviceLBs, legacyLBs, protectedLBs []string) error {
+	if len(serviceLBs)+len(legacyLBs)+len(protectedLBs) == 0 {
 		return nil
 	}
-	for _, subnet := range toDetach {
-		if c.hasOtherVipAttachSubnet(vpc.Name, subnet, vip.Name) {
+	for _, subnet := range subnets {
+		if c.hasOtherVipAttachSubnet(vpcName, subnet, vip.Name) {
+			continue
+		}
+		if len(protectedLBs) != 0 {
+			if err := c.checkProtectedVipLoadBalancerAttachments(subnet, protectedLBs); err != nil {
+				return err
+			}
+		}
+		if len(serviceLBs)+len(legacyLBs) == 0 {
 			continue
 		}
 		if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationDelete, serviceLBs, legacyLBs); err != nil {
-			return fmt.Errorf("failed to detach vpc %s load balancers from subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
+			return fmt.Errorf("failed to detach vpc %s load balancers from subnet %s for vip %s: %w", vpcName, subnet, vip.Name, err)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) checkProtectedVipLoadBalancerAttachments(subnet string, names []string) error {
+	switches, err := c.OVNNbClient.ListLogicalSwitch(false, func(ls *ovnnb.LogicalSwitch) bool { return ls.Name == subnet })
+	if err != nil || len(switches) == 0 {
+		return err
+	}
+	for _, name := range names {
+		lb, err := c.OVNNbClient.GetLoadBalancer(name, true)
+		if err != nil {
+			return err
+		}
+		// Keep the detach record until this row can be detached or is known to be managed elsewhere.
+		if lb != nil && ovs.LoadBalancerMayBeLegacy(lb) && slices.Contains(switches[0].LoadBalancer, lb.UUID) {
+			return fmt.Errorf("cannot detach load balancer %s from subnet %s while its DNAT ownership is ambiguous", name, subnet)
 		}
 	}
 	return nil

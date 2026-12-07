@@ -931,7 +931,8 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 	legacy := ctrl.GenVpcLoadBalancer(vpcName)
 	vpc := &kubeovnv1.Vpc{Name: vpcName, Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacy.TCPLoadBalancer, TCPSessionLoadBalancer: legacy.TCPSessLoadBalancer}}
 	for _, trafficClass := range []serviceLBTrafficClass{serviceLBInternalTraffic, serviceLBExternalTraffic} {
-		candidates := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, vpc, trafficClass)
+		candidates, err := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, vpc, trafficClass)
+		require.NoError(t, err)
 		for _, want := range []string{legacy.TCPLoadBalancer, legacy.TCPSessLoadBalancer, serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, trafficClass)} {
 			if !slices.Contains(candidates, want) {
 				t.Fatalf("migration candidates %v do not contain %q", candidates, want)
@@ -948,7 +949,9 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 	nonLegacy := vpc.DeepCopy()
 	nonLegacy.Status.TCPLoadBalancer = "svc-hash-tcp-external"
 	for _, trafficClass := range []serviceLBTrafficClass{serviceLBInternalTraffic, serviceLBExternalTraffic} {
-		if candidates := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, nonLegacy, trafficClass); slices.Contains(candidates, nonLegacy.Status.TCPLoadBalancer) {
+		candidates, err := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, nonLegacy, trafficClass)
+		require.NoError(t, err)
+		if slices.Contains(candidates, nonLegacy.Status.TCPLoadBalancer) {
 			t.Fatalf("resource-scoped load balancer %q must not be treated as a legacy VPC load balancer: %v", nonLegacy.Status.TCPLoadBalancer, candidates)
 		}
 	}
@@ -962,7 +965,8 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 			TrafficDistribution: &trafficDistribution,
 		},
 	}
-	candidates := ctrl.serviceLBMigrationCandidates(templateService, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	candidates, err := ctrl.serviceLBMigrationCandidates(templateService, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	require.NoError(t, err)
 	for _, family := range []string{"ipv4", "ipv6"} {
 		want := serviceScopedLBNameForTrafficClassAndFamily(templateService, corev1.ProtocolTCP, serviceLBInternalTraffic, family)
 		if !slices.Contains(candidates, want) {
@@ -974,7 +978,8 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 		Namespace: "default", Name: "web", UID: types.UID("uid-dual-migrate"),
 		Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10", ClusterIPs: []string{"10.96.0.10", "fd00::10"}},
 	}
-	candidates = ctrl.serviceLBMigrationCandidates(dual, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	candidates, err = ctrl.serviceLBMigrationCandidates(dual, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	require.NoError(t, err)
 	wantUnsuffixed := serviceScopedLBNameForTrafficClass(dual, corev1.ProtocolTCP, serviceLBInternalTraffic)
 	if !slices.Contains(candidates, wantUnsuffixed) {
 		t.Fatalf("non-template dual-stack migration candidates %v do not contain %q", candidates, wantUnsuffixed)

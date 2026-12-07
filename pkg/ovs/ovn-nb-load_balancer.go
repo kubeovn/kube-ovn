@@ -44,8 +44,8 @@ func LoadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
 		lb.ExternalIDs[LoadBalancerOwnerVersionExternalID] != ""
 }
 
-// LoadBalancerAllowsLegacyCleanup checks the metadata of a candidate legacy row.
-func LoadBalancerAllowsLegacyCleanup(lb *ovnnb.LoadBalancer) bool {
+// LoadBalancerMayBeLegacy reports whether the row lacks owner metadata and is not marked with a foreign vendor.
+func LoadBalancerMayBeLegacy(lb *ovnnb.LoadBalancer) bool {
 	return !LoadBalancerHasOwnerMetadata(lb) && !LoadBalancerHasForeignVendor(lb)
 }
 

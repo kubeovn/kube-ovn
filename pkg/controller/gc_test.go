@@ -185,6 +185,42 @@ func TestGcRouterLBRulesWhenOvnLBDisabledDeletesGeneratedServices(t *testing.T) 
 	require.NoError(t, err)
 }
 
+func TestGcLoadBalancerKeepsLegacyRowWhenDnatAppearsAfterList(t *testing.T) {
+	const vpcName, lbName, subnetName = "vpc1", "vpc-vpc1-tcp-load", "subnet1"
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ovn-lb-enabled=%t", enabled), func(t *testing.T) {
+			vpc := vipAttachTestVpc(vpcName, lbName)
+			vpc.Status.Subnets = []string{subnetName}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Vpcs: []*kubeovnv1.Vpc{vpc}, Subnets: []*kubeovnv1.Subnet{vipAttachTestSubnet(subnetName, vpcName)},
+				OvnDnatRules: []*kubeovnv1.OvnDnatRule{{Name: lbName, UID: "dnat-uid"}},
+			})
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.config.EnableOvnLB = enabled
+			nb := newInMemoryOVNNbClient(t)
+			c.OVNNbClient = nb
+			require.NoError(t, nb.CreateLoadBalancer(lbName, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(lbName, "10.96.0.10:80", "10.0.0.2:8080"))
+			require.NoError(t, nb.CreateBareLogicalSwitch(subnetName))
+			require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationInsert, lbName))
+
+			// The name check sees a DNAT rule missing from the earlier GC snapshot.
+			gc := c.gcLoadBalancersEnabled
+			if !enabled {
+				gc = c.gcLoadBalancersDisabled
+			}
+			require.NoError(t, gc(set.Of[string](), set.Of[string]()))
+			lb, err := nb.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.2:8080", lb.Vips["10.96.0.10:80"])
+			ls, err := nb.GetLogicalSwitch(subnetName, false)
+			require.NoError(t, err)
+			require.Equal(t, []string{lb.UUID}, ls.LoadBalancer)
+		})
+	}
+}
+
 func TestGcLoadBalancerWhenOvnLBDisabledDeletesOwnedOrphans(t *testing.T) {
 	const (
 		vpcName    = "vpc1"

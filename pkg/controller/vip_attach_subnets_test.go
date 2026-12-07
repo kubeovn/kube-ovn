@@ -192,6 +192,49 @@ func TestVipAttachSubnetsPreservesNonLegacyLoadBalancers(t *testing.T) {
 	require.Equal(t, []string{foreign.UUID}, ls.LoadBalancer)
 }
 
+func TestVipAttachSubnetsRetriesBlockedLegacyDetach(t *testing.T) {
+	const vpcName, lbName, subnetName = "vpc1", "vpc-vpc1-tcp-load", "old-subnet"
+	vip := vipAttachTestVip("vip1", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: subnetName})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{vipAttachTestVpc(vpcName, lbName)}, Subnets: []*kubeovnv1.Subnet{vipAttachTestSubnet("home", vpcName)},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	dnat := &kubeovnv1.OvnDnatRule{Name: lbName, UID: "dnat-uid"}
+	require.NoError(t, indexer.Add(dnat))
+	ctrl.ovnDnatRulesLister = kubeovnlisters.NewOvnDnatRuleLister(indexer)
+	otherVips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	other := vipAttachTestVip("other", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: subnetName})
+	require.NoError(t, otherVips.Add(other))
+	ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(otherVips)
+	nb := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nb
+	require.NoError(t, nb.CreateBareLogicalSwitch(subnetName))
+	require.NoError(t, nb.CreateLoadBalancer(lbName, "tcp"))
+	require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationInsert, lbName))
+	vips := ctrl.config.KubeOvnClient.KubeovnV1().Vips()
+	_, err = vips.Create(t.Context(), vip, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.ErrorContains(t, ctrl.reconcileVipAttachSubnets(vip), lbName)
+	current, err := vips.Get(t.Context(), vip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, subnetName, current.Annotations[util.VipAttachSubnetsAnnotation])
+	ls, err := nb.GetLogicalSwitch(subnetName, false)
+	require.NoError(t, err)
+	require.Len(t, ls.LoadBalancer, 1)
+
+	require.NoError(t, indexer.Delete(dnat))
+	require.NoError(t, ctrl.reconcileVipAttachSubnets(current))
+	ls, err = nb.GetLogicalSwitch(subnetName, false)
+	require.NoError(t, err)
+	require.Empty(t, ls.LoadBalancer)
+	current, err = vips.Get(t.Context(), vip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, current.Annotations[util.VipAttachSubnetsAnnotation])
+}
+
 func TestVipAttachSubnetsUpdatesStaleAnnotationWhenOnlyDnatRemains(t *testing.T) {
 	const vpcName, dnatName = "vpc1", "vpc-vpc1-tcp-load"
 	vip := vipAttachTestVip("vip1", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: "old-subnet"})
@@ -201,6 +244,7 @@ func TestVipAttachSubnetsUpdatesStaleAnnotationWhenOnlyDnatRemains(t *testing.T)
 	})
 	require.NoError(t, err)
 	ctrl := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListLogicalSwitch(false, gomock.Any()).Return(nil, nil)
 	vips := ctrl.config.KubeOvnClient.KubeovnV1().Vips()
 	_, err = vips.Create(t.Context(), vip, metav1.CreateOptions{})
 	require.NoError(t, err)

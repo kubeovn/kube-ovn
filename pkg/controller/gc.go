@@ -656,7 +656,15 @@ func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[strin
 	}
 	for _, cachedVpc := range vpcs {
 		vpc := cachedVpc.DeepCopy()
-		legacyLBs := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+		legacyLBs, protectedLBs, err := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+		if err != nil {
+			return err
+		}
+		// Keep names observed after the initial DNAT list as well.
+		for _, name := range protectedLBs {
+			vpcLbs.Insert(name)
+		}
+		legacyLBs = slices.DeleteFunc(legacyLBs, vpcLbs.Contains)
 		for _, subnetName := range vpc.Status.Subnets {
 			subnet, err := c.subnetsLister.Get(subnetName)
 			if err != nil {
@@ -731,7 +739,9 @@ func (c *Controller) gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys set.Set[string
 		return err
 	}
 	for _, vpc := range vpcs {
-		regular, session := c.legacyVpcLoadBalancerNames(vpc)
+		// Retain all configured names independently of the DNAT cache reads
+		// made during cleanup. The GC snapshot can predate a DNAT addition.
+		regular, session := c.configuredLegacyVpcLoadBalancerNames(vpc)
 		for _, loadBalancers := range []map[corev1.Protocol]string{regular, session} {
 			for _, name := range loadBalancers {
 				if name != "" {

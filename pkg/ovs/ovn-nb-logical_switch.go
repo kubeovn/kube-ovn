@@ -278,7 +278,7 @@ func (c *OVNNbClient) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName string, 
 		if err != nil {
 			return err
 		}
-		if lb == nil || !LoadBalancerAllowsLegacyCleanup(lb) || slices.Contains(lbUUIDs, lb.UUID) {
+		if lb == nil || !LoadBalancerMayBeLegacy(lb) || slices.Contains(lbUUIDs, lb.UUID) {
 			continue
 		}
 		wait, err := c.Where(lb).Wait(ovsdb.WaitConditionEqual, new(0), lb, &lb.Name, &lb.ExternalIDs)
