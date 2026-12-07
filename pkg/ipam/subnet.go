@@ -703,6 +703,31 @@ func (s *Subnet) ReleaseAddressWithNicName(podName, nicName string) {
 	s.popPodNic(podName, nicName)
 }
 
+func (s *Subnet) releaseAddressByNicIfOwned(podName, nicName string) bool {
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+
+	if !s.podOwnsNic(podName, nicName) {
+		return false
+	}
+	s.releaseAddr(podName, nicName)
+	s.popPodNic(podName, nicName)
+	return true
+}
+
+// podOwnsNic requires the caller to hold the subnet lock.
+func (s *Subnet) podOwnsNic(podName, nicName string) bool {
+	if !slices.Contains(s.PodToNicList[podName], nicName) {
+		return false
+	}
+	// A cached NIC may point to an allocation owned by a same-name VIP or shared with another pod.
+	v4, v6, mac := s.V4NicToIP[nicName], s.V6NicToIP[nicName], s.NicToMac[nicName]
+	return (v4 != nil || v6 != nil) &&
+		(v4 == nil || s.V4IPToPod[v4.String()] == podName) &&
+		(v6 == nil || s.V6IPToPod[v6.String()] == podName) &&
+		(mac == "" || s.MacToPod[mac] == podName)
+}
+
 func (s *Subnet) ContainAddress(address IP) bool {
 	s.Mutex.RLock()
 	defer s.Mutex.RUnlock()
