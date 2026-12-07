@@ -85,8 +85,11 @@ func (t *localportTestEnvironment) waitInterfaceRemoved(nodeName string) {
 		if err != nil {
 			return false, err
 		}
-		_, _, err = t.nodes[nodeName].Exec("ip", "link", "show", "dev", localportInterface)
-		return err != nil && node.Labels[util.ExternalLBReadyLabel(localportInterface)] == "", nil
+		output, stderr, err := t.nodes[nodeName].Exec("find", "/sys/class/net", "-maxdepth", "1", "-name", localportInterface)
+		if err != nil {
+			framework.ExpectNoError(err, "checking speaker interface on node %s: %s", nodeName, stderr)
+		}
+		return len(output) == 0 && node.Labels[util.ExternalLBReadyLabel(localportInterface)] == "", nil
 	}, "speaker interface and readiness label removed from "+nodeName)
 }
 
@@ -193,4 +196,27 @@ func (t *localportTestEnvironment) checkProviderExclusion(nodeName string) {
 	}()
 	t.waitInterfaceRemoved(nodeName)
 	t.checkTraffic()
+}
+
+func (t *localportTestEnvironment) allowSpeakerOnBackendlessNode(backends []corev1.Pod) string {
+	ginkgo.GinkgoHelper()
+	var nodeName string
+	for _, name := range t.names {
+		if name != backends[0].Spec.NodeName && name != backends[1].Spec.NodeName {
+			nodeName = name
+			break
+		}
+	}
+	framework.ExpectNotEmpty(nodeName, "Cluster-policy coverage requires a node without a backend")
+	nodes := t.f.ClientSet.CoreV1().Nodes()
+	node, err := nodes.Get(context.Background(), nodeName, metav1.GetOptions{})
+	framework.ExpectNoError(err)
+	if value, excluded := node.Labels[corev1.LabelNodeExcludeBalancers]; excluded {
+		// Kind excludes control-plane nodes from external load balancers.
+		ginkgo.DeferCleanup(func() {
+			framework.ExpectNoError(util.PatchLabels(nodes, nodeName, util.KVPatch{corev1.LabelNodeExcludeBalancers: value}))
+		})
+		framework.ExpectNoError(util.PatchLabels(nodes, nodeName, util.KVPatch{corev1.LabelNodeExcludeBalancers: nil}))
+	}
+	return nodeName
 }

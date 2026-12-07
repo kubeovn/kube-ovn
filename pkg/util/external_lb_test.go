@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
@@ -49,4 +50,15 @@ func TestExternalLBInterface(t *testing.T) {
 	require.NotEqual(t, mac, ExternalLBInterfaceMAC("node2", "uid1"))
 	require.NotEqual(t, mac, ExternalLBInterfaceMAC("node1", "uid2"))
 	require.Equal(t, byte(2), mac[0]&3, "locally administered unicast MAC")
+}
+
+func TestExternalLBReadyLabel(t *testing.T) {
+	seen := make(map[string]bool)
+	for _, name := range []string{"mlb0", "mlb_", "mlb-", "mlb-ready", "mlb_-ready"} {
+		label := ExternalLBReadyLabel(name)
+		require.Empty(t, content.IsLabelKey(label), name)
+		require.False(t, seen[label], name)
+		seen[label] = true
+	}
+	require.Equal(t, "ovn.kubernetes.io/external-lb-mlb0", ExternalLBReadyLabel("mlb0"))
 }
