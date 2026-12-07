@@ -3276,21 +3276,33 @@ func (c *Controller) addCustomVPCStaticRouteForSubnet(ctx context.Context, subne
 }
 
 func (c *Controller) createMissingNamedTableSourceRoutes(ctx context.Context, vpcName, table string, routes []*kubeovnv1.StaticRoute) error {
-	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
-	existingRoutes, err := c.OVNNbClient.ListLogicalRouterStaticRoutes(vpcName, &table, &policy, "", nil)
-	if err != nil {
+	missing, err := c.missingNamedTableSourceRoutes(vpcName, &table, routes)
+	if err != nil || len(missing) == 0 {
 		return err
 	}
-	prefixes := make(map[string]struct{}, len(existingRoutes))
+	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+		return err
+	}
+	return c.OVNNbClient.CreateLogicalRouterStaticRoutes(vpcName, missing...)
+}
+
+func (c *Controller) missingNamedTableSourceRoutes(vpcName string, table *string, routes []*kubeovnv1.StaticRoute) ([]*ovnnb.LogicalRouterStaticRoute, error) {
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+	existingRoutes, err := c.OVNNbClient.ListLogicalRouterStaticRoutes(vpcName, table, &policy, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	prefixes := make(map[sourceRoutePrefix]struct{}, len(existingRoutes))
 	for _, route := range existingRoutes {
-		prefixes[canonicalSourceRouteCIDR(route.IPPrefix)] = struct{}{}
+		prefixes[sourceRoutePrefix{table: route.RouteTable, cidr: canonicalSourceRouteCIDR(route.IPPrefix)}] = struct{}{}
 	}
 
 	// A named table can already contain routes that are not in the VPC spec.
 	// Create only missing fallback routes without replacing existing next hops.
 	missingRoutes := make([]*ovnnb.LogicalRouterStaticRoute, 0, len(routes))
 	for _, route := range routes {
-		if _, exists := prefixes[canonicalSourceRouteCIDR(route.CIDR)]; exists {
+		prefix := sourceRoutePrefix{table: route.RouteTable, cidr: canonicalSourceRouteCIDR(route.CIDR)}
+		if _, exists := prefixes[prefix]; exists {
 			continue
 		}
 		missingRoutes = append(missingRoutes, &ovnnb.LogicalRouterStaticRoute{
@@ -3298,17 +3310,12 @@ func (c *Controller) createMissingNamedTableSourceRoutes(ctx context.Context, vp
 			Policy:      &policy,
 			IPPrefix:    route.CIDR,
 			Nexthop:     route.NextHopIP,
-			RouteTable:  table,
+			RouteTable:  route.RouteTable,
 			ExternalIDs: map[string]string{"vendor": util.CniTypeName},
 		})
+		prefixes[prefix] = struct{}{}
 	}
-	if len(missingRoutes) == 0 {
-		return nil
-	}
-	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-		return err
-	}
-	return c.OVNNbClient.CreateLogicalRouterStaticRoutes(vpcName, missingRoutes...)
+	return missingRoutes, nil
 }
 
 func (c *Controller) deleteStaticRouteForU2OInterconn(subnet *kubeovnv1.Subnet) error {

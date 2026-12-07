@@ -506,6 +506,8 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 		existingOnly bool
 	}{
 		{name: "VPC reconciliation after removing the client routes", reconcileVpc: true},
+		{name: "VPC reconciliation in a custom route table", routeTable: "tenant", reconcileVpc: true},
+		{name: "VPC reconciliation preserves existing named-table routes", routeTable: "tenant", reconcileVpc: true, existingOnly: true},
 		{name: "subnet reconciliation"},
 		{name: "subnet reconciliation in a custom route table", routeTable: "tenant"},
 		{name: "subnet reconciliation preserves existing named-table routes", routeTable: "tenant", existingOnly: true},

@@ -345,6 +345,7 @@ func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
 		staticExistedRoutes []*ovnnb.LogicalRouterStaticRoute
 		staticTargetRoutes  []*kubeovnv1.StaticRoute
 		staticRouteMapping  map[string][]*kubeovnv1.StaticRoute
+		namedTableFallbacks []*kubeovnv1.StaticRoute
 		externalIDs         = map[string]string{"vendor": util.CniTypeName}
 	)
 
@@ -482,16 +483,22 @@ func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
 			klog.Error(err)
 			return err
 		}
-		// Keep the same fallback routes as subnet reconciliation. Configured BFD
-		// routes take precedence for their source prefixes and route tables.
 		bfdPrefixes := bfdSourceRoutePrefixes(vpc.Spec.StaticRoutes)
 		for _, subnet := range subnets {
 			if subnet.Spec.Vpc == key {
-				staticTargetRoutes = append(staticTargetRoutes, subnetSourceFallbackRoutes(subnet, bfdPrefixes)...)
+				routes := subnetSourceFallbackRoutes(subnet, bfdPrefixes)
+				if subnet.Spec.RouteTable == util.MainRouteTable {
+					staticTargetRoutes = append(staticTargetRoutes, routes...)
+				} else {
+					namedTableFallbacks = append(namedTableFallbacks, routes...)
+				}
 			}
 		}
 	}
 
+	if len(namedTableFallbacks) != 0 {
+		staticExistedRoutes, namedTableFallbacks = preserveNamedTableSourceRoutes(staticExistedRoutes, namedTableFallbacks, vpc.Spec.StaticRoutes)
+	}
 	routeNeedDel, routeNeedAdd := diffStaticRoute(staticExistedRoutes, staticTargetRoutes)
 
 	for _, item := range routeNeedDel {
@@ -518,6 +525,18 @@ func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
 				vpc.Name, item.RouteTable, convertPolicy(item.Policy), item.CIDR, nil, externalIDs, item.NextHopIP,
 			); err != nil {
 				klog.Errorf("failed to add normal static route to vpc %s , %v", vpc.Name, err)
+				return err
+			}
+		}
+	}
+
+	if len(namedTableFallbacks) != 0 {
+		missing, err := c.missingNamedTableSourceRoutes(vpc.Name, nil, namedTableFallbacks)
+		if err != nil {
+			return err
+		}
+		if len(missing) != 0 {
+			if err := c.OVNNbClient.CreateLogicalRouterStaticRoutes(vpc.Name, missing...); err != nil {
 				return err
 			}
 		}
@@ -1098,6 +1117,29 @@ func normalizePolicyRouteNextHops(nextHopIP string) string {
 
 	slices.Sort(nextHops)
 	return strings.Join(nextHops, ",")
+}
+
+func preserveNamedTableSourceRoutes(existing []*ovnnb.LogicalRouterStaticRoute, fallbacks, configured []*kubeovnv1.StaticRoute) ([]*ovnnb.LogicalRouterStaticRoute, []*kubeovnv1.StaticRoute) {
+	// Keep existing source routes for fallback prefixes out of the deletion
+	// diff. Explicit VPC routes still own their source prefixes.
+	fallbackPrefixes := make(map[sourceRoutePrefix]struct{}, len(fallbacks))
+	for _, route := range fallbacks {
+		fallbackPrefixes[sourceRoutePrefix{table: route.RouteTable, cidr: canonicalSourceRouteCIDR(route.CIDR)}] = struct{}{}
+	}
+	for _, route := range configured {
+		if route != nil && route.Policy == kubeovnv1.PolicySrc {
+			delete(fallbackPrefixes, sourceRoutePrefix{table: route.RouteTable, cidr: canonicalSourceRouteCIDR(route.CIDR)})
+		}
+	}
+	existing = slices.DeleteFunc(existing, func(route *ovnnb.LogicalRouterStaticRoute) bool {
+		_, preserve := fallbackPrefixes[sourceRoutePrefix{table: route.RouteTable, cidr: canonicalSourceRouteCIDR(route.IPPrefix)}]
+		return preserve && route.Policy != nil && *route.Policy == ovnnb.LogicalRouterStaticRoutePolicySrcIP
+	})
+	fallbacks = slices.DeleteFunc(fallbacks, func(route *kubeovnv1.StaticRoute) bool {
+		_, fallback := fallbackPrefixes[sourceRoutePrefix{table: route.RouteTable, cidr: canonicalSourceRouteCIDR(route.CIDR)}]
+		return !fallback
+	})
+	return existing, fallbacks
 }
 
 func diffStaticRoute(exist []*ovnnb.LogicalRouterStaticRoute, target []*kubeovnv1.StaticRoute) (routeNeedDel, routeNeedAdd []*kubeovnv1.StaticRoute) {
