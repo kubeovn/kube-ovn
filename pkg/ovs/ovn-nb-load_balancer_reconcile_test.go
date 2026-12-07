@@ -144,6 +144,25 @@ func TestReconcileResourceLoadBalancersProtectsLegacyNameCollisions(t *testing.T
 	require.Nil(t, emptyLegacy)
 }
 
+func TestLogicalSwitchLegacyLoadBalancerAttachmentChecksOwnership(t *testing.T) {
+	nb := newResourceLoadBalancerTestClient(t)
+	const switchName, lbName = "subnet", "legacy"
+	require.NoError(t, nb.CreateBareLogicalSwitch(switchName))
+	require.NoError(t, nb.CreateLoadBalancer(lbName, "tcp"))
+	recorder := &recordingOVSDBClient{Client: nb.Client}
+	nb.Database = table.NewDatabase(recorder, nb.Timeout, table.RetryPolicy{})
+	require.NoError(t, nb.LogicalSwitchUpdateLoadBalancersWithLegacy(switchName, ovsdb.MutateOperationInsert, nil, []string{lbName}))
+	require.Len(t, recorder.transactions, 1)
+	attach := recorder.transactions[0]
+	require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(switchName, ovsdb.MutateOperationDelete, lbName))
+	require.NoError(t, nb.SetLoadBalancerExternalIDs(lbName, map[string]string{LoadBalancerOwnerKindExternalID: "ovndnatrule"}))
+
+	require.Error(t, nb.Transact("attach-stale-legacy-load-balancer", attach))
+	ls, err := nb.GetLogicalSwitch(switchName, false)
+	require.NoError(t, err)
+	require.Empty(t, ls.LoadBalancer)
+}
+
 func TestResourceLoadBalancerAttachmentsGuardParentSnapshot(t *testing.T) {
 	nbClient := newResourceLoadBalancerTestClient(t)
 	reconciliation := resourceLoadBalancerFixture(t, nbClient)

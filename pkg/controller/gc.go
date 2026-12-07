@@ -656,6 +656,7 @@ func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[strin
 	}
 	for _, cachedVpc := range vpcs {
 		vpc := cachedVpc.DeepCopy()
+		legacyLBs := c.legacyVpcLoadBalancerAttachmentNames(vpc)
 		for _, subnetName := range vpc.Status.Subnets {
 			subnet, err := c.subnetsLister.Get(subnetName)
 			if err != nil {
@@ -668,8 +669,7 @@ func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[strin
 			if !isOvnSubnet(subnet) {
 				continue
 			}
-			lbs := []string{vpc.Status.TCPLoadBalancer, vpc.Status.TCPSessionLoadBalancer, vpc.Status.UDPLoadBalancer, vpc.Status.UDPSessionLoadBalancer, vpc.Status.SctpLoadBalancer, vpc.Status.SctpSessionLoadBalancer}
-			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationDelete, lbs...); err != nil {
+			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnetName, ovsdb.MutateOperationDelete, nil, legacyLBs); err != nil {
 				klog.Error(err)
 				return err
 			}

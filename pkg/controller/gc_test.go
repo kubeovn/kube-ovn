@@ -217,9 +217,9 @@ func TestGcLoadBalancerWhenOvnLBDisabledDeletesOwnedOrphans(t *testing.T) {
 	require.NoError(t, err)
 	fc.fakeController.config.EnableOvnLB = false
 
-	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers(
-		subnetName, ovsdb.MutateOperationDelete,
-		"tcp-lb", "tcp-session-lb", "udp-lb", "udp-session-lb", "sctp-lb", "sctp-session-lb",
+	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancersWithLegacy(
+		subnetName, ovsdb.MutateOperationDelete, nil,
+		[]string{"tcp-lb", "tcp-session-lb", "udp-lb", "udp-session-lb", "sctp-lb", "sctp-session-lb"},
 	).Return(nil)
 	fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
 		rows := []ovnnb.LoadBalancer{
