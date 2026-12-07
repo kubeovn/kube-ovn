@@ -233,6 +233,21 @@ func (ipam *IPAM) ReleaseAddressByNic(podName, nicName, subnetName string) {
 	}
 }
 
+// ReleasePodAddressByNicIfOwned releases the pod's exclusive NIC allocation and
+// returns the affected subnets. Allocation may have fallen back to another subnet.
+func (ipam *IPAM) ReleasePodAddressByNicIfOwned(podName, nicName string) []string {
+	ipam.mutex.Lock()
+	defer ipam.mutex.Unlock()
+
+	var released []string
+	for name, subnet := range ipam.Subnets {
+		if subnet.releaseAddressByNicIfOwned(podName, nicName) {
+			released = append(released, name)
+		}
+	}
+	return released
+}
+
 func (ipam *IPAM) AddOrUpdateSubnet(name, cidrStr, gw string, excludeIps []string) error {
 	// A mac-only subnet (underlay without CIDR, BYO-DHCP / external DHCP) has no IP
 	// ranges. Register a lightweight entry so MAC allocations are tracked and the GC
