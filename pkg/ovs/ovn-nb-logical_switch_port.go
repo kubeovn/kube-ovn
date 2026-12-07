@@ -1,7 +1,6 @@
 package ovs
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -964,15 +963,15 @@ func (c *OVNNbClient) DeleteLogicalSwitchPortIfUnchanged(observed *ovnnb.Logical
 		return false, err
 	}
 	ops := append(append(append(guards, dhcpOps...), portOps...), deleteOps...)
-	if _, err := c.TransactResults(context.Background(), ops...); err != nil {
-		_, changed := errors.AsType[*ovsdb.TimedOut](err)
+	deleted, err := c.TransactConditional("lsp-del", ops)
+	if err != nil {
 		_, reparented := errors.AsType[*ovsdb.ReferentialIntegrityViolation](err)
-		if changed || reparented {
+		if reparented {
 			return false, nil
 		}
 		return false, err
 	}
-	return true, nil
+	return deleted, nil
 }
 
 func (c *OVNNbClient) DeleteLogicalSwitchPortByUUID(lsName, lspUUID string) error {

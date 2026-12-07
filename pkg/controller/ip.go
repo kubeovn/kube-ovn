@@ -307,6 +307,10 @@ func (c *Controller) handleUpdateIP(key string) (err error) {
 			// a node address is allocated under its port name, not a pod key: releasing it under
 			// another key frees the address but leaves the node's entry behind with a nil address
 			podKey = portName
+		} else if portName == cachedIP.Spec.PodName && portName == fmt.Sprintf(util.McastQuerierName, cachedIP.Spec.Subnet) {
+			// The multicast querier uses its port name as the IPAM owner, even
+			// though its IP CR records the default namespace.
+			podKey = portName
 		}
 		klog.Infof("ip cr %s release ipam pod key %s from subnet %s", cachedIP.Name, podKey, cachedIP.Spec.Subnet)
 		if matchAllocation {

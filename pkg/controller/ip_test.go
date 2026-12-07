@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -92,6 +93,33 @@ func TestHandleUpdateIPFinalizerReleasesOnlyMatchingAllocation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHandleUpdateIPFinalizerReleasesMcastQuerierAllocation(t *testing.T) {
+	const subnetName = "subnet-a"
+	portName := fmt.Sprintf(util.McastQuerierName, subnetName)
+	ip := &kubeovnv1.IP{
+		Name: portName, DeletionTimestamp: new(metav1.Now()),
+		Finalizers: []string{util.KubeOVNControllerFinalizer},
+		Spec:       kubeovnv1.IPSpec{PodName: portName, Namespace: metav1.NamespaceDefault, Subnet: subnetName, IPAddress: "192.0.2.2", MacAddress: "02:00:00:00:00:02"},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		IPs:     []*kubeovnv1.IP{ip},
+		Subnets: []*kubeovnv1.Subnet{{Name: subnetName, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider, CIDRBlock: "192.0.2.0/24", Gateway: "192.0.2.1"}}},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(subnetName, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err = ctrl.ipam.GetStaticAddress(portName, portName, ip.Spec.IPAddress, &ip.Spec.MacAddress, subnetName, true)
+	require.NoError(t, err)
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(portName, true).Return(nil, nil)
+	require.NoError(t, ctrl.handleUpdateIP(portName))
+
+	updated, err := ctrl.config.KubeOvnClient.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, updated.Finalizers)
+	_, _, _, found := ctrl.ipam.GetPodAddressByNic(portName, portName, subnetName)
+	require.False(t, found)
 }
 
 func TestHandleUpdateIPFinalizerKeepsReplacementLogicalSwitchPort(t *testing.T) {

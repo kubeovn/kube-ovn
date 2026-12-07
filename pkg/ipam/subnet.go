@@ -786,6 +786,10 @@ func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4,
 		// The reverse MAC index records one owner even when several NICs use the MAC.
 		if macOwner == podName && !s.hasMACOnOtherNIC(podName, nicName, mac) {
 			macOwner = cmp.Or(v4MACOwner, v6MACOwner)
+			if macOwner == "" && (strings.Contains(v4Owners, ",") || strings.Contains(v6Owners, ",")) {
+				// A migration can share the IP and MAC with different NICs.
+				macOwner = s.findOtherMACOwner(podName, mac)
+			}
 		}
 		if macOwner == "" {
 			delete(s.MacToPod, mac)
@@ -801,6 +805,27 @@ func (s *Subnet) hasMACOnOtherNIC(podName, nicName, mac string) bool {
 	return slices.ContainsFunc(s.PodToNicList[podName], func(other string) bool {
 		return other != nicName && s.NicToMac[other] == mac
 	})
+}
+
+// findOtherMACOwner requires the subnet lock. Only consider active IP owners,
+// because a failed static allocation can leave a stale pod-to-NIC reference.
+func (s *Subnet) findOtherMACOwner(podName, mac string) string {
+	for owner, nics := range s.PodToNicList {
+		if owner == podName {
+			continue
+		}
+		for _, nic := range nics {
+			if s.NicToMac[nic] != mac {
+				continue
+			}
+			v4, v6 := s.V4NicToIP[nic], s.V6NicToIP[nic]
+			if (v4 != nil && slices.Contains(strings.Split(s.V4IPToPod[v4.String()], ","), owner)) ||
+				(v6 != nil && slices.Contains(strings.Split(s.V6IPToPod[v6.String()], ","), owner)) {
+				return owner
+			}
+		}
+	}
+	return ""
 }
 
 // sharedAddressReferences finds other owners that still use the NIC or MAC.
