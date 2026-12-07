@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +25,14 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
+	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/internal"
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -1741,6 +1745,241 @@ func TestHandleDeletePodRecordsReleasedPort(t *testing.T) {
 
 	require.NoError(t, err)
 	assertPodEvent(t, fc.fakeController, "Normal PodNetworkReleased", "provider=ovn", "subnet=subnet-a", "logicalSwitchPort=test-pod.default")
+}
+
+func TestHandleDeletePodReleasesIPAMAddressWithoutIPCR(t *testing.T) {
+	pod, subnet := podEventFixture()
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}})
+	require.NoError(t, err)
+	fc.fakeController.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	_, _, _, err = fc.fakeController.ipam.GetStaticAddress("default/test-pod", portName, "10.0.0.2", nil, subnet.Name, false)
+	require.NoError(t, err)
+
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/test-pod"}).Return([]ovnnb.LogicalSwitchPort{{Name: portName}}, nil)
+	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(portName).Return(nil)
+	storeDeletingPod(fc.fakeController, pod)
+	client := fc.fakeController.config.KubeOvnClient.(*kubeovnfake.Clientset)
+	client.ClearActions()
+
+	err = fc.fakeController.handleDeletePod("default/test-pod")
+
+	require.NoError(t, err)
+	actions := client.Actions()
+	require.Len(t, actions, 1)
+	require.True(t, actions[0].Matches("get", "ips"))
+	assert.Equal(t, portName, actions[0].(k8stesting.GetAction).GetName())
+	assert.Empty(t, fc.fakeController.ipam.GetPodAddress("default/test-pod"))
+	assertPodEvent(t, fc.fakeController, "Normal PodNetworkReleased", "ipam="+portName, "subnet=subnet-a")
+}
+
+func TestHandleDeletePodChecksAPIServerOnIPCRCacheMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cacheHit bool
+		reserved bool
+		getErr   error
+	}{
+		{name: "cached Pod IP CR", cacheHit: true},
+		{name: "uncached Pod IP CR"},
+		{name: "uncached reserved IP CR", reserved: true},
+		{name: "API server lookup fails", getErr: k8serrors.NewServiceUnavailable("IP lookup unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, subnet := podEventFixture()
+			const podKey = "default/test-pod"
+			portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+			ipCR := &kubeovnv1.IP{
+				Spec: kubeovnv1.IPSpec{PodName: pod.Name, Namespace: pod.Namespace, Subnet: subnet.Name},
+			}
+			ipCR.Name = portName
+			ipCR.Finalizers = []string{util.KubeOVNControllerFinalizer}
+			ipCR.Labels = map[string]string{util.IPReservedLabel: strconv.FormatBool(tc.reserved)}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Pods:    []*corev1.Pod{pod},
+				Subnets: []*kubeovnv1.Subnet{subnet},
+				IPs:     []*kubeovnv1.IP{ipCR},
+			})
+			require.NoError(t, err)
+			c := fc.fakeController
+			if !tc.cacheHit {
+				c.ipsLister = kubeovnlister.NewIPLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+			}
+			client := c.config.KubeOvnClient.(*kubeovnfake.Clientset)
+			if tc.getErr != nil {
+				client.PrependReactor("get", "ips", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.getErr
+				})
+			}
+			c.ipam = newIPAMForTest([]*kubeovnv1.Subnet{subnet})
+			_, _, _, err = c.ipam.GetStaticAddress(podKey, portName, "10.0.0.2", nil, subnet.Name, false)
+			require.NoError(t, err)
+			fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": podKey}).Return(nil, nil)
+			storeDeletingPod(c, pod)
+			client.ClearActions()
+
+			require.ErrorIs(t, c.handleDeletePod(podKey), tc.getErr)
+			actions := client.Actions()
+			if !tc.cacheHit {
+				require.NotEmpty(t, actions)
+				require.True(t, actions[0].Matches("get", "ips"))
+				assert.Equal(t, portName, actions[0].(k8stesting.GetAction).GetName())
+				actions = actions[1:]
+			}
+			if tc.reserved || tc.getErr != nil {
+				assert.Empty(t, actions)
+				assert.Len(t, c.ipam.GetPodAddress(podKey), 1)
+				return
+			}
+			require.Len(t, actions, 1)
+			require.True(t, actions[0].Matches("delete", "ips"))
+			assert.Equal(t, portName, actions[0].(k8stesting.DeleteAction).GetName())
+			assert.Empty(t, c.ipam.GetPodAddress(podKey))
+		})
+	}
+}
+
+func TestHandleDeletePodReleasesIPAMAddressAfterVlanFailure(t *testing.T) {
+	pod, subnet := podEventFixture()
+	subnet.Spec.Vlan = "missing-vlan"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}})
+	require.NoError(t, err)
+	require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, nil))
+
+	_, err = fc.fakeController.reconcileAllocateSubnets(pod, []*kubeovnNet{{
+		Type:         providerTypeOriginal,
+		ProviderName: util.OvnProvider,
+		Subnet:       subnet,
+		IsDefault:    true,
+	}})
+	require.Error(t, err)
+	assertPodEvent(t, fc.fakeController, "Warning GetVlanInfoFailed", "stage=getVlanInfo")
+	require.Len(t, fc.fakeController.ipam.GetPodAddress("default/test-pod"), 1)
+
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/test-pod"}).Return(nil, nil)
+	storeDeletingPod(fc.fakeController, pod)
+
+	require.NoError(t, fc.fakeController.handleDeletePod("default/test-pod"))
+	assert.Empty(t, fc.fakeController.ipam.GetPodAddress("default/test-pod"))
+	assertPodEvent(t, fc.fakeController, "Normal PodNetworkReleased", "ipam="+portName, "subnet=subnet-a")
+}
+
+func TestHandleDeletePodPreservesSameNameVIPAfterAllocationFailure(t *testing.T) {
+	pod, subnet := podEventFixture()
+	pod.Name = "app-vip"
+	subnet.Spec.Vlan = "missing-vlan"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}})
+	require.NoError(t, err)
+	require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, []string{subnet.Spec.Gateway}))
+
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	vipV4, _, vipMac, err := fc.fakeController.ipam.GetRandomAddress(pod.Name, portName, nil, subnet.Name, "", nil, true)
+	require.NoError(t, err)
+
+	_, err = fc.fakeController.reconcileAllocateSubnets(pod, []*kubeovnNet{{
+		Type:         providerTypeOriginal,
+		ProviderName: util.OvnProvider,
+		Subnet:       subnet,
+		IsDefault:    true,
+	}})
+	require.Error(t, err)
+	assertPodEvent(t, fc.fakeController, "Warning GetVlanInfoFailed", "stage=getVlanInfo")
+
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/app-vip"}).Return(nil, nil)
+	fc.fakeController.deletingPodObjMap = xsync.NewMap[string, *corev1.Pod]()
+	fc.fakeController.deletingPodObjMap.Store("default/app-vip", pod)
+	client := fc.fakeController.config.KubeOvnClient.(*kubeovnfake.Clientset)
+	client.ClearActions()
+
+	require.NoError(t, fc.fakeController.handleDeletePod("default/app-vip"))
+
+	actions := client.Actions()
+	require.Len(t, actions, 1)
+	assert.True(t, actions[0].Matches("get", "ips"))
+	ipamSubnet := fc.fakeController.ipam.Subnets[subnet.Name]
+	assert.Equal(t, pod.Name, ipamSubnet.V4IPToPod[vipV4])
+	assert.Equal(t, pod.Name, ipamSubnet.MacToPod[vipMac])
+	assert.Equal(t, []string{portName}, ipamSubnet.PodToNicList[pod.Name])
+	assert.Equal(t, 1, ipamSubnet.V4Using.Len())
+	assertNoPodEvent(t, fc.fakeController)
+}
+
+func TestHandleDeletePodReleasesIPAMInFallbackSubnet(t *testing.T) {
+	pod, subnetA := podEventFixture()
+	pod.Annotations = map[string]string{
+		util.IPAddressAnnotation: "10.1.0.2",
+	}
+	subnetB := subnetA.DeepCopy()
+	subnetB.Name = "subnet-b"
+	subnetB.Spec.CIDRBlock = "10.1.0.0/24"
+	subnetB.Spec.Gateway = "10.1.0.1"
+	subnetB.Spec.Vlan = "missing-vlan"
+	ns := &corev1.Namespace{
+		Name:        metav1.NamespaceDefault,
+		Annotations: map[string]string{util.LogicalSwitchAnnotation: "subnet-a,subnet-b"},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods:       []*corev1.Pod{pod},
+		Subnets:    []*kubeovnv1.Subnet{subnetA, subnetB},
+		Namespaces: []*corev1.Namespace{ns},
+	})
+	require.NoError(t, err)
+	require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnetA.Name, subnetA.Spec.CIDRBlock, subnetA.Spec.Gateway, []string{subnetA.Spec.Gateway}))
+	require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnetB.Name, subnetB.Spec.CIDRBlock, subnetB.Spec.Gateway, []string{subnetB.Spec.Gateway}))
+
+	_, err = fc.fakeController.reconcileAllocateSubnets(pod, []*kubeovnNet{{
+		Type:         providerTypeOriginal,
+		ProviderName: util.OvnProvider,
+		Subnet:       subnetA,
+		IsDefault:    true,
+	}})
+	require.Error(t, err)
+	assertPodEvent(t, fc.fakeController, "Warning GetVlanInfoFailed", "stage=getVlanInfo")
+	require.Equal(t, 1, fc.fakeController.ipam.Subnets[subnetB.Name].V4Using.Len())
+
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/test-pod"}).Return(nil, nil)
+	storeDeletingPod(fc.fakeController, pod)
+
+	require.NoError(t, fc.fakeController.handleDeletePod("default/test-pod"))
+	assert.Empty(t, fc.fakeController.ipam.GetPodAddress("default/test-pod"))
+	assert.Equal(t, 0, fc.fakeController.ipam.Subnets[subnetB.Name].V4Using.Len())
+	assertPodEvent(t, fc.fakeController, "Normal PodNetworkReleased", "ipam="+portName+" subnet="+subnetB.Name)
+}
+
+func TestHandleDeletePodReleasesMacOnlyAllocationAfterVlanFailure(t *testing.T) {
+	pod, subnet := podEventFixture()
+	subnet.Spec.CIDRBlock = ""
+	subnet.Spec.Gateway = ""
+	subnet.Spec.Protocol = ""
+	subnet.Spec.Vlan = "missing-vlan"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}})
+	require.NoError(t, err)
+	require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, "", "", nil))
+
+	_, err = fc.fakeController.reconcileAllocateSubnets(pod, []*kubeovnNet{{
+		Type:         providerTypeOriginal,
+		ProviderName: util.OvnProvider,
+		Subnet:       subnet,
+		IsDefault:    true,
+	}})
+	require.Error(t, err)
+	assertPodEvent(t, fc.fakeController, "Warning GetVlanInfoFailed", "stage=getVlanInfo")
+
+	ipamSubnet := fc.fakeController.ipam.Subnets[subnet.Name]
+	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	require.NotEmpty(t, ipamSubnet.NicToMac[portName])
+	require.Len(t, ipamSubnet.MacToPod, 1)
+
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "default/test-pod"}).Return(nil, nil)
+	storeDeletingPod(fc.fakeController, pod)
+
+	require.NoError(t, fc.fakeController.handleDeletePod("default/test-pod"))
+	assert.Empty(t, ipamSubnet.NicToMac)
+	assert.Empty(t, ipamSubnet.MacToPod)
+	assert.Empty(t, ipamSubnet.PodToNicList["default/test-pod"])
+	assertPodEvent(t, fc.fakeController, "Normal PodNetworkReleased", "ipam="+portName, "subnet="+subnet.Name)
 }
 
 func TestHandleDeletePodRecordsFailure(t *testing.T) {
