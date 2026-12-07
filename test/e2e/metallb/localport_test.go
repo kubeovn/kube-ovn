@@ -122,8 +122,9 @@ func (t *localportTestEnvironment) checkLogicalPort(subnetName string, present b
 func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName string) {
 	ginkgo.GinkgoHelper()
 	vip := t.service.Status.LoadBalancer.Ingress[0].IP
+	passed := false
 	defer func() {
-		if ginkgo.CurrentSpecReport().Failed() {
+		if !passed {
 			_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-4", "neigh", "show", "to", vip)
 			if err != nil {
 				framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
@@ -141,6 +142,7 @@ func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName 
 	_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-4", "neigh", "flush", "to", vip+"/32")
 	framework.ExpectNoError(err, "refreshing the test client's neighbor entry for %s: %s", vip, stderr)
 	framework.ExpectEqual(t.checkTraffic(), nodeName)
+	passed = true
 }
 
 func (t *localportTestEnvironment) checkTraffic() string {
