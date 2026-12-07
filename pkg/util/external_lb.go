@@ -20,7 +20,8 @@ const (
 var externalLBInterfacePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`)
 
 func ExternalLBLocalPortName(subnet string) string {
-	return "external-lb." + subnet
+	// An underscore in the first component keeps this name outside the Pod LSP namespace.
+	return "external-lb_" + subnet
 }
 
 func ExternalLBInterfaceMAC(node, subnetUID string) net.HardwareAddr {
@@ -48,8 +49,15 @@ func ValidateExternalLBInterface(subnet kubeovnv1.Subnet) error {
 	if !subnet.Spec.EnableExternalLBAddress || subnet.Spec.Vlan == "" || CheckProtocol(subnet.Spec.CIDRBlock) != kubeovnv1.ProtocolIPv4 {
 		return errors.New("externalLBInterface requires enableExternalLBAddress and an IPv4-only underlay subnet")
 	}
-	if subnet.Spec.Routed || !IsOvnProvider(subnet.Spec.Provider) || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection || subnet.Spec.Vpc != "" && subnet.Spec.Vpc != DefaultVpc || subnet.Spec.EnableLb != nil && !*subnet.Spec.EnableLb {
-		return errors.New("externalLBInterface requires OVN load balancing in the default VPC without logicalGateway or u2oInterconnection")
+	if subnet.Spec.Routed || !IsOvnProvider(subnet.Spec.Provider) || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection || subnet.Spec.EnableLb != nil && !*subnet.Spec.EnableLb {
+		return errors.New("externalLBInterface requires OVN load balancing without logicalGateway or u2oInterconnection")
+	}
+	return nil
+}
+
+func ValidateExternalLBVPC(subnet *kubeovnv1.Subnet, defaultVPC string) error {
+	if subnet.Spec.ExternalLBInterface != "" && subnet.Spec.Vpc != "" && subnet.Spec.Vpc != defaultVPC {
+		return errors.New("externalLBInterface requires the default VPC")
 	}
 	return nil
 }

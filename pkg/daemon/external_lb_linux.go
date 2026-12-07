@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -114,6 +115,9 @@ func (c *Controller) externalLBNodeEligible(node *v1.Node, subnet *kubeovnv1.Sub
 	if err := util.ValidateExternalLBInterface(*subnet); err != nil {
 		return false, err
 	}
+	if err := util.ValidateExternalLBVPC(subnet, c.config.ClusterRouter); err != nil {
+		return false, err
+	}
 	if subnet.DeletionTimestamp != nil {
 		return false, nil
 	}
@@ -121,9 +125,15 @@ func (c *Controller) externalLBNodeEligible(node *v1.Node, subnet *kubeovnv1.Sub
 	if err != nil {
 		return false, err
 	}
+	if vlan.Status.Conflict || !vlan.DeletionTimestamp.IsZero() || vlan.Spec.Provider == "" {
+		return false, nil
+	}
 	pn, err := c.providerNetworksLister.Get(vlan.Spec.Provider)
 	if err != nil {
 		return false, err
+	}
+	if !pn.DeletionTimestamp.IsZero() || !slices.Contains(pn.Status.Vlans, vlan.Name) {
+		return false, nil
 	}
 	excluded, err := util.IsNodeExcludedFromProviderNetwork(node, pn)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -21,6 +22,9 @@ func (v *ValidatingHook) SubnetCreateHook(ctx context.Context, req admission.Req
 	}
 
 	if err := util.ValidateSubnet(o); err != nil {
+		return ctrlwebhook.Denied(err.Error())
+	}
+	if err := v.validateExternalLBVPC(ctx, &o); err != nil {
 		return ctrlwebhook.Denied(err.Error())
 	}
 
@@ -82,14 +86,16 @@ func (v *ValidatingHook) SubnetUpdateHook(ctx context.Context, req admission.Req
 		return ctrlwebhook.Denied("cannot remove cidrBlock from an underlay subnet that was created with one")
 	}
 
-	if o.Spec.Vpc != oldSubnet.Spec.Vpc {
-		if oldSubnet.Spec.Vpc != "" || o.Spec.Vpc != util.DefaultVpc {
-			return ctrlwebhook.Denied("vpc can only be changed from empty to ovn-cluster")
-		}
-	}
-
 	if err := util.ValidateSubnet(o); err != nil {
 		return ctrlwebhook.Denied(err.Error())
+	}
+	if err := v.validateExternalLBVPC(ctx, &o); err != nil {
+		return ctrlwebhook.Denied(err.Error())
+	}
+
+	if o.Spec.Vpc != oldSubnet.Spec.Vpc &&
+		(oldSubnet.Spec.Vpc != "" || o.Spec.ExternalLBInterface == "" && o.Spec.Vpc != util.DefaultVpc) {
+		return ctrlwebhook.Denied("vpc can only be changed from empty to the default VPC")
 	}
 
 	subnetList := &ovnv1.SubnetList{}
@@ -112,4 +118,18 @@ func (v *ValidatingHook) SubnetDeleteHook(_ context.Context, req admission.Reque
 		return ctrlwebhook.Denied("can't delete subnet when any IPs in Using")
 	}
 	return ctrlwebhook.Allowed("bypass")
+}
+
+func (v *ValidatingHook) validateExternalLBVPC(ctx context.Context, subnet *ovnv1.Subnet) error {
+	if subnet.Spec.ExternalLBInterface == "" || subnet.Spec.Vpc == "" {
+		return nil
+	}
+	var vpc ovnv1.Vpc
+	if err := v.cache.Get(ctx, client.ObjectKey{Name: subnet.Spec.Vpc}, &vpc); err != nil {
+		return fmt.Errorf("get VPC %s for externalLBInterface: %w", subnet.Spec.Vpc, err)
+	}
+	if !vpc.Status.Default {
+		return errors.New("externalLBInterface requires the default VPC")
+	}
+	return nil
 }

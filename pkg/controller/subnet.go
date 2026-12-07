@@ -936,6 +936,9 @@ func (c *Controller) prepareOvnSubnet(ctx context.Context, subnet *kubeovnv1.Sub
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return nil, err
 	}
+	if err := util.ValidateExternalLBVPC(subnet, c.config.ClusterRouter); err != nil {
+		return nil, c.recordResourceError(subnet, "ValidateVpcFailed", err)
+	}
 	// This validate should be processed after isOvnSubnet, since maybe there's no vpc for subnet not managed by kube-ovn
 	vpc, err := c.validateVpcBySubnet(subnet)
 	if err != nil {
@@ -1405,6 +1408,9 @@ func (c *Controller) reconcileSubnetWithContext(ctx context.Context, subnet *kub
 	}
 	if subnet.Spec.ExternalLBInterface != "" && !c.config.EnableOvnLB {
 		return errors.New("externalLBInterface requires --enable-lb")
+	}
+	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+		return err
 	}
 	if err := c.OVNNbClient.ReconcileExternalLBLocalPort(subnet.Name, string(subnet.UID), subnet.Spec.ExternalLBInterface != ""); err != nil {
 		return fmt.Errorf("reconcile external LB localport for subnet %s: %w", subnet.Name, err)

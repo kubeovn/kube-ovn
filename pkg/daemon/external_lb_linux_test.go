@@ -66,19 +66,46 @@ func TestExternalLBNodeEligibility(t *testing.T) {
 	vlans := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	providers := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	pn := &kubeovnv1.ProviderNetwork{Name: "provider"}
-	require.NoError(t, vlans.Add(&kubeovnv1.Vlan{Name: "vlan", Spec: kubeovnv1.VlanSpec{Provider: pn.Name}}))
+	vlan := &kubeovnv1.Vlan{Name: "vlan", Spec: kubeovnv1.VlanSpec{Provider: pn.Name}}
+	require.NoError(t, vlans.Add(vlan))
 	require.NoError(t, providers.Add(pn))
-	c := &Controller{vlansLister: kubeovnlisters.NewVlanLister(vlans), providerNetworksLister: kubeovnlisters.NewProviderNetworkLister(providers)}
-	subnet := &kubeovnv1.Subnet{Spec: kubeovnv1.SubnetSpec{ExternalLBInterface: "mlb0", EnableExternalLBAddress: true, Vlan: "vlan", CIDRBlock: "192.0.2.0/24"}}
+	c := &Controller{config: &Configuration{ClusterRouter: "configured-default"}, vlansLister: kubeovnlisters.NewVlanLister(vlans), providerNetworksLister: kubeovnlisters.NewProviderNetworkLister(providers)}
+	subnet := &kubeovnv1.Subnet{Spec: kubeovnv1.SubnetSpec{ExternalLBInterface: "mlb0", EnableExternalLBAddress: true, Vlan: "vlan", Vpc: "configured-default", CIDRBlock: "192.0.2.0/24"}}
 	node := &v1.Node{Name: "node1", Labels: map[string]string{"provider.provider-network.kubernetes.io/ready": "true"}}
 	eligible, err := c.externalLBNodeEligible(node, subnet)
 	require.NoError(t, err)
+	require.False(t, eligible, "unprocessed VLAN cannot advertise")
+	pn = pn.DeepCopy()
+	pn.Status.Vlans = []string{vlan.Name}
+	require.NoError(t, providers.Update(pn))
+	eligible, err = c.externalLBNodeEligible(node, subnet)
+	require.NoError(t, err)
 	require.True(t, eligible)
+	vlan = vlan.DeepCopy()
+	vlan.Status.Conflict = true
+	require.NoError(t, vlans.Update(vlan))
+	eligible, err = c.externalLBNodeEligible(node, subnet)
+	require.NoError(t, err)
+	require.False(t, eligible, "a conflict overrides a cached provider readiness label")
+	vlan = vlan.DeepCopy()
+	vlan.Status.Conflict = false
+	require.NoError(t, vlans.Update(vlan))
+	pn = pn.DeepCopy()
+	pn.DeletionTimestamp = new(metav1.Now())
+	require.NoError(t, providers.Update(pn))
+	eligible, err = c.externalLBNodeEligible(node, subnet)
+	require.NoError(t, err)
+	require.False(t, eligible, "a terminating provider cannot advertise")
+	pn = pn.DeepCopy()
+	pn.DeletionTimestamp = nil
 	pn.Spec.ExcludeNodes = []string{node.Name}
+	require.NoError(t, providers.Update(pn))
 	eligible, err = c.externalLBNodeEligible(node, subnet)
 	require.NoError(t, err)
 	require.False(t, eligible)
+	pn = pn.DeepCopy()
 	pn.Spec.ExcludeNodes = nil
+	require.NoError(t, providers.Update(pn))
 	node.Labels = nil
 	eligible, err = c.externalLBNodeEligible(node, subnet)
 	require.NoError(t, err)
