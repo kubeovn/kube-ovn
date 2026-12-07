@@ -232,6 +232,21 @@ func (tx *Transaction) ReleaseAddressByNicIfMatches(podName, nicName, subnetName
 	return tx.ReleaseAddressByNic(podName, nicName, subnetName)
 }
 
+// ReleaseUnownedAddressByNicIfMatches replaces only a restored legacy tuple.
+func (tx *Transaction) ReleaseUnownedAddressByNicIfMatches(podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC string) error {
+	if err := tx.ensureOpen(); err != nil {
+		return err
+	}
+	subnet, err := tx.subnet(subnetName)
+	if err != nil {
+		return err
+	}
+	if _, owned := subnet.NicToOwner[nicName]; owned {
+		return ErrAddressOwnershipChanged
+	}
+	return tx.ReleaseAddressByNicIfMatches(podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC)
+}
+
 // ReleaseAddressByNicIfMatchesOwned atomically checks both address tuple and
 // backend owner before releasing an allocation.
 func (tx *Transaction) ReleaseAddressByNicIfMatchesOwned(

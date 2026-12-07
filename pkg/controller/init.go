@@ -406,19 +406,27 @@ func (c *Controller) initClusterRouter() error {
 	return nil
 }
 
-// restoreSubnetQuerierIP rebuilds the allocation that the durable receipt
-// verifies during runtime recovery. The IP CR may precede the Subnet status.
-func (c *Controller) restoreSubnetQuerierIP(subnet *kubeovnv1.Subnet) error {
-	name := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+// ownedSubnetAuxiliaryIP finds a published address even when the Subnet
+// status has not caught up with the IP CR.
+func (c *Controller) ownedSubnetAuxiliaryIP(subnet *kubeovnv1.Subnet, name string) (*kubeovnv1.IP, error) {
 	ip, err := c.ipsLister.Get(name)
 	if k8serrors.IsNotFound(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read Subnet %s querier IP: %w", subnet.Name, err)
+		return nil, fmt.Errorf("read Subnet %s auxiliary IP %s: %w", subnet.Name, name, err)
 	}
 	if !subnetOwnsAuxiliaryIP(subnet, ip) {
-		return nil
+		return nil, nil
+	}
+	return ip, nil
+}
+
+func (c *Controller) restoreSubnetQuerierIP(subnet *kubeovnv1.Subnet) error {
+	name := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+	ip, err := c.ownedSubnetAuxiliaryIP(subnet, name)
+	if err != nil || ip == nil {
+		return err
 	}
 	if _, _, _, err := c.ipam.GetStaticAddress(name, name, ip.Spec.IPAddress, &ip.Spec.MacAddress, subnet.Name, true); err != nil {
 		return fmt.Errorf("restore Subnet %s querier IP %s: %w", subnet.Name, ip.Name, err)
@@ -438,19 +446,31 @@ func (c *Controller) InitIPAM() error {
 	for _, subnet := range subnets {
 		klog.Infof("Init subnet %s", subnet.Name)
 		subnetProviderMaps[subnet.Name] = subnet.Spec.Provider
+		u2oInterconnName := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
+		u2oInterconnLrpName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
+		u2oAddress := subnet.Status.U2OInterconnectionIP
 		var mac *string
 		if subnet.Status.U2OInterconnectionMAC != "" {
 			mac = new(subnet.Status.U2OInterconnectionMAC)
 		}
-		if strictSubnetWriterRecovery && subnet.Status.U2OInterconnectionIP != "" && mac == nil {
-			lrpName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
-			lrp, err := c.OVNNbClient.GetLogicalRouterPort(lrpName, true)
+		if strictSubnetWriterRecovery {
+			publishedU2O, err := c.ownedSubnetAuxiliaryIP(subnet, u2oInterconnName)
 			if err != nil {
-				klog.Errorf("failed to get logical router port %s: %v", lrpName, err)
+				return err
+			}
+			if publishedU2O != nil {
+				u2oAddress = publishedU2O.Spec.IPAddress
+				mac = new(publishedU2O.Spec.MacAddress)
+			}
+		}
+		if strictSubnetWriterRecovery && u2oAddress != "" && mac == nil {
+			lrp, err := c.OVNNbClient.GetLogicalRouterPort(u2oInterconnLrpName, true)
+			if err != nil {
+				klog.Errorf("failed to get logical router port %s: %v", u2oInterconnLrpName, err)
 				return err
 			}
 			if lrp == nil || lrp.MAC == "" {
-				return fmt.Errorf("failed to get logical router port %s: MAC is unavailable", lrpName)
+				return fmt.Errorf("failed to get logical router port %s: MAC is unavailable", u2oInterconnLrpName)
 			}
 			mac = new(lrp.MAC)
 		}
@@ -466,9 +486,7 @@ func (c *Controller) InitIPAM() error {
 			}
 		}
 
-		u2oInterconnName := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
-		u2oInterconnLrpName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
-		if subnet.Status.U2OInterconnectionIP != "" {
+		if u2oAddress != "" {
 			klog.Infof("Init U2O for subnet %s", subnet.Name)
 			if mac == nil {
 				lrp, err := c.OVNNbClient.GetLogicalRouterPort(u2oInterconnLrpName, true)
@@ -480,13 +498,14 @@ func (c *Controller) InitIPAM() error {
 					mac = new(lrp.MAC)
 				}
 			}
-			if _, _, _, err = c.ipam.GetStaticAddress(u2oInterconnName, u2oInterconnLrpName, subnet.Status.U2OInterconnectionIP, mac, subnet.Name, true); err != nil {
+			if _, _, _, err = c.ipam.GetStaticAddress(u2oInterconnName, u2oInterconnLrpName, u2oAddress, mac, subnet.Name, true); err != nil {
 				klog.Errorf("failed to init subnet %q u2o interconnection ip to ipam %v", subnet.Name, err)
 			}
 		}
 		if strictSubnetWriterRecovery {
 			if err := c.restoreSubnetQuerierIP(subnet); err != nil {
-				return err
+				// The per-Subnet recovery checks its durable receipt before mutation.
+				klog.Error(err)
 			}
 		}
 	}

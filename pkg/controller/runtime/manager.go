@@ -265,6 +265,9 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 			return err
 		}
 		defer fence.Stop()
+		if err := backend.WaitForSubnetRuntimeRecovery(ctx); err != nil {
+			return err
+		}
 		if err := backend.SetSubnetRuntimeFence(fence.Check); err != nil {
 			return err
 		}
@@ -292,11 +295,13 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 		if err != nil {
 			return err
 		}
-		ipamAdapter, err := newSubnetIPAMAdapterWithBackendAndStore(&subnetSideEffectWriter{
+		ipamWriter := &subnetSideEffectWriter{
 			ctx:    ctx,
 			reader: mgr.GetAPIReader(),
 			gate:   SubnetWriterGate{Recovery: backend.WaitForSubnetRuntimeRecovery, Fence: fence},
-		}, ipamBackend, receiptStore)
+		}
+		ipamBackend.recoveryWriter = ipamWriter
+		ipamAdapter, err := newSubnetIPAMAdapterWithBackendAndStore(ipamWriter, ipamBackend, receiptStore)
 		if err != nil {
 			return err
 		}
@@ -309,6 +314,10 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 		if err := setupSubnetWriterReconciler(mgr, backend, lease, fence, ipamAdapter, ovnReceiptStore, ovnResolver); err != nil {
 			return err
 		}
+		if err := ipamBackend.reserveStartupAuxiliaryAllocations(ctx, receiptStore); err != nil {
+			return err
+		}
+		backend.FinishSubnetRuntimeIPAMRecovery()
 	}
 	return mgr.Start(ctx)
 }

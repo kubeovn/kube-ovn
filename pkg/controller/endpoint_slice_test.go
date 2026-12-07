@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 
@@ -1205,6 +1206,36 @@ func TestDeleteSubnetHealthCheckVip(t *testing.T) {
 	require.NoError(t, ctrl.deleteSubnetHealthCheckVip(&kubeovnv1.Subnet{Name: "other-subnet"}))
 	_, err = ctrl.config.KubeOvnClient.KubeovnV1().Vips().Get(t.Context(), unrelated.Name, metav1.GetOptions{})
 	require.NoError(t, err)
+}
+
+func TestRuntimeSubnetHealthCheckVIPDeletionRequiresCurrentOwner(t *testing.T) {
+	t.Parallel()
+	subnet := &kubeovnv1.Subnet{Name: "subnet-health", UID: "current-subnet"}
+	for _, tc := range []struct {
+		name   string
+		owners []metav1.OwnerReference
+		delete bool
+	}{
+		{name: "ordinary VIP"},
+		{name: "previous Subnet", owners: []metav1.OwnerReference{{Kind: util.KindSubnet, Name: subnet.Name, UID: "previous-subnet"}}},
+		{name: "current Subnet", owners: []metav1.OwnerReference{{Kind: util.KindSubnet, Name: subnet.Name, UID: subnet.UID}}, delete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			vip := &kubeovnv1.Vip{Name: subnet.Name, Spec: kubeovnv1.VipSpec{Subnet: subnet.Name}, OwnerReferences: tc.owners}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Vips: []*kubeovnv1.Vip{vip}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.config.ControllerRuntimeMode = ControllerRuntimeModeSubnetWriter
+			require.NoError(t, c.deleteSubnetHealthCheckVipWithContext(t.Context(), subnet))
+			_, err = c.config.KubeOvnClient.KubeovnV1().Vips().Get(t.Context(), vip.Name, metav1.GetOptions{})
+			if tc.delete {
+				require.True(t, k8serrors.IsNotFound(err), err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestDeleteSubnetHealthCheckVipWithoutLister(t *testing.T) {

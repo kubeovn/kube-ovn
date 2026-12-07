@@ -3,12 +3,14 @@ package controllerruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 type ownedFakeSubnetIPAMBackend struct {
@@ -494,6 +496,27 @@ func TestSubnetIPAMAdapterRecoveryRejectsReceiptFromOlderSubnetRevision(t *testi
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, previous, recovered, "an older Subnet revision must not be rebound")
+}
+
+func TestSubnetIPAMAdapterRebindsInitializedAuxiliaryReceiptFromPreviousGeneration(t *testing.T) {
+	writer, _, snapshot := newSubnetSideEffectWriter(t)
+	previous := testDurableSubnetIPAMAllocation()
+	name := fmt.Sprintf(util.McastQuerierName, snapshot.Name)
+	previous.key = subnetIPAMKey{subnet: snapshot.Name, pod: name, nic: name}
+	previous.uid = string(snapshot.UID)
+	previous.identity.Name, previous.identity.UID = snapshot.Name, snapshot.UID
+	previous.identity.Generation = snapshot.Generation - 1
+	backend := &fakeSubnetIPAMBackend{allocated: true, recoverAllocations: []subnetIPAMAllocation{previous}}
+	store := newMemorySubnetIPAMReceiptStore()
+	require.NoError(t, store.Remember(t.Context(), previous))
+	adapter, err := newSubnetIPAMAdapterWithBackendAndStore(writer, backend, store)
+	require.NoError(t, err)
+	require.NoError(t, adapter.Recover(t.Context(), snapshot))
+	recovered, found, err := store.Lookup(t.Context(), previous.key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, snapshot.Generation, recovered.identity.Generation)
+	require.Equal(t, previous.address, recovered.address)
 }
 
 func TestSubnetIPAMAdapterRecoveryRejectsReceiptWithoutWriterEpoch(t *testing.T) {

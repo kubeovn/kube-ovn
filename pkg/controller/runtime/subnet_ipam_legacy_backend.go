@@ -3,17 +3,22 @@ package controllerruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	legacycontroller "github.com/kubeovn/kube-ovn/pkg/controller"
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
 )
 
 type subnetRuntimeIPAMBackend struct {
-	backend legacycontroller.SubnetRuntimeIPAMAddressBackend
-	owned   legacycontroller.SubnetRuntimeIPAMOwnedAddressBackend
-	store   subnetIPAMReceiptStore
+	backend        legacycontroller.SubnetRuntimeIPAMAddressBackend
+	owned          legacycontroller.SubnetRuntimeIPAMOwnedAddressBackend
+	store          subnetIPAMReceiptStore
+	recoveryWriter *subnetSideEffectWriter
 }
 
 func newSubnetRuntimeIPAMBackend(backend legacycontroller.SubnetRuntimeIPAMAddressBackend, store subnetIPAMReceiptStore) (*subnetRuntimeIPAMBackend, error) {
@@ -166,6 +171,49 @@ func (b *subnetRuntimeIPAMBackend) ReleaseByPod(ctx context.Context, podName, su
 	return b.backend.ReleaseSubnetRuntimeIPAMByPod(ctx, podName, subnetName)
 }
 
+// Startup reserves unpublished receipts before other controller workers can
+// allocate their addresses. Normal reconciliation still rebinds ownership.
+func (b *subnetRuntimeIPAMBackend) reserveStartupAuxiliaryAllocations(ctx context.Context, store *kubernetesSubnetIPAMReceiptStore) error {
+	allocations, err := store.listAll(ctx)
+	if err != nil {
+		return err
+	}
+	for _, allocation := range allocations {
+		if allocation.phase != subnetIPAMReceiptPhaseActive {
+			continue
+		}
+		current, found, err := b.ExistingAllocation(ctx, allocation.key.subnet, allocation.key.pod, allocation.key.nic)
+		if err != nil {
+			return err
+		}
+		if found && current == allocation.address {
+			continue
+		}
+		live, err := getSubnet(ctx, b.recoveryWriter.reader, allocation.key.subnet, subnetSideEffectReadTimeout)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		snapshot, err := NewSubnetWriteSnapshot(live, true)
+		if err != nil {
+			return err
+		}
+		if snapshot.Deleting || !validSubnetIPAMRecoveryIdentity(allocation.identity, snapshot) || !isSubnetAuxiliaryIPKey(allocation.key, snapshot) {
+			continue
+		}
+		if err := b.restoreAuxiliaryAllocation(ctx, snapshot, live, allocation); err != nil {
+			if errors.Is(err, ipam.ErrConflict) || errors.Is(err, ipam.ErrOutOfRange) || errors.Is(err, ipam.ErrAddressOwnershipChanged) {
+				klog.ErrorS(err, "Failed to reserve Subnet auxiliary IP during startup", "subnet", snapshot.Name)
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *subnetRuntimeIPAMBackend) Recover(ctx context.Context, snapshot SubnetWriteSnapshot) ([]subnetIPAMAllocation, error) {
 	lister, ok := b.store.(subnetIPAMReceiptLister)
 	if !ok {
@@ -175,28 +223,69 @@ func (b *subnetRuntimeIPAMBackend) Recover(ctx context.Context, snapshot SubnetW
 	if err != nil {
 		return nil, err
 	}
-	recovered := make([]subnetIPAMAllocation, 0, len(allocations))
 	for _, allocation := range allocations {
-		if allocation.uid != string(snapshot.UID) || allocation.identity.Name != snapshot.Name || allocation.identity.UID != snapshot.UID ||
-			allocation.identity.Operation != SubnetIPAMAddressAllocateOperation {
+		if allocation.uid != string(snapshot.UID) || allocation.key.subnet != snapshot.Name || allocation.key.pod == "" ||
+			allocation.key.nic == "" || allocation.token == 0 || allocation.identity == (SubnetMutationIdentity{}) ||
+			!validSubnetIPAMRecoveryAllocation(allocation, snapshot) {
 			return nil, ErrSubnetIPAMRecoveryUnsafe
 		}
+	}
+	recovered := make([]subnetIPAMAllocation, 0, len(allocations))
+	for _, allocation := range allocations {
 		current, found, err := b.ExistingAllocation(ctx, allocation.key.subnet, allocation.key.pod, allocation.key.nic)
 		if err != nil {
 			return nil, err
 		}
 		if !found || current != allocation.address {
-			if !found && (allocation.phase == subnetIPAMReceiptPhaseReleasing || snapshot.deletionConfirmed) {
+			discard := !found && (allocation.phase == subnetIPAMReceiptPhaseReleasing || snapshot.deletionConfirmed)
+			if found && snapshot.deletionConfirmed && b.owned != nil && isSubnetAuxiliaryIPKey(allocation.key, snapshot) {
+				// The unpublished tuple is gone. Allow deletion to adopt and
+				// release the different, unowned tuple restored at startup.
+				_, owned, err := b.owned.ExistingSubnetRuntimeIPAMOwner(ctx, allocation.key.pod, allocation.key.nic, snapshot.Name)
+				if err != nil {
+					return nil, err
+				}
+				discard = !owned
+			}
+			if discard {
 				if err := lister.Delete(ctx, allocation); err != nil {
 					return nil, err
 				}
 				continue
 			}
-			return nil, ErrSubnetIPAMRecoveryUnsafe
+			if b.recoveryWriter == nil || snapshot.Deleting || allocation.phase != subnetIPAMReceiptPhaseActive ||
+				allocation.identity.Generation != snapshot.Generation || !isSubnetAuxiliaryIPKey(allocation.key, snapshot) {
+				return nil, ErrSubnetIPAMRecoveryUnsafe
+			}
+			live, err := getSubnet(ctx, b.recoveryWriter.reader, snapshot.Name, subnetSideEffectReadTimeout)
+			if err != nil {
+				return nil, err
+			}
+			if err := b.restoreAuxiliaryAllocation(ctx, snapshot, live, allocation); err != nil {
+				return nil, err
+			}
 		}
 		recovered = append(recovered, allocation)
 	}
 	return recovered, nil
+}
+
+// A durable auxiliary allocation may precede its IP CR. Recover its exact
+// tuple before the adapter rebinds the receipt to the current writer epoch.
+func (b *subnetRuntimeIPAMBackend) restoreAuxiliaryAllocation(ctx context.Context, snapshot SubnetWriteSnapshot, live *kubeovnv1.Subnet, allocation subnetIPAMAllocation) error {
+	restorer, ok := b.backend.(legacycontroller.SubnetRuntimeAuxiliaryIPRestorer)
+	if !ok {
+		return ErrSubnetIPAMRecoveryUnsafe
+	}
+	if err := b.recoveryWriter.gate.Validate(ctx, snapshot, live, SubnetIPAMAddressAllocateOperation); err != nil {
+		return err
+	}
+	owner := legacycontroller.SubnetRuntimeIPAMOwner{Token: allocation.token, SubnetUID: allocation.uid, Generation: allocation.identity.Generation, ResourceVersion: allocation.identity.ResourceVersion, WriterEpoch: allocation.identity.WriterEpoch}
+	address := legacycontroller.SubnetRuntimeIPAMAddressResult{V4: allocation.address.v4, V6: allocation.address.v6, MAC: allocation.address.mac}
+	if err := restorer.RestoreSubnetRuntimeAuxiliaryIP(ctx, live, allocation.key.pod, allocation.key.nic, address, owner); err != nil {
+		return fmt.Errorf("restore Subnet %s auxiliary allocation %s: %w", snapshot.Name, allocation.key.pod, errors.Join(ErrSubnetIPAMRecoveryUnsafe, err))
+	}
+	return nil
 }
 
 var _ subnetIPAMAddressBackend = (*subnetRuntimeIPAMBackend)(nil)

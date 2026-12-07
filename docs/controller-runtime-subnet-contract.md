@@ -272,11 +272,20 @@ old receipt therefore cannot compensate after a restart; failure to compare
 and update the durable record fails closed. A `releasing` receipt is pending
 work: recovery removes it when the backend allocation is gone, or rebinds it
 to the current epoch so release can be retried when the allocation remains.
-An active receipt whose backend allocation is missing fails closed for a live
-Subnet. After the API confirms the same Subnet is terminating or has been
+A missing active allocation fails closed for a live Subnet unless it is an
+exact U2O or multicast querier tuple from a valid receipt for the current
+Subnet generation. After a fresh API read and writer fence check, recovery can
+replay that tuple before rebinding its owner. Startup reserves pending tuples
+before the allocation workers start. Recovery checks for IPAM conflicts and
+only replaces a previous unowned tuple verified against the owned IP CR or
+Subnet status. An initialized auxiliary allocation with an exact receipt match
+can carry forward from an earlier generation so the current spec can release or
+replace it. After the API confirms the same Subnet is terminating or has been
 deleted, recovery can discard its matching receipt if IPAM confirms the
-allocation is absent. Startup restores the multicast querier tuple
-from its Subnet-owned IP CR, including when the Subnet status was never written.
+allocation is absent. Startup restores U2O and multicast querier addresses from
+Subnet-owned IP CRs, including when the Subnet status was never written. An
+uncertain publication retains its allocation. A same-owner, matching IP CR can
+confirm that a retried API write already succeeded.
 Allocations discovered directly from IPAM without a durable receipt are legacy
 ownership and are published with `Remember` before further mutation is admitted.
 `IPAM.WithTransactionContext` checks cancellation before and after the atomic
@@ -318,8 +327,13 @@ adapter available for a later split.
 
 The runtime deletion phase releases Subnet-owned querier and health-check
 resources and projects current address usage before removing the switch and
-IPAM state. Finalizer removal uses a fresh snapshot of the same terminating
-Subnet and performs only the metadata change.
+IPAM state. Runtime health-check VIPs created by the endpoint controller carry
+the Subnet UID. Historical VIPs without this ownership evidence still count
+towards usage. Before deleting a Subnet with such a VIP, an operator must verify
+its purpose and remove it if it is no longer needed. A confirmed delete
+tombstone can release the querier's IPAM address through its receipt without
+deleting a name-matched VIP. Finalizer removal uses a fresh snapshot of the same
+terminating Subnet and performs only the metadata change.
 
 The following cases remain legacy-owned in the default modes and must be
 covered during the `subnet-writer` rollout and further hardening:

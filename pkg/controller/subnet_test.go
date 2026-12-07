@@ -608,7 +608,7 @@ func TestAcquireMcastQuerierCompensatesReplacementOnIPCRFailure(t *testing.T) {
 	t.Parallel()
 
 	subnet := &kubeovnv1.Subnet{
-		Name: "subnet-a", Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, Protocol: kubeovnv1.ProtocolIPv4, CIDRBlock: "10.0.0.0/24"},
+		Name: "subnet-a", UID: "subnet-uid", Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, Protocol: kubeovnv1.ProtocolIPv4, CIDRBlock: "10.0.0.0/24"},
 	}
 	node := &corev1.Node{
 		Name: "node-a", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
@@ -632,7 +632,7 @@ func TestAcquireMcastQuerierCompensatesReplacementOnIPCRFailure(t *testing.T) {
 		ipv4, ipv6, mac, err := controller.ipam.GetStaticAddress(querier, querier, "10.0.0.3", nil, subnet.Name, true)
 		return SubnetRuntimeIPAMAddressResult{V4: ipv4, V6: ipv6, MAC: mac}, err
 	}
-	createErr := errors.New("IP creation failed")
+	createErr := k8serrors.NewForbidden(kubeovnv1.Resource("ips"), querier, errors.New("IP creation denied"))
 	api, ok := controller.config.KubeOvnClient.(*kubeovnfake.Clientset)
 	require.True(t, ok)
 	api.PrependReactor("create", "ips", func(ktesting.Action) (bool, runtime.Object, error) {

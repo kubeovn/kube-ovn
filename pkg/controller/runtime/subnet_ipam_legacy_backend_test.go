@@ -2,12 +2,16 @@ package controllerruntime
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	legacycontroller "github.com/kubeovn/kube-ovn/pkg/controller"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 type ownedSubnetIPAMBackendStub struct {
@@ -82,6 +86,51 @@ func TestSubnetRuntimeIPAMBackendRecoveryDropsReleasedReceipt(t *testing.T) {
 	_, found, err := store.Lookup(t.Context(), allocation.key)
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+type replayingSubnetIPAMBackend struct {
+	ownedSubnetIPAMBackendStub
+}
+
+func (b *replayingSubnetIPAMBackend) RestoreSubnetRuntimeAuxiliaryIP(_ context.Context, subnet *kubeovnv1.Subnet, pod, nic string, address legacycontroller.SubnetRuntimeIPAMAddressResult, owner legacycontroller.SubnetRuntimeIPAMOwner) error {
+	if pod != fmt.Sprintf(util.McastQuerierName, subnet.Name) || nic != pod {
+		return ErrSubnetIPAMRecoveryUnsafe
+	}
+	b.existingFound, b.existingResult, b.owner = true, address, owner
+	return nil
+}
+
+func TestSubnetIPAMRecoveryReplaysUnpublishedAuxiliaryReceipt(t *testing.T) {
+	writer, _, snapshot := newSubnetSideEffectWriter(t)
+	name := fmt.Sprintf(util.McastQuerierName, snapshot.Name)
+	allocation := subnetIPAMAllocation{
+		key: subnetIPAMKey{subnet: snapshot.Name, pod: name, nic: name}, uid: string(snapshot.UID), token: 7,
+		address: subnetIPAMAddress{v4: "192.0.2.10", mac: "00:11:22:33:44:55"},
+		identity: SubnetMutationIdentity{
+			Name: snapshot.Name, UID: snapshot.UID, Generation: snapshot.Generation,
+			ResourceVersion: snapshot.ResourceVersion, Operation: SubnetIPAMAddressAllocateOperation, WriterEpoch: "old-epoch",
+		},
+	}
+	client := kubernetesfake.NewSimpleClientset()
+	store, err := newKubernetesSubnetIPAMReceiptStore(client.CoreV1().ConfigMaps("kube-system"))
+	require.NoError(t, err)
+	require.NoError(t, store.Remember(t.Context(), allocation))
+	restorer := &replayingSubnetIPAMBackend{}
+	backend, err := newStrictSubnetRuntimeIPAMBackend(restorer, store)
+	require.NoError(t, err)
+	backend.recoveryWriter = writer
+	require.NoError(t, backend.reserveStartupAuxiliaryAllocations(t.Context(), store))
+	require.Equal(t, allocation.identity.WriterEpoch, restorer.owner.WriterEpoch)
+	adapter, err := newSubnetIPAMAdapterWithBackendAndStore(writer, backend, store)
+	require.NoError(t, err)
+	require.NoError(t, adapter.Recover(t.Context(), snapshot))
+	require.True(t, restorer.existingFound)
+	require.Equal(t, allocation.address.v4, restorer.existingResult.V4)
+	require.Equal(t, allocation.address.mac, restorer.existingResult.MAC)
+	recorded, found, err := store.Lookup(t.Context(), allocation.key)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "test-epoch", recorded.identity.WriterEpoch)
 }
 
 func TestStrictSubnetRuntimeIPAMBackendRequiresOwnerFencing(t *testing.T) {

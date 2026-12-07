@@ -3,11 +3,13 @@ package controllerruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/kubeovn/kube-ovn/pkg/ipam"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 // subnetIPAMAdapter is an unwired adapter for one IPAM allocation operation.
@@ -323,6 +325,22 @@ func validSubnetIPAMRecoveryIdentity(identity SubnetMutationIdentity, snapshot S
 			identity.Operation == SubnetIPAMAddressAllocateOperation)
 }
 
+func isSubnetAuxiliaryIPKey(key subnetIPAMKey, snapshot SubnetWriteSnapshot) bool {
+	querier := fmt.Sprintf(util.McastQuerierName, snapshot.Name)
+	return (key.pod == querier && key.nic == querier) ||
+		(key.pod == fmt.Sprintf(util.U2OInterconnName, snapshot.Spec.Vpc, snapshot.Name) &&
+			key.nic == fmt.Sprintf("%s-%s", snapshot.Spec.Vpc, snapshot.Name))
+}
+
+// An initialized auxiliary tuple can survive a spec change. Its old receipt
+// still has to match that exact tuple before it can be rebound and released.
+func validSubnetIPAMRecoveryAllocation(allocation subnetIPAMAllocation, snapshot SubnetWriteSnapshot) bool {
+	if isSubnetAuxiliaryIPKey(allocation.key, snapshot) {
+		snapshot.Deleting = true
+	}
+	return validSubnetIPAMRecoveryIdentity(allocation.identity, snapshot)
+}
+
 func subnetIPAMRecoveryContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), subnetSideEffectCompensationTimeout)
 }
@@ -374,7 +392,7 @@ func (a *subnetIPAMAdapter) Recover(ctx context.Context, snapshot SubnetWriteSna
 			(allocation.address.v4 == "" && allocation.address.v6 == "" && allocation.address.mac == "") {
 			return ErrSubnetIPAMRecoveryUnsafe
 		}
-		if !validSubnetIPAMRecoveryIdentity(allocation.identity, snapshot) {
+		if !validSubnetIPAMRecoveryAllocation(allocation, snapshot) {
 			return ErrSubnetIPAMRecoveryUnsafe
 		}
 		byKey[allocation.key] = allocation
@@ -432,7 +450,7 @@ func (a *subnetIPAMAdapter) Recover(ctx context.Context, snapshot SubnetWriteSna
 			}
 			if found {
 				if current.address != allocation.address || current.uid != string(snapshot.UID) ||
-					!validSubnetIPAMRecoveryIdentity(current.identity, snapshot) {
+					!validSubnetIPAMRecoveryAllocation(current, snapshot) {
 					return ErrSubnetIPAMRecoveryUnsafe
 				}
 				if owned && (allocation.token != current.token || allocation.identity != current.identity) {

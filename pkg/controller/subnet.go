@@ -377,7 +377,7 @@ func (c *Controller) deleteSubnetHealthCheckVipWithContext(ctx context.Context, 
 		}
 		return fmt.Errorf("get health check vip %s: %w", subnet.Name, err)
 	}
-	if vip.Spec.Subnet != subnet.Name {
+	if vip.Spec.Subnet != subnet.Name || (controllerRuntimeSubnetWriterEnabled(c.config) && !hasSubnetOwner(subnet, vip.OwnerReferences)) {
 		return nil
 	}
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
@@ -480,7 +480,17 @@ func subnetOwnsAuxiliaryIP(subnet *kubeovnv1.Subnet, ip *kubeovnv1.IP) bool {
 	if ip.Spec.Subnet != subnet.Name || ip.Spec.PodName != ip.Name {
 		return false
 	}
-	return slices.ContainsFunc(ip.OwnerReferences, func(owner metav1.OwnerReference) bool {
+	return hasSubnetOwner(subnet, ip.OwnerReferences)
+}
+
+func subnetOwnerReference(subnet *kubeovnv1.Subnet) *metav1.OwnerReference {
+	return &metav1.OwnerReference{
+		APIVersion: kubeovnv1.SchemeGroupVersion.String(), Kind: util.KindSubnet, Name: subnet.Name, UID: subnet.UID,
+	}
+}
+
+func hasSubnetOwner(subnet *kubeovnv1.Subnet, owners []metav1.OwnerReference) bool {
+	return subnet.UID != "" && slices.ContainsFunc(owners, func(owner metav1.OwnerReference) bool {
 		return owner.Kind == util.KindSubnet && owner.Name == subnet.Name && owner.UID == subnet.UID
 	})
 }
@@ -811,6 +821,12 @@ func (c *Controller) reconcileDeletingSubnetRuntime(ctx context.Context, subnet 
 		live, err := c.readSubnetRuntimeDeleteTarget(ctx, subnet)
 		if err != nil {
 			return err
+		}
+		if live == nil && c.subnetRuntimePhaseWriter != nil {
+			querier := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+			if err := c.releaseSubnetRuntimeIPAMByNic(ctx, subnet, querier, querier, subnet.Name); err != nil {
+				return err
+			}
 		}
 		if live != nil && c.subnetRuntimePhaseWriter != nil {
 			if err := c.cleanupTerminatingSubnetDependents(ctx, live, true); err != nil {
@@ -1262,6 +1278,12 @@ type SubnetRuntimeIPAMOwnedAddressBackend interface {
 	RebindSubnetRuntimeIPAMOwner(context.Context, string, string, string, string, string, string, SubnetRuntimeIPAMOwner, SubnetRuntimeIPAMOwner) error
 }
 
+// SubnetRuntimeAuxiliaryIPRestorer replays an exact durable U2O or querier
+// allocation when the IP CR and Subnet status have not caught up.
+type SubnetRuntimeAuxiliaryIPRestorer interface {
+	RestoreSubnetRuntimeAuxiliaryIP(context.Context, *kubeovnv1.Subnet, string, string, SubnetRuntimeIPAMAddressResult, SubnetRuntimeIPAMOwner) error
+}
+
 // SubnetRuntimeIPAMIdentityBinder binds initialized IPAM state to the current
 // Subnet UID before runtime recovery can adopt existing allocations.
 type SubnetRuntimeIPAMIdentityBinder interface {
@@ -1516,6 +1538,63 @@ func (c *Controller) AllocateSubnetRuntimeIPAMStaticOwned(ctx context.Context, p
 	return SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: resultMAC}, err
 }
 
+func (c *Controller) RestoreSubnetRuntimeAuxiliaryIP(ctx context.Context, subnet *kubeovnv1.Subnet, pod, nic string, address SubnetRuntimeIPAMAddressResult, owner SubnetRuntimeIPAMOwner) error {
+	if c.ipam == nil || subnet.UID == "" || owner.SubnetUID != string(subnet.UID) || owner.Generation != subnet.Generation {
+		return ipam.ErrAddressOwnershipChanged
+	}
+	ipAddress := util.GetStringIP(address.V4, address.V6)
+	var statusIP, statusMAC string
+	switch {
+	case pod == fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name) && nic == fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name):
+		if subnet.Spec.U2OInterconnectionIP != "" && !matchesRequestedU2OIP(subnet.Spec.U2OInterconnectionIP, address.V4, address.V6) {
+			return ipam.ErrAddressOwnershipChanged
+		}
+		statusIP, statusMAC = subnet.Status.U2OInterconnectionIP, subnet.Status.U2OInterconnectionMAC
+	case pod == fmt.Sprintf(util.McastQuerierName, subnet.Name) && nic == pod:
+		statusIP, statusMAC = subnet.Status.McastQuerierIP, subnet.Status.McastQuerierMAC
+	default:
+		return ipam.ErrAddressOwnershipChanged
+	}
+	published, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, pod, metav1.GetOptions{})
+	switch {
+	case k8serrors.IsNotFound(err):
+		published = nil
+	case err != nil:
+		return err
+	case !subnetOwnsAuxiliaryIP(subnet, published):
+		return ipam.ErrAddressOwnershipChanged
+	}
+	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+		return err
+	}
+	wanted := ipam.AllocationOwner{Token: owner.Token, SubnetUID: owner.SubnetUID, Generation: owner.Generation, ResourceVersion: owner.ResourceVersion, WriterEpoch: owner.WriterEpoch}
+	return c.ipam.WithTransactionContext(ctx, func(tx *ipam.Transaction) error {
+		v4, v6, mac, found, err := tx.GetPodAddressByNic(pod, nic, subnet.Name)
+		if err != nil {
+			return err
+		}
+		if found && (SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}) != address {
+			oldIP := util.GetStringIP(v4, v6)
+			matchesStatus := oldIP == statusIP && (mac == statusMAC || statusMAC == "")
+			matchesPublished := published != nil && oldIP == published.Spec.IPAddress && mac == published.Spec.MacAddress
+			if !matchesStatus && !matchesPublished {
+				return ipam.ErrAddressOwnershipChanged
+			}
+			if err := tx.ReleaseUnownedAddressByNicIfMatches(pod, nic, subnet.Name, v4, v6, mac); err != nil {
+				return err
+			}
+		}
+		v4, v6, mac, err = tx.GetStaticAddressOwned(pod, nic, ipAddress, &address.MAC, subnet.Name, true, wanted)
+		if err != nil {
+			return err
+		}
+		if (SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}) != address {
+			return ipam.ErrAddressOwnershipChanged
+		}
+		return nil
+	})
+}
+
 func (c *Controller) ReleaseSubnetRuntimeIPAMByNicIfMatches(ctx context.Context, podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1692,13 +1771,17 @@ func (c *Controller) RecoverSubnetRuntime(ctx context.Context, subnet *kubeovnv1
 	if !subnet.DeletionTimestamp.IsZero() {
 		return nil
 	}
+	u2oName := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
+	u2oNicName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
+	// Startup may already have recovered a newer published tuple from its IP CR.
+	_, _, _, hasU2OAddress := c.ipam.GetPodAddressByNic(u2oName, u2oNicName, subnet.Name)
+	recoverU2OFromStatus := !hasU2OAddress && subnet.Status.U2OInterconnectionIP != ""
 	var u2oMAC *string
-	if subnet.Status.U2OInterconnectionIP != "" {
+	if recoverU2OFromStatus {
 		if subnet.Status.U2OInterconnectionMAC != "" {
 			u2oMAC = new(subnet.Status.U2OInterconnectionMAC)
 		} else {
-			lrpName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
-			lrp, err := c.OVNNbClient.GetLogicalRouterPort(lrpName, true)
+			lrp, err := c.OVNNbClient.GetLogicalRouterPort(u2oNicName, true)
 			if err != nil {
 				return fmt.Errorf("failed to recover subnet %s U2O router port: %w", subnet.Name, err)
 			}
@@ -1719,12 +1802,10 @@ func (c *Controller) RecoverSubnetRuntime(ctx context.Context, subnet *kubeovnv1
 	}); err != nil {
 		return fmt.Errorf("failed to recover subnet %s in IPAM: %w", subnet.Name, err)
 	}
-	if subnet.Status.U2OInterconnectionIP != "" {
+	if recoverU2OFromStatus {
 		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 			return err
 		}
-		u2oName := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
-		u2oNicName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
 		if _, err := c.runSubnetRuntimeIPAMAddressMutation(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
 			Operation:     SubnetRuntimeIPAMAllocateAddressOperation,
 			SubnetName:    subnet.Name,
@@ -2210,28 +2291,7 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 			klog.Errorf("failed to unlock Subnet %s: %v", subnet.Name, unlockErr)
 		}
 	}()
-	checkDeleteTarget := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-			return err
-		}
-		if !runtimeWriter {
-			return nil
-		}
-		live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
-		if err == nil {
-			return validateSubnetRuntimeDeleteTarget(subnet, live)
-		}
-		if !k8serrors.IsNotFound(err) {
-			return err
-		}
-		return nil
-	}
-	if err := checkDeleteTarget(); err != nil {
-		return err
-	}
+	checkDeleteTarget := func() error { return c.checkSubnetDeleteTarget(ctx, subnet, runtimeWriter) }
 	if !runtimeWriter {
 		live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
 		if err != nil && !k8serrors.IsNotFound(err) {
@@ -2240,6 +2300,9 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 		if err == nil && live.UID != subnet.UID {
 			return c.deleteSubnetRoutesWithReplacement(subnet, live)
 		}
+	}
+	if err := checkDeleteTarget(); err != nil {
+		return err
 	}
 	defer func() {
 		if err != nil {
@@ -2315,6 +2378,31 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 		return err
 	}
 
+	if err := c.deleteSubnetSwitchAndVlanMembership(ctx, subnet, checkDeleteTarget); err != nil {
+		return err
+	}
+	c.recordResourceEvent(subnet, v1.EventTypeNormal, "DeleteSuccess", fmt.Sprintf("Subnet %s deleted successfully", subnet.Name))
+	return nil
+}
+
+func (c *Controller) checkSubnetDeleteTarget(ctx context.Context, subnet *kubeovnv1.Subnet, runtimeWriter bool) error {
+	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+		return err
+	}
+	live, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(ctx, subnet.Name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !runtimeWriter && live.UID == subnet.UID {
+		return nil
+	}
+	return validateSubnetRuntimeDeleteTarget(subnet, live)
+}
+
+func (c *Controller) deleteSubnetSwitchAndVlanMembership(ctx context.Context, subnet *kubeovnv1.Subnet, checkDeleteTarget func() error) error {
 	var router string
 	vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
 	if err != nil {
@@ -2331,7 +2419,7 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 	if err := checkDeleteTarget(); err != nil {
 		return err
 	}
-	if err = c.handleDeleteLogicalSwitchForSubnetWithContext(ctx, subnet, subnet.Name, lrpName); err != nil {
+	if err := c.handleDeleteLogicalSwitchForSubnetWithContext(ctx, subnet, subnet.Name, lrpName); err != nil {
 		klog.Errorf("failed to delete logical switch %s resources: %v", subnet.Name, err)
 		return err
 	}
@@ -2343,16 +2431,14 @@ func (c *Controller) handleDeleteSubnetWithContext(ctx context.Context, subnet *
 	}
 
 	for _, vlan := range vlans {
-		if err = checkDeleteTarget(); err != nil {
+		if err := checkDeleteTarget(); err != nil {
 			return err
 		}
-		if err = c.updateVlanStatusForSubnetDeletionWithContext(ctx, vlan, subnet.Name); err != nil {
+		if err := c.updateVlanStatusForSubnetDeletionWithContext(ctx, vlan, subnet.Name); err != nil {
 			klog.Error(err)
 			return err
 		}
 	}
-
-	c.recordResourceEvent(subnet, v1.EventTypeNormal, "DeleteSuccess", fmt.Sprintf("Subnet %s deleted successfully", subnet.Name))
 
 	return nil
 }
@@ -3339,6 +3425,14 @@ func (c *Controller) reconcileSubnetSpecialIPsWithContext(ctx context.Context, s
 	return isU2OIPChanged, isMcastQuerierIPChanged, nil
 }
 
+// IPAM can complete an unspecified address family in a dual-stack Subnet.
+func matchesRequestedU2OIP(requested, v4, v6 string) bool {
+	wantV4, wantV6 := util.SplitStringIP(requested)
+	return (wantV4 != "" || wantV6 != "") &&
+		(wantV4 == "" || net.ParseIP(wantV4).Equal(net.ParseIP(v4))) &&
+		(wantV6 == "" || net.ParseIP(wantV6).Equal(net.ParseIP(v6)))
+}
+
 func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, u2oInterconnName, u2oInterconnLrpName string) (string, string, string, error) {
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return "", "", "", err
@@ -3346,8 +3440,15 @@ func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeov
 	var v4ip, v6ip, mac string
 	var err error
 	allocated := false
-	if subnet.Spec.U2OInterconnectionIP == "" && (subnet.Status.U2OInterconnectionIP == "" || subnet.Status.U2OInterconnectionMAC == "") {
-		previousV4, previousV6, previousMAC, hadAllocation := c.ipam.GetPodAddressByNic(u2oInterconnName, u2oInterconnLrpName, subnet.Name)
+	previousV4, previousV6, previousMAC, hadAllocation := c.ipam.GetPodAddressByNic(u2oInterconnName, u2oInterconnLrpName, subnet.Name)
+	previousIP := util.GetStringIP(previousV4, previousV6)
+	statusV4, statusV6 := util.SplitStringIP(subnet.Status.U2OInterconnectionIP)
+	statusNeedsAddress := subnet.Status.U2OInterconnectionIP == "" || subnet.Status.U2OInterconnectionMAC == ""
+	runtimeAddress := c.subnetRuntimeIPAMAddressWriter != nil && hadAllocation
+	if runtimeAddress && (previousIP != subnet.Status.U2OInterconnectionIP || previousMAC != subnet.Status.U2OInterconnectionMAC) {
+		statusNeedsAddress = true
+	}
+	if subnet.Spec.U2OInterconnectionIP == "" && statusNeedsAddress {
 		v4ip, v6ip, mac, err = c.acquireIPAddressWithContext(ctx, subnet, subnet.Name, u2oInterconnName, u2oInterconnLrpName)
 		if err != nil {
 			klog.Errorf("failed to acquire underlay to overlay interconnection ip address for subnet %s, %v", subnet.Name, err)
@@ -3355,10 +3456,12 @@ func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeov
 		}
 		allocated = !hadAllocation || (c.subnetRuntimeIPAMAddressWriter != nil &&
 			(previousV4 != v4ip || previousV6 != v6ip || previousMAC != mac))
-	} else if subnet.Spec.U2OInterconnectionIP != "" &&
-		(subnet.Status.U2OInterconnectionIP != subnet.Spec.U2OInterconnectionIP || subnet.Status.U2OInterconnectionMAC == "") {
-		_, _, _, hadAllocation := c.ipam.GetPodAddressByNic(u2oInterconnName, u2oInterconnLrpName, subnet.Name)
-		if subnet.Status.U2OInterconnectionIP != "" {
+	} else if subnet.Spec.U2OInterconnectionIP != "" && (statusNeedsAddress || !matchesRequestedU2OIP(subnet.Spec.U2OInterconnectionIP, statusV4, statusV6)) {
+		releasePrevious := subnet.Status.U2OInterconnectionIP != ""
+		if runtimeAddress {
+			releasePrevious = !matchesRequestedU2OIP(subnet.Spec.U2OInterconnectionIP, previousV4, previousV6)
+		}
+		if releasePrevious {
 			klog.Infof("release underlay to overlay interconnection ip address %s for subnet %s", subnet.Status.U2OInterconnectionIP, subnet.Name)
 			if releaseErr := c.releaseSubnetRuntimeIPAMByNic(ctx, subnet, u2oInterconnName, u2oInterconnLrpName, subnet.Name); releaseErr != nil {
 				return "", "", "", releaseErr
@@ -3399,13 +3502,8 @@ func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeov
 			subnet.Status.U2OInterconnectionIP, subnet.Status.U2OInterconnectionMAC, subnet.Status.U2OInterconnectionVPC = oldIP, oldMAC, oldVPC
 			return "", "", "", err
 		}
-		err = c.createOrUpdateIPCRWithContext(ctx, "", u2oInterconnName, subnet.Status.U2OInterconnectionIP, mac, subnet.Name, metav1.NamespaceDefault, "", "")
-		if err != nil {
-			if allocated {
-				if releaseErr := c.releaseSubnetRuntimeIPAMByNic(ctx, subnet, u2oInterconnName, u2oInterconnLrpName, subnet.Name); releaseErr != nil {
-					err = errors.Join(err, releaseErr)
-				}
-			}
+		address := SubnetRuntimeIPAMAddressResult{V4: v4ip, V6: v6ip, MAC: mac}
+		if err := c.publishSubnetAuxiliaryIP(ctx, subnet, u2oInterconnName, u2oInterconnLrpName, address, allocated); err != nil {
 			subnet.Status.U2OInterconnectionIP, subnet.Status.U2OInterconnectionMAC, subnet.Status.U2OInterconnectionVPC = oldIP, oldMAC, oldVPC
 			klog.Errorf("failed to create or update IPs of %s : %v", u2oInterconnLrpName, err)
 			return "", "", "", err
@@ -3413,6 +3511,58 @@ func (c *Controller) acquireU2OIPWithContext(ctx context.Context, subnet *kubeov
 		subnet.Status.U2OInterconnectionMAC = mac
 	}
 	return v4ip, v6ip, mac, nil
+}
+
+// A failed write can still have published the allocation. Read the IP CR
+// before compensating, and keep the durable allocation on uncertain errors.
+func (c *Controller) publishSubnetAuxiliaryIP(ctx context.Context, subnet *kubeovnv1.Subnet, name, nic string, address SubnetRuntimeIPAMAddressResult, newlyAllocated bool) error {
+	ipAddress := util.GetStringIP(address.V4, address.V6)
+	var expectedSubnet *kubeovnv1.Subnet
+	if c.subnetRuntimeIPAMAddressWriter != nil {
+		expectedSubnet = subnet
+	}
+	publishErr := c.createOrUpdateIPCRWithContext(ctx, "", name, ipAddress, address.MAC, subnet.Name, metav1.NamespaceDefault, "", "", expectedSubnet)
+	if publishErr == nil {
+		return nil
+	}
+	if expectedSubnet == nil {
+		if !newlyAllocated {
+			return publishErr
+		}
+		if name == nic {
+			return errors.Join(publishErr, c.releaseSubnetRuntimeIPAMByPod(ctx, subnet, name, subnet.Name))
+		}
+		return errors.Join(publishErr, c.releaseSubnetRuntimeIPAMByNic(ctx, subnet, name, nic, subnet.Name))
+	}
+	current, readErr := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, name, metav1.GetOptions{})
+	if readErr != nil && !k8serrors.IsNotFound(readErr) {
+		return errors.Join(publishErr, fmt.Errorf("confirm auxiliary IP %s: %w", name, readErr))
+	}
+	if readErr == nil {
+		if current.Spec.IPAddress == ipAddress && current.Spec.MacAddress == address.MAC &&
+			subnetOwnsAuxiliaryIP(subnet, current) && current.DeletionTimestamp.IsZero() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			c.enqueueSubnetStatus(subnet.Name, "IP")
+			return nil
+		}
+		v4, v6 := util.SplitStringIP(current.Spec.IPAddress)
+		if (v4 != "" && v4 == address.V4) || (v6 != "" && v6 == address.V6) {
+			return publishErr
+		}
+	}
+	rejected := k8serrors.IsInvalid(publishErr) || k8serrors.IsForbidden(publishErr) ||
+		k8serrors.IsBadRequest(publishErr) || k8serrors.IsUnauthorized(publishErr) ||
+		k8serrors.IsConflict(publishErr) || k8serrors.IsAlreadyExists(publishErr)
+	if !newlyAllocated || !rejected {
+		return publishErr
+	}
+	_, releaseErr := c.subnetRuntimeIPAMAddressWriter(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
+		Operation: SubnetRuntimeIPAMReleaseAddressOperation, SubnetName: subnet.Name, PodName: name, NICName: nic,
+		ExpectedV4: address.V4, ExpectedV6: address.V6, ExpectedMAC: address.MAC,
+	})
+	return errors.Join(publishErr, releaseErr)
 }
 
 func (c *Controller) deleteSubnetAuxiliaryIP(ctx context.Context, subnet *kubeovnv1.Subnet, name string, requireOwner bool) error {
@@ -3508,13 +3658,8 @@ func (c *Controller) acquireMcastQuerierIPWithContext(ctx context.Context, subne
 			return false, err
 		}
 
-		err := c.createOrUpdateIPCRWithContext(ctx, "", mcastQuerierLspName, subnet.Status.McastQuerierIP, mac, subnet.Name, metav1.NamespaceDefault, "", "")
-		if err != nil {
-			if allocated {
-				if releaseErr := c.releaseSubnetRuntimeIPAMByPod(ctx, subnet, mcastQuerierLspName, subnet.Name); releaseErr != nil {
-					err = errors.Join(err, releaseErr)
-				}
-			}
+		address := SubnetRuntimeIPAMAddressResult{V4: v4ip, V6: v6ip, MAC: mac}
+		if err := c.publishSubnetAuxiliaryIP(ctx, subnet, mcastQuerierLspName, mcastQuerierLspName, address, allocated); err != nil {
 			subnet.Status.McastQuerierIP, subnet.Status.McastQuerierMAC = oldIP, oldMAC
 			klog.Errorf("failed to create or update IPs of %s : %v", mcastQuerierLspName, err)
 			return isMcastQuerierChanged, err

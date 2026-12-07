@@ -2,10 +2,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func TestSubnetStatusEventFanoutReplaysCoalescedPendingEvents(t *testing.T) {
@@ -112,7 +116,12 @@ func TestSubnetWriterStatusEventsDoNotEnqueueActiveLifecycle(t *testing.T) {
 	})
 	defer unsubscribe()
 	c.enqueueSubnetStatus("subnet-a", "IP")
-	require.Equal(t, subnetStatusEvent{name: "subnet-a", sourceKind: "IP"}, <-events)
+	select {
+	case event := <-events:
+		require.Equal(t, subnetStatusEvent{name: "subnet-a", sourceKind: "IP"}, event)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Subnet IP status event")
+	}
 
 	c.enqueueSubnetStatusAfter("subnet-a", "VIP", time.Millisecond)
 	select {
@@ -123,4 +132,22 @@ func TestSubnetWriterStatusEventsDoNotEnqueueActiveLifecycle(t *testing.T) {
 	}
 	require.Empty(t, c.subnetRuntimeEvents.pending)
 	require.Zero(t, c.updateSubnetStatusQueue.Len())
+}
+
+func TestSubnetWriterAuxiliaryIPAddAndDeleteEnqueueStatus(t *testing.T) {
+	c := &Controller{
+		config:              &Configuration{ControllerRuntimeMode: ControllerRuntimeModeSubnetWriter},
+		subnetRuntimeEvents: newSubnetRuntimeEventFanout(),
+		subnetStatusEvents:  newSubnetStatusEventFanout(),
+	}
+	for _, name := range []string{fmt.Sprintf(util.McastQuerierName, "subnet-a"), fmt.Sprintf(util.U2OInterconnName, "ovn-cluster", "subnet-a")} {
+		ip := &kubeovnv1.IP{Name: name, Spec: kubeovnv1.IPSpec{Subnet: "subnet-a"}}
+		c.enqueueAddIP(ip)
+		require.Equal(t, subnetStatusEvent{name: "subnet-a", sourceKind: "IP"}, c.subnetStatusEvents.pending["subnet-a"])
+		delete(c.subnetStatusEvents.pending, "subnet-a")
+		c.enqueueDelIP(ip)
+		require.Equal(t, subnetStatusEvent{name: "subnet-a", sourceKind: "IP"}, c.subnetStatusEvents.pending["subnet-a"])
+		delete(c.subnetStatusEvents.pending, "subnet-a")
+	}
+	require.Empty(t, c.subnetRuntimeEvents.pending)
 }

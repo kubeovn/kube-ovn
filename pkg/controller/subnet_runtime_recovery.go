@@ -15,6 +15,7 @@ var ErrSubnetRuntimeAllocationNotAllowed = errors.New("subnet runtime allocation
 func (c *Controller) beginSubnetRuntimeRecovery() {
 	if c.subnetRuntimeRecoveryReady == nil {
 		c.subnetRuntimeRecoveryReady = make(chan struct{})
+		c.subnetRuntimeReceiptsReady = make(chan struct{})
 	}
 }
 
@@ -43,4 +44,12 @@ func (c *Controller) waitForSubnetRuntimeRecovery(ctx context.Context) error {
 // reconciler and keeps standalone legacy controller tests ungated.
 func (c *Controller) WaitForSubnetRuntimeRecovery(ctx context.Context) error {
 	return c.waitForSubnetRuntimeRecovery(ctx)
+}
+
+// FinishSubnetRuntimeIPAMRecovery lets the legacy workers allocate after the
+// runtime writer has reserved pending auxiliary addresses during startup.
+func (c *Controller) FinishSubnetRuntimeIPAMRecovery() {
+	if c.subnetRuntimeReceiptsReady != nil {
+		close(c.subnetRuntimeReceiptsReady)
+	}
 }

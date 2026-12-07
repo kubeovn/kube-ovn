@@ -222,6 +222,7 @@ type Controller struct {
 	// same startup recovery boundary as the legacy domain initialization.
 	subnetRuntimeRecoveryReady chan struct{}
 	subnetRuntimeRecoveryOnce  sync.Once
+	subnetRuntimeReceiptsReady chan struct{}
 
 	ipsLister     kubeovnlister.IPLister
 	ipSynced      cache.InformerSynced
@@ -1398,6 +1399,14 @@ func (c *Controller) run(ctx context.Context, startRuntime RuntimeStarter) {
 		}
 		if controllerRuntimeSubnetWriterEnabled(c.config) {
 			c.finishSubnetRuntimeRecovery()
+			select {
+			case <-c.subnetRuntimeReceiptsReady:
+			case <-runtimeDone:
+				return
+			case <-ctx.Done():
+				<-runtimeDone
+				return
+			}
 		}
 	}
 

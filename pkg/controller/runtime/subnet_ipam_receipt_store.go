@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -210,6 +211,16 @@ func (s *kubernetesSubnetIPAMReceiptStore) List(ctx context.Context, subnetName 
 	if subnetName == "" {
 		return nil, fmt.Errorf("%w: missing Subnet name", errSubnetIPAMReceiptInvalid)
 	}
+	allocations, err := s.listAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(allocations, func(allocation subnetIPAMAllocation) bool {
+		return allocation.key.subnet != subnetName
+	}), nil
+}
+
+func (s *kubernetesSubnetIPAMReceiptStore) listAll(ctx context.Context) ([]subnetIPAMAllocation, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -223,9 +234,7 @@ func (s *kubernetesSubnetIPAMReceiptStore) List(ctx context.Context, subnetName 
 		if err != nil {
 			return nil, err
 		}
-		if allocation.key.subnet == subnetName {
-			allocations = append(allocations, allocation)
-		}
+		allocations = append(allocations, allocation)
 	}
 	return allocations, nil
 }
