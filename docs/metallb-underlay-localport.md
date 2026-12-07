@@ -135,6 +135,10 @@ to legacy mode. Leader checks use ServiceL2Status and the speaker MAC rather tha
 the physical NIC MAC used by the legacy integration. IPv6 and dual-stack jobs
 continue to exercise the legacy cases and skip this IPv4-only feature.
 
-A passing real-cluster E2E run with the rebuilt base image is required before
-graduating this implementation from draft. Building the suite alone does not
-validate MetalLB election or the lifecycle scenarios above.
+The draft currently fails the Cluster-policy case when the announcing node
+has no local backend. The client learns that speaker's MAC, but OVN redirects
+post-DNAT traffic for the remote backend back to the ingress localnet port,
+where its loopback check drops it. The DNAT state also resides on the speaker's
+chassis, while a remote backend sends its reply directly to the client. Keep
+the draft until the IPv4 Kind test passes with a remote backend and the
+original client IP.

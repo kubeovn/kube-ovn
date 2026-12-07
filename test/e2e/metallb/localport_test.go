@@ -129,7 +129,7 @@ func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName 
 			if err != nil {
 				framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
 			}
-			flows, stderr, err := framework.SBExec("ovn-sbctl", "lflow-list", subnetName)
+			flows, stderr, err := framework.SBExec("ovn-sbctl", "--timeout=5", "lflow-list", subnetName)
 			if err != nil {
 				framework.Logf("Reading logical flows for %s after failure: %v (%s)", subnetName, err, stderr)
 			} else {
