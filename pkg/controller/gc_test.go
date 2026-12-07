@@ -383,6 +383,7 @@ func TestGetVMLsps(t *testing.T) {
 		nadProvider := fmt.Sprintf("%s.%s.%s", "netx", "ns2", util.OvnProvider)
 		require.ElementsMatch(t, []string{
 			ovs.PodNameToPortName("vm-attached", "ns2", net2Provider),
+			ovs.PodNameToPortName("vm-attached", "ns2", net2Provider+".podc0f69e19ba2"),
 			ovs.PodNameToPortName("vm-attached", "ns2", nadProvider),
 		}, lsps)
 	})
@@ -409,6 +410,91 @@ func TestGetVMLsps(t *testing.T) {
 		net1Provider := fmt.Sprintf("%s.%s.%s", "net1", "ns1", util.OvnProvider)
 		require.Equal(t, []string{ovs.PodNameToPortName("vm-default-multus", "ns1", net1Provider)}, lsps)
 	})
+}
+
+func TestMarkAndCleanLSPKeepsVMPortsAcrossNADReferenceChanges(t *testing.T) {
+	secondaryA := kubevirtv1.Network{Name: "secondary-a", Multus: &kubevirtv1.MultusNetwork{NetworkName: "shared"}}
+	secondaryB := kubevirtv1.Network{Name: "secondary-b", Multus: &kubevirtv1.MultusNetwork{NetworkName: "default/shared"}}
+	for _, tt := range []struct {
+		name     string
+		networks []kubevirtv1.Network
+		portName string
+	}{
+		{"default and secondary share a NAD", []kubevirtv1.Network{
+			{Name: "primary", Multus: &kubevirtv1.MultusNetwork{NetworkName: "shared", Default: true}}, secondaryA,
+		}, "vm.default.shared.default.ovn.pod34a0261db67"},
+		{"adding a second interface keeps the existing base port", []kubevirtv1.Network{secondaryA, secondaryB}, "vm.default.shared.default.ovn"},
+		{"removing a second interface keeps the remaining suffixed port", []kubevirtv1.Network{secondaryA}, "vm.default.shared.default.ovn.pod34a0261db67"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, subnet := podEventFixture()
+			ip := &kubeovnv1.IP{Name: tt.portName, Spec: kubeovnv1.IPSpec{
+				PodName: "vm", Namespace: "default", Subnet: subnet.Name, IPAddress: "10.0.0.2", PodType: util.KindVirtualMachine,
+			}}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets: []*kubeovnv1.Subnet{subnet}, IPs: []*kubeovnv1.IP{ip},
+			})
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.config.EnableKeepVMIP = true
+			c.config.EnableExternalVpc = false
+			require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, nil))
+			_, _, _, err = c.ipam.GetStaticAddress("default/vm", tt.portName, "10.0.0.2", nil, subnet.Name, false)
+			require.NoError(t, err)
+
+			ctrl := gomock.NewController(t)
+			vms := kubecli.NewMockVirtualMachineInterface(ctrl)
+			vms.EXPECT().List(gomock.Any(), gomock.Any()).Return(&kubevirtv1.VirtualMachineList{Items: []kubevirtv1.VirtualMachine{{
+				Name: "vm", Namespace: "default", Spec: kubevirtv1.VirtualMachineSpec{Template: vmTemplate(tt.networks, nil)},
+			}}}, nil).Times(2)
+			client := kubecli.NewMockKubevirtClient(ctrl)
+			client.EXPECT().VirtualMachine(metav1.NamespaceAll).Return(vms).Times(2)
+			c.config.KubevirtClient = client
+			fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{{
+				Name: tt.portName, ExternalIDs: map[string]string{"pod": "default/vm", "ls": subnet.Name},
+			}}, nil).Times(2)
+
+			previousLastNoPodLSP := lastNoPodLSP
+			lastNoPodLSP = set.Of[string]()
+			t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
+			require.NoError(t, c.markAndCleanLSP())
+			require.NoError(t, c.markAndCleanLSP())
+			require.False(t, lastNoPodLSP.Contains(tt.portName))
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, tt.portName, metav1.GetOptions{})
+			require.NoError(t, err)
+			addresses := c.ipam.GetPodAddress("default/vm")
+			require.Len(t, addresses, 1)
+			require.Equal(t, "10.0.0.2", addresses[0].IP)
+		})
+	}
+}
+
+func TestSyncIPCRRecognizesSuffixedVMPort(t *testing.T) {
+	const portName = "vm.default.shared.default.ovn.pod34a0261db67"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{{
+		Name: portName,
+		Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "subnet-a", IPAddress: "10.0.0.2", V4IPAddress: "10.0.0.2"},
+	}}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.EnableKeepVMIP = true
+	c.config.KubevirtClient = mockKubevirtList(t, &kubevirtv1.VirtualMachineList{Items: []kubevirtv1.VirtualMachine{{
+		Name: "vm", Namespace: "default",
+		Spec: kubevirtv1.VirtualMachineSpec{Template: vmTemplate([]kubevirtv1.Network{
+			{Name: "primary", Multus: &kubevirtv1.MultusNetwork{NetworkName: "shared", Default: true}},
+			{Name: "secondary-a", Multus: &kubevirtv1.MultusNetwork{NetworkName: "default/shared"}},
+		}, nil)},
+	}}}, nil)
+
+	require.NoError(t, c.syncIPCR())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ip, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, portName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, util.KindVirtualMachine, ip.Spec.PodType)
+	require.Equal(t, "10.0.0.2", ip.Spec.IPAddress)
 }
 
 func TestMarkAndCleanLSPEnqueuesMissingNodeLSP(t *testing.T) {

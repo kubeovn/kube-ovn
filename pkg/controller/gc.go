@@ -1529,6 +1529,10 @@ func (c *Controller) getVMLsps() ([]string, error) {
 				provider := fmt.Sprintf("%s.%s.%s", items[1], items[0], util.OvnProvider)
 				vmLsp := ovs.PodNameToPortName(vm.Name, vm.Namespace, provider)
 				vmLsps = append(vmLsps, vmLsp)
+				if !network.Multus.Default {
+					provider += ".pod" + util.Sha256Hash([]byte(network.Name))[:11]
+					vmLsps = append(vmLsps, ovs.PodNameToPortName(vm.Name, vm.Namespace, provider))
+				}
 			}
 		}
 	}
