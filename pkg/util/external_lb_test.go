@@ -24,7 +24,6 @@ func TestExternalLBInterface(t *testing.T) {
 		"disabled":         func(s *kubeovnv1.Subnet) { s.Spec.EnableExternalLBAddress = false },
 		"logical gateway":  func(s *kubeovnv1.Subnet) { s.Spec.LogicalGateway = true },
 		"u2o":              func(s *kubeovnv1.Subnet) { s.Spec.U2OInterconnection = true },
-		"custom VPC":       func(s *kubeovnv1.Subnet) { s.Spec.Vpc = "custom" },
 		"routed":           func(s *kubeovnv1.Subnet) { s.Spec.Routed = true },
 		"foreign provider": func(s *kubeovnv1.Subnet) { s.Spec.Provider = "example.net" },
 		"LB disabled":      func(s *kubeovnv1.Subnet) { s.Spec.EnableLb = new(false) },
@@ -45,6 +44,10 @@ func TestExternalLBInterface(t *testing.T) {
 			require.NoError(t, ValidateExternalLBInterface(*changed))
 		})
 	}
+	configured := subnet.DeepCopy()
+	configured.Spec.Vpc = "configured-default"
+	require.NoError(t, ValidateExternalLBVPC(configured, configured.Spec.Vpc))
+	require.ErrorContains(t, ValidateExternalLBVPC(configured, DefaultVpc), "default VPC")
 	mac := ExternalLBInterfaceMAC("node1", "uid1")
 	require.Equal(t, mac, ExternalLBInterfaceMAC("node1", "uid1"))
 	require.NotEqual(t, mac, ExternalLBInterfaceMAC("node2", "uid1"))

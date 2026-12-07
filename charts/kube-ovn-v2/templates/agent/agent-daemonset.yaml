@@ -171,6 +171,7 @@ spec:
           - --enable-mirror={{- .Values.agent.mirroring.enabled }}
           - --mirror-iface={{- .Values.agent.mirroring.interface }}
           - --node-switch={{ .Values.networking.join.subnetName }}
+          - --cluster-router={{ .Values.networking.defaultVpcName }}
           - --encap-checksum=true
           {{- if eq .Values.networking.networkType "vlan" }}
           - --iface=

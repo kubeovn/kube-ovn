@@ -9,7 +9,7 @@ MetalLB speaker -> mlb0 (ARP only) -> shared localport -> localnet -> physical L
 physical LAN -> localnet -> OVN load balancer -> underlay backend
 ```
 
-The shared logical switch port is `external-lb.<subnet>` with type `localport`,
+The shared logical switch port is `external-lb_<subnet>` with type `localport`,
 addresses `unknown`, no port security, and option `localnet-arp-only=true`.
 Every eligible node binds its own `br-int` internal interface to that port.
 Its locally administered unicast MAC is derived from the node name and Subnet
