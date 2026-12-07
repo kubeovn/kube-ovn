@@ -6,6 +6,7 @@ import (
 
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -77,4 +78,14 @@ func TestSyncEIPRoutesRequiresGatewayName(t *testing.T) {
 
 	err := (&Controller{}).syncEIPRoutes()
 	require.ErrorContains(t, err, "failed to retrieve the name of the gateway")
+}
+
+func TestFilterHeldEIPs(t *testing.T) {
+	held := &kubeovnv1.IptablesEIP{Spec: kubeovnv1.IptablesEIPSpec{V4ip: "192.0.2.10"}}
+	notHeld := &kubeovnv1.IptablesEIP{Spec: kubeovnv1.IptablesEIPSpec{V4ip: "192.0.2.11"}}
+	v6Only := &kubeovnv1.IptablesEIP{Spec: kubeovnv1.IptablesEIPSpec{V6ip: "2001:db8::11"}}
+	eips := []*kubeovnv1.IptablesEIP{held, notHeld, v6Only}
+
+	require.Equal(t, []*kubeovnv1.IptablesEIP{held, v6Only}, filterHeldEIPs(eips, set.Of("192.0.2.10")))
+	require.Len(t, eips, 3, "the input is left untouched")
 }

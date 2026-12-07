@@ -31,6 +31,7 @@ type VpcNatGatewayList struct {
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"
 // +kubebuilder:printcolumn:name="BFD",type="boolean",JSONPath=".spec.bfd.enabled"
 // +kubebuilder:printcolumn:name="ConntrackSync",type="boolean",JSONPath=".spec.conntrackSync.enabled"
+// +kubebuilder:printcolumn:name="Active",type="string",JSONPath=".status.activeInstance",priority=1
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 //
 // VpcNatGateway represents a NAT gateway for a VPC, implemented by a StatefulSet in non-HA mode or a Deployment in HA mode.
@@ -92,6 +93,13 @@ type VpcNatGatewaySpec struct {
 	BFD VpcNatGatewayBFDConfig `json:"bfd,omitempty"`
 	// Conntrack synchronization between replicas (HA mode only)
 	ConntrackSync VpcNatGatewayConntrackSyncConfig `json:"conntrackSync,omitempty"`
+	// How the replicas share the traffic (HA mode only).
+	// ActiveActive spreads the traffic over every replica. ActiveBackup elects a single active
+	// replica: it alone is the OVN next hop and holds the EIPs, so ARP and BGP announce them from
+	// it only, while the other replicas keep the NAT rules and stand by.
+	// +kubebuilder:default=ActiveActive
+	// +kubebuilder:validation:Enum=ActiveActive;ActiveBackup
+	HAMode VpcNatGatewayHAMode `json:"haMode,omitempty"`
 	// Internal subnets by name (resolved to CIDRs) for OVN route injection.
 	// Traffic from these subnets destined for 0.0.0.0/0 or ::/0 will be routed to NAT gateway instances.
 	// This field is cumulative with internalCIDRs.
@@ -108,6 +116,14 @@ type VpcNatGatewaySpec struct {
 	// Only effective at creation time; updates to this field are not detected.
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
+
+// VpcNatGatewayHAMode is the way the replicas of a NAT gateway share the traffic.
+type VpcNatGatewayHAMode string
+
+const (
+	VpcNatGatewayHAModeActiveActive VpcNatGatewayHAMode = "ActiveActive"
+	VpcNatGatewayHAModeActiveBackup VpcNatGatewayHAMode = "ActiveBackup"
+)
 
 type VpcBgpSpeaker struct {
 	// Whether to enable BGP speaker
@@ -221,6 +237,8 @@ type VpcNatGatewayStatus struct {
 	InternalCIDRs []string `json:"internalCIDRs,omitempty"`
 	// Conntrack synchronization state observed on the gateway replicas
 	ConntrackSync VpcNatGatewayConntrackSyncStatus `json:"conntrackSync,omitempty"`
+	// Name of the active Pod in ActiveBackup mode, empty when none is elected
+	ActiveInstance string `json:"activeInstance"`
 }
 
 // VpcNatGatewayConntrackSyncStatus reports the conntrack synchronization state of a NAT gateway.

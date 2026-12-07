@@ -1779,6 +1779,8 @@ func (c *Controller) startWorkers(ctx context.Context) {
 		// maintain l3 ha about the vpc external lrp binding to the gw chassis
 		c.monitorBFD()
 	}
+	// fail ActiveBackup NAT gateways over as soon as BFD detects the failure of their active replica
+	c.watchNatGwBFDStatus()
 	// TODO: we should merge these two vpc nat config into one config and resync them together
 	go wait.Until(func() {
 		c.resyncVpcNatGwConfig()

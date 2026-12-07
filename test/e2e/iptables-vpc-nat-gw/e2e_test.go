@@ -588,6 +588,22 @@ func natGwVipPolicyRouteNextHops(line string) []string {
 	return nextHops
 }
 
+// natGwInternalPolicyNextHops returns the sorted next hops of the policy route that sends the
+// traffic of an internal CIDR to the NAT gateway, nil when the route is absent.
+func natGwInternalPolicyNextHops(vpcName, cidr string) []string {
+	stdout, _, err := framework.NBExec(fmt.Sprintf("ovn-nbctl lr-policy-list %s", vpcName))
+	if err != nil {
+		framework.Logf("failed to list policies of vpc %s: %v", vpcName, err)
+		return nil
+	}
+	for line := range strings.SplitSeq(string(stdout), "\n") {
+		if strings.Contains(line, "ip4.src == "+cidr) && strings.Contains(line, "reroute") {
+			return natGwVipPolicyRouteNextHops(line)
+		}
+	}
+	return nil
+}
+
 // nanGwInstanceIPs returns the sorted VPC addresses of the given instances.
 func natGwInstanceIPs(instances map[string]string) []string {
 	ips := make([]string, 0, len(instances))
@@ -4194,6 +4210,116 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 			return true
 		}, 4*time.Minute, 5*time.Second).Should(gomega.BeTrue(),
 			"The flow should be known by the surviving replica and by the replacement one")
+	})
+
+	framework.ConformanceIt("[6b] HA VPC NAT Gateway active/backup failover", func() {
+		f.SkipVersionPriorTo(1, 18, "Active/backup HA NAT gateways were introduced in v1.18")
+
+		// NAT gateway pods are in kube-system namespace
+		natGwPodClient := f.PodClientNS(framework.KubeOvnNamespace)
+
+		overlaySubnetV4Cidr := "10.0.7.0/24"
+		overlaySubnetV4Gw := "10.0.7.1"
+		bfdIP := "10.0.7.254"
+		abVpcName := "ab-test-vpc-" + framework.RandomSuffix()
+		abOverlaySubnetName := "ab-test-overlay-subnet-" + framework.RandomSuffix()
+		abVpcNatGwName := "ab-test-natgw-" + framework.RandomSuffix()
+
+		// holdsEIP reports whether a replica has the EIP on one of its interfaces, which is what
+		// makes it answer ARP for the EIP and its BGP speaker announce it.
+		holdsEIP := func(podName, eipIP string) bool {
+			stdout, _, err := framework.KubectlExec(framework.KubeOvnNamespace, podName, "ip", "-4", "-o", "addr", "show")
+			if err != nil {
+				framework.Logf("Failed to list the addresses of pod %s: %v", podName, err)
+				return false
+			}
+			return strings.Contains(string(stdout), " "+eipIP+"/")
+		}
+
+		// activeInstance returns the active replica once the gateway has converged: both replicas
+		// run, the active one alone holds the EIP and is the next hop of the internal subnet.
+		activeInstance := func(eipIP string) string {
+			active := vpcNatGwClient.Get(abVpcNatGwName).Status.ActiveInstance
+			instances := natGwInstances(f, abVpcNatGwName)
+			activeIP, ok := instances[active]
+			if len(instances) != 2 || !ok {
+				framework.Logf("Waiting for 2 ready replicas including the active one %q, got %v", active, instances)
+				return ""
+			}
+			for name := range instances {
+				if holdsEIP(name, eipIP) != (name == active) {
+					framework.Logf("Pod %s holds EIP %s: %v, active replica is %s", name, eipIP, holdsEIP(name, eipIP), active)
+					return ""
+				}
+			}
+			if nextHops := natGwInternalPolicyNextHops(abVpcName, overlaySubnetV4Cidr); !slices.Equal(nextHops, []string{activeIP}) {
+				framework.Logf("Next hops of %s are %v, expected the active replica %s", overlaySubnetV4Cidr, nextHops, activeIP)
+				return ""
+			}
+			return active
+		}
+
+		ginkgo.By("Creating custom HA VPC with BFD enabled " + abVpcName)
+		vpc := framework.MakeVpc(abVpcName, "", false, true, nil)
+		vpc.Spec.BFDPort = &apiv1.BFDPort{Enabled: true, IP: bfdIP}
+		_ = vpcClient.CreateSync(vpc)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom vpc " + abVpcName)
+			vpcClient.DeleteSync(abVpcName)
+		})
+
+		ginkgo.By("Creating custom overlay subnet " + abOverlaySubnetName)
+		overlaySubnet := framework.MakeSubnet(abOverlaySubnetName, "", overlaySubnetV4Cidr, overlaySubnetV4Gw, abVpcName, "", nil, nil, nil)
+		_ = subnetClient.CreateSync(overlaySubnet)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom overlay subnet " + abOverlaySubnetName)
+			subnetClient.DeleteSync(abOverlaySubnetName)
+		})
+
+		ginkgo.By("1. Creating an active/backup vpc nat gw with BFD " + abVpcNatGwName)
+		vpcNatGw := framework.MakeVpcNatGatewayWithAnnotations(abVpcNatGwName, abVpcName, abOverlaySubnetName, "", networkAttachDefName, "", nil)
+		vpcNatGw.Spec.Replicas = 2
+		vpcNatGw.Spec.HAMode = apiv1.VpcNatGatewayHAModeActiveBackup
+		vpcNatGw.Spec.BFD = apiv1.VpcNatGatewayBFDConfig{Enabled: true, MinRX: 1000, MinTX: 1000, Multiplier: 3}
+		vpcNatGw.Spec.InternalSubnets = []string{abOverlaySubnetName}
+		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom vpc nat gw " + abVpcNatGwName)
+			vpcNatGwClient.DeleteSync(abVpcNatGwName)
+		})
+
+		ginkgo.By("2. Creating an EIP")
+		eipName := "ab-eip-" + framework.RandomSuffix()
+		eip := framework.MakeIptablesEIP(eipName, "", "", "", abVpcNatGwName, "", "")
+		_ = iptablesEIPClient.CreateSync(eip)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up eip " + eipName)
+			iptablesEIPClient.DeleteSync(eipName)
+		})
+		eipIP := iptablesEIPClient.Get(eipName).Status.IP
+
+		ginkgo.By("3. Verifying a single active replica holds the EIP and receives the traffic")
+		var firstActive string
+		gomega.Eventually(func() string {
+			firstActive = activeInstance(eipIP)
+			return firstActive
+		}, 4*time.Minute, 5*time.Second).ShouldNot(gomega.BeEmpty(),
+			"One replica should be elected active, hold the EIP and be the only next hop")
+		var standby string
+		for name := range natGwInstances(f, abVpcNatGwName) {
+			if name != firstActive {
+				standby = name
+			}
+		}
+
+		ginkgo.By("4. Deleting the active replica " + firstActive)
+		natGwPodClient.DeleteSync(firstActive)
+
+		ginkgo.By("5. Verifying the standby replica " + standby + " takes over and keeps the role")
+		gomega.Eventually(func() string {
+			return activeInstance(eipIP)
+		}, 4*time.Minute, 5*time.Second).Should(gomega.Equal(standby),
+			"The standby replica should take the EIP and the traffic, and keep them once the replacement replica is ready")
 	})
 
 	framework.ConformanceIt("[7] FIP/DNAT/SNAT spec update with iptables rule verification", func() {

@@ -307,6 +307,12 @@ func IsNatGwHAMode(gw *kubeovnv1.VpcNatGateway) bool {
 	return gw.Spec.Replicas > 1
 }
 
+// IsNatGwActiveBackup returns true if a single replica of the HA NAT gateway carries the traffic
+// while the other replicas stand by.
+func IsNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway) bool {
+	return IsNatGwHAMode(gw) && gw.Spec.HAMode == kubeovnv1.VpcNatGatewayHAModeActiveBackup
+}
+
 // IsNatGwConntrackSyncEnabled returns true if the NAT gateway replicas must synchronize their
 // conntrack entries. Synchronization only makes sense in HA mode, where several replicas NAT the
 // traffic of the same VPC.

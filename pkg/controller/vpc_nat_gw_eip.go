@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -426,6 +427,11 @@ func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
 	if err != nil {
 		klog.Error(err)
 		return err
+	}
+	// In ActiveBackup mode only the active replica holds the EIPs. Without one, the EIP is
+	// added by the election of the next active replica.
+	if gw, err := c.vpcNatGatewayLister.Get(dp); err == nil && util.IsNatGwActiveBackup(gw) {
+		gwPods = slices.DeleteFunc(gwPods, func(pod *corev1.Pod) bool { return !isNatGwActivePod(pod) })
 	}
 	var errs []error
 	for _, gwPod := range gwPods {

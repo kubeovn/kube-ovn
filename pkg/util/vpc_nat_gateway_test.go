@@ -763,3 +763,14 @@ func TestNatGwConntrackSyncGroupAndPort(t *testing.T) {
 	require.Equal(t, "239.1.2.3", NatGwConntrackSyncGroup(gw))
 	require.Equal(t, int32(4000), NatGwConntrackSyncPort(gw))
 }
+
+func TestIsNatGwActiveBackup(t *testing.T) {
+	gw := &v1.VpcNatGateway{Spec: v1.VpcNatGatewaySpec{Replicas: 2, HAMode: v1.VpcNatGatewayHAModeActiveBackup}}
+	require.True(t, IsNatGwActiveBackup(gw))
+
+	gw.Spec.Replicas = 1
+	require.False(t, IsNatGwActiveBackup(gw), "a single replica has no backup")
+
+	gw.Spec.Replicas, gw.Spec.HAMode = 2, ""
+	require.False(t, IsNatGwActiveBackup(gw), "ActiveActive is the default")
+}

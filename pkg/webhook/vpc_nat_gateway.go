@@ -596,6 +596,10 @@ func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatG
 		return err
 	}
 
+	if err := validateNatGwHAMode(gw); err != nil {
+		return err
+	}
+
 	for _, t := range gw.Spec.Tolerations {
 		if t.Operator != corev1.TolerationOpExists &&
 			t.Operator != corev1.TolerationOpEqual {
@@ -668,6 +672,23 @@ func (v *ValidatingHook) validateNatGwConntrackSync(ctx context.Context, gw *ovn
 		}
 	}
 
+	return nil
+}
+
+// validateNatGwHAMode checks that ActiveBackup is only requested where a backup can take over.
+func validateNatGwHAMode(gw *ovnv1.VpcNatGateway) error {
+	if gw.Spec.HAMode != ovnv1.VpcNatGatewayHAModeActiveBackup {
+		return nil
+	}
+	if !util.IsNatGwHAMode(gw) {
+		return fmt.Errorf("haMode %s requires HA mode: NAT gateway %q has %d replica, set spec.replicas > 1",
+			gw.Spec.HAMode, gw.Name, max(gw.Spec.Replicas, 1))
+	}
+	// With graceful restart, the BGP peers keep the routes of a failed active replica for the
+	// restart time, which blackholes the EIPs while a backup already announces them.
+	if gw.Spec.BgpSpeaker.Enabled && gw.Spec.BgpSpeaker.EnableGracefulRestart {
+		return fmt.Errorf("haMode %s cannot be used with bgpSpeaker.enableGracefulRestart", gw.Spec.HAMode)
+	}
 	return nil
 }
 

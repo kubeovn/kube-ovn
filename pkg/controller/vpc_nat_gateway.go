@@ -267,7 +267,7 @@ func (c *Controller) handleDelVpcNatGw(key string) (retErr error) {
 	// The gateway is being deleted, so no next hop is derived from its Pods and none is needed.
 	// This covers the internal CIDR policies (29200/29190); the share DNAT VIP routes (29210) are
 	// keyed by gateway and are released right after.
-	if err := c.reconcileVpcNatGatewayOVNRoutes(gw, nil); err != nil {
+	if err := c.reconcileVpcNatGatewayOVNRoutes(gw, nil, nil); err != nil {
 		klog.Error(err)
 		return err
 	}
@@ -556,8 +556,14 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) (retErr error) {
 
 	// Reconcile BFD sessions and OVN routes for HA mode
 	if util.IsNatGwHAMode(gw) {
+		// Elect the active replica first in ActiveBackup mode, the routes point to it alone
+		active, err := c.reconcileNatGwActiveBackup(gw, pods)
+		if err != nil {
+			klog.Errorf("failed to elect the active instance of nat gw %s: %v", key, err)
+			return err
+		}
 		// Reconcile routes to the NAT gateways so that the traffic from internal subnets is routed to it
-		if err = c.reconcileVpcNatGatewayOVNRoutes(gw, pods); err != nil {
+		if err = c.reconcileVpcNatGatewayOVNRoutes(gw, pods, active); err != nil {
 			klog.Errorf("failed to reconcile OVN routes for nat gw %s: %v", key, err)
 			return err
 		}
@@ -2291,6 +2297,10 @@ func (c *Controller) patchNatGwStatus(oriGw *kubeovnv1.VpcNatGateway, pods []*co
 		gw.Status.LanIP = lanIP
 		changed = true
 	}
+	if activeInstance := natGwActivePodName(gw, pods); activeInstance != gw.Status.ActiveInstance {
+		gw.Status.ActiveInstance = activeInstance
+		changed = true
+	}
 	if conntrackSync := natGwConntrackSyncStatus(gw, pods); conntrackSync != gw.Status.ConntrackSync {
 		gw.Status.ConntrackSync = conntrackSync
 		changed = true
@@ -2441,8 +2451,9 @@ func (c *Controller) initVpcNatGw() error {
 // It creates policy-based routes for traffic from specified internal CIDRs,
 // directing them to NAT gateway instances (with BFD-based automatic failover if enabled).
 // Stale routes (and stale BFD entries) are removed during the reconciliation process.
-// pods must be the freshly read gateway Pods, see Controller.listNatGwPods.
-func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
+// pods must be the freshly read gateway Pods, see Controller.listNatGwPods. In ActiveBackup mode,
+// active is the only replica the traffic is routed to.
+func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod, active *corev1.Pod) error {
 	// Resolve internal CIDRs from subnet names and direct CIDRs. We'll inject routes to redirect traffic coming from those CIDRs into the VPC NAT gateway.
 	internalCIDRs := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, gw.Spec.InternalCIDRs)
 
@@ -2472,10 +2483,11 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway
 
 	// Group internal CIDRs and nexthops by address family
 	cidrsByAF, nextHopsByAF := util.GroupInternalCIDRsAndNextHops(internalCIDRs, nextHops)
+	_, policyNextHopsByAF := util.GroupInternalCIDRsAndNextHops(internalCIDRs, natGwPolicyNextHops(gw, nextHops, active))
 
 	// Process each address family
 	for _, af := range []int{4, 6} {
-		if err := c.reconcileVpcNatGatewayOVNRoutesAF(gw, af, vpc.Status.BFDPort.Name, bfdIPs[af], cidrsByAF[af], nextHopsByAF[af]); err != nil {
+		if err := c.reconcileVpcNatGatewayOVNRoutesAF(gw, af, vpc.Status.BFDPort.Name, bfdIPs[af], cidrsByAF[af], nextHopsByAF[af], policyNextHopsByAF[af]); err != nil {
 			return err
 		}
 	}
@@ -2483,8 +2495,26 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway
 	return nil
 }
 
+// natGwPolicyNextHops returns the next hops the traffic of the gateway is routed to: every
+// replica, or the active one alone in ActiveBackup mode. nextHops is keyed by node name, and the
+// replicas of an HA gateway never share a node.
+func natGwPolicyNextHops(gw *kubeovnv1.VpcNatGateway, nextHops map[string]string, active *corev1.Pod) map[string]string {
+	if !util.IsNatGwActiveBackup(gw) {
+		return nextHops
+	}
+	policyNextHops := make(map[string]string, 1)
+	if active != nil {
+		if ip, ok := nextHops[active.Spec.NodeName]; ok {
+			policyNextHops[active.Spec.NodeName] = ip
+		}
+	}
+	return policyNextHops
+}
+
 // reconcileVpcNatGatewayOVNRoutesAF reconciles OVN routing policies and BFD sessions for a specific address family.
-func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGateway, af int, bfdLrp, bfdIP string, internalCIDRsAF []string, nextHopsAF map[string]string) error {
+// BFD sessions are kept with every replica in nextHopsAF, so that a standby replica is known healthy
+// before it is elected, while the policies route to policyNextHopsAF.
+func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGateway, af int, bfdLrp, bfdIP string, internalCIDRsAF []string, nextHopsAF, policyNextHopsAF map[string]string) error {
 	externalIDs := map[string]string{
 		ovs.ExternalIDVendor:        util.CniTypeName,
 		ovs.ExternalIDVpcNatGateway: gw.Name,
@@ -2492,7 +2522,7 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 	}
 
 	// Reconcile BFD sessions for this address family
-	bfdIDs, err := c.reconcileGatewayBFDWithCleanupBackend(
+	bfdMap, err := c.reconcileGatewayBFDWithCleanupBackend(
 		bfdIP, bfdLrp,
 		set.Collect(maps.Values(nextHopsAF)),
 		gw.Spec.BFD.MinTX, gw.Spec.BFD.MinRX, gw.Spec.BFD.Multiplier, externalIDs,
@@ -2502,9 +2532,17 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 		return err
 	}
 
+	// The policies only watch the BFD sessions of their own next hops
+	bfdIDs := set.Of[string]()
+	for ip := range maps.Values(policyNextHopsAF) {
+		if id, ok := bfdMap[ip]; ok {
+			bfdIDs.Insert(id)
+		}
+	}
+
 	// Reconcile the OVN policy routes for this address family
 	if err := c.reconcileNatGatewayPolicies(
-		gw.Name, gw.Spec.Vpc, af, gw.Spec.BFD.Enabled, bfdIDs, internalCIDRsAF, nextHopsAF, externalIDs,
+		gw.Name, gw.Spec.Vpc, af, gw.Spec.BFD.Enabled, bfdIDs, internalCIDRsAF, policyNextHopsAF, externalIDs,
 	); err != nil {
 		klog.Errorf("failed to reconcile policies for nat gw %s af %d: %v", gw.Name, af, err)
 		return err

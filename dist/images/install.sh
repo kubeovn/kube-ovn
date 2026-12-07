@@ -5170,6 +5170,10 @@ spec:
     - jsonPath: .spec.conntrackSync.enabled
       name: ConntrackSync
       type: boolean
+    - jsonPath: .status.activeInstance
+      name: Active
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -6234,6 +6238,17 @@ spec:
                 items:
                   type: string
                 type: array
+              haMode:
+                default: ActiveActive
+                description: |-
+                  How the replicas share the traffic (HA mode only).
+                  ActiveActive spreads the traffic over every replica. ActiveBackup elects a single active
+                  replica: it alone is the OVN next hop and holds the EIPs, so ARP and BGP announce them from
+                  it only, while the other replicas keep the NAT rules and stand by.
+                enum:
+                - ActiveActive
+                - ActiveBackup
+                type: string
               internalCIDRs:
                 description: |-
                   Internal CIDRs for OVN route injection.
@@ -6348,6 +6363,10 @@ spec:
             type: object
           status:
             properties:
+              activeInstance:
+                description: Name of the active Pod in ActiveBackup mode, empty when
+                  none is elected
+                type: string
               affinity:
                 description: Affinity is a group of affinity scheduling rules.
                 properties:

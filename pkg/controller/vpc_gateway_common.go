@@ -400,7 +400,7 @@ func cleanupStaleBFD(ovnClient gatewayBFDClient, staleBFDIDs set.Set[string]) er
 //   - externalIDs: External IDs for tagging BFD sessions (should include gateway-specific identifiers)
 //
 // Returns:
-//   - bfdIDs: Set of active BFD UUIDs
+//   - bfdMap: Map of nexthop IP to active BFD UUID
 //   - error: Any error encountered during reconciliation or cleanup
 func reconcileGatewayBFDWithCleanup(
 	ovnClient gatewayBFDClient,
@@ -409,9 +409,9 @@ func reconcileGatewayBFDWithCleanup(
 	nextHops set.Set[string],
 	minTX, minRX, multiplier int32,
 	externalIDs map[string]string,
-) (set.Set[string], error) {
+) (map[string]string, error) {
 	// Reconcile OVN BFD entries
-	bfdIDs, _, staleBFDIDs, err := reconcileGatewayBFD(
+	_, bfdMap, staleBFDIDs, err := reconcileGatewayBFD(
 		ovnClient,
 		bfdIP,
 		lrpName,
@@ -430,7 +430,7 @@ func reconcileGatewayBFDWithCleanup(
 		return nil, err
 	}
 
-	return bfdIDs, nil
+	return bfdMap, nil
 }
 
 // getWorkloadNodes returns the list of nodes where the workload's pods are currently running.

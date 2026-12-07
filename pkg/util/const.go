@@ -49,6 +49,9 @@ const (
 	// VpcNatGatewayInitInstanceAnnotation records the container instance the init command
 	// completed on, so a replacement instance initializes again.
 	VpcNatGatewayInitInstanceAnnotation = "ovn.kubernetes.io/vpc_nat_gw_init_instance"
+	// VpcNatGatewayActiveAnnotation marks the Pod elected as the active replica of an
+	// ActiveBackup NAT gateway, once it holds the EIPs.
+	VpcNatGatewayActiveAnnotation = "ovn.kubernetes.io/vpc_nat_gw_active"
 	// Deprecated: container restarts are detected from Pod status.
 	VpcNatGatewayContainerRestartAnnotation = "ovn.kubernetes.io/vpc_nat_gw_container_restarted"
 	VpcNatGatewayActivatedAnnotation        = "ovn.kubernetes.io/vpc_nat_gw_activated"
