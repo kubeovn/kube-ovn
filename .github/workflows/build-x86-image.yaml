@@ -2112,8 +2112,8 @@ jobs:
 
       - name: Install KVM and libvirt
         run: |
-          sudo apt update
-          sudo apt install qemu-kvm libvirt-daemon-system
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 libvirt-daemon-system
 
       - name: Download image
         uses: actions/download-artifact@v6
@@ -2124,6 +2124,8 @@ jobs:
         run: docker load --input kube-ovn.tar
 
       - name: Create Talos cluster
+        env:
+          TALOS_USE_SKOPEO: 'true'
         run: |
           pipx install jinjanator
           make talos-init-${{ matrix.ip-family }}
