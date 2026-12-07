@@ -3245,6 +3245,10 @@ func (c *Controller) getVMOrphanedAttachmentPorts(namespace, vmName string, exis
 			}
 			provider := fmt.Sprintf("%s.%s.%s", items[1], items[0], util.OvnProvider)
 			expectedPorts[ovs.PodNameToPortName(vmName, namespace, provider)] = true
+			if !network.Multus.Default {
+				provider += ".pod" + util.Sha256Hash([]byte(network.Name))[:11]
+				expectedPorts[ovs.PodNameToPortName(vmName, namespace, provider)] = true
+			}
 		}
 	}
 	if !defaultMultus {
