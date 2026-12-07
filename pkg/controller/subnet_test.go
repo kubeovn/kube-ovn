@@ -170,6 +170,123 @@ func TestCustomVpcSubnetStaticRoutesRecheckRuntimeFenceBeforeEachWrite(t *testin
 	require.ErrorIs(t, ctrl.addCustomVPCStaticRouteForSubnet(t.Context(), subnet), fenceErr)
 }
 
+func TestCustomVpcSubnetFallbackForVlanLogicalGateway(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cidr       = "198.19.247.0/24"
+		gateway    = "198.19.247.1"
+		namedTable = "tenant"
+	)
+	subnet := &kubeovnv1.Subnet{
+		Name: "test-subnet",
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:            "test-vpc",
+			CIDRBlock:      cidr,
+			Gateway:        gateway,
+			RouteTable:     namedTable,
+			Vlan:           "test-vlan",
+			LogicalGateway: true,
+		},
+	}
+	ctrl, nb := newCustomVpcSubnetFallbackTestController(t, subnet)
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+
+	// Start with the named-table route left by VPC reconciliation.
+	require.NoError(t, nb.AddLogicalRouterStaticRoute(subnet.Spec.Vpc, namedTable, policy, cidr, nil,
+		map[string]string{"vendor": util.CniTypeName}, gateway))
+	require.NoError(t, ctrl.reconcileRouteTableForSubnet(subnet))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), subnet))
+
+	port, err := nb.GetLogicalRouterPort(ovs.LogicalRouterPortName(subnet.Spec.Vpc, subnet.Name), false)
+	require.NoError(t, err)
+	table := port.Options["route_table"]
+	require.Equal(t, util.MainRouteTable, table)
+	routes, err := nb.ListLogicalRouterStaticRoutes(subnet.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, gateway, routes[0].Nexthop)
+
+	// A port can retain a named table from an earlier Subnet configuration.
+	// Clearing the Spec should not send its fallback to the main table.
+	require.NoError(t, nb.UpdateLogicalRouterPortOptions(port.Name, map[string]string{"route_table": namedTable}))
+	require.NoError(t, nb.DeleteLogicalRouterStaticRoute(subnet.Spec.Vpc, new(namedTable), &policy, cidr, gateway))
+	updated := subnet.DeepCopy()
+	updated.Spec.RouteTable = util.MainRouteTable
+	require.NoError(t, ctrl.reconcileRouteTableForSubnet(updated))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), updated))
+
+	port, err = nb.GetLogicalRouterPort(port.Name, false)
+	require.NoError(t, err)
+	table = port.Options["route_table"]
+	require.Equal(t, namedTable, table)
+	routes, err = nb.ListLogicalRouterStaticRoutes(updated.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, gateway, routes[0].Nexthop)
+}
+
+func TestCustomVpcSubnetFallbackUpdatesNamedTableGateway(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cidr       = "198.19.247.0/24"
+		oldGateway = "198.19.247.1"
+		newGateway = "198.19.247.2"
+	)
+	table := "tenant"
+	subnet := &kubeovnv1.Subnet{
+		Name: "test-subnet",
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:        "test-vpc",
+			CIDRBlock:  cidr,
+			Gateway:    oldGateway,
+			RouteTable: table,
+		},
+	}
+	subnet.UID = "test-subnet-uid"
+	ctrl, nb := newCustomVpcSubnetFallbackTestController(t, subnet)
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+
+	require.NoError(t, ctrl.reconcileRouteTableForSubnet(subnet))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), subnet))
+	routes, err := nb.ListLogicalRouterStaticRoutes(subnet.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, oldGateway, routes[0].Nexthop)
+
+	updated := subnet.DeepCopy()
+	updated.Spec.Gateway = newGateway
+	require.NoError(t, nb.CreateLogicalSwitch(updated.Name, updated.Spec.Vpc, cidr, newGateway, "", true, false))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), updated))
+	routes, err = nb.ListLogicalRouterStaticRoutes(updated.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, newGateway, routes[0].Nexthop)
+}
+
+func newCustomVpcSubnetFallbackTestController(t *testing.T, subnet *kubeovnv1.Subnet) (*Controller, *ovs.OVNNbClient) {
+	t.Helper()
+
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{{
+			Name: subnet.Spec.Vpc,
+			Status: kubeovnv1.VpcStatus{
+				Router:  subnet.Spec.Vpc,
+				Subnets: []string{subnet.Name},
+			},
+		}},
+		Subnets: []*kubeovnv1.Subnet{subnet},
+	})
+	require.NoError(t, err)
+	ctrl := fixture.fakeController
+	nb := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nb
+	require.NoError(t, nb.CreateLogicalRouter(subnet.Spec.Vpc))
+	require.NoError(t, nb.CreateLogicalSwitch(subnet.Name, subnet.Spec.Vpc, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, "", true, false))
+	return ctrl, nb
+}
+
 func TestEnqueueDeleteSubnetRuntimeWriterOwnership(t *testing.T) {
 	t.Parallel()
 
