@@ -106,6 +106,9 @@ func (c *Controller) enqueueUpdateNamespace(oldObj, newObj any) {
 }
 
 func (c *Controller) handleAddNamespace(key string) error {
+	if c.isDistributedFollower() {
+		return nil
+	}
 	c.nsKeyMutex.LockKey(key)
 	defer func() { _ = c.nsKeyMutex.UnlockKey(key) }()
 	klog.Infof("handle add/update namespace %s", key)

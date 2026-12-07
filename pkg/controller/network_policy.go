@@ -171,6 +171,9 @@ type networkPolicyReconcileContext struct {
 }
 
 func (c *Controller) handleUpdateNp(key string) (err error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))
@@ -749,6 +752,9 @@ func (c *Controller) deleteNetworkPolicySamplingState(key, portGroupName string,
 }
 
 func (c *Controller) handleNetworkPolicyACLSampling(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))
@@ -781,6 +787,9 @@ func (c *Controller) handleNetworkPolicyACLSampling(key string) error {
 }
 
 func (c *Controller) handleDeleteNp(request networkPolicyDeleteRequest) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	key := request.key
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {

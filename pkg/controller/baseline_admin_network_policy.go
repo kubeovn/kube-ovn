@@ -132,6 +132,9 @@ func banpACLAction(action v1alpha1.BaselineAdminNetworkPolicyRuleAction) ovnnb.A
 }
 
 func (c *Controller) handleAddBanp(key string) (err error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	// Only one banp with default name can be created in cluster, no need to check
 	c.banpKeyMutex.LockKey(key)
 	defer func() { _ = c.banpKeyMutex.UnlockKey(key) }()
@@ -421,6 +424,9 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 }
 
 func (c *Controller) handleDeleteBanp(banp *v1alpha1.BaselineAdminNetworkPolicy) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.banpKeyMutex.LockKey(banp.Name)
 	defer func() { _ = c.banpKeyMutex.UnlockKey(banp.Name) }()
 
@@ -455,6 +461,9 @@ func (c *Controller) handleDeleteBanp(banp *v1alpha1.BaselineAdminNetworkPolicy)
 }
 
 func (c *Controller) handleUpdateBanp(changed *AdminNetworkPolicyChangedDelta) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	// Only handle updates that do not affect acls.
 	c.banpKeyMutex.LockKey(changed.key)
 	defer func() { _ = c.banpKeyMutex.UnlockKey(changed.key) }()

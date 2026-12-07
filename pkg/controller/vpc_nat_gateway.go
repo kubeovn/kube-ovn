@@ -96,6 +96,9 @@ func (c *Controller) natGwNamespaceByName(gwName string) string {
 }
 
 func (c *Controller) resyncVpcNatGwConfig() {
+	if c.isDistributedSharedSubnetEnabled() {
+		return
+	}
 	cm, err := c.configMapsLister.ConfigMaps(c.config.PodNamespace).Get(util.VpcNatGatewayConfig)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		klog.Errorf("failed to get ovn-vpc-nat-gw-config, %v", err)
@@ -208,6 +211,9 @@ func (c *Controller) enqueueDeleteVpcNatGw(obj any) {
 // the new deletionTimestamp set on the resource.
 // This is still useful for legacy NAT gateways which have not been updated with one.
 func (c *Controller) handleDelVpcNatGw(key string) (retErr error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	// key is "namespace/gwName" as encoded by enqueueDeleteVpcNatGw.
 	// Parse gwName first so we can lock by gwName — consistent with all other handlers
 	// (add/update/init) that lock by gwName alone. Using the composite key here would
@@ -349,6 +355,9 @@ func natGwLayer2ForwardAnnotationChanged(current, desired map[string]string) boo
 // handleAddOrUpdateVpcNatGw is called when a VPC NAT gateway is added or updated.
 // If a VPC NAT gateway is deleted, the deletionTimestamp will be updated and this function will also be called.
 func (c *Controller) handleAddOrUpdateVpcNatGw(key string) (retErr error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.vpcNatGwKeyMutex.LockKey(key)
 	gw, err := c.vpcNatGatewayLister.Get(key)
 	if err != nil {
@@ -635,6 +644,9 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) (retErr error) {
 // generation, so it needs its own back-off, and a flapping exec must not block the gateway
 // reconcile. The two never interleave for one gateway because both take vpcNatGwKeyMutex.
 func (c *Controller) handleInitVpcNatGw(key string) (retErr error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.vpcNatGwKeyMutex.LockKey(key)
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
 	klog.Infof("handle init vpc nat gateway %s", key)
@@ -895,6 +907,9 @@ func (c *Controller) restoreVpcNatGwQoS(gw *kubeovnv1.VpcNatGateway) error {
 }
 
 func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	if vpcNatEnabled != "true" {
 		return errors.New("iptables nat gw not enable")
 	}
@@ -928,6 +943,9 @@ func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
 }
 
 func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	if vpcNatEnabled != "true" {
 		return errors.New("iptables nat gw not enable")
 	}
@@ -957,6 +975,9 @@ func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
 }
 
 func (c *Controller) handleUpdateVpcSnat(natGwKey string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	if vpcNatEnabled != "true" {
 		return errors.New("iptables nat gw not enable")
 	}
@@ -989,6 +1010,9 @@ func (c *Controller) handleUpdateVpcSnat(natGwKey string) error {
 }
 
 func (c *Controller) handleUpdateVpcDnat(natGwKey string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	if vpcNatEnabled != "true" {
 		return errors.New("iptables nat gw not enable")
 	}
@@ -1063,6 +1087,9 @@ func (c *Controller) getIptablesVersion(pod *corev1.Pod) (version string, err er
 }
 
 func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	gw, err := c.vpcNatGatewayLister.Get(natGwKey)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

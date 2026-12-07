@@ -420,6 +420,9 @@ func (c *Controller) completeVpcEgressGatewayReconcile(gw *kubeovnv1.VpcEgressGa
 }
 
 func (c *Controller) handleAddOrUpdateVpcEgressGateway(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	ns, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))
@@ -1612,6 +1615,9 @@ func vpcEgressGatewayContainerFRR(image string) corev1.Container {
 }
 
 func (c *Controller) handleDelVpcEgressGateway(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	ns, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))

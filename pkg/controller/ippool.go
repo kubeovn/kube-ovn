@@ -80,6 +80,9 @@ func (c *Controller) enqueueUpdateIPPool(oldObj, newObj any) {
 }
 
 func (c *Controller) handleAddOrUpdateIPPool(key string) error {
+	if !c.ownsGlobalState() {
+		return nil
+	}
 	c.ippoolKeyMutex.LockKey(key)
 	defer func() { _ = c.ippoolKeyMutex.UnlockKey(key) }()
 
@@ -258,6 +261,9 @@ func (c *Controller) activateIPPoolIPs(ippool *kubeovnv1.IPPool, subnet *kubeovn
 }
 
 func (c *Controller) handleDeleteIPPool(ippool *kubeovnv1.IPPool) (err error) {
+	if !c.ownsGlobalState() {
+		return nil
+	}
 	c.ippoolKeyMutex.LockKey(ippool.Name)
 	defer func() { _ = c.ippoolKeyMutex.UnlockKey(ippool.Name) }()
 	return c.handleDeleteIPPoolObject(ippool)

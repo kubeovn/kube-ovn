@@ -165,6 +165,9 @@ func (c *Controller) enqueueUpdateAnp(oldObj, newObj any) {
 }
 
 func (c *Controller) handleAddAnp(key string) (err error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.anpKeyMutex.LockKey(key)
 	defer func() { _ = c.anpKeyMutex.UnlockKey(key) }()
 
@@ -484,6 +487,9 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 }
 
 func (c *Controller) handleDeleteAnp(anp *v1alpha1.AdminNetworkPolicy) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.anpKeyMutex.LockKey(anp.Name)
 	defer func() { _ = c.anpKeyMutex.UnlockKey(anp.Name) }()
 
@@ -531,6 +537,9 @@ func (c *Controller) handleDeleteAnp(anp *v1alpha1.AdminNetworkPolicy) error {
 }
 
 func (c *Controller) handleUpdateAnp(changed *AdminNetworkPolicyChangedDelta) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	// Only handle updates that do not affect acls.
 	c.anpKeyMutex.LockKey(changed.key)
 	defer func() { _ = c.anpKeyMutex.UnlockKey(changed.key) }()

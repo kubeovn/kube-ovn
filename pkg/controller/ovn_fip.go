@@ -93,6 +93,9 @@ func (c *Controller) isOvnFipDuplicated(fipName, eipV4IP string) error {
 }
 
 func (c *Controller) handleAddOvnFip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedFip, err := c.ovnFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -275,6 +278,9 @@ func (c *Controller) deleteNatIgnoreNotFound(lrName, natType, externalIP, logica
 }
 
 func (c *Controller) handleUpdateOvnFip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedFip, err := c.ovnFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -430,6 +436,9 @@ func (c *Controller) handleUpdateOvnFip(key string) error {
 }
 
 func (c *Controller) handleDelOvnFip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.Infof("handle del ovn fip %s", key)
 	cachedFip, err := c.ovnFipsLister.Get(key)
 	if err != nil {

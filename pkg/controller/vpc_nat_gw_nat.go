@@ -225,6 +225,9 @@ func (c *Controller) enqueueDelIptablesSnatRule(obj any) {
 // in an error state. The update handler MUST NOT attempt NAT operations in this state —
 // it lacks reliable old values for safe rule replacement.
 func (c *Controller) handleAddIptablesFip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	fip, err := c.iptablesFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -366,6 +369,9 @@ func (c *Controller) fipTryUseEip(fipName string, eip *kubeovnv1.IptablesEIP) er
 //     Re-creates the iptables rule using Status.V4ip (the known-good external IP)
 //     plus Spec.InternalIP. Only touches dimension 1; dimensions 2-4 are already correct.
 func (c *Controller) handleUpdateIptablesFip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedFip, err := c.iptablesFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -521,6 +527,9 @@ func (c *Controller) handleUpdateIptablesFip(key string) error {
 }
 
 func (c *Controller) handleDelIptablesFip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("deleted iptables fip %s", key)
 	return nil
 }
@@ -540,6 +549,9 @@ func (c *Controller) handleDelIptablesFip(key string) error {
 // Error state: if this handler never completes (Status.V4ip stays empty), the resource is
 // in an error state. The update handler MUST NOT attempt NAT operations in this state.
 func (c *Controller) handleAddIptablesDnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	dnat, err := c.iptablesDnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -645,6 +657,9 @@ func (c *Controller) handleAddIptablesDnatRule(key string) error {
 //     IMPORTANT: If a change fails, we must wait for retry until success. Continuing to change spec
 //     on top of a failed state (dirty status) can introduce more zombie rules that are hard to track.
 func (c *Controller) handleUpdateIptablesDnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedDnat, err := c.iptablesDnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -827,6 +842,9 @@ func (c *Controller) handleUpdateIptablesDnatRule(key string) error {
 }
 
 func (c *Controller) handleDelIptablesDnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("deleted iptables dnat %s", key)
 	return nil
 }
@@ -845,6 +863,9 @@ func (c *Controller) handleDelIptablesDnatRule(key string) error {
 // Error state: if this handler never completes (Status.V4ip stays empty), the resource is
 // in an error state. The update handler MUST NOT attempt NAT operations in this state.
 func (c *Controller) handleAddIptablesSnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	snat, err := c.iptablesSnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -944,6 +965,9 @@ func (c *Controller) handleAddIptablesSnatRule(key string) error {
 //     IMPORTANT: If a change fails, we must wait for retry until success. Continuing to change spec
 //     on top of a failed state (dirty status) can introduce more zombie rules that are hard to track.
 func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedSnat, err := c.iptablesSnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1099,6 +1123,9 @@ func (c *Controller) handleUpdateIptablesSnatRule(key string) error {
 }
 
 func (c *Controller) handleDelIptablesSnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("deleted iptables snat %s", key)
 	return nil
 }
@@ -1115,6 +1142,9 @@ func (c *Controller) syncIptablesFipFinalizer(cl client.Client) error {
 }
 
 func (c *Controller) handleAddIptablesFipFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesFip, err := c.iptablesFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1146,6 +1176,9 @@ func (c *Controller) handleAddIptablesFipFinalizer(key string) error {
 }
 
 func (c *Controller) handleDelIptablesFipFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesFip, err := c.iptablesFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1188,6 +1221,9 @@ func (c *Controller) syncIptablesDnatFinalizer(cl client.Client) error {
 }
 
 func (c *Controller) handleAddIptablesDnatFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesDnat, err := c.iptablesDnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1219,6 +1255,9 @@ func (c *Controller) handleAddIptablesDnatFinalizer(key string) error {
 }
 
 func (c *Controller) handleDelIptablesDnatFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesDnat, err := c.iptablesDnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1319,6 +1358,9 @@ func (c *Controller) syncIptablesSnatFinalizer(cl client.Client) error {
 }
 
 func (c *Controller) handleAddIptablesSnatFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesSnat, err := c.iptablesSnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -1350,6 +1392,9 @@ func (c *Controller) handleAddIptablesSnatFinalizer(key string) error {
 }
 
 func (c *Controller) handleDelIptablesSnatFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesSnat, err := c.iptablesSnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

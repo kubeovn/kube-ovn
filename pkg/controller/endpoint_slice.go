@@ -217,6 +217,9 @@ type serviceEndpointVIPState struct {
 }
 
 func (c *Controller) handleUpdateEndpointSlice(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))

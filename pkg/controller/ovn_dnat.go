@@ -133,6 +133,9 @@ func (c *Controller) enqueueDelOvnDnatRule(obj any) {
 }
 
 func (c *Controller) handleAddOvnDnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedDnat, err := c.ovnDnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -297,6 +300,9 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 }
 
 func (c *Controller) handleDelOvnDnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.Infof("handle delete ovn dnat %s", key)
 	cachedDnat, err := c.ovnDnatRulesLister.Get(key)
 	if err != nil {
@@ -320,6 +326,9 @@ func (c *Controller) handleDelOvnDnatRule(key string) error {
 }
 
 func (c *Controller) handleUpdateOvnDnatRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedDnat, err := c.ovnDnatRulesLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

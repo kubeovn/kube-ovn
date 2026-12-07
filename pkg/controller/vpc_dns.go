@@ -97,6 +97,9 @@ func (c *Controller) enqueueDeleteVPCDNS(obj any) {
 }
 
 func (c *Controller) handleAddOrUpdateVPCDNS(key string) (retErr error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.Infof("handle add or update vpc dns %s", key)
 	vpcDNS, err := c.vpcDNSLister.Get(key)
 	if err != nil {
@@ -196,6 +199,9 @@ func (c *Controller) handleAddOrUpdateVPCDNS(key string) (retErr error) {
 }
 
 func (c *Controller) handleDelVpcDNS(key string) (retErr error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("handleDelVpcDNS,%s", key)
 	vpcDNS := &kubeovnv1.VpcDns{Name: key}
 	defer func() {
@@ -490,6 +496,9 @@ func (c *Controller) checkOvnNad() error {
 }
 
 func (c *Controller) resyncVpcDNSConfig() {
+	if c.isDistributedSharedSubnetEnabled() {
+		return
+	}
 	vpcDNSConfigMutex.Lock()
 	defer vpcDNSConfigMutex.Unlock()
 	if err := c.syncVpcDNSConfig(); err != nil {

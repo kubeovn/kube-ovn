@@ -229,6 +229,9 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 }
 
 func (c *Controller) handleDeleteService(service *vpcService) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	key := cache.MetaObjectToName(service.Svc).String()
 
 	c.svcKeyMutex.LockKey(key)
@@ -348,6 +351,9 @@ func (c *Controller) deleteOvnLbServiceVips(service *vpcService) error {
 }
 
 func (c *Controller) handleUpdateService(svcObject *updateSvcObject) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	key := svcObject.key
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
@@ -595,6 +601,9 @@ func parseVipAddr(vip string) string {
 }
 
 func (c *Controller) handleAddService(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	if !c.config.EnablePodLbSvc {
 		return nil
 	}

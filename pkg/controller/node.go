@@ -338,7 +338,8 @@ func (c *Controller) ensureNodeJoinNetwork(node *v1.Node) (*nodeJoinNetwork, err
 
 	portName := util.NodeLspName(node.Name)
 	var v4IP, v6IP, mac string
-	if node.Annotations[util.AllocatedAnnotation] == "true" && node.Annotations[util.IPAddressAnnotation] != "" && node.Annotations[util.MacAddressAnnotation] != "" && node.Annotations[util.LogicalSwitchAnnotation] == c.config.NodeSwitch {
+	if node.Annotations[util.AllocatedAnnotation] == "true" && node.Annotations[util.IPAddressAnnotation] != "" && node.Annotations[util.MacAddressAnnotation] != "" &&
+		(!c.config.EnableDistributedSharedSubnet || node.Annotations[util.LogicalSwitchAnnotation] == c.config.NodeSwitch) {
 		macStr := node.Annotations[util.MacAddressAnnotation]
 		v4IP, v6IP, mac, err = c.ipam.GetStaticAddress(portName, portName, node.Annotations[util.IPAddressAnnotation], &macStr, node.Annotations[util.LogicalSwitchAnnotation], true)
 	} else {

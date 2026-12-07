@@ -116,6 +116,9 @@ func (c *Controller) enqueueDeleteCnp(obj any) {
 }
 
 func (c *Controller) handleAddCnp(key string) (err error) {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.cnpKeyMutex.LockKey(key)
 	defer func() { _ = c.cnpKeyMutex.UnlockKey(key) }()
 
@@ -393,6 +396,9 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 }
 
 func (c *Controller) handleUpdateCnp(changed *ClusterNetworkPolicyChangedDelta) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	// Only handle updates that do not affect ACLs.
 	c.cnpKeyMutex.LockKey(changed.key)
 	defer func() { _ = c.cnpKeyMutex.UnlockKey(changed.key) }()
@@ -474,6 +480,9 @@ func (c *Controller) handleUpdateCnp(changed *ClusterNetworkPolicyChangedDelta) 
 
 // handleDeleteCnp handles deletion of a ClusterNetworkPolicy
 func (c *Controller) handleDeleteCnp(cnp *v1beta1.ClusterNetworkPolicy) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.cnpKeyMutex.LockKey(cnp.Name)
 	defer func() { _ = c.cnpKeyMutex.UnlockKey(cnp.Name) }()
 

@@ -104,6 +104,9 @@ func (c *Controller) enqueueDeleteSwitchLBRule(obj any) {
 }
 
 func (c *Controller) handleAddOrUpdateSwitchLBRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.switchLBRuleKeyMutex.LockKey(key)
 	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(key) }()
 	return c.handleAddOrUpdateSwitchLBRuleLocked(key)
@@ -227,6 +230,9 @@ func (c *Controller) handleAddOrUpdateSwitchLBRuleLocked(key string) error {
 }
 
 func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.switchLBRuleKeyMutex.LockKey(info.Name)
 	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(info.Name) }()
 	return c.handleDelSwitchLBRuleLocked(info)
@@ -431,6 +437,9 @@ func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 }
 
 func (c *Controller) handleUpdateSwitchLBRule(info *SwitchLBRuleInfo) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	c.switchLBRuleKeyMutex.LockKey(info.Name)
 	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(info.Name) }()
 	klog.V(3).Infof("handleUpdateSwitchLBRule %s", info.Name)

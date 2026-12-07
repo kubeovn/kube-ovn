@@ -79,6 +79,9 @@ func (c *Controller) enqueueDelOvnEip(obj any) {
 }
 
 func (c *Controller) handleAddOvnEip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedEip, err := c.ovnEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -158,6 +161,9 @@ func (c *Controller) handleAddOvnEip(key string) error {
 }
 
 func (c *Controller) handleUpdateOvnEip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedEip, err := c.ovnEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -252,6 +258,9 @@ func (c *Controller) handleUpdateOvnEip(key string) error {
 }
 
 func (c *Controller) handleResetOvnEip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedEip, err := c.ovnEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -272,6 +281,9 @@ func (c *Controller) handleResetOvnEip(key string) error {
 }
 
 func (c *Controller) handleDelOvnEip(eip *kubeovnv1.OvnEip) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	// This handles deletion of EIPs without finalizers (race condition or direct deletion)
 	// EIPs with finalizers are handled in handleUpdateOvnEip
 	klog.Infof("handle del ovn eip %s (without finalizer)", eip.Name)

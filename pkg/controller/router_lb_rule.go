@@ -212,6 +212,9 @@ func ovnDnatHoldsPort(other, current *kubeovnv1.OvnDnatRule) bool {
 }
 
 func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("handleAddOrUpdateRouterLBRule %s", key)
 
 	rlr, err := c.routerLBRuleLister.Get(key)
@@ -373,6 +376,9 @@ func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
 }
 
 func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("handleDelRouterLBRule %s", info.Name)
 
 	svcName := generateRlrSvcName(info.Name)
@@ -547,6 +553,9 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 }
 
 func (c *Controller) handleUpdateRouterLBRule(info *RouterLBRuleInfo) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.V(3).Infof("handleUpdateRouterLBRule %s", info.Name)
 	if info.IsRecreate {
 		// Clearing Spec.OvnEip leaves no desired Service state for the add/update

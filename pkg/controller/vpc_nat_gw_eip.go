@@ -100,6 +100,9 @@ func (c *Controller) natEipNamespace(eip *kubeovnv1.IptablesEIP) string {
 }
 
 func (c *Controller) handleAddIptablesEip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedEip, err := c.iptablesEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -192,6 +195,9 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 }
 
 func (c *Controller) handleResetIptablesEip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	if _, err := c.iptablesEipsLister.Get(key); err != nil {
 		if k8serrors.IsNotFound(err) {
 			return nil
@@ -212,6 +218,9 @@ func (c *Controller) handleResetIptablesEip(key string) error {
 }
 
 func (c *Controller) handleUpdateIptablesEip(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedEip, err := c.iptablesEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -396,6 +405,9 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 }
 
 func (c *Controller) handleDelIptablesEip(eip *kubeovnv1.IptablesEIP) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	klog.Infof("handle delete iptables eip %s", eip.Name)
 
 	// For IptablesEIPs deleted without finalizer (race condition or direct deletion),
@@ -872,6 +884,9 @@ func (c *Controller) syncIptablesEipFinalizer(cl client.Client) error {
 }
 
 func (c *Controller) handleAddIptablesEipFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesEip, err := c.iptablesEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -909,6 +924,9 @@ func (c *Controller) handleAddIptablesEipFinalizer(key string) error {
 }
 
 func (c *Controller) handleDelIptablesEipFinalizer(key string) error {
+	if c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
 	cachedIptablesEip, err := c.iptablesEipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {

@@ -21,6 +21,14 @@ func (c *Controller) isLocalNode(node string) bool {
 	return c.config == nil || !c.config.EnableDistributedSharedSubnet || node == c.config.DistributedZone
 }
 
+func (c *Controller) isDistributedFollower() bool {
+	return c.config != nil && c.config.EnableDistributedSharedSubnet && !c.ownsGlobalState()
+}
+
+func (c *Controller) isDistributedSharedSubnetEnabled() bool {
+	return c.config != nil && c.config.EnableDistributedSharedSubnet
+}
+
 func (c *Controller) validateDistributedNB() error {
 	if !c.config.EnableDistributedSharedSubnet {
 		return nil

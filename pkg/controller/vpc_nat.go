@@ -17,6 +17,9 @@ var (
 )
 
 func (c *Controller) resyncVpcNatConfig() {
+	if c.isDistributedSharedSubnetEnabled() {
+		return
+	}
 	cm, err := c.configMapsLister.ConfigMaps(c.config.PodNamespace).Get(util.VpcNatConfig)
 	if err != nil {
 		if !k8serrors.IsNotFound(err) {
