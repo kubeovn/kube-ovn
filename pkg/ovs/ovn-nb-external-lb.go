@@ -25,7 +25,7 @@ func (c *OVNNbClient) ReconcileExternalLBLocalPort(subnet, uid string, enabled b
 	if legacy == nil || legacy.Type != "localport" || !externalLBLocalPortOwned(legacy, subnet) {
 		return nil
 	}
-	return c.deleteExternalLBLocalPort(subnet, legacy)
+	return c.deleteExternalLBLocalPort(legacy)
 }
 
 func externalLBLocalPortOwned(port *ovnnb.LogicalSwitchPort, subnet string) bool {
@@ -48,7 +48,7 @@ func (c *OVNNbClient) reconcileExternalLBLocalPort(subnet, uid string, enabled b
 		if port == nil {
 			return nil
 		}
-		return c.deleteExternalLBLocalPort(subnet, port)
+		return c.deleteExternalLBLocalPort(port)
 	}
 	desired := &ovnnb.LogicalSwitchPort{
 		UUID: ovsclient.NamedUUID(), Name: name, Type: "localport",
@@ -107,10 +107,20 @@ func (c *OVNNbClient) reconcileExternalLBLocalPort(subnet, uid string, enabled b
 	return c.transactExternalLBLocalPort(port, ops)
 }
 
-func (c *OVNNbClient) deleteExternalLBLocalPort(subnet string, port *ovnnb.LogicalSwitchPort) error {
-	ops, err := c.DeleteLogicalSwitchPortOp(subnet, port.UUID)
+func (c *OVNNbClient) deleteExternalLBLocalPort(port *ovnnb.LogicalSwitchPort) error {
+	parents, err := c.ListLogicalSwitch(false, func(ls *ovnnb.LogicalSwitch) bool {
+		return slices.Contains(ls.Ports, port.UUID)
+	})
 	if err != nil {
 		return err
+	}
+	var ops []ovsdb.Operation
+	for _, parent := range parents {
+		changes, err := c.LogicalSwitchUpdatePortOp(parent.Name, port.UUID, ovsdb.MutateOperationDelete)
+		if err != nil {
+			return err
+		}
+		ops = append(ops, changes...)
 	}
 	return c.transactExternalLBLocalPort(port, ops)
 }
@@ -119,7 +129,7 @@ func (c *OVNNbClient) transactExternalLBLocalPort(port *ovnnb.LogicalSwitchPort,
 	if len(ops) == 0 {
 		return nil
 	}
-	guard, err := c.Where(port).Wait(ovsdb.WaitConditionEqual, new(0), port, &port.Type, &port.ExternalIDs)
+	guard, err := c.Where(port).Wait(ovsdb.WaitConditionEqual, new(0), port, &port.Name, &port.Type, &port.ExternalIDs)
 	if err != nil {
 		return fmt.Errorf("guard external LB port %s: %w", port.Name, err)
 	}

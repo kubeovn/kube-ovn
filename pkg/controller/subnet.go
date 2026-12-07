@@ -1406,14 +1406,17 @@ func (c *Controller) reconcileSubnetWithContext(ctx context.Context, subnet *kub
 		klog.Errorf("reconcile vlan for subnet %s failed, %v", subnet.Name, err)
 		return err
 	}
-	if subnet.Spec.ExternalLBInterface != "" && !c.config.EnableOvnLB {
-		return errors.New("externalLBInterface requires --enable-lb")
-	}
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
 	}
-	if err := c.OVNNbClient.ReconcileExternalLBLocalPort(subnet.Name, string(subnet.UID), subnet.Spec.ExternalLBInterface != ""); err != nil {
-		return fmt.Errorf("reconcile external LB localport for subnet %s: %w", subnet.Name, err)
+	localportRequested := subnet.Spec.ExternalLBInterface != ""
+	localportErr := c.OVNNbClient.ReconcileExternalLBLocalPort(subnet.Name, string(subnet.UID), localportRequested && c.config.EnableOvnLB)
+	if localportRequested && !c.config.EnableOvnLB {
+		err := errors.New("externalLBInterface requires --enable-lb")
+		return errors.Join(err, localportErr, c.patchSubnetStatusWithContext(ctx, subnet, "ExternalLBDisabled", err.Error()))
+	}
+	if localportErr != nil {
+		return fmt.Errorf("reconcile external LB localport for subnet %s: %w", subnet.Name, localportErr)
 	}
 
 	if err := c.reconcileVips(subnet); err != nil {

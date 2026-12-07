@@ -72,12 +72,18 @@ func TestExternalLBNodeEligibility(t *testing.T) {
 	c := &Controller{config: &Configuration{ClusterRouter: "configured-default"}, vlansLister: kubeovnlisters.NewVlanLister(vlans), providerNetworksLister: kubeovnlisters.NewProviderNetworkLister(providers)}
 	subnet := &kubeovnv1.Subnet{Spec: kubeovnv1.SubnetSpec{ExternalLBInterface: "mlb0", EnableExternalLBAddress: true, Vlan: "vlan", Vpc: "configured-default", CIDRBlock: "192.0.2.0/24"}}
 	node := &v1.Node{Name: "node1", Labels: map[string]string{"provider.provider-network.kubernetes.io/ready": "true"}}
+	subnet.Status.Ready("Reconciled", "")
 	eligible, err := c.externalLBNodeEligible(node, subnet)
 	require.NoError(t, err)
 	require.False(t, eligible, "unprocessed VLAN cannot advertise")
 	pn = pn.DeepCopy()
 	pn.Status.Vlans = []string{vlan.Name}
 	require.NoError(t, providers.Update(pn))
+	subnet.Status.NotReady("ExternalLBDisabled", "externalLBInterface requires --enable-lb")
+	eligible, err = c.externalLBNodeEligible(node, subnet)
+	require.NoError(t, err)
+	require.False(t, eligible, "a subnet that is not ready cannot advertise")
+	subnet.Status.Ready("Reconciled", "")
 	eligible, err = c.externalLBNodeEligible(node, subnet)
 	require.NoError(t, err)
 	require.True(t, eligible)

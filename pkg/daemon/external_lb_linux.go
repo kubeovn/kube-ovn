@@ -118,7 +118,7 @@ func (c *Controller) externalLBNodeEligible(node *v1.Node, subnet *kubeovnv1.Sub
 	if err := util.ValidateExternalLBVPC(subnet, c.config.ClusterRouter); err != nil {
 		return false, err
 	}
-	if subnet.DeletionTimestamp != nil {
+	if !subnet.DeletionTimestamp.IsZero() || !subnet.Status.IsReady() {
 		return false, nil
 	}
 	vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
