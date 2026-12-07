@@ -1186,7 +1186,7 @@ func (c *Controller) wipeCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy
 		}
 		if priorityNameMap[priority] == cnp.Name {
 			delete(priorityNameMap, priority)
-			if err := c.restoreCnpPriorityMapEntry(priorityNameMap, namePriorityMap, uidMap, tier, priority); err != nil {
+			if err := c.restoreCnpPriorityMapEntry(priorityNameMap, namePriorityMap, uidMap, priority); err != nil {
 				return fmt.Errorf("failed to restore priority map for cnp %s: %w", cnp.Name, err)
 			}
 		}
@@ -1278,7 +1278,7 @@ func (c *Controller) isCnpName(name string, tier v1beta1.Tier) bool {
 	return true
 }
 
-func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, namePriorityMap map[string]int32, uidMap map[string]types.UID, tier v1beta1.Tier, priority int32) error {
+func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, namePriorityMap map[string]int32, uidMap map[string]types.UID, priority int32) error {
 	if c.cnpsLister == nil {
 		return nil
 	}
@@ -1288,7 +1288,7 @@ func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string
 		return err
 	}
 	for _, cnp := range cnps {
-		if reconciledPriority, exists := namePriorityMap[cnp.Name]; exists && reconciledPriority == priority && cnp.Spec.Tier == tier && cnp.Spec.Priority == priority {
+		if reconciledPriority, exists := namePriorityMap[cnp.Name]; exists && reconciledPriority == priority {
 			priorityNameMap[priority] = cnp.Name
 			uidMap[cnp.Name] = cnp.UID
 			return nil

@@ -106,8 +106,13 @@ func TestCnpPriorityMapRestoresSharedPriorityAfterDelete(t *testing.T) {
 	require.NoError(t, c.updateCnpPriorityMapEntries(second))
 	require.Equal(t, "second", c.anpPrioNameMap[10])
 
+	// The informer may already show a pending priority update while the update worker has not reconciled it.
+	updatedFirst := first.DeepCopy()
+	updatedFirst.Spec.Priority = 12
+	require.NoError(t, indexer.Update(updatedFirst))
+
 	// The informer removes the object before the delete queue handles it. The
-	// remaining CNP must become the representative for the shared priority.
+	// remaining CNP must become the representative for the last reconciled priority.
 	deleted := second.DeepCopy()
 	deleted.Spec.Priority = 11
 	require.NoError(t, indexer.Update(deleted))
