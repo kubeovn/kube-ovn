@@ -34,30 +34,39 @@ type localportTestEnvironment struct {
 func (t *localportTestEnvironment) waitInterface(nodeName string) {
 	ginkgo.GinkgoHelper()
 	var mac string
+	exec := func(cmd ...string) (string, error) {
+		output, stderr, err := t.nodes[nodeName].Exec(cmd...)
+		if err != nil {
+			framework.Logf("Checking speaker interface on node %s: %v (%s)", nodeName, err, stderr)
+		}
+		return strings.TrimSpace(string(output)), err
+	}
 	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
 		node, err := t.f.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-		if err != nil || node.Labels[util.ExternalLBReadyLabel(localportInterface)] != "true" {
-			return false, err
+		if err != nil {
+			framework.ExpectNoError(err, "getting node %s", nodeName)
 		}
-		output, _, err := t.nodes[nodeName].Exec("ip", "-o", "addr", "show", "dev", localportInterface)
-		if err != nil || strings.TrimSpace(string(output)) != "" {
+		if node.Labels[util.ExternalLBReadyLabel(localportInterface)] != "true" {
+			return false, nil
+		}
+		output, err := exec("ip", "-o", "addr", "show", "dev", localportInterface)
+		if err != nil || output != "" {
 			return false, nil
 		}
 		for name, expected := range map[string]string{
 			"ipv4/conf/mlb0/arp_ignore": "8", "ipv4/conf/mlb0/proxy_arp": "0",
 			"ipv4/conf/mlb0/proxy_arp_pvlan": "0", "ipv4/conf/mlb0/forwarding": "0",
 		} {
-			output, _, err = t.nodes[nodeName].Exec("cat", "/proc/sys/net/"+name)
-			if err != nil || strings.TrimSpace(string(output)) != expected {
+			output, err = exec("cat", "/proc/sys/net/"+name)
+			if err != nil || output != expected {
 				return false, nil
 			}
 		}
-		output, _, err = t.nodes[nodeName].Exec("ip", "-d", "link", "show", "dev", localportInterface)
-		if err != nil || !strings.Contains(string(output), "addrgenmode none") {
+		output, err = exec("ip", "-d", "link", "show", "dev", localportInterface)
+		if err != nil || !strings.Contains(output, "addrgenmode none") {
 			return false, nil
 		}
-		output, _, err = t.nodes[nodeName].Exec("cat", "/sys/class/net/mlb0/address")
-		mac = strings.TrimSpace(string(output))
+		mac, err = exec("cat", "/sys/class/net/mlb0/address")
 		return err == nil && mac != "", nil
 	}, "addressless protected speaker interface on "+nodeName)
 	if previous := t.macs[nodeName]; previous != "" {
@@ -120,6 +129,7 @@ func (t *localportTestEnvironment) checkTraffic() string {
 	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
 		if err != nil {
+			framework.Logf("Listing MetalLB ServiceL2Statuses: %v", err)
 			return false, nil
 		}
 		var announcingNodes []string
@@ -132,16 +142,22 @@ func (t *localportTestEnvironment) checkTraffic() string {
 			return false, nil
 		}
 		vipNode = announcingNodes[0]
-		output, _, err := docker.Exec(t.containerID, nil, "ip", "neigh", "show", vip)
-		return err == nil && strings.Contains(string(output), "lladdr "+t.macs[vipNode]+" "), nil
+		output, stderr, err := docker.Exec(t.containerID, nil, "ip", "neigh", "show", vip)
+		framework.ExpectNoError(err, "reading the neighbor entry for %s: %s", vip, stderr)
+		return strings.Contains(string(output), "lladdr "+t.macs[vipNode]+" "), nil
 	}, "external client should learn the single announcing speaker's MAC")
 	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
-		output, _, err := docker.Exec(t.containerID, nil, "curl", "-q", "-sf", "--connect-timeout", "2", "--max-time", "2", fmt.Sprintf("%s:80/hostname", vip))
+		output, stderr, err := docker.Exec(t.containerID, nil, "curl", "-q", "-sf", "--connect-timeout", "2", "--max-time", "2", fmt.Sprintf("%s:80/hostname", vip))
 		if err != nil {
+			framework.Logf("Checking the backend for %s: %v (%s)", vip, err, stderr)
 			return false, nil
 		}
 		backend, err := t.f.ClientSet.CoreV1().Pods(t.f.Namespace.Name).Get(ctx, strings.TrimSpace(string(output)), metav1.GetOptions{})
-		return err == nil && (t.service.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeCluster || backend.Spec.NodeName == vipNode), nil
+		if err != nil {
+			framework.Logf("Getting the backend pod %q: %v", output, err)
+			return false, nil
+		}
+		return t.service.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeCluster || backend.Spec.NodeName == vipNode, nil
 	}, "backend selection should respect ExternalTrafficPolicy")
 	waitUnderlayServiceFlowCleaned(t.names, t.providerNetworkName, vip, 80, 30*time.Second)
 	return vipNode

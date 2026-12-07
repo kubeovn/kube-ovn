@@ -539,9 +539,9 @@ func (c *Controller) diffExternalLBServiceRules(oldService, newService *v1.Servi
 
 	for _, oldRule := range oldlbServiceRules {
 		// A rule for the same cache key replaces the old value on update.
+		key := oldRule.cacheKey()
 		found := slices.ContainsFunc(newlbServiceRules, func(newRule LbServiceRules) bool {
-			return newRule.BridgeName == oldRule.BridgeName && newRule.IP == oldRule.IP &&
-				newRule.Port == oldRule.Port && newRule.Protocol == oldRule.Protocol
+			return newRule.BridgeName == oldRule.BridgeName && newRule.cacheKey() == key
 		})
 		if !found {
 			lbServiceRulesToDel = append(lbServiceRulesToDel, oldRule)
