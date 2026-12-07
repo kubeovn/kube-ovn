@@ -95,24 +95,33 @@ func TestHandleUpdateIPFinalizerReleasesOnlyMatchingAllocation(t *testing.T) {
 }
 
 func TestHandleUpdateIPFinalizerKeepsReplacementLogicalSwitchPort(t *testing.T) {
-	const portName, subnetName, owner = "vm.default", "subnet-a", "default/vm"
-	ip := &kubeovnv1.IP{
-		Name: portName, DeletionTimestamp: new(metav1.Now()),
-		Finalizers: []string{util.KubeOVNControllerFinalizer},
-		Spec:       kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: subnetName, IPAddress: "192.0.2.2"},
+	for _, tc := range []struct {
+		name, addresses string
+	}{
+		{name: "changed IPv4", addresses: "02:00:00:00:00:03 192.0.2.3"},
+		{name: "added IPv6", addresses: "02:00:00:00:00:02 192.0.2.2 2001:db8::2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const portName, subnetName, owner = "vm.default", "subnet-a", "default/vm"
+			ip := &kubeovnv1.IP{
+				Name: portName, DeletionTimestamp: new(metav1.Now()),
+				Finalizers: []string{util.KubeOVNControllerFinalizer},
+				Spec:       kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: subnetName, IPAddress: "192.0.2.2", MacAddress: "02:00:00:00:00:02"},
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				IPs:     []*kubeovnv1.IP{ip},
+				Subnets: []*kubeovnv1.Subnet{{Name: subnetName, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}},
+			})
+			require.NoError(t, err)
+			fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(portName, true).Return(&ovnnb.LogicalSwitchPort{
+				Name: portName, Addresses: []string{tc.addresses}, ExternalIDs: map[string]string{"pod": owner},
+			}, nil)
+			require.NoError(t, fc.fakeController.handleUpdateIP(portName))
+			updated, err := fc.fakeController.config.KubeOvnClient.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Empty(t, updated.Finalizers)
+		})
 	}
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-		IPs:     []*kubeovnv1.IP{ip},
-		Subnets: []*kubeovnv1.Subnet{{Name: subnetName, Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}},
-	})
-	require.NoError(t, err)
-	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(portName, true).Return(&ovnnb.LogicalSwitchPort{
-		Name: portName, Addresses: []string{"02:00:00:00:00:03 192.0.2.3"}, ExternalIDs: map[string]string{"pod": owner},
-	}, nil)
-	require.NoError(t, fc.fakeController.handleUpdateIP(portName))
-	updated, err := fc.fakeController.config.KubeOvnClient.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Empty(t, updated.Finalizers)
 }
 
 func TestEnqueueUpdateIPRecordsSubnetChangeEvent(t *testing.T) {

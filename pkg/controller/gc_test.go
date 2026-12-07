@@ -568,7 +568,7 @@ func TestMarkAndCleanLSPKeepsExistingNodeLSP(t *testing.T) {
 	ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = set.Of[string]()
+	lastNoPodLSP = set.Of[lspAllocation]()
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 
 	mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
@@ -578,7 +578,7 @@ func TestMarkAndCleanLSPKeepsExistingNodeLSP(t *testing.T) {
 
 	require.NoError(t, ctrl.markAndCleanLSP())
 	require.Equal(t, 0, ctrl.addNodeQueue.Len())
-	require.True(t, lastNoPodLSP.Contains("orphan"))
+	require.True(t, lastNoPodLSP.Contains(lspAllocation{name: "orphan"}))
 }
 
 func TestEnqueueMissingNodeLSPsSkipsExistingLSP(t *testing.T) {
@@ -1144,7 +1144,7 @@ func TestMarkAndCleanLSPReclaimsOnlyUnmanagedVipLSPs(t *testing.T) {
 
 	// second gc round: both lsps were already seen without a pod
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = set.Of[string](slrLsp, legacyLsp)
+	lastNoPodLSP = set.Of(lspAllocation{name: slrLsp}, lspAllocation{name: legacyLsp})
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 
 	fakeController.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
@@ -1167,7 +1167,7 @@ func newMarkAndCleanLSPTestController(t *testing.T, opts *FakeControllerOptions)
 	ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = set.Of[string]()
+	lastNoPodLSP = set.Of[lspAllocation]()
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 	return ctrl, fakeController.mockOvnClient
 }
@@ -1207,7 +1207,7 @@ func TestMarkAndCleanLSPSweepsOrphanOnSecondCycle(t *testing.T) {
 
 			// First cycle only marks the orphan; no delete is expected yet.
 			require.NoError(t, ctrl.markAndCleanLSP())
-			require.True(t, lastNoPodLSP.Contains("orphan"))
+			require.True(t, lastNoPodLSP.Contains(lspAllocation{name: "orphan", pod: "default/orphan"}))
 
 			mockOvnClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(gomock.Cond(func(lsp *ovnnb.LogicalSwitchPort) bool { return lsp.Name == "orphan" })).Return(true, nil)
 			require.NoError(t, ctrl.markAndCleanLSP())
@@ -1219,6 +1219,25 @@ func TestMarkAndCleanLSPSweepsOrphanOnSecondCycle(t *testing.T) {
 				require.True(t, k8serrors.IsNotFound(err), "expected ip cr to be gone, got %v", err)
 			}
 		})
+	}
+}
+
+func TestMarkAndCleanLSPRequiresTwoObservationsOfUpdatedAllocation(t *testing.T) {
+	ctrl, nbClient := newMarkAndCleanLSPTestController(t, nil)
+	original := ovnnb.LogicalSwitchPort{
+		Name: "orphan", UUID: "same-port-uuid", Addresses: []string{"02:00:00:00:00:02 192.0.2.2"},
+		ExternalIDs: map[string]string{"pod": "default/old"},
+	}
+	updated := original
+	updated.Addresses = []string{"02:00:00:00:00:03 192.0.2.3"}
+	gomock.InOrder(
+		nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{original}, nil),
+		nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{updated}, nil),
+		nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{updated}, nil),
+		nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(&updated).Return(true, nil),
+	)
+	for range 3 {
+		require.NoError(t, ctrl.markAndCleanLSP())
 	}
 }
 
@@ -1266,8 +1285,8 @@ func TestMarkAndCleanLSPReleasesOnlyDeletedVMPort(t *testing.T) {
 		{Name: stalePort, ExternalIDs: map[string]string{"pod": vmKey}},
 	}, nil).Times(2)
 	require.NoError(t, ctrl.markAndCleanLSP())
-	require.True(t, lastNoPodLSP.Contains(stalePort))
-	require.False(t, lastNoPodLSP.Contains(retainedPort))
+	require.True(t, lastNoPodLSP.Contains(lspAllocation{name: stalePort, pod: vmKey}))
+	require.False(t, lastNoPodLSP.Contains(lspAllocation{name: retainedPort, pod: vmKey}))
 
 	nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(gomock.Cond(func(lsp *ovnnb.LogicalSwitchPort) bool { return lsp.Name == stalePort })).Return(true, nil)
 	require.NoError(t, ctrl.markAndCleanLSP())
@@ -1306,7 +1325,7 @@ func TestMarkAndCleanLSPKeepsAllocationOwnedByAnotherPodKey(t *testing.T) {
 	_, _, _, found := ctrl.ipam.GetPodAddressByNic(staleOwner, portName, subnet)
 	require.True(t, found)
 
-	lastNoPodLSP.Insert(portName)
+	lastNoPodLSP.Insert(lspAllocation{name: portName, pod: staleOwner})
 	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
 		{Name: portName, ExternalIDs: map[string]string{"pod": staleOwner}},
 	}, nil)
@@ -1344,7 +1363,7 @@ func TestMarkAndCleanLSPKeepsReplacementIPCR(t *testing.T) {
 		require.Equal(t, &ip.ResourceVersion, preconditions.ResourceVersion)
 		return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "ips"}, portName, errors.New("UID changed"))
 	})
-	lastNoPodLSP.Insert(portName)
+	lastNoPodLSP.Insert(lspAllocation{name: portName, pod: owner})
 	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
 		{Name: portName, ExternalIDs: map[string]string{"pod": owner}},
 	}, nil)
@@ -1366,6 +1385,19 @@ func TestMarkAndCleanLSPKeepsReplacementIPCR(t *testing.T) {
 	require.Equal(t, address, v4)
 }
 
+func TestIPCRMatchesLSPWithSplitDualStackAddresses(t *testing.T) {
+	ip := &kubeovnv1.IP{Spec: kubeovnv1.IPSpec{
+		Namespace: "default", PodName: "vm", MacAddress: "02:00:00:00:00:02",
+		V4IPAddress: "192.0.2.2", V6IPAddress: "2001:db8::2",
+	}}
+	lsp := ovnnb.LogicalSwitchPort{
+		Addresses: []string{"02:00:00:00:00:02 192.0.2.2", "02:00:00:00:00:02 2001:db8::2", "unknown"},
+	}
+	require.True(t, ipCRMatchesLSP(ip, lsp))
+	lsp.Addresses = lsp.Addresses[:1]
+	require.False(t, ipCRMatchesLSP(ip, lsp))
+}
+
 func TestMarkAndCleanLSPKeepsMismatchedIPCR(t *testing.T) {
 	const portName = "vm.default"
 	ip := &kubeovnv1.IP{
@@ -1377,7 +1409,7 @@ func TestMarkAndCleanLSPKeepsMismatchedIPCR(t *testing.T) {
 		Name: portName, UUID: "port-uuid", Addresses: []string{"02:00:00:00:00:02 192.0.2.2"},
 		ExternalIDs: map[string]string{"pod": "default/vm"},
 	}
-	lastNoPodLSP.Insert(port.UUID)
+	lastNoPodLSP.Insert(observedLSPAllocation(port))
 	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{port}, nil)
 	nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(&port).Return(true, nil)
 	require.NoError(t, ctrl.markAndCleanLSP())
@@ -1387,46 +1419,65 @@ func TestMarkAndCleanLSPKeepsMismatchedIPCR(t *testing.T) {
 	require.Equal(t, ip.Spec.IPAddress, got.Spec.IPAddress)
 }
 
-func TestMarkAndCleanLSPRetriesMetadataConflict(t *testing.T) {
-	const portName = "vm.default"
-	ip := &kubeovnv1.IP{
-		Name: portName, UID: "same-uid", ResourceVersion: "10",
-		Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "shared-subnet", IPAddress: "192.0.2.2"},
+func TestMarkAndCleanLSPHandlesIPVersionConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		newNode string
+	}{
+		{name: "retry after metadata update"},
+		{name: "keep allocation after node change", newNode: "node-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const portName = "vm.default"
+			ip := &kubeovnv1.IP{
+				Name: portName, UID: "same-uid", ResourceVersion: "10",
+				Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "shared-subnet", NodeName: "node-a", IPAddress: "192.0.2.2"},
+			}
+			ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
+			require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(ip.Spec.Subnet, "192.0.2.0/24", "192.0.2.1", nil))
+			_, _, _, err := ctrl.ipam.GetStaticAddress("default/vm", portName, ip.Spec.IPAddress, nil, ip.Spec.Subnet, true)
+			require.NoError(t, err)
+			kubeClient := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
+			updated := ip.DeepCopy()
+			updated.ResourceVersion = "11"
+			updated.Annotations = map[string]string{"metadata-only": "updated"}
+			if tc.newNode != "" {
+				updated.Spec.NodeName = tc.newNode
+			}
+			var deleteVersions []string
+			kubeClient.PrependReactor("delete", "ips", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				preconditions := action.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+				require.NotNil(t, preconditions)
+				require.Equal(t, &ip.UID, preconditions.UID)
+				deleteVersions = append(deleteVersions, *preconditions.ResourceVersion)
+				if *preconditions.ResourceVersion != updated.ResourceVersion {
+					return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "ips"}, portName, errors.New("resource version changed"))
+				}
+				return false, nil, nil
+			})
+			lastNoPodLSP.Insert(lspAllocation{name: portName, pod: "default/vm"})
+			nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
+				{Name: portName, ExternalIDs: map[string]string{"pod": "default/vm"}},
+			}, nil)
+			nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(gomock.Cond(func(lsp *ovnnb.LogicalSwitchPort) bool { return lsp.Name == portName })).DoAndReturn(func(*ovnnb.LogicalSwitchPort) (bool, error) {
+				err := kubeClient.Tracker().Update(kubeovnv1.SchemeGroupVersion.WithResource("ips"), updated, "")
+				return err == nil, err
+			})
+			require.NoError(t, ctrl.markAndCleanLSP())
+			got, err := kubeClient.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
+			_, _, _, found := ctrl.ipam.GetPodAddressByNic("default/vm", portName, ip.Spec.Subnet)
+			if tc.newNode != "" {
+				require.Equal(t, []string{"10"}, deleteVersions)
+				require.NoError(t, err)
+				require.Equal(t, tc.newNode, got.Spec.NodeName)
+				require.True(t, found)
+			} else {
+				require.Equal(t, []string{"10", "11"}, deleteVersions)
+				require.True(t, k8serrors.IsNotFound(err), "expected stale IP CR to be deleted, got %v", err)
+				require.False(t, found)
+			}
+		})
 	}
-	ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
-	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(ip.Spec.Subnet, "192.0.2.0/24", "192.0.2.1", nil))
-	_, _, _, err := ctrl.ipam.GetStaticAddress("default/vm", portName, ip.Spec.IPAddress, nil, ip.Spec.Subnet, true)
-	require.NoError(t, err)
-	kubeClient := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
-	updated := ip.DeepCopy()
-	updated.ResourceVersion = "11"
-	updated.Annotations = map[string]string{"metadata-only": "updated"}
-	updated.Spec.NodeName = "updated-node"
-	var deleteVersions []string
-	kubeClient.PrependReactor("delete", "ips", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		preconditions := action.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
-		require.NotNil(t, preconditions)
-		require.Equal(t, &ip.UID, preconditions.UID)
-		deleteVersions = append(deleteVersions, *preconditions.ResourceVersion)
-		if *preconditions.ResourceVersion != updated.ResourceVersion {
-			return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "ips"}, portName, errors.New("resource version changed"))
-		}
-		return false, nil, nil
-	})
-	lastNoPodLSP.Insert(portName)
-	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
-		{Name: portName, ExternalIDs: map[string]string{"pod": "default/vm"}},
-	}, nil)
-	nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(gomock.Cond(func(lsp *ovnnb.LogicalSwitchPort) bool { return lsp.Name == portName })).DoAndReturn(func(*ovnnb.LogicalSwitchPort) (bool, error) {
-		err := kubeClient.Tracker().Update(kubeovnv1.SchemeGroupVersion.WithResource("ips"), updated, "")
-		return err == nil, err
-	})
-	require.NoError(t, ctrl.markAndCleanLSP())
-	require.Equal(t, []string{"10", "11"}, deleteVersions)
-	_, err = kubeClient.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
-	require.True(t, k8serrors.IsNotFound(err), "expected stale IP CR to be deleted, got %v", err)
-	_, _, _, found := ctrl.ipam.GetPodAddressByNic("default/vm", portName, ip.Spec.Subnet)
-	require.False(t, found)
 }
 
 func TestMarkAndCleanLSPSweepErrors(t *testing.T) {
@@ -1494,7 +1545,7 @@ func TestMarkAndCleanLSPSweepErrors(t *testing.T) {
 			kubeOvnClient, ok := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
 			require.True(t, ok)
 			// Pre-mark the orphan so the sweep runs on this single cycle.
-			lastNoPodLSP = set.Of[string]("orphan")
+			lastNoPodLSP = set.Of(lspAllocation{name: "orphan"})
 			tt.setup(kubeOvnClient, mockOvnClient)
 
 			err := ctrl.markAndCleanLSP()
@@ -1969,7 +2020,7 @@ func TestPeriodicGC(t *testing.T) {
 			ctrl.addNodeQueue = newTypedRateLimitingQueue[string]("AddNode", nil)
 			ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 			previousLastNoPodLSP := lastNoPodLSP
-			lastNoPodLSP = set.Of[string]()
+			lastNoPodLSP = set.Of[lspAllocation]()
 			t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 			tt.setup(fakeController.mockOvnClient, fakeController.mockOvnSbClient)
 
@@ -2007,7 +2058,7 @@ func TestMarkAndCleanLSPKeepsSwitchLBVipLSPWhileMigrationFails(t *testing.T) {
 	require.Error(t, ctrl.reconcileSwitchLBVipPort(slr))
 
 	previousLastNoPodLSP := lastNoPodLSP
-	lastNoPodLSP = set.Of[string]()
+	lastNoPodLSP = set.Of[lspAllocation]()
 	t.Cleanup(func() { lastNoPodLSP = previousLastNoPodLSP })
 
 	fakeController.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).

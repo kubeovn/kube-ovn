@@ -29,7 +29,21 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-var lastNoPodLSP = set.Of[string]()
+// lspAllocation identifies the allocation seen by a GC pass. An LSP can be
+// updated in place while retaining its UUID.
+type lspAllocation struct {
+	uuid, name, pod, subnet, addresses string
+}
+
+func observedLSPAllocation(lsp ovnnb.LogicalSwitchPort) lspAllocation {
+	return lspAllocation{
+		uuid: lsp.UUID, name: lsp.Name,
+		pod: lsp.ExternalIDs["pod"], subnet: lsp.ExternalIDs[ovs.LogicalSwitchKey],
+		addresses: strings.Join(slices.Sorted(slices.Values(lsp.Addresses)), "\x00"),
+	}
+}
+
+var lastNoPodLSP = set.Of[lspAllocation]()
 
 func (c *Controller) gc() error {
 	if c.config.GCInterval == 0 {
@@ -522,14 +536,14 @@ func (c *Controller) markAndCleanLSP() error {
 		return err
 	}
 
-	noPodLSP := set.Of[string]()
+	noPodLSP := set.Of[lspAllocation]()
 	lspMap := make(set.Set[string], len(lsps))
 	for _, lsp := range lsps {
 		lspMap.Insert(lsp.Name)
 		if ipMap.Contains(lsp.Name) || vipsMap.Contains(lsp.Name) {
 			continue
 		}
-		lspKey := cmp.Or(lsp.UUID, lsp.Name)
+		lspKey := observedLSPAllocation(lsp)
 		if !lastNoPodLSP.Contains(lspKey) {
 			noPodLSP.Insert(lspKey)
 			continue
@@ -653,19 +667,21 @@ func ipCRMatchesLSP(ip *kubeovnv1.IP, lsp ovnnb.LogicalSwitchPort) bool {
 	if subnet != "" && ip.Spec.Subnet != "" && subnet != ip.Spec.Subnet {
 		return false
 	}
-	if podKey == "" || ip.Spec.Namespace == "" {
+	if ip.Spec.Namespace == "" {
 		return true
 	}
-	if podKey != cache.NewObjectName(ip.Spec.Namespace, ip.Spec.PodName).String() {
+	if podKey != "" && podKey != cache.NewObjectName(ip.Spec.Namespace, ip.Spec.PodName).String() {
 		return false
 	}
 
 	v4, v6 := ipCRAddresses(ip)
+	var hasStaticAddress, seenV4, seenV6 bool
 	for _, address := range lsp.Addresses {
 		mac, addresses, _ := strings.Cut(address, " ")
 		if _, err := net.ParseMAC(mac); err != nil {
 			continue
 		}
+		hasStaticAddress = true
 		if ip.Spec.MacAddress != "" && !strings.EqualFold(mac, ip.Spec.MacAddress) {
 			return false
 		}
@@ -677,13 +693,17 @@ func ipCRMatchesLSP(ip *kubeovnv1.IP, lsp ovnnb.LogicalSwitchPort) bool {
 			expected := v6
 			if address.To4() != nil {
 				expected = v4
+				seenV4 = true
+			} else {
+				seenV6 = true
 			}
-			if expected != "" && !address.Equal(net.ParseIP(expected)) {
+			if !address.Equal(net.ParseIP(expected)) {
 				return false
 			}
 		}
 	}
-	return true
+	// Legacy ports may only carry an OVN address keyword such as "unknown".
+	return !hasStaticAddress || (seenV4 == (v4 != "") && seenV6 == (v6 != ""))
 }
 
 func deleteOrphanIPCR(ctx context.Context, ips kubeovnclient.IPInterface, observed *kubeovnv1.IP) (*kubeovnv1.IP, error) {
@@ -718,7 +738,8 @@ func sameIPCRAllocation(a, b *kubeovnv1.IP) bool {
 	v4, v6 := ipCRAddresses(a)
 	otherV4, otherV6 := ipCRAddresses(b)
 	return a.UID == b.UID && a.Spec.Namespace == b.Spec.Namespace && a.Spec.PodName == b.Spec.PodName &&
-		a.Spec.Subnet == b.Spec.Subnet && a.Spec.MacAddress == b.Spec.MacAddress && v4 == otherV4 && v6 == otherV6
+		a.Spec.NodeName == b.Spec.NodeName && a.Spec.Subnet == b.Spec.Subnet &&
+		a.Spec.MacAddress == b.Spec.MacAddress && v4 == otherV4 && v6 == otherV6
 }
 
 func (c *Controller) gcLoadBalancer() error {
