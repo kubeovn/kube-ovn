@@ -53,6 +53,13 @@ func (c *Controller) enqueueUpdateCnp(oldObj, newObj any) {
 	newCnp := newObj.(*v1beta1.ClusterNetworkPolicy)
 	c.indexClusterNetworkPolicy(newCnp)
 
+	// A relist can report deletion and creation under the same name as one update.
+	if oldCnp.UID != newCnp.UID {
+		c.deleteCnpQueue.Add(oldCnp)
+		c.addCnpQueue.Add(newCnp.Name)
+		return
+	}
+
 	// If the CNP was modified in a way that needs the ACLs to be re-created, we enqueue the CNP to be re-created
 	// from scratch and skip the update logic entirely.
 	if shouldRecreateCnpACLs(oldCnp, newCnp) {
@@ -390,6 +397,11 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 		return fmt.Errorf("failed to delete unused egress address set for cnp %s: %w", key, err)
 	}
 
+	c.priorityMapMutex.Lock()
+	entry := c.cnpPriorityByName[cnp.Name]
+	entry.applied = true
+	c.cnpPriorityByName[cnp.Name] = entry
+	c.priorityMapMutex.Unlock()
 	return nil
 }
 
@@ -481,16 +493,20 @@ func (c *Controller) handleDeleteCnp(cnp *v1beta1.ClusterNetworkPolicy) error {
 	klog.Infof("handle delete cluster network policy %s", cnp.Name)
 
 	c.priorityMapMutex.Lock()
-	// The per-name lock serializes OVN changes for the old and replacement CNPs.
-	// Only skip cleanup once the replacement owns the controller's entry.
-	if entry, exists := c.cnpPriorityByName[cnp.Name]; exists && entry.uid != cnp.UID {
+	entry, registered := c.cnpPriorityByName[cnp.Name]
+	if registered && entry.uid != cnp.UID {
 		c.priorityMapMutex.Unlock()
-		return nil
-	}
-	err := c.removeCnpPriorityMapEntry(cnp.Name)
-	c.priorityMapMutex.Unlock()
-	if err != nil {
-		return err
+		// The replacement retains its priority reservation. Its full reconcile
+		// must succeed before stale deletes can leave the OVN resources in place.
+		if entry.applied {
+			return nil
+		}
+	} else {
+		err := c.removeCnpPriorityMapEntry(cnp.Name)
+		c.priorityMapMutex.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 
 	cnpName := getCnpName(cnp.Name)
@@ -1089,6 +1105,7 @@ type cnpPriorityEntry struct {
 	uid      types.UID
 	tier     v1beta1.Tier
 	priority int32
+	applied  bool // this UID has completed an OVN reconcile
 }
 
 func (c *Controller) getCnpPriorityMap(tier v1beta1.Tier) (map[int32]string, error) {
@@ -1108,7 +1125,8 @@ func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPoli
 	if err != nil {
 		return err
 	}
-	// Registering a validated CNP also supersedes any entry for an older UID with the same name.
+	// Preserve OVN ownership across retries for the same UID only.
+	old := c.cnpPriorityByName[cnp.Name]
 	if err := c.removeCnpPriorityMapEntry(cnp.Name); err != nil {
 		return err
 	}
@@ -1116,7 +1134,9 @@ func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPoli
 	if owner, exists := priorityNameMap[priority]; !exists || owner == cnp.Name || c.isCnpPriorityOwner(owner, tier, priority) {
 		priorityNameMap[priority] = cnp.Name
 	}
-	c.cnpPriorityByName[cnp.Name] = cnpPriorityEntry{uid: cnp.UID, tier: tier, priority: priority}
+	c.cnpPriorityByName[cnp.Name] = cnpPriorityEntry{
+		uid: cnp.UID, tier: tier, priority: priority, applied: old.uid == cnp.UID && old.applied,
+	}
 	return nil
 }
 
