@@ -17,6 +17,7 @@ TALOS_REGISTRY_MIRROR_NAME ?= talos-registry-mirror
 TALOS_REGISTRY_MIRROR_HOST_IPV4 ?= 172.99.99.1
 TALOS_REGISTRY_MIRROR_HOST_IPV6 ?= 2001:db8:99:99::1
 TALOS_REGISTRY_MIRROR_PORT ?= 6000
+TALOS_USE_SKOPEO ?= false
 TALOS_REGISTRY_MIRROR = [$(TALOS_REGISTRY_MIRROR_HOST)]:$(TALOS_REGISTRY_MIRROR_PORT)
 TALOS_REGISTRY_MIRROR_URL_IPV4 = http://$(TALOS_REGISTRY_MIRROR_HOST_IPV4):$(TALOS_REGISTRY_MIRROR_PORT)
 TALOS_REGISTRY_MIRROR_URL_IPV6 = http://[$(TALOS_REGISTRY_MIRROR_HOST_IPV6)]:$(TALOS_REGISTRY_MIRROR_PORT)
@@ -74,6 +75,13 @@ talos-prepare-images: talos-registry-mirror
 		if echo "$$image" | grep -q kube; then \
 			image=$$(echo $$image | sed -e 's/:v\([[:digit:]]\+\.\)\{2\}[[:digit:]]\+$$/:v$(TALOS_K8S_VERSION)/'); \
 		fi; \
+		img=$$(echo $$image | sed -E 's#^[^/]+/#127.0.0.1:$(TALOS_REGISTRY_MIRROR_PORT)/#'); \
+		if [ "$(TALOS_USE_SKOPEO)" = true ]; then \
+			echo ">>> Copying $$image to $$img..."; \
+			skopeo --override-os linux --override-arch "$(TALOS_ARCH)" copy --dest-tls-verify=false \
+				"docker://$$image" "docker://$$img" || exit 1; \
+			continue; \
+		fi; \
 		if [ -z $$(docker images -q $$image) ]; then \
 			echo ">>> Pulling $$image..."; \
 			docker pull $$image || exit 1; \
@@ -81,7 +89,6 @@ talos-prepare-images: talos-registry-mirror
 			echo ">>> Image $$image already exists."; \
 		fi; \
 		echo ">>>>>> Tagging $$image..."; \
-		img=$$(echo $$image | sed -E 's#^[^/]+/#127.0.0.1:$(TALOS_REGISTRY_MIRROR_PORT)/#'); \
 		docker tag $$image $$img; \
 		echo ">>>>>> Pushing $$img to registry mirror..."; \
 		docker push --quiet $$img || exit 1; \
