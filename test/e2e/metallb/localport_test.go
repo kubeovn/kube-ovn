@@ -119,12 +119,28 @@ func (t *localportTestEnvironment) checkLogicalPort(subnetName string, present b
 	}
 }
 
-func (t *localportTestEnvironment) clearNeighbor(vip string) {
+func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName string) {
 	ginkgo.GinkgoHelper()
-	_, stderr, err := docker.Exec(t.containerID, nil, "sh", "-c", "ip neigh del "+vip+" 2>/dev/null || true")
-	if err != nil {
-		framework.Logf("Clearing the neighbor entry for %s: %v (%s)", vip, err, stderr)
-	}
+	vip := t.service.Status.LoadBalancer.Ingress[0].IP
+	defer func() {
+		if ginkgo.CurrentSpecReport().Failed() {
+			_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-4", "neigh", "show", "to", vip)
+			if err != nil {
+				framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
+			}
+			flows, stderr, err := framework.SBExec("ovn-sbctl", "lflow-list", subnetName)
+			if err != nil {
+				framework.Logf("Reading logical flows for %s after failure: %v (%s)", subnetName, err, stderr)
+			} else {
+				framework.Logf("Logical flows for %s after failure:\n%s", subnetName, flows)
+			}
+		}
+	}()
+	// This scenario tests fresh ARP resolution and remote backend access.
+	// The earlier Local-policy handoff already tests an existing neighbor.
+	_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-4", "neigh", "flush", "to", vip+"/32")
+	framework.ExpectNoError(err, "refreshing the test client's neighbor entry for %s: %s", vip, stderr)
+	framework.ExpectEqual(t.checkTraffic(), nodeName)
 }
 
 func (t *localportTestEnvironment) checkTraffic() string {
@@ -133,7 +149,6 @@ func (t *localportTestEnvironment) checkTraffic() string {
 	var vipNode string
 	// The legacy helper identifies the leader by its physical NIC MAC. This
 	// mode uses an independent MAC, so verify the leader and local backend here.
-	t.clearNeighbor(vip)
 	checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
 	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
