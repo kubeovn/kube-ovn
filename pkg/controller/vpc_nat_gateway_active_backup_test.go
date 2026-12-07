@@ -17,13 +17,11 @@ import (
 // age ago on node, with address ip.
 func newActiveBackupTestPod(name, node, ip string, age time.Duration) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              name,
-			CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
-			Labels:            map[string]string{util.VpcNatGatewayLabel: "true"},
-			Annotations:       map[string]string{util.VpcNatGatewayInitAnnotation: "true"},
-		},
-		Spec: corev1.PodSpec{NodeName: node},
+		Name:              name,
+		CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
+		Labels:            map[string]string{util.VpcNatGatewayLabel: "true"},
+		Annotations:       map[string]string{util.VpcNatGatewayInitAnnotation: "true"},
+		Spec:              corev1.PodSpec{NodeName: node},
 		Status: corev1.PodStatus{
 			Phase:      corev1.PodRunning,
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
@@ -34,8 +32,8 @@ func newActiveBackupTestPod(name, node, ip string, age time.Duration) *corev1.Po
 
 func newActiveBackupTestGateway(mode kubeovnv1.VpcNatGatewayHAMode) *kubeovnv1.VpcNatGateway {
 	return &kubeovnv1.VpcNatGateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "gw"},
-		Spec:       kubeovnv1.VpcNatGatewaySpec{Replicas: 2, HAMode: mode},
+		Name: "gw",
+		Spec: kubeovnv1.VpcNatGatewaySpec{Replicas: 2, HAMode: mode},
 	}
 }
 
