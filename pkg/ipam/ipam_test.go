@@ -553,6 +553,27 @@ func TestReleaseAddressByPod(t *testing.T) {
 	require.Equal(t, 0, dualSubnet.V6Using.Len())
 }
 
+func TestReleaseAddressByNicIfMatches(t *testing.T) {
+	ipam := NewIPAM()
+	const subnetName = "subnet"
+	require.NoError(t, ipam.AddOrUpdateSubnet(subnetName, "192.0.2.0/24", "192.0.2.1", nil))
+
+	podName := "default/vm"
+	nicName := "vm.default.nad-a.default.ovn.pod34a0261db67"
+	v4, _, mac, err := ipam.GetRandomAddress(podName, nicName, nil, subnetName, "", nil, true)
+	require.NoError(t, err)
+	require.NotEmpty(t, mac)
+
+	require.False(t, ipam.ReleaseAddressByNicIfMatches(podName, nicName, subnetName, "192.0.2.99", "", mac))
+	_, _, _, found := ipam.GetPodAddressByNic(podName, nicName, subnetName)
+	require.True(t, found)
+	require.False(t, ipam.ReleaseAddressByNicIfMatches(podName, nicName, "missing", v4, "", mac))
+	require.False(t, ipam.ReleaseAddressByNicIfMatches(podName, nicName, subnetName, "", "", ""))
+	require.True(t, ipam.ReleaseAddressByNicIfMatches(podName, nicName, subnetName, v4, "", mac))
+	_, _, _, found = ipam.GetPodAddressByNic(podName, nicName, subnetName)
+	require.False(t, found)
+}
+
 func TestMacOnlySubnet(t *testing.T) {
 	ipam := NewIPAM()
 	macOnlySubnetName := "macOnlySubnet"

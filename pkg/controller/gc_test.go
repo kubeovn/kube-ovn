@@ -1221,6 +1221,100 @@ func TestMarkAndCleanLSPSweepsOrphanOnSecondCycle(t *testing.T) {
 	}
 }
 
+func TestMarkAndCleanLSPReleasesOnlyDeletedVMPort(t *testing.T) {
+	const (
+		vmName       = "vm"
+		namespace    = "default"
+		vmKey        = namespace + "/" + vmName
+		subnetName   = "shared-subnet"
+		retainedPort = "vm.default.nad-a.default.ovn"
+		stalePort    = retainedPort + ".pod34a0261db67"
+		retainedIP   = "192.0.2.2"
+		staleIP      = "192.0.2.3"
+	)
+
+	ips := []*kubeovnv1.IP{
+		{Name: retainedPort, Spec: kubeovnv1.IPSpec{PodName: vmName, Namespace: namespace, Subnet: subnetName, IPAddress: retainedIP}},
+		{Name: stalePort, Spec: kubeovnv1.IPSpec{PodName: vmName, Namespace: namespace, Subnet: subnetName, IPAddress: staleIP}},
+	}
+	ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: ips})
+	ctrl.config.EnableKeepVMIP = true
+	vm := kubevirtv1.VirtualMachine{
+		Name:      vmName,
+		Namespace: namespace,
+		Spec: kubevirtv1.VirtualMachineSpec{Template: vmTemplate([]kubevirtv1.Network{{
+			Name:   "primary",
+			Multus: &kubevirtv1.MultusNetwork{Default: true, NetworkName: "default/nad-a"},
+		}}, nil)},
+	}
+	mockCtrl := gomock.NewController(t)
+	vmClient := kubecli.NewMockVirtualMachineInterface(mockCtrl)
+	vmClient.EXPECT().List(gomock.Any(), gomock.Any()).Return(&kubevirtv1.VirtualMachineList{Items: []kubevirtv1.VirtualMachine{vm}}, nil).Times(2)
+	kubevirtClient := kubecli.NewMockKubevirtClient(mockCtrl)
+	kubevirtClient.EXPECT().VirtualMachine(metav1.NamespaceAll).Return(vmClient).Times(2)
+	ctrl.config.KubevirtClient = kubevirtClient
+
+	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(subnetName, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, retainedMAC, err := ctrl.ipam.GetStaticAddress(vmKey, retainedPort, retainedIP, nil, subnetName, true)
+	require.NoError(t, err)
+	_, _, _, err = ctrl.ipam.GetStaticAddress(vmKey, stalePort, staleIP, nil, subnetName, true)
+	require.NoError(t, err)
+
+	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
+		{Name: retainedPort, ExternalIDs: map[string]string{"pod": vmKey}},
+		{Name: stalePort, ExternalIDs: map[string]string{"pod": vmKey}},
+	}, nil).Times(2)
+	require.NoError(t, ctrl.markAndCleanLSP())
+	require.True(t, lastNoPodLSP.Contains(stalePort))
+	require.False(t, lastNoPodLSP.Contains(retainedPort))
+
+	nbClient.EXPECT().DeleteLogicalSwitchPort(stalePort).Return(nil)
+	require.NoError(t, ctrl.markAndCleanLSP())
+
+	ipClient := ctrl.config.KubeOvnClient.KubeovnV1().IPs()
+	_, err = ipClient.Get(t.Context(), stalePort, metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err), "expected stale IP CR to be deleted, got %v", err)
+	_, err = ipClient.Get(t.Context(), retainedPort, metav1.GetOptions{})
+	require.NoError(t, err)
+	_, _, _, found := ctrl.ipam.GetPodAddressByNic(vmKey, stalePort, subnetName)
+	require.False(t, found, "the deleted NIC still has an IPAM reservation")
+	v4, _, mac, found := ctrl.ipam.GetPodAddressByNic(vmKey, retainedPort, subnetName)
+	require.True(t, found, "the retained NIC lost its IPAM reservation")
+	require.Equal(t, retainedIP, v4)
+	require.Equal(t, retainedMAC, mac)
+}
+
+func TestMarkAndCleanLSPKeepsAllocationOwnedByAnotherPodKey(t *testing.T) {
+	const (
+		portName     = "vm.default"
+		subnet       = "shared-subnet"
+		staleOwner   = "default/vm"
+		currentOwner = "vm"
+		currentIP    = "192.0.2.2"
+	)
+	// A VIP can use the same NIC name as a pod while holding the address
+	// under its own IPAM key. An older pod IP CR may have no finalizer.
+	ip := &kubeovnv1.IP{Name: portName, Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: subnet, IPAddress: "192.0.2.3"}}
+	ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
+	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, currentMAC, err := ctrl.ipam.GetStaticAddress(currentOwner, portName, currentIP, nil, subnet, true)
+	require.NoError(t, err)
+
+	lastNoPodLSP.Insert(portName)
+	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{
+		{Name: portName, ExternalIDs: map[string]string{"pod": staleOwner}},
+	}, nil)
+	nbClient.EXPECT().DeleteLogicalSwitchPort(portName).Return(nil)
+	require.NoError(t, ctrl.markAndCleanLSP())
+
+	_, err = ctrl.config.KubeOvnClient.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err), "expected stale IP CR to be deleted, got %v", err)
+	v4, _, mac, found := ctrl.ipam.GetPodAddressByNic(currentOwner, portName, subnet)
+	require.True(t, found, "the current owner lost its IPAM reservation")
+	require.Equal(t, currentIP, v4)
+	require.Equal(t, currentMAC, mac)
+}
+
 func TestMarkAndCleanLSPSweepErrors(t *testing.T) {
 	errBoom := errors.New("boom")
 	ip := &kubeovnv1.IP{Name: "orphan", Spec: kubeovnv1.IPSpec{Subnet: util.DefaultSubnet}}

@@ -600,7 +600,13 @@ func (c *Controller) markAndCleanLSP() error {
 				continue
 			}
 			if key := lsp.ExternalIDs["pod"]; key != "" {
-				c.ipam.ReleaseAddressByPod(key, ipCR.Spec.Subnet)
+				v4IP, v6IP := ipCR.Spec.V4IPAddress, ipCR.Spec.V6IPAddress
+				if v4IP == "" && v6IP == "" {
+					v4IP, v6IP = util.SplitStringIP(ipCR.Spec.IPAddress)
+				}
+				if !c.ipam.ReleaseAddressByNicIfMatches(key, lsp.Name, ipCR.Spec.Subnet, v4IP, v6IP, ipCR.Spec.MacAddress) {
+					klog.Infof("skip releasing IPAM allocation for %s because its owner or address changed", lsp.Name)
+				}
 			}
 		} else {
 			klog.Infof("gc skip reserved ip %s", ipCR.Name)
