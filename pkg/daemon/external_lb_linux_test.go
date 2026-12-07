@@ -148,3 +148,40 @@ func TestExternalLBDuplicateInterfaceWithdrawsReadiness(t *testing.T) {
 	require.Empty(t, updated.Labels[util.ExternalLBReadyLabel("mlb0")])
 	require.Equal(t, "true", updated.Labels["provider.provider-network.kubernetes.io/ready"])
 }
+
+func TestExternalLBUpdatesServiceFlowInPlace(t *testing.T) {
+	subnets := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	vlans := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	providers := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	const subnetName, providerName, nic = "underlay", "provider", "eth1"
+	const newMAC = "02:00:00:00:00:02"
+	require.NoError(t, subnets.Add(&kubeovnv1.Subnet{
+		Name: subnetName, Spec: kubeovnv1.SubnetSpec{Vlan: "vlan", EnableExternalLBAddress: true},
+		Status: kubeovnv1.SubnetStatus{U2OInterconnectionMAC: newMAC},
+	}))
+	require.NoError(t, vlans.Add(&kubeovnv1.Vlan{Name: "vlan", Spec: kubeovnv1.VlanSpec{Provider: providerName}}))
+	require.NoError(t, providers.Add(&kubeovnv1.ProviderNetwork{
+		Name: providerName, Spec: kubeovnv1.ProviderNetworkSpec{DefaultInterface: nic},
+	}))
+	service := &v1.Service{
+		Annotations: map[string]string{util.ServiceExternalIPFromSubnetAnnotation: subnetName},
+		Spec:        v1.ServiceSpec{Ports: []v1.ServicePort{{Port: 80, Protocol: v1.ProtocolTCP}}},
+		Status:      v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{Ingress: []v1.LoadBalancerIngress{{IP: "192.0.2.100"}}}},
+	}
+	bridge := util.ExternalBridgeName(providerName)
+	oldFlow := genLBServiceRules(service, bridge, nic, "02:00:00:00:00:01", subnetName)[0]
+	key := buildFlowKey(flowKindUnderlayService, oldFlow.IP, oldFlow.Port, oldFlow.Protocol, "")
+	c := &Controller{
+		config:        &Configuration{NodeName: "node1"},
+		subnetsLister: kubeovnlisters.NewSubnetLister(subnets), vlansLister: kubeovnlisters.NewVlanLister(vlans),
+		providerNetworksLister: kubeovnlisters.NewProviderNetworkLister(providers),
+		vswitchTables: flowInterfaceProvider{
+			nic:                                 {Name: nic, Ofport: new(1)},
+			"patch-localnet.underlay-to-br-int": {Name: "patch-localnet.underlay-to-br-int", Ofport: new(2)},
+		},
+		flowCache: map[string]map[string]LbServiceRules{bridge: {key: oldFlow}},
+		flowChan:  make(chan struct{}, 1),
+	}
+	require.NoError(t, c.reconcileServices(&serviceEvent{oldObj: service, newObj: service}))
+	require.Equal(t, newMAC, c.flowCache[bridge][key].DstMac)
+}

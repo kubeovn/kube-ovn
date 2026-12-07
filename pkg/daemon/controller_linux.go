@@ -207,6 +207,10 @@ func (c *Controller) initRuntime() error {
 	return nil
 }
 
+func usesLegacyExternalLBFlows(subnet *kubeovnv1.Subnet) bool {
+	return subnet.Spec.EnableExternalLBAddress && subnet.Spec.ExternalLBInterface == ""
+}
+
 func (c *Controller) handleEnableExternalLBAddressChange(oldSubnet, newSubnet *kubeovnv1.Subnet) error {
 	var subnetName string
 	var action string
@@ -216,7 +220,7 @@ func (c *Controller) handleEnableExternalLBAddressChange(oldSubnet, newSubnet *k
 		subnetName = oldSubnet.Name
 		if oldSubnet.Spec.EnableExternalLBAddress != newSubnet.Spec.EnableExternalLBAddress || oldSubnet.Spec.ExternalLBInterface != newSubnet.Spec.ExternalLBInterface {
 			klog.Infof("EnableExternalLBAddress changed for subnet %s", newSubnet.Name)
-			if newSubnet.Spec.EnableExternalLBAddress && newSubnet.Spec.ExternalLBInterface == "" {
+			if usesLegacyExternalLBFlows(newSubnet) {
 				action = "add"
 			} else {
 				action = "remove"
@@ -230,7 +234,7 @@ func (c *Controller) handleEnableExternalLBAddressChange(oldSubnet, newSubnet *k
 		}
 	case newSubnet != nil:
 		subnetName = newSubnet.Name
-		if newSubnet.Spec.EnableExternalLBAddress && newSubnet.Spec.ExternalLBInterface == "" {
+		if usesLegacyExternalLBFlows(newSubnet) {
 			klog.Infof("EnableExternalLBAddress added for subnet %s", newSubnet.Name)
 			action = "add"
 		}
@@ -534,7 +538,11 @@ func (c *Controller) diffExternalLBServiceRules(oldService, newService *v1.Servi
 	}
 
 	for _, oldRule := range oldlbServiceRules {
-		found := slices.Contains(newlbServiceRules, oldRule)
+		// A rule for the same cache key replaces the old value on update.
+		found := slices.ContainsFunc(newlbServiceRules, func(newRule LbServiceRules) bool {
+			return newRule.BridgeName == oldRule.BridgeName && newRule.IP == oldRule.IP &&
+				newRule.Port == oldRule.Port && newRule.Protocol == oldRule.Protocol
+		})
 		if !found {
 			lbServiceRulesToDel = append(lbServiceRulesToDel, oldRule)
 		}
@@ -627,7 +635,7 @@ func (c *Controller) reconcileServices(event *serviceEvent) error {
 			klog.Errorf("failed to get subnet %s: %v", newService.Annotations[util.ServiceExternalIPFromSubnetAnnotation], err)
 			return err
 		}
-		isSubnetExternalLBEnabled = subnet.Spec.EnableExternalLBAddress && subnet.Spec.ExternalLBInterface == ""
+		isSubnetExternalLBEnabled = usesLegacyExternalLBFlows(subnet)
 	}
 
 	lbServiceRulesToAdd, lbServiceRulesToDel, err := c.diffExternalLBServiceRules(oldService, newService, isSubnetExternalLBEnabled)

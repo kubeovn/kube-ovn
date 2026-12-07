@@ -35,8 +35,8 @@ the speaker port, allowing Cluster-policy election without a local backend.
   refuses to bind an interface when host-wide proxy ARP is enabled.
 - Do not assign any IPv4 or IPv6 address to this interface or let a host network
   manager configure it. The daemon removes addresses during reconciliation and
-  disables IPv6, including automatic link-local addressing. IPv6 MetalLB NDP
-  needs link-local addressing and is outside this mode.
+  disables automatic IPv6 link-local address generation. The OVN port carries
+  only ARP, so IPv6 MetalLB NDP is outside this mode.
 
 ## Configuration
 
@@ -66,6 +66,9 @@ spec:
     - matchLabels:
         ovn.kubernetes.io/external-lb-mlb0: "true"
 ```
+
+For interface names ending in a hyphen or underscore, append `.ready` to the
+label key. For example, `mlb_` uses `ovn.kubernetes.io/external-lb-mlb_.ready`.
 
 MetalLB interface selectors do not themselves limit leader election to nodes
 with that interface. Keep the readiness selector and ensure other advertisements

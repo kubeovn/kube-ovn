@@ -6,13 +6,15 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strings"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
 
 const (
-	ExternalLBPortRole  = "external-lb"
-	ExternalLBARPOption = "localnet-arp-only"
+	ExternalLBReadyLabelPrefix = "ovn.kubernetes.io/external-lb-"
+	ExternalLBPortRole         = "external-lb"
+	ExternalLBARPOption        = "localnet-arp-only"
 )
 
 var externalLBInterfacePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`)
@@ -27,7 +29,12 @@ func ExternalLBInterfaceMAC(node, subnetUID string) net.HardwareAddr {
 }
 
 func ExternalLBReadyLabel(iface string) string {
-	return "ovn.kubernetes.io/external-lb-" + iface
+	// Kubernetes label names must end with an alphanumeric character. A dot
+	// is not allowed in these interface names, so the suffix cannot collide.
+	if strings.HasSuffix(iface, "-") || strings.HasSuffix(iface, "_") {
+		iface += ".ready"
+	}
+	return ExternalLBReadyLabelPrefix + iface
 }
 
 func ValidateExternalLBInterface(subnet kubeovnv1.Subnet) error {

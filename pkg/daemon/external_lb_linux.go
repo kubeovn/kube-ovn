@@ -22,8 +22,6 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-const externalLBLabelPrefix = "ovn.kubernetes.io/external-lb-"
-
 func (c *Controller) loopExternalLBInterfaces() {
 	if err := c.reconcileExternalLBInterfaces(); err != nil {
 		klog.Errorf("failed to reconcile external LB interfaces: %v", err)
@@ -71,7 +69,7 @@ func (c *Controller) reconcileExternalLBInterfaces() error {
 	// Recompute readiness, retaining existing labels only after reconciliation succeeds.
 	ready := util.KVPatch{}
 	for name, value := range node.Labels {
-		if strings.HasPrefix(name, externalLBLabelPrefix) && value != "" {
+		if strings.HasPrefix(name, util.ExternalLBReadyLabelPrefix) && value != "" {
 			ready[name] = nil
 		}
 	}
@@ -225,7 +223,7 @@ func configureExternalLBHostInterface(name string, mac net.HardwareAddr) error {
 		}
 	}
 	if err := netlink.LinkSetIP6AddrGenMode(link, nl.IN6_ADDR_GEN_MODE_NONE); err != nil && !errors.Is(err, unix.EAFNOSUPPORT) {
-		return fmt.Errorf("disable IPv6 address generation: %w", err)
+		return fmt.Errorf("disable automatic IPv6 link-local address generation: %w", err)
 	}
 	if err := protectExternalLBInterface(link); err != nil {
 		return err
@@ -306,7 +304,7 @@ const (
 func (c *Controller) pruneExternalLBFlows(subnets []*kubeovnv1.Subnet) {
 	legacy := make(map[string]bool)
 	for _, subnet := range subnets {
-		legacy[subnet.Name] = subnet.Spec.EnableExternalLBAddress && subnet.Spec.ExternalLBInterface == "" && subnet.DeletionTimestamp == nil
+		legacy[subnet.Name] = usesLegacyExternalLBFlows(subnet) && subnet.DeletionTimestamp == nil
 	}
 	changed := false
 	c.flowCacheMutex.Lock()

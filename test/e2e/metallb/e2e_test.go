@@ -745,24 +745,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		localport.checkProviderExclusion(vipNode)
 
 		ginkgo.By("Advertising a Cluster-policy VIP from a node without a local backend")
-		var noBackendNode string
-		for _, name := range nodeNames {
-			if name != backends.Items[0].Spec.NodeName && name != backends.Items[1].Spec.NodeName {
-				noBackendNode = name
-				break
-			}
-		}
-		framework.ExpectNotEmpty(noBackendNode, "Cluster-policy coverage requires a node without a backend")
-		node, err := cs.CoreV1().Nodes().Get(context.Background(), noBackendNode, metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		if value, excluded := node.Labels[corev1.LabelNodeExcludeBalancers]; excluded {
-			// Kind excludes the control-plane node from external load balancers.
-			// Allow MetalLB to announce here for this scenario, then restore it.
-			ginkgo.DeferCleanup(func() {
-				framework.ExpectNoError(util.PatchLabels(cs.CoreV1().Nodes(), noBackendNode, util.KVPatch{corev1.LabelNodeExcludeBalancers: value}))
-			})
-			framework.ExpectNoError(util.PatchLabels(cs.CoreV1().Nodes(), noBackendNode, util.KVPatch{corev1.LabelNodeExcludeBalancers: nil}))
-		}
+		noBackendNode := localport.allowSpeakerOnBackendlessNode(backends.Items)
 		modifiedService := service.DeepCopy()
 		modifiedService.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeCluster
 		service = serviceClient.Patch(service, modifiedService)
