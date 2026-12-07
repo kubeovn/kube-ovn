@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the real central startup branches with sandboxed process stubs."""
 
+import fcntl
 import os
+import socket
 from pathlib import Path
 import subprocess
 import tempfile
@@ -65,7 +67,7 @@ component_ssl_args() { :; }
                     self.assertEqual(f"--remote=pssl:{port}:[2001:db8::1]" in result.stdout, ssl)
                     self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in result.stdout, not ssl)
 
-    def run_healthcheck(self, addresses, databases):
+    def run_healthcheck(self, addresses, databases, component="all", socket_ready=True):
         with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -93,6 +95,7 @@ case "$name" in
             db-is-clustered) [[ $(cat "$2") == clustered ]] ;;
         esac ;;
     ovn-appctl)
+        [[ "$SOCKET_READY" == true ]] || exit 1
         if [[ "$*" == *cluster/status* ]]; then
             echo 'Status: cluster'
             echo 'Role: leader'
@@ -117,12 +120,14 @@ esac
             healthcheck = root / "ovn-healthcheck.sh"
             healthcheck.write_text(script)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
-                       COMMAND_LOG=str(log), NODE_IPS=addresses)
+                       COMMAND_LOG=str(log), NODE_IPS=addresses, OVN_CENTRAL_COMPONENT=component,
+                       SOCKET_READY=str(socket_ready).lower())
             result = subprocess.run(["bash", str(healthcheck)], env=env,
                                     capture_output=True, text=True, timeout=10)
             return result, log.read_text()
 
-    def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False):
+    def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
+                  previous_socket_ready=None):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -146,6 +151,10 @@ case "$name" in
             done
         fi
         for db in nb sb; do
+            if [[ " $* " == *" start_${db}_ovsdb "* && -e "$TEST_RUN_DIR/ovn${db}_db.pid" ]]; then
+                echo "startup saw a stale $db pidfile" >&2
+                exit 76
+            fi
             if [[ " $* " == *" start_${db}_ovsdb "* && ! -e "$TEST_DB_DIR/ovn${db}_db.db" ]]; then
                 echo clustered > "$TEST_DB_DIR/ovn${db}_db.db"
             fi
@@ -163,6 +172,10 @@ case "$name" in
     ovsdb-client)
         if [[ -n "$TEST_DB_PEER" && "$*" == *":[$TEST_DB_PEER]:"* ]]; then
             printf '[{"rows":[{"cid":["uuid","13323d94-ff07-40b3-a95e-84ace9f5204a"],"leader":%s}]}\n' "$TEST_DB_LEADER"
+        fi ;;
+    ovn-appctl)
+        if [[ "${*: -1}" == version ]]; then
+            [[ "$PREVIOUS_SOCKET_READY" == true ]]
         fi ;;
     ovn-nbctl|ovn-sbctl)
         if [[ "${*: -1}" == show ]]; then
@@ -198,10 +211,14 @@ esac
                        TEST_DB_LEADER=str(leader).lower(), OVN_CENTRAL_COMPONENT=component,
                        POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
-                       DEBUG_WRAPPER="valgrind",
+                       DEBUG_WRAPPER="valgrind", PREVIOUS_SOCKET_READY=str(previous_socket_ready).lower(),
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
-            result = subprocess.run(["bash", str(startup)], env=env,
-                                    capture_output=True, text=True, timeout=10)
+            with socket.socket(socket.AF_UNIX) as control:
+                if previous_socket_ready is not None:
+                    (run_dir / f"ovn{component}_db.pid").write_text("303\n")
+                    control.bind(str(run_dir / f"ovn{component}_db.ctl"))
+                result = subprocess.run(["bash", str(startup)], env=env,
+                                        capture_output=True, text=True, timeout=10)
             after = {p.name: p.read_text() for p in db_dir.iterdir()}
             return result, log.read_text(), after
 
@@ -294,6 +311,50 @@ esac
             self.assertIn("Preserving existing Raft data", result.stderr)
             self.assertNotIn("restart_northd", commands)
             self.assertEqual(after, databases)
+
+    def test_split_database_shuts_down_only_through_its_control_socket(self):
+        for component in ("nb", "sb"):
+            for socket_ready in (False, True):
+                with self.subTest(component=component, socket_ready=socket_ready):
+                    result, commands, _ = self.run_start("192.0.2.1,192.0.2.2", component=component,
+                                                         previous_socket_ready=socket_ready)
+                    self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                    self.assertNotRegex(commands, r"stop_(nb|sb)_ovsdb")
+                    exit_commands = [line for line in commands.splitlines() if line.endswith(" exit")]
+                    if socket_ready:
+                        self.assertEqual(len(exit_commands), 1)
+                        self.assertRegex(exit_commands[0], rf"^ovn-appctl -T 5 -t \S+/ovn{component}_db\.ctl exit$")
+                    else:
+                        self.assertEqual(exit_commands, [])
+                    self.assertIn(f"start_{component}_ovsdb", commands)
+                    self.assertIn("sleep 1\n", commands)
+                    self.assertNotIn("sleep 5\n", commands)
+
+    def test_database_supervision_detects_pidfile_lock_release(self):
+        script = (ROOT / "dist/images/start-ovn-component.sh").read_text()
+        pidfile_function = script[script.index("function database_pidfile"):script.index("function prepare_database_runtime")]
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_path = Path(tmp) / "ovnsb_db.pid"
+            with pid_path.open("w") as pidfile:
+                pidfile.write("303\n")
+                pidfile.flush()
+                fcntl.lockf(pidfile, fcntl.LOCK_EX)
+                result = subprocess.run(["bash", "-c", pidfile_function + 'database_pidfile "$1" running',
+                                         "bash", pid_path], timeout=5)
+                self.assertEqual(result.returncode, 0)
+            result = subprocess.run(["bash", "-c", pidfile_function + 'database_pidfile "$1" running',
+                                     "bash", pid_path], timeout=5)
+            self.assertEqual(result.returncode, 1)
+
+    def test_split_database_probes_require_a_responding_control_socket(self):
+        for component in ("nb", "sb"):
+            for mode in ("standalone", "clustered"):
+                with self.subTest(component=component, mode=mode):
+                    databases = {f"ovn{component}_db.db": mode}
+                    for socket_ready in (False, True):
+                        result, _ = self.run_healthcheck("192.0.2.1", databases, component,
+                                                         socket_ready=socket_ready)
+                        self.assertEqual(result.returncode == 0, socket_ready, result.stdout + result.stderr)
 
     def test_healthcheck_uses_database_model(self):
         standalone = {"ovnnb_db.db": "standalone\n", "ovnsb_db.db": "standalone\n"}

@@ -32,6 +32,56 @@ function db_name_for {
     esac
 }
 
+function database_pidfile {
+    # ovsdb-server holds a POSIX lock on its pidfile for its lifetime.
+    python3 - "$@" <<'PYCODE'
+import errno
+import fcntl
+import os
+import sys
+import time
+
+path, action = sys.argv[1:]
+deadline = time.monotonic() + 5
+try:
+    while True:
+        with open(path, "r+") as pidfile:
+            try:
+                fcntl.lockf(pidfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if action == "running":
+                    sys.exit(0)
+            else:
+                if action == "running":
+                    sys.exit(1)
+                if os.path.samestat(os.fstat(pidfile.fileno()), os.stat(path)):
+                    os.unlink(path)
+                    break
+        if time.monotonic() >= deadline:
+            sys.exit(f"Timed out waiting to clear {path}")
+        time.sleep(0.1)
+except FileNotFoundError:
+    sys.exit(1 if action == "running" else 0)
+PYCODE
+}
+
+function prepare_database_runtime {
+    local socket="$1"
+    local pidfile="$2"
+
+    # Only the database behind this role's control socket may be stopped.
+    # A numeric PID in a hostPath file can refer to a different pod process.
+    if [[ -S "$socket" ]] && ovn-appctl -T 5 -t "$socket" version >/dev/null 2>&1; then
+        ovn-appctl -T 5 -t "$socket" exit || return 1
+    fi
+
+    # Remove only an unlocked pidfile so ovn-ctl cannot skip startup when its
+    # stale PID happens to refer to another ovsdb-server.
+    database_pidfile "$pidfile" clear
+}
+
 function start_database {
     local db_type="$1"
     local db_name
@@ -97,13 +147,6 @@ function start_database {
         initialize_globals=true
     fi
 
-    # A component container can be restarted while the shared process
-    # namespace still contains the previous ovsdb-server. Stop that instance
-    # before creating a new listener, otherwise a stale plaintext listener can
-    # occupy the client port and make the configured TLS listener fail.
-    local stop_command="stop_${db_type}_ovsdb"
-    "$ovn_ctl" "$stop_command" >/dev/null 2>&1 || true
-
     echo "starting ${db_name} with component-local lifecycle"
     # shellcheck disable=SC2086
     "$ovn_ctl" $args "start_${db_type}_ovsdb" -- \
@@ -138,19 +181,18 @@ function start_database {
 }
 
 function wait_for_local_process {
-    local status_command="$1"
     echo "waiting for ${component} process"
     for _ in {1..60}; do
-        if "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
+        if "$@" >/dev/null 2>&1; then
             break
         fi
         sleep 1
     done
-    if ! "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
+    if ! "$@" >/dev/null 2>&1; then
         echo "${component} process did not become ready" >&2
         exit 1
     fi
-    while "$ovn_ctl" "$status_command" >/dev/null 2>&1; do
+    while "$@" >/dev/null 2>&1; do
         sleep 5
     done
     echo "${component} process exited" >&2
@@ -168,19 +210,15 @@ function wait_for_databases {
 }
 
 case "$component" in
-nb)
-    ovn_db_pre_start nb
-    start_database nb
+nb|sb)
+    db_socket="/var/run/ovn/ovn${component}_db.ctl"
+    db_pidfile="/var/run/ovn/ovn${component}_db.pid"
+    prepare_database_runtime "$db_socket" "$db_pidfile"
+    ovn_db_pre_start "$component"
+    start_database "$component"
     chmod 600 /etc/ovn/* 2>/dev/null || true
-    ovn-appctl -t /var/run/ovn/ovnnb_db.ctl ovsdb-server/memory-trim-on-compaction on || true
-    wait_for_local_process status_ovnnb
-    ;;
-sb)
-    ovn_db_pre_start sb
-    start_database sb
-    chmod 600 /etc/ovn/* 2>/dev/null || true
-    ovn-appctl -t /var/run/ovn/ovnsb_db.ctl ovsdb-server/memory-trim-on-compaction on || true
-    wait_for_local_process status_ovnsb
+    ovn-appctl -t "$db_socket" ovsdb-server/memory-trim-on-compaction on || true
+    wait_for_local_process database_pidfile "$db_pidfile" running
     ;;
 northd)
     wait_for_databases
@@ -195,7 +233,7 @@ northd)
     fi
     # shellcheck disable=SC2086
     "$ovn_ctl" $northd_args start_northd
-    wait_for_local_process status_northd
+    wait_for_local_process "$ovn_ctl" status_northd
     ;;
 manager)
     chmod 600 /etc/ovn/* 2>/dev/null || true
