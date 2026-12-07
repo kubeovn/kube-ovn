@@ -236,7 +236,7 @@ jobs:
             --mount "type=bind,source=$PWD/dist/images/tests/ovn-localport-arp.py,target=/ovn-localport-arp.py,readonly" \
             --entrypoint python3 \
             "kubeovn/kube-ovn-base:$(cat VERSION)-amd64-dpdk" \
-            -B /ovn-localport-arp.py
+            -B /ovn-localport-arp.py --skip-dnat-mac-rewrite
 
       - name: Upload dpdk base images to artifact
         if: steps.check.outputs.build-dpdk-base == 1
