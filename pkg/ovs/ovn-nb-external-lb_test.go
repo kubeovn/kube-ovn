@@ -44,6 +44,8 @@ func TestExternalLBLocalPort(t *testing.T) {
 	require.Equal(t, []string{"unknown"}, port.Addresses)
 	require.Empty(t, port.PortSecurity)
 	require.Equal(t, "true", port.Options[util.ExternalLBARPOption])
+	require.NoError(t, client.CreateBareLogicalSwitch("drifted"))
+	require.NoError(t, client.EnsureLogicalSwitchPortParent(name, "drifted"))
 	require.NoError(t, client.ReconcileExternalLBLocalPort("underlay", "uid", false))
 	port, err = client.GetLogicalSwitchPort(name, true)
 	require.NoError(t, err)
@@ -93,7 +95,7 @@ func TestExternalLBLocalPortNameMigration(t *testing.T) {
 	claimed.Type = ""
 	claimed.ExternalIDs = map[string]string{LogicalSwitchKey: subnet, "vendor": util.CniTypeName}
 	require.NoError(t, client.UpdateLogicalSwitchPort(&claimed, &claimed.Type, &claimed.ExternalIDs))
-	require.ErrorContains(t, client.deleteExternalLBLocalPort(subnet, legacy), "changed during reconciliation")
+	require.ErrorContains(t, client.deleteExternalLBLocalPort(legacy), "changed during reconciliation")
 	original, err = client.GetLogicalSwitchPort(legacyName, false)
 	require.NoError(t, err)
 	require.Equal(t, legacy.UUID, original.UUID)
