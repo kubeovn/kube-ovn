@@ -192,6 +192,25 @@ func TestVipAttachSubnetsPreservesNonLegacyLoadBalancers(t *testing.T) {
 	require.Equal(t, []string{foreign.UUID}, ls.LoadBalancer)
 }
 
+func TestVipAttachSubnetsUpdatesStaleAnnotationWhenOnlyDnatRemains(t *testing.T) {
+	const vpcName, dnatName = "vpc1", "vpc-vpc1-tcp-load"
+	vip := vipAttachTestVip("vip1", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: "old-subnet"})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{vipAttachTestVpc(vpcName, dnatName)}, Subnets: []*kubeovnv1.Subnet{vipAttachTestSubnet("home", vpcName)},
+		OvnDnatRules: []*kubeovnv1.OvnDnatRule{{Name: dnatName, UID: "dnat-uid"}},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	vips := ctrl.config.KubeOvnClient.KubeovnV1().Vips()
+	_, err = vips.Create(t.Context(), vip, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, ctrl.reconcileVipAttachSubnets(vip))
+	current, err := vips.Get(t.Context(), vip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, current.Annotations[util.VipAttachSubnetsAnnotation])
+}
+
 func Test_reconcileVipAttachSubnetsUsesServiceScopedLoadBalancer(t *testing.T) {
 	svc := vipAttachTestService("rule", "home")
 	vip := &kubeovnv1.Vip{

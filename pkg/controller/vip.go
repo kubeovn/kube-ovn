@@ -879,15 +879,14 @@ func vipAttachSubnets(vip *kubeovnv1.Vip) []string {
 }
 
 func (c *Controller) legacyVpcLoadBalancerAttachmentNames(vpc *kubeovnv1.Vpc) []string {
-	names := normalizeVipAttachSubnets([]string{
-		vpc.Status.TCPLoadBalancer,
-		vpc.Status.TCPSessionLoadBalancer,
-		vpc.Status.UDPLoadBalancer,
-		vpc.Status.UDPSessionLoadBalancer,
-		vpc.Status.SctpLoadBalancer,
-		vpc.Status.SctpSessionLoadBalancer,
+	regular, session := vpcLoadBalancerNames(vpc)
+	names := make([]string, 0, len(regular)+len(session))
+	for _, protocol := range []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP, corev1.ProtocolSCTP} {
+		names = append(names, regular[protocol], session[protocol])
+	}
+	return slices.DeleteFunc(normalizeVipAttachSubnets(names), func(name string) bool {
+		return c.legacyServiceLoadBalancerName(name) == ""
 	})
-	return slices.DeleteFunc(names, func(name string) bool { return c.legacyServiceLoadBalancerName(name) == "" })
 }
 
 func vipAddresses(vip *kubeovnv1.Vip) []string {
@@ -1075,28 +1074,30 @@ func (c *Controller) reconcileVipAttachSubnets(vip *kubeovnv1.Vip) error {
 		return err
 	}
 	c.enqueueServicesForVip(vip)
-	if len(legacyLBs) == 0 && len(serviceLBs) == 0 {
+	annotation := vip.Annotations[util.VipAttachSubnetsAnnotation]
+	hasLoadBalancers := len(legacyLBs) != 0 || len(serviceLBs) != 0
+	if !hasLoadBalancers && annotation == "" {
 		return nil
 	}
-
-	previous := vipAttachSubnets(vip)
 	desired := normalizeVipAttachSubnets(vip.Spec.AttachSubnets)
-	for _, subnet := range previous {
-		if slices.Contains(desired, subnet) || c.hasOtherVipAttachSubnet(vpc.Name, subnet, vip.Name) {
-			continue
+	if hasLoadBalancers {
+		for _, subnet := range vipAttachSubnets(vip) {
+			if slices.Contains(desired, subnet) || c.hasOtherVipAttachSubnet(vpc.Name, subnet, vip.Name) {
+				continue
+			}
+			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationDelete, serviceLBs, legacyLBs); err != nil {
+				return fmt.Errorf("failed to detach vpc %s load balancers from subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
+			}
 		}
-		if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationDelete, serviceLBs, legacyLBs); err != nil {
-			return fmt.Errorf("failed to detach vpc %s load balancers from subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
-		}
-	}
-	for _, subnet := range desired {
-		if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationInsert, serviceLBs, legacyLBs); err != nil {
-			return fmt.Errorf("failed to attach vpc %s load balancers to subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
+		for _, subnet := range desired {
+			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnet, ovsdb.MutateOperationInsert, serviceLBs, legacyLBs); err != nil {
+				return fmt.Errorf("failed to attach vpc %s load balancers to subnet %s for vip %s: %w", vpc.Name, subnet, vip.Name, err)
+			}
 		}
 	}
 
 	desiredAnnotation := strings.Join(desired, ",")
-	if vip.Annotations[util.VipAttachSubnetsAnnotation] == desiredAnnotation {
+	if annotation == desiredAnnotation {
 		return nil
 	}
 	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, util.VipAttachSubnetsAnnotation, desiredAnnotation)
