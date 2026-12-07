@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -616,11 +617,11 @@ func (c *Controller) AddDnatRule(vpcName, dnatName, externalIP, internalIP, exte
 	if err != nil {
 		return err
 	}
-	if loadBalancerHasForeignVendor(lb) {
+	if ovs.LoadBalancerHasForeignVendor(lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s belongs to vendor %q", dnatName, lb.ExternalIDs["vendor"])
 	}
 	owner := &kubeovnv1.OvnDnatRule{Name: dnatName, UID: types.UID(ownerUID)}
-	if ownerUID != "" && loadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(owner, vpcName, lb) {
+	if ownerUID != "" && ovs.LoadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(owner, vpcName, lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s is owned by another object", dnatName)
 	}
 	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
@@ -666,10 +667,10 @@ func (c *Controller) ensureDnatLoadBalancerOwner(dnat *kubeovnv1.OvnDnatRule, vp
 	if lb == nil || dnatLoadBalancerOwns(dnat, vpcName, lb) {
 		return nil
 	}
-	if loadBalancerHasForeignVendor(lb) {
+	if ovs.LoadBalancerHasForeignVendor(lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s belongs to vendor %q", dnat.Name, lb.ExternalIDs["vendor"])
 	}
-	if loadBalancerHasOwnerMetadata(lb) {
+	if ovs.LoadBalancerHasOwnerMetadata(lb) {
 		return fmt.Errorf("load balancer for ovn dnat %s is owned by another object", dnat.Name)
 	}
 	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
@@ -702,7 +703,7 @@ func (c *Controller) setDnatLoadBalancerCtFlush(name string) error {
 	if err != nil {
 		return err
 	}
-	if loadBalancerHasForeignVendor(lb) || lb.Options["ct_flush"] == "true" {
+	if ovs.LoadBalancerHasForeignVendor(lb) || lb.Options["ct_flush"] == "true" {
 		return nil
 	}
 	wait, err := dnatLoadBalancerSnapshotWait(lb, false)
@@ -738,11 +739,11 @@ func (c *Controller) deleteDnatLoadBalancer(dnat *kubeovnv1.OvnDnatRule) error {
 		})
 	}
 	vpcName := cmp.Or(dnat.Status.Vpc, dnat.Spec.Vpc)
-	if dnat.UID != "" && loadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(dnat, vpcName, lb) {
+	if dnat.UID != "" && ovs.LoadBalancerHasOwnerMetadata(lb) && !dnatLoadBalancerOwns(dnat, vpcName, lb) {
 		klog.Warningf("preserving load balancer %s: owner metadata does not match ovn dnat %s", lb.Name, dnat.Name)
 		return nil
 	}
-	if loadBalancerHasForeignVendor(lb) {
+	if ovs.LoadBalancerHasForeignVendor(lb) {
 		return c.deleteAppliedDnatVIPsFromForeignLoadBalancer(dnat, lb)
 	}
 

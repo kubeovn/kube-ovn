@@ -27,13 +27,13 @@ import (
 )
 
 const (
-	serviceLBOwnerExternalID = "kube-ovn.io/lb-owner-uid"
-	serviceLBOwnerKindID     = "kube-ovn.io/lb-owner-kind"
+	serviceLBOwnerExternalID = ovs.LoadBalancerOwnerUIDExternalID
+	serviceLBOwnerKindID     = ovs.LoadBalancerOwnerKindExternalID
 	serviceLBNamespaceID     = "kube-ovn.io/lb-owner-namespace"
-	serviceLBNameExternalID  = "kube-ovn.io/lb-owner-name"
+	serviceLBNameExternalID  = ovs.LoadBalancerOwnerNameExternalID
 	serviceLBVPCExternalID   = "kube-ovn.io/lb-vpc"
 	serviceLBScopeExternalID = "kube-ovn.io/lb-attachment-scope"
-	serviceLBVersionID       = "kube-ovn.io/service-lb-version"
+	serviceLBVersionID       = ovs.LoadBalancerOwnerVersionExternalID
 	serviceLBVersion         = "v1"
 	maxOVNLBSessionTimeout   = 65535
 	serviceTemplateVarRoot   = "kube_ovn_svc_"
@@ -42,18 +42,6 @@ const (
 	switchLBRuleLBOwnerKind = "switchlbrule"
 	routerLBRuleLBOwnerKind = "routerlbrule"
 )
-
-func loadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
-	return lb.ExternalIDs[serviceLBOwnerExternalID] != "" ||
-		lb.ExternalIDs[serviceLBOwnerKindID] != "" ||
-		lb.ExternalIDs[serviceLBNameExternalID] != "" ||
-		lb.ExternalIDs[serviceLBVersionID] != ""
-}
-
-func loadBalancerHasForeignVendor(lb *ovnnb.LoadBalancer) bool {
-	vendor := lb.ExternalIDs["vendor"]
-	return vendor != "" && vendor != util.CniTypeName
-}
 
 type serviceLBOwner struct {
 	kind      string
@@ -897,14 +885,16 @@ func (c *Controller) cleanupLegacyVpcLoadBalancers(vpc *kubeovnv1.Vpc) error {
 		if err != nil {
 			return fmt.Errorf("get legacy vpc load balancer %s: %w", name, err)
 		}
-		if lb != nil && len(lb.Vips) != 0 {
-			continue
-		}
 		if lb != nil {
-			if err := c.OVNNbClient.DeleteLoadBalancers(func(candidate *ovnnb.LoadBalancer) bool {
-				return candidate.Name == name
-			}); err != nil {
+			if len(lb.Vips) != 0 || ovs.LoadBalancerHasOwnerMetadata(lb) || ovs.LoadBalancerHasForeignVendor(lb) {
+				continue
+			}
+			deleted, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(lb)
+			if err != nil {
 				return fmt.Errorf("delete empty legacy vpc load balancer %s: %w", name, err)
+			}
+			if !deleted {
+				continue
 			}
 		}
 		cleared[field] = ""

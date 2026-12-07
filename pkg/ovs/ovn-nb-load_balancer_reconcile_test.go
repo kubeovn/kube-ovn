@@ -100,6 +100,47 @@ func TestReconcileResourceLoadBalancers(t *testing.T) {
 	require.Len(t, recorder.transactions, 1, "an unchanged resource must not submit another transaction")
 }
 
+func TestReconcileResourceLoadBalancersProtectsLegacyNameCollisions(t *testing.T) {
+	nbClient := newResourceLoadBalancerTestClient(t)
+	reconciliation := resourceLoadBalancerFixture(t, nbClient)
+	const vip = "10.96.0.10:80"
+	for _, tc := range []struct {
+		name        string
+		externalIDs map[string]string
+		vip         string
+	}{
+		{name: "dnat", externalIDs: map[string]string{"kube-ovn.io/lb-owner-kind": "ovndnatrule", "kube-ovn.io/lb-owner-uid": "dnat-uid"}, vip: vip},
+		{name: "partial-owner", externalIDs: map[string]string{"kube-ovn.io/lb-owner-name": "other"}},
+		{name: "foreign-vendor", externalIDs: map[string]string{"vendor": "other"}},
+	} {
+		require.NoError(t, nbClient.ReconcileLoadBalancer(LoadBalancerConfig{
+			Name: tc.name, Protocol: "tcp", ExternalIDs: tc.externalIDs,
+		}))
+		if tc.vip != "" {
+			require.NoError(t, nbClient.LoadBalancerAddVip(tc.name, tc.vip, "10.0.0.11:8080"))
+		}
+		reconciliation.VIPDeletions = append(reconciliation.VIPDeletions, TemplateVIPDeletion{LoadBalancer: tc.name, VIP: vip})
+		reconciliation.DeleteEmptyLoadBalancers = append(reconciliation.DeleteEmptyLoadBalancers, tc.name)
+	}
+	require.NoError(t, nbClient.CreateLoadBalancer("empty-legacy", "tcp"))
+	reconciliation.DeleteEmptyLoadBalancers = append(reconciliation.DeleteEmptyLoadBalancers, "empty-legacy")
+
+	require.NoError(t, nbClient.ReconcileLoadBalancers(reconciliation))
+	dnat, err := nbClient.GetLoadBalancer("dnat", false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{vip: "10.0.0.11:8080"}, dnat.Vips)
+	for _, name := range []string{"partial-owner", "foreign-vendor"} {
+		_, err := nbClient.GetLoadBalancer(name, false)
+		require.NoError(t, err)
+	}
+	legacy, err := nbClient.GetLoadBalancer("legacy", false)
+	require.NoError(t, err)
+	require.NotContains(t, legacy.Vips, vip)
+	emptyLegacy, err := nbClient.GetLoadBalancer("empty-legacy", true)
+	require.NoError(t, err)
+	require.Nil(t, emptyLegacy)
+}
+
 func TestResourceLoadBalancerAttachmentsGuardParentSnapshot(t *testing.T) {
 	nbClient := newResourceLoadBalancerTestClient(t)
 	reconciliation := resourceLoadBalancerFixture(t, nbClient)

@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -457,7 +458,7 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 				klog.Error(err)
 				return fmt.Errorf("get legacy load balancer %s for released Service VIP cleanup: %w", name, err)
 			}
-			if lb == nil || loadBalancerHasOwnerMetadata(lb) || loadBalancerHasForeignVendor(lb) {
+			if lb == nil || ovs.LoadBalancerHasOwnerMetadata(lb) || ovs.LoadBalancerHasForeignVendor(lb) {
 				continue
 			}
 			if lb.Protocol == nil && protocol != v1.ProtocolTCP || lb.Protocol != nil && !strings.EqualFold(*lb.Protocol, string(protocol)) {

@@ -1022,24 +1022,29 @@ func TestCleanupLegacyVpcLoadBalancersOnlyDeletesFixedEmptyLBs(t *testing.T) {
 	vpc := &kubeovnv1.Vpc{
 		Name: vpcName,
 		Status: kubeovnv1.VpcStatus{
-			TCPLoadBalancer: legacy.TCPLoadBalancer,
-			UDPLoadBalancer: "svc-hash-tcp-external",
+			TCPLoadBalancer:        legacy.TCPLoadBalancer,
+			UDPLoadBalancer:        "svc-hash-tcp-external",
+			TCPSessionLoadBalancer: legacy.TCPSessLoadBalancer,
+			UDPSessionLoadBalancer: legacy.UDPSessLoadBalancer,
+			SctpLoadBalancer:       legacy.SctpLoadBalancer,
 		},
 	}
 	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPLoadBalancer, true).Return(&ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer}, nil)
-	fake.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) error {
-		if !filter(&ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer}) {
-			t.Fatal("legacy fixed load balancer was not selected for deletion")
-		}
-		if filter(&ovnnb.LoadBalancer{Name: "svc-hash-tcp-external"}) {
-			t.Fatal("resource-scoped load balancer was selected as legacy")
-		}
-		return nil
-	})
+	empty := &ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer}
+	changed := &ovnnb.LoadBalancer{Name: legacy.SctpLoadBalancer}
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(empty.Name, true).Return(empty, nil)
+	fake.mockOvnClient.EXPECT().DeleteLoadBalancerIfUnchanged(empty).Return(true, nil)
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(changed.Name, true).Return(changed, nil)
+	fake.mockOvnClient.EXPECT().DeleteLoadBalancerIfUnchanged(changed).Return(false, nil)
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPSessLoadBalancer, true).Return(&ovnnb.LoadBalancer{
+		Name: legacy.TCPSessLoadBalancer, ExternalIDs: map[string]string{serviceLBOwnerKindID: "ovndnatrule"},
+	}, nil)
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.UDPSessLoadBalancer, true).Return(&ovnnb.LoadBalancer{
+		Name: legacy.UDPSessLoadBalancer, ExternalIDs: map[string]string{"vendor": "other"},
+	}, nil)
 
 	if err := fake.fakeController.cleanupLegacyVpcLoadBalancers(vpc); err != nil {
 		t.Fatal(err)
@@ -1051,8 +1056,13 @@ func TestCleanupLegacyVpcLoadBalancersOnlyDeletesFixedEmptyLBs(t *testing.T) {
 	if updated.Status.TCPLoadBalancer != "" {
 		t.Fatalf("legacy TCP load balancer status = %q, want empty", updated.Status.TCPLoadBalancer)
 	}
-	if updated.Status.UDPLoadBalancer != "svc-hash-tcp-external" {
-		t.Fatalf("non-legacy status field changed to %q", updated.Status.UDPLoadBalancer)
+	want := vpc.Status
+	want.TCPLoadBalancer = ""
+	if updated.Status.UDPLoadBalancer != want.UDPLoadBalancer ||
+		updated.Status.TCPSessionLoadBalancer != want.TCPSessionLoadBalancer ||
+		updated.Status.UDPSessionLoadBalancer != want.UDPSessionLoadBalancer ||
+		updated.Status.SctpLoadBalancer != want.SctpLoadBalancer {
+		t.Fatalf("cleanup changed a protected VPC status field: %+v", updated.Status)
 	}
 }
 

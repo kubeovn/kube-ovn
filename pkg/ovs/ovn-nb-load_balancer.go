@@ -23,6 +23,27 @@ import (
 
 const localExternalVIPKeyPrefix = "kube-ovn.io/local-external-vip/"
 
+const (
+	LoadBalancerOwnerUIDExternalID     = "kube-ovn.io/lb-owner-uid"
+	LoadBalancerOwnerKindExternalID    = "kube-ovn.io/lb-owner-kind"
+	LoadBalancerOwnerNameExternalID    = "kube-ovn.io/lb-owner-name"
+	LoadBalancerOwnerVersionExternalID = "kube-ovn.io/service-lb-version"
+)
+
+// LoadBalancerHasOwnerMetadata reports whether any owner identity is recorded.
+func LoadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
+	return lb.ExternalIDs[LoadBalancerOwnerUIDExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerKindExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerNameExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerVersionExternalID] != ""
+}
+
+// LoadBalancerHasForeignVendor reports whether another system manages the row.
+func LoadBalancerHasForeignVendor(lb *ovnnb.LoadBalancer) bool {
+	vendor := lb.ExternalIDs["vendor"]
+	return vendor != "" && vendor != util.CniTypeName
+}
+
 // LoadBalancerAttachment describes a logical switch mutation for a load
 // balancer migration transaction.
 type LoadBalancerAttachment struct {
@@ -951,39 +972,29 @@ func (c *OVNNbClient) DeleteLoadBalancers(filter func(lb *ovnnb.LoadBalancer) bo
 }
 
 // DeleteLoadBalancerIfUnchanged deletes the observed load balancer only when
-// its external IDs are still unchanged. The check and delete share one
-// transaction, so a row re-owned after it was listed is left alone.
+// its external IDs and VIPs are still unchanged.
 func (c *OVNNbClient) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalancer) (bool, error) {
 	externalIDs, err := ovsdb.NewOvsMap(observed.ExternalIDs)
 	if err != nil {
-		klog.Error(err)
 		return false, fmt.Errorf("convert external IDs of load balancer %s: %w", observed.UUID, err)
 	}
-	timeout := 0
-	byUUID := ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: observed.UUID})
-	wait := ovsdb.Operation{
-		Op:      ovsdb.OperationWait,
-		Table:   ovnnb.LoadBalancerTable,
-		Timeout: &timeout,
-		Where:   []ovsdb.Condition{byUUID},
-		Columns: []string{"external_ids"},
-		Until:   string(ovsdb.WaitConditionEqual),
-		Rows:    []ovsdb.Row{{"external_ids": externalIDs}},
+	vips, err := ovsdb.NewOvsMap(observed.Vips)
+	if err != nil {
+		return false, fmt.Errorf("convert VIPs of load balancer %s: %w", observed.UUID, err)
 	}
-	_, err = c.TransactResults(context.Background(), wait, ovsdb.Operation{
+	results, err := c.TransactResults(context.Background(), ovsdb.Operation{
 		Op:    ovsdb.OperationDelete,
 		Table: ovnnb.LoadBalancerTable,
-		Where: []ovsdb.Condition{byUUID},
+		Where: []ovsdb.Condition{
+			ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: observed.UUID}),
+			ovsdb.NewCondition("external_ids", ovsdb.ConditionEqual, externalIDs),
+			ovsdb.NewCondition("vips", ovsdb.ConditionEqual, vips),
+		},
 	})
 	if err != nil {
-		if _, ok := errors.AsType[*ovsdb.TimedOut](err); ok {
-			klog.Infof("load balancer %s changed since it was listed, skip deleting it", observed.UUID)
-			return false, nil
-		}
-		klog.Error(err)
 		return false, fmt.Errorf("delete load balancer %s if unchanged: %w", observed.UUID, err)
 	}
-	return true, nil
+	return results[0].Count != 0, nil
 }
 
 // DeleteLoadBalancer delete loadbalancer
