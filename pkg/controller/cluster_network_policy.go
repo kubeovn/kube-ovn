@@ -1083,9 +1083,9 @@ func shouldRecreateCnpACLs(oldCnp, newCnp *v1beta1.ClusterNetworkPolicy) bool {
 func (c *Controller) getCnpPriorityMaps(tier v1beta1.Tier) (map[int32]string, map[string]int32, error) {
 	switch tier {
 	case v1beta1.AdminTier:
-		return c.anpPrioNameMap, c.anpNamePrioMap, nil
+		return c.anpPrioNameMap, c.adminCnpNamePrioMap, nil
 	case v1beta1.BaselineTier:
-		return c.bnpPrioNameMap, c.bnpNamePrioMap, nil
+		return c.bnpPrioNameMap, c.baselineCnpNamePrioMap, nil
 	default:
 		return nil, nil, fmt.Errorf("unknown cnp tier %s", tier)
 	}
@@ -1116,18 +1116,12 @@ func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPoli
 
 // deleteCnpPriorityMapEntries deletes entries of a ClusterNetworkPolicy in the priority maps
 func (c *Controller) deleteCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy) error {
-	priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
-	if err != nil {
+	if _, _, err := c.getCnpPriorityMaps(cnp.Spec.Tier); err != nil {
 		return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
 	}
 
-	if existingName, exists := priorityNameMap[cnp.Spec.Priority]; exists && (existingName == cnp.Name || c.cnpsLister == nil) {
-		delete(priorityNameMap, cnp.Spec.Priority)
-		c.restoreCnpPriorityMapEntry(priorityNameMap, cnp.Spec.Tier, cnp.Spec.Priority)
-	}
-	delete(namePriorityMap, cnp.Name)
-
-	return nil
+	// The delete event can carry a tier or priority that was never reconciled.
+	return c.wipeCnpPriorityMapEntries(cnp)
 }
 
 // wipeCnpPriorityMapEntries removes a ClusterNetworkPolicy from every priority map in all tiers
@@ -1141,15 +1135,20 @@ func (c *Controller) wipeCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy
 			return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
 		}
 
-		// Only delete by priority when the CNP actually has an entry in this tier;
-		// otherwise the zero value 0 would wipe the entry of the CNP legitimately
-		// registered at priority 0 in this tier.
-		if priority, ok := namePriorityMap[cnp.Name]; ok {
-			if existingName, exists := priorityNameMap[priority]; exists && (existingName == cnp.Name || c.cnpsLister == nil) {
-				delete(priorityNameMap, priority)
-				c.restoreCnpPriorityMapEntry(priorityNameMap, tier, priority)
-			}
-			delete(namePriorityMap, cnp.Name)
+		priority, exists := namePriorityMap[cnp.Name]
+		if !exists {
+			continue
+		}
+		delete(namePriorityMap, cnp.Name)
+
+		// An ANP can have the same name as this CNP and own the shared entry.
+		legacyPriority, hasLegacyEntry := c.anpNamePrioMap[cnp.Name]
+		if tier == v1beta1.AdminTier && hasLegacyEntry && legacyPriority == priority {
+			continue
+		}
+		if priorityNameMap[priority] == cnp.Name {
+			delete(priorityNameMap, priority)
+			c.restoreCnpPriorityMapEntry(priorityNameMap, namePriorityMap, tier, priority)
 		}
 	}
 
@@ -1239,7 +1238,7 @@ func (c *Controller) isCnpName(name string, tier v1beta1.Tier) bool {
 	return true
 }
 
-func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, tier v1beta1.Tier, priority int32) {
+func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, namePriorityMap map[string]int32, tier v1beta1.Tier, priority int32) {
 	if c.cnpsLister == nil {
 		return
 	}
@@ -1249,7 +1248,7 @@ func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string
 		return
 	}
 	for _, cnp := range cnps {
-		if cnp.Spec.Tier == tier && cnp.Spec.Priority == priority {
+		if reconciledPriority, exists := namePriorityMap[cnp.Name]; exists && reconciledPriority == priority && cnp.Spec.Tier == tier && cnp.Spec.Priority == priority {
 			priorityNameMap[priority] = cnp.Name
 			return
 		}

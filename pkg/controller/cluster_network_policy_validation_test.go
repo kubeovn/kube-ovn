@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/keymutex"
@@ -30,7 +31,7 @@ func TestCnpRejectsUnsupportedRulesBeforeOVNChanges(t *testing.T) {
 			c.config.EnableDNSNameResolver = false
 			c.cnpKeyMutex = keymutex.NewHashed(1)
 			c.anpPrioNameMap = map[int32]string{55: "existing"}
-			c.anpNamePrioMap = map[string]int32{"existing": 55}
+			c.adminCnpNamePrioMap = map[string]int32{"existing": 55}
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			policy := &v1beta1.ClusterNetworkPolicy{
 				Name: "existing",
@@ -51,7 +52,7 @@ func TestCnpRejectsUnsupportedRulesBeforeOVNChanges(t *testing.T) {
 			// No OVN expectations: rejection must precede changes to either direction.
 			require.ErrorContains(t, c.handleAddCnp(policy.Name), tt.wantError)
 			require.Equal(t, map[int32]string{55: "existing"}, c.anpPrioNameMap)
-			require.Equal(t, map[string]int32{"existing": 55}, c.anpNamePrioMap)
+			require.Equal(t, map[string]int32{"existing": 55}, c.adminCnpNamePrioMap)
 		})
 	}
 }
@@ -85,7 +86,7 @@ func TestCnpPriorityMapRestoresSharedPriorityAfterDelete(t *testing.T) {
 	fake := newFakeController(t)
 	c := fake.fakeController
 	c.anpPrioNameMap = map[int32]string{10: "first"}
-	c.anpNamePrioMap = map[string]int32{"first": 10, "second": 10}
+	c.adminCnpNamePrioMap = map[string]int32{"first": 10, "second": 10}
 
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	first := &v1beta1.ClusterNetworkPolicy{
@@ -106,15 +107,77 @@ func TestCnpPriorityMapRestoresSharedPriorityAfterDelete(t *testing.T) {
 
 	// The informer removes the object before the delete queue handles it. The
 	// remaining CNP must become the representative for the shared priority.
-	require.NoError(t, indexer.Delete(second))
-	require.NoError(t, c.deleteCnpPriorityMapEntries(second))
+	deleted := second.DeepCopy()
+	deleted.Spec.Priority = 11
+	require.NoError(t, indexer.Update(deleted))
+	require.NoError(t, indexer.Delete(deleted))
+	require.NoError(t, c.deleteCnpPriorityMapEntries(deleted))
 	require.Equal(t, "first", c.anpPrioNameMap[10])
-	require.Equal(t, int32(10), c.anpNamePrioMap["first"])
-	_, exists := c.anpNamePrioMap["second"]
+	require.Equal(t, int32(10), c.adminCnpNamePrioMap["first"])
+	_, exists := c.adminCnpNamePrioMap["second"]
 	require.False(t, exists)
 
 	require.NoError(t, indexer.Delete(first))
 	require.NoError(t, c.deleteCnpPriorityMapEntries(first))
 	_, exists = c.anpPrioNameMap[10]
 	require.False(t, exists)
+}
+
+func TestCnpDeleteReleasesLastReconciledPriority(t *testing.T) {
+	for _, tier := range []v1beta1.Tier{v1beta1.AdminTier, v1beta1.BaselineTier} {
+		t.Run(string(tier), func(t *testing.T) {
+			fake := newFakeController(t)
+			c := fake.fakeController
+			c.cnpKeyMutex = keymutex.NewHashed(1)
+			c.anpPrioNameMap = make(map[int32]string)
+			c.adminCnpNamePrioMap = make(map[string]int32)
+			c.bnpPrioNameMap = make(map[int32]string)
+			c.baselineCnpNamePrioMap = make(map[string]int32)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			c.cnpsLister = cnplister.NewClusterNetworkPolicyLister(indexer)
+
+			original := &v1beta1.ClusterNetworkPolicy{
+				Name: "original",
+				Spec: v1beta1.ClusterNetworkPolicySpec{Tier: v1beta1.AdminTier, Priority: 10},
+			}
+			require.NoError(t, indexer.Add(original))
+			require.NoError(t, c.updateCnpPriorityMapEntries(original))
+
+			deleted := original.DeepCopy()
+			deleted.Spec.Tier = tier
+			deleted.Spec.Priority = 11
+			require.NoError(t, indexer.Update(deleted))
+			require.NoError(t, indexer.Delete(deleted))
+			// The queued update observes NotFound and leaves the last reconciled index intact.
+			require.NoError(t, c.handleAddCnp(deleted.Name))
+
+			fake.mockOvnClient.EXPECT().DeletePortGroup("original").Return(nil)
+			fake.mockOvnClient.EXPECT().ListPortGroups(gomock.Any()).Return(nil, nil)
+			fake.mockOvnClient.EXPECT().DeleteAddressSets(gomock.Any()).Return(nil).Times(2)
+			require.NoError(t, c.handleDeleteCnp(deleted))
+
+			candidate := original.DeepCopy()
+			candidate.Name = "candidate"
+			require.NoError(t, c.validateCnpConfig(candidate))
+			require.NotContains(t, c.anpPrioNameMap, int32(10))
+			require.NotContains(t, c.adminCnpNamePrioMap, original.Name)
+		})
+	}
+}
+
+func TestCnpPriorityCleanupPreservesSameNameAnp(t *testing.T) {
+	c := &Controller{
+		anpPrioNameMap:      map[int32]string{10: "shared"},
+		anpNamePrioMap:      map[string]int32{"shared": 10},
+		adminCnpNamePrioMap: map[string]int32{"shared": 10},
+	}
+	deleted := &v1beta1.ClusterNetworkPolicy{
+		Name: "shared",
+		Spec: v1beta1.ClusterNetworkPolicySpec{Tier: v1beta1.BaselineTier, Priority: 11},
+	}
+
+	require.NoError(t, c.deleteCnpPriorityMapEntries(deleted))
+	require.Empty(t, c.adminCnpNamePrioMap)
+	require.Equal(t, map[int32]string{10: "shared"}, c.anpPrioNameMap)
+	require.Equal(t, map[string]int32{"shared": 10}, c.anpNamePrioMap)
 }

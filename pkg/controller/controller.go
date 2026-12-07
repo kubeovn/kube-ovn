@@ -74,13 +74,14 @@ type Controller struct {
 	// Legacy workers leave it nil and retain their existing ownership path.
 	subnetRuntimeFence func(context.Context) error
 
-	ipam             *ovnipam.IPAM
-	namedPort        *NamedPort
-	anpPrioNameMap   map[int32]string
-	anpNamePrioMap   map[string]int32
-	bnpPrioNameMap   map[int32]string
-	bnpNamePrioMap   map[string]int32
-	priorityMapMutex sync.RWMutex
+	ipam                   *ovnipam.IPAM
+	namedPort              *NamedPort
+	anpPrioNameMap         map[int32]string
+	anpNamePrioMap         map[string]int32
+	bnpPrioNameMap         map[int32]string
+	adminCnpNamePrioMap    map[string]int32
+	baselineCnpNamePrioMap map[string]int32
+	priorityMapMutex       sync.RWMutex
 
 	OVNNbClient ovs.NbClient
 	OVNSbClient ovs.SbClient
@@ -1254,7 +1255,8 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		controller.anpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
 		controller.anpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 		controller.bnpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
-		controller.bnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.adminCnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.baselineCnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 	}
 
 	if config.EnableDNSNameResolver {
