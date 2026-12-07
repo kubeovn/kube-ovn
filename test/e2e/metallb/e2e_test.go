@@ -754,7 +754,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		env.l2Advertisement, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
 		framework.ExpectNoError(err)
 		waitVIPNodeFromService(f, serviceName, noBackendNode, time.Minute)
-		framework.ExpectEqual(localport.checkTraffic(), noBackendNode)
+		localport.checkBackendlessTraffic(noBackendNode, subnetName)
 
 		ginkgo.By("Restoring the legacy mode and removing the local interfaces")
 		modified = env.subnet.DeepCopy()
