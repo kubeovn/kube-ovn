@@ -17,7 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	kubeinformers "k8s.io/client-go/informers"
@@ -75,16 +74,13 @@ type Controller struct {
 	// Legacy workers leave it nil and retain their existing ownership path.
 	subnetRuntimeFence func(context.Context) error
 
-	ipam                   *ovnipam.IPAM
-	namedPort              *NamedPort
-	anpPrioNameMap         map[int32]string
-	anpNamePrioMap         map[string]int32
-	bnpPrioNameMap         map[int32]string
-	adminCnpNamePrioMap    map[string]int32
-	adminCnpUIDMap         map[string]types.UID
-	baselineCnpNamePrioMap map[string]int32
-	baselineCnpUIDMap      map[string]types.UID
-	priorityMapMutex       sync.RWMutex
+	ipam              *ovnipam.IPAM
+	namedPort         *NamedPort
+	anpPrioNameMap    map[int32]string
+	anpNamePrioMap    map[string]int32
+	bnpPrioNameMap    map[int32]string
+	cnpPriorityByName map[string]cnpPriorityEntry
+	priorityMapMutex  sync.RWMutex
 
 	OVNNbClient ovs.NbClient
 	OVNSbClient ovs.SbClient
@@ -1258,10 +1254,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		controller.anpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
 		controller.anpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 		controller.bnpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
-		controller.adminCnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
-		controller.adminCnpUIDMap = make(map[string]types.UID, maxPriorityPerMap)
-		controller.baselineCnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
-		controller.baselineCnpUIDMap = make(map[string]types.UID, maxPriorityPerMap)
+		controller.cnpPriorityByName = make(map[string]cnpPriorityEntry, maxPriorityPerMap)
 	}
 
 	if config.EnableDNSNameResolver {
