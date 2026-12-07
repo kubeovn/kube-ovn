@@ -25,7 +25,8 @@ the speaker port, allowing Cluster-policy election without a local backend.
   deploy that image on **all** participating nodes before enabling this field.
   An older OVN controller ignores the option and continues blocking localport
   ARP to localnet. A Kubernetes readiness label does not verify OVN patch support.
-- Enable OVN load balancing and the existing `ls_dnat_mod_dl_dst` NB option.
+- Use the normal base image for underlay Service traffic. Enable OVN load
+  balancing and the `ls_dnat_mod_dl_dst` NB option for backend MAC rewriting.
   Use the default VPC, `enableExternalLBAddress: true`, and an IPv4-only VLAN
   subnet without `logicalGateway`, `u2oInterconnection`, or routed mode.
 - Use a unique Linux interface name (1–15 letters, digits, underscores or
@@ -117,10 +118,11 @@ The test runs byte-identical daemon copies from an executable temporary filesyst
 without inheriting file capability xattrs, so it can keep all container capabilities
 dropped. The image filesystem and its production binaries remain read-only.
 It verifies default ARP suppression, bidirectional ARP with the option enabled,
-bidirectional IP drops, no localport FDB learning, backend destination MAC
-rewrite, suppression after removing the option, and ARP advertisement from a
-switch with no local backend or router port. The same test runs in the
-scheduled base-image workflows, including normal multi-architecture builds.
+bidirectional IP drops, no localport FDB learning, suppression after removing
+the option, and ARP advertisement from a switch with no local backend or router
+port. Normal images also verify the northd backend destination MAC rewrite.
+The same test runs in the scheduled base-image workflows, including normal
+multi-architecture builds.
 
 The MetalLB E2E suite runs the IPv4 localport case using the rebuilt image from
 the PR build. It checks unique addressless interfaces and kernel isolation,

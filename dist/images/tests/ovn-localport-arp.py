@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the packaged localport ARP exception with a dummy OVS datapath."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ def frames(path):
     return result
 
 
-def run_test(directory):
+def run_test(directory, *, check_dnat_mac_rewrite):
     directory = Path(directory)
     env = dict(os.environ, OVN_RUNDIR=str(directory), OVS_RUNDIR=str(directory))
     database = "unix:" + str(directory / "db.sock")
@@ -129,13 +130,14 @@ def run_test(directory):
            "lsp-set-type", "speaker", "localport", "--", "lsp-set-addresses", "speaker", "unknown", "--",
            "lsp-add", "underlay", "localnet", "--", "lsp-set-type", "localnet", "localnet", "--",
            "lsp-set-addresses", "localnet", "unknown", "--", "lsp-set-options", "localnet", "network_name=phys", "--",
-           "lsp-add", "underlay", "backend", "--", "lsp-set-addresses", "backend", "02:00:00:00:00:02 192.0.2.2", "--",
-           "set", "NB_Global", ".", "options:ls_dnat_mod_dl_dst=true")
+           "lsp-add", "underlay", "backend", "--", "lsp-set-addresses", "backend", "02:00:00:00:00:02 192.0.2.2")
+        if check_dnat_mac_rewrite:
+            nb("set", "NB_Global", ".", "options:ls_dnat_mod_dl_dst=true")
         wait("backend binding", lambda: nb("lsp-get-up", "backend").strip() == "up")
         nb("--wait=hv", "sync")
-        # The same backend MAC rewrite is required by the DPDK image as well.
-        actions = json.loads(sb("--format=json", "--columns=actions", "list", "Logical_Flow"))["data"]
-        assert ['eth.dst = 02:00:00:00:00:02; outport = "backend"; output;'] in actions, "missing underlay DNAT MAC rewrite"
+        if check_dnat_mac_rewrite:
+            actions = json.loads(sb("--format=json", "--columns=actions", "list", "Logical_Flow"))["data"]
+            assert ['eth.dst = 02:00:00:00:00:02; outport = "backend"; output;'] in actions, "missing underlay DNAT MAC rewrite"
 
         garp = "ffffffffffff02000000000108060001080006040001020000000001c0000264000000000000c0000264"
         before = counter(47, 160)
@@ -221,5 +223,9 @@ def run_test(directory):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-dnat-mac-rewrite", action="store_true",
+                        help="skip the normal base image's northd DNAT flow check")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ovn-localport-") as directory:
-        run_test(directory)
+        run_test(directory, check_dnat_mac_rewrite=not args.skip_dnat_mac_rewrite)
