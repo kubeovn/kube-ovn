@@ -111,6 +111,9 @@ func TestReconcileResourceLoadBalancersProtectsLegacyNameCollisions(t *testing.T
 	}{
 		{name: "dnat", externalIDs: map[string]string{"kube-ovn.io/lb-owner-kind": "ovndnatrule", "kube-ovn.io/lb-owner-uid": "dnat-uid"}, vip: vip},
 		{name: "partial-owner", externalIDs: map[string]string{"kube-ovn.io/lb-owner-name": "other"}},
+		{name: "partial-namespace", externalIDs: map[string]string{"kube-ovn.io/lb-owner-namespace": "other"}},
+		{name: "partial-vpc", externalIDs: map[string]string{"kube-ovn.io/lb-vpc": "other"}},
+		{name: "partial-scope", externalIDs: map[string]string{"kube-ovn.io/lb-attachment-scope": "logical-router"}},
 		{name: "foreign-vendor", externalIDs: map[string]string{"vendor": "other"}},
 	} {
 		require.NoError(t, nbClient.ReconcileLoadBalancer(LoadBalancerConfig{
@@ -129,7 +132,7 @@ func TestReconcileResourceLoadBalancersProtectsLegacyNameCollisions(t *testing.T
 	dnat, err := nbClient.GetLoadBalancer("dnat", false)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{vip: "10.0.0.11:8080"}, dnat.Vips)
-	for _, name := range []string{"partial-owner", "foreign-vendor"} {
+	for _, name := range []string{"partial-owner", "partial-namespace", "partial-vpc", "partial-scope", "foreign-vendor"} {
 		_, err := nbClient.GetLoadBalancer(name, false)
 		require.NoError(t, err)
 	}
@@ -249,6 +252,26 @@ func TestReconcileResourceLoadBalancersRejectsStaleSnapshot(t *testing.T) {
 	tcp, err := nbClient.GetLoadBalancer("tcp", false)
 	require.NoError(t, err)
 	require.Equal(t, "keep", tcp.ExternalIDs["concurrent"], "retry must preserve the concurrent metadata update")
+}
+
+func TestReconcileResourceLoadBalancersRejectsRenamedLegacyRow(t *testing.T) {
+	nbClient := newResourceLoadBalancerTestClient(t)
+	reconciliation := resourceLoadBalancerFixture(t, nbClient)
+	ops, err := nbClient.resourceLoadBalancerOps(reconciliation)
+	require.NoError(t, err)
+	legacy, err := nbClient.GetLoadBalancer("legacy", false)
+	require.NoError(t, err)
+	legacy.Name = "renamed"
+	require.NoError(t, nbClient.UpdateLoadBalancer(legacy, &legacy.Name))
+
+	require.Error(t, nbClient.Transact("stale-legacy-lb", ops))
+	current, err := nbClient.GetLoadBalancer("renamed", false)
+	require.NoError(t, err)
+	require.Equal(t, legacy.Vips, current.Vips)
+	require.NoError(t, nbClient.ReconcileLoadBalancers(reconciliation))
+	current, err = nbClient.GetLoadBalancer("renamed", false)
+	require.NoError(t, err)
+	require.Equal(t, legacy.Vips, current.Vips)
 }
 
 func TestReconcileResourceLoadBalancersRetainsChangedHealthCheck(t *testing.T) {

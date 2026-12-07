@@ -271,6 +271,12 @@ func (c *Controller) deleteServiceLoadBalancerState(service *vpcService, service
 		for _, names := range []map[v1.Protocol]string{regular, session} {
 			plan.batch.DeleteEmptyLoadBalancers = append(plan.batch.DeleteEmptyLoadBalancers, slices.Collect(maps.Values(names))...)
 		}
+	} else {
+		for _, names := range []map[v1.Protocol]string{regular, session} {
+			for protocol, name := range names {
+				names[protocol] = c.legacyServiceLoadBalancerName(name)
+			}
+		}
 	}
 	for _, ip := range getVipIps(service.Svc) {
 		if slices.ContainsFunc(services, func(svc *v1.Service) bool { return slices.Contains(util.ServiceClusterIPs(*svc), ip) }) {

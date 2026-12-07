@@ -24,18 +24,29 @@ import (
 const localExternalVIPKeyPrefix = "kube-ovn.io/local-external-vip/"
 
 const (
-	LoadBalancerOwnerUIDExternalID     = "kube-ovn.io/lb-owner-uid"
-	LoadBalancerOwnerKindExternalID    = "kube-ovn.io/lb-owner-kind"
-	LoadBalancerOwnerNameExternalID    = "kube-ovn.io/lb-owner-name"
-	LoadBalancerOwnerVersionExternalID = "kube-ovn.io/service-lb-version"
+	LoadBalancerOwnerUIDExternalID        = "kube-ovn.io/lb-owner-uid"
+	LoadBalancerOwnerKindExternalID       = "kube-ovn.io/lb-owner-kind"
+	LoadBalancerOwnerNamespaceExternalID  = "kube-ovn.io/lb-owner-namespace"
+	LoadBalancerOwnerNameExternalID       = "kube-ovn.io/lb-owner-name"
+	LoadBalancerVPCExternalID             = "kube-ovn.io/lb-vpc"
+	LoadBalancerAttachmentScopeExternalID = "kube-ovn.io/lb-attachment-scope"
+	LoadBalancerOwnerVersionExternalID    = "kube-ovn.io/service-lb-version"
 )
 
-// LoadBalancerHasOwnerMetadata reports whether any owner identity is recorded.
+// LoadBalancerHasOwnerMetadata reports whether any part of ownership is recorded.
 func LoadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
 	return lb.ExternalIDs[LoadBalancerOwnerUIDExternalID] != "" ||
 		lb.ExternalIDs[LoadBalancerOwnerKindExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerNamespaceExternalID] != "" ||
 		lb.ExternalIDs[LoadBalancerOwnerNameExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerVPCExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerAttachmentScopeExternalID] != "" ||
 		lb.ExternalIDs[LoadBalancerOwnerVersionExternalID] != ""
+}
+
+// LoadBalancerAllowsLegacyCleanup checks the metadata of a candidate legacy row.
+func LoadBalancerAllowsLegacyCleanup(lb *ovnnb.LoadBalancer) bool {
+	return !LoadBalancerHasOwnerMetadata(lb) && !LoadBalancerHasForeignVendor(lb)
 }
 
 // LoadBalancerHasForeignVendor reports whether another system manages the row.
@@ -972,27 +983,28 @@ func (c *OVNNbClient) DeleteLoadBalancers(filter func(lb *ovnnb.LoadBalancer) bo
 }
 
 // DeleteLoadBalancerIfUnchanged deletes the observed load balancer only when
-// its external IDs and VIPs are still unchanged.
+// its name, external IDs, and VIPs are still unchanged.
 func (c *OVNNbClient) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalancer) (bool, error) {
 	externalIDs, err := ovsdb.NewOvsMap(observed.ExternalIDs)
 	if err != nil {
-		return false, fmt.Errorf("convert external IDs of load balancer %s: %w", observed.UUID, err)
+		return false, logFmt("convert external IDs of load balancer %s: %w", observed.UUID, err)
 	}
 	vips, err := ovsdb.NewOvsMap(observed.Vips)
 	if err != nil {
-		return false, fmt.Errorf("convert VIPs of load balancer %s: %w", observed.UUID, err)
+		return false, logFmt("convert VIPs of load balancer %s: %w", observed.UUID, err)
 	}
 	results, err := c.TransactResults(context.Background(), ovsdb.Operation{
 		Op:    ovsdb.OperationDelete,
 		Table: ovnnb.LoadBalancerTable,
 		Where: []ovsdb.Condition{
 			ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: observed.UUID}),
+			ovsdb.NewCondition("name", ovsdb.ConditionEqual, observed.Name),
 			ovsdb.NewCondition("external_ids", ovsdb.ConditionEqual, externalIDs),
 			ovsdb.NewCondition("vips", ovsdb.ConditionEqual, vips),
 		},
 	})
 	if err != nil {
-		return false, fmt.Errorf("delete load balancer %s if unchanged: %w", observed.UUID, err)
+		return false, logFmt("delete load balancer %s if unchanged: %w", observed.UUID, err)
 	}
 	return results[0].Count != 0, nil
 }

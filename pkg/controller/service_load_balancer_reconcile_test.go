@@ -431,6 +431,43 @@ func TestServiceLoadBalancerReconciliationPreservesAffinityFields(t *testing.T) 
 	}
 }
 
+func TestServiceLoadBalancerMigrationPreservesDnatBeforeOwnerBackfill(t *testing.T) {
+	ctrl, nb, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	const vip = "10.96.0.10:80"
+	ctrl.config.ClusterTCPLoadBalancer = "cluster-tcp-loadbalancer"
+	ctrl.config.ClusterTCPSessionLoadBalancer = "cluster-tcp-session-loadbalancer"
+	legacy := ctrl.GenVpcLoadBalancer("vpc")
+	vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{
+		TCPLoadBalancer: legacy.TCPLoadBalancer, TCPSessionLoadBalancer: legacy.TCPSessLoadBalancer,
+	}}))
+	ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+	dnats := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	require.NoError(t, dnats.Add(&kubeovnv1.OvnDnatRule{
+		Name: legacy.TCPLoadBalancer, UID: "dnat-owner",
+		Status: kubeovnv1.OvnDnatRuleStatus{Ready: true, Vpc: "vpc", V4Ip: "10.96.0.10"},
+	}))
+	ctrl.ovnDnatRulesLister = kubeovnlister.NewOvnDnatRuleLister(dnats)
+	require.NoError(t, nb.CreateLoadBalancer(legacy.TCPLoadBalancer, "tcp"))
+	require.NoError(t, nb.LoadBalancerAddVip(legacy.TCPLoadBalancer, vip, "10.0.0.3:8080"))
+	require.NoError(t, nb.LogicalRouterUpdateLoadBalancers("vpc", ovsdb.MutateOperationInsert, legacy.TCPLoadBalancer))
+	require.NoError(t, nb.CreateLoadBalancer(legacy.TCPSessLoadBalancer, "tcp"))
+	require.NoError(t, nb.LoadBalancerAddVip(legacy.TCPSessLoadBalancer, vip, "10.0.0.2:8080"))
+	// Keep a second VIP so this test exercises migration independently of empty-row cleanup.
+	require.NoError(t, nb.LoadBalancerAddVip(legacy.TCPSessLoadBalancer, "10.96.0.99:80", "10.0.0.9:8080"))
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	dnatLB, err := nb.GetLoadBalancer(legacy.TCPLoadBalancer, false)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.3:8080", dnatLB.Vips[vip])
+	legacyLB, err := nb.GetLoadBalancer(legacy.TCPSessLoadBalancer, false)
+	require.NoError(t, err)
+	require.NotContains(t, legacyLB.Vips, vip)
+	scopedLB, err := nb.GetLoadBalancer(serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBInternalTraffic), false)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.2:8080", scopedLB.Vips[vip])
+}
+
 func TestDeleteServiceLoadBalancerStateCleansEmptyLegacyLoadBalancers(t *testing.T) {
 	for _, kind := range []string{serviceLBOwnerKind, switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
 		t.Run(kind, func(t *testing.T) {

@@ -291,10 +291,17 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerIfUnchanged() {
 	require.NoError(t, err)
 	require.Contains(t, remaining.Vips, "10.96.0.10:80")
 
+	renamed := *remaining
+	renamed.Name = lbName + "-renamed"
+	require.NoError(t, nbClient.UpdateLoadBalancer(&renamed, &renamed.Name))
 	deleted, err = nbClient.DeleteLoadBalancerIfUnchanged(remaining)
 	require.NoError(t, err)
+	require.False(t, deleted, "a renamed row must survive deletion planned under its old name")
+
+	deleted, err = nbClient.DeleteLoadBalancerIfUnchanged(&renamed)
+	require.NoError(t, err)
 	require.True(t, deleted)
-	remaining, err = nbClient.GetLoadBalancer(lbName, true)
+	remaining, err = nbClient.GetLoadBalancer(renamed.Name, true)
 	require.NoError(t, err)
 	require.Nil(t, remaining)
 }

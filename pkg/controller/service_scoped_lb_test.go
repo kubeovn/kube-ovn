@@ -2,21 +2,27 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
 	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -1064,6 +1070,24 @@ func TestCleanupLegacyVpcLoadBalancersOnlyDeletesFixedEmptyLBs(t *testing.T) {
 		updated.Status.SctpLoadBalancer != want.SctpLoadBalancer {
 		t.Fatalf("cleanup changed a protected VPC status field: %+v", updated.Status)
 	}
+}
+
+func TestCleanupLegacyVpcLoadBalancersChecksVpcVersion(t *testing.T) {
+	const vpcName = "test-vpc"
+	fake := newFakeController(t)
+	ctrl := fake.fakeController
+	legacy := ctrl.GenVpcLoadBalancer(vpcName)
+	vpc := &kubeovnv1.Vpc{Name: vpcName, ResourceVersion: "7", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacy.TCPLoadBalancer}}
+	client := kubeovnfake.NewSimpleClientset(vpc)
+	ctrl.config.KubeOvnClient = client
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPLoadBalancer, true).Return(nil, nil)
+	client.PrependReactor("patch", "vpcs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patch := action.(k8stesting.PatchAction)
+		require.Equal(t, "status", patch.GetSubresource())
+		require.JSONEq(t, `{"metadata":{"resourceVersion":"7"},"status":{"tcpLoadBalancer":""}}`, string(patch.GetPatch()))
+		return true, nil, apierrors.NewConflict(kubeovnv1.Resource("vpcs"), vpcName, errors.New("VPC changed"))
+	})
+	require.True(t, apierrors.IsConflict(ctrl.cleanupLegacyVpcLoadBalancers(vpc)))
 }
 
 func TestDeleteServiceScopedLoadBalancers(t *testing.T) {

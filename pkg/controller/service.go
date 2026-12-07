@@ -458,7 +458,7 @@ func (c *Controller) deleteReleasedServiceVIPs(update *updateSvcObject) error {
 				klog.Error(err)
 				return fmt.Errorf("get legacy load balancer %s for released Service VIP cleanup: %w", name, err)
 			}
-			if lb == nil || ovs.LoadBalancerHasOwnerMetadata(lb) || ovs.LoadBalancerHasForeignVendor(lb) {
+			if lb == nil || !ovs.LoadBalancerAllowsLegacyCleanup(lb) {
 				continue
 			}
 			if lb.Protocol == nil && protocol != v1.ProtocolTCP || lb.Protocol != nil && !strings.EqualFold(*lb.Protocol, string(protocol)) {

@@ -29,10 +29,10 @@ import (
 const (
 	serviceLBOwnerExternalID = ovs.LoadBalancerOwnerUIDExternalID
 	serviceLBOwnerKindID     = ovs.LoadBalancerOwnerKindExternalID
-	serviceLBNamespaceID     = "kube-ovn.io/lb-owner-namespace"
+	serviceLBNamespaceID     = ovs.LoadBalancerOwnerNamespaceExternalID
 	serviceLBNameExternalID  = ovs.LoadBalancerOwnerNameExternalID
-	serviceLBVPCExternalID   = "kube-ovn.io/lb-vpc"
-	serviceLBScopeExternalID = "kube-ovn.io/lb-attachment-scope"
+	serviceLBVPCExternalID   = ovs.LoadBalancerVPCExternalID
+	serviceLBScopeExternalID = ovs.LoadBalancerAttachmentScopeExternalID
 	serviceLBVersionID       = ovs.LoadBalancerOwnerVersionExternalID
 	serviceLBVersion         = "v1"
 	maxOVNLBSessionTimeout   = 65535
@@ -409,14 +409,32 @@ func (c *Controller) legacyVpcLoadBalancerNames(vpc *kubeovnv1.Vpc) (map[v1.Prot
 	for protocol, name := range regular {
 		if name != expectedRegular[protocol] {
 			regular[protocol] = ""
+			continue
 		}
+		regular[protocol] = c.legacyServiceLoadBalancerName(name)
 	}
 	for protocol, name := range session {
 		if name != expectedSession[protocol] {
 			session[protocol] = ""
+			continue
 		}
+		session[protocol] = c.legacyServiceLoadBalancerName(name)
 	}
 	return regular, session
+}
+
+// A DNAT rule can own a row named like a legacy Service load balancer before
+// its worker backfills owner metadata. Keep that candidate untouched during upgrade.
+func (c *Controller) legacyServiceLoadBalancerName(name string) string {
+	if name == "" || c.ovnDnatRulesLister == nil {
+		return name
+	}
+	if _, err := c.ovnDnatRulesLister.Get(name); k8serrors.IsNotFound(err) {
+		return name
+	} else if err != nil {
+		klog.Errorf("check whether legacy load balancer %s belongs to an OVN DNAT rule: %v", name, err)
+	}
+	return ""
 }
 
 func (c *Controller) ensureServiceScopedLB(svc *v1.Service, protocol v1.Protocol, family string) (string, error) {
@@ -886,7 +904,7 @@ func (c *Controller) cleanupLegacyVpcLoadBalancers(vpc *kubeovnv1.Vpc) error {
 			return fmt.Errorf("get legacy vpc load balancer %s: %w", name, err)
 		}
 		if lb != nil {
-			if len(lb.Vips) != 0 || ovs.LoadBalancerHasOwnerMetadata(lb) || ovs.LoadBalancerHasForeignVendor(lb) {
+			if len(lb.Vips) != 0 || !ovs.LoadBalancerAllowsLegacyCleanup(lb) {
 				continue
 			}
 			deleted, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(lb)
@@ -902,7 +920,11 @@ func (c *Controller) cleanupLegacyVpcLoadBalancers(vpc *kubeovnv1.Vpc) error {
 	if len(cleared) == 0 {
 		return nil
 	}
-	body, err := jsonv2.Marshal(map[string]any{"status": cleared})
+	patch := map[string]any{"status": cleared}
+	if vpc.ResourceVersion != "" {
+		patch["metadata"] = map[string]string{"resourceVersion": vpc.ResourceVersion}
+	}
+	body, err := jsonv2.Marshal(patch)
 	if err != nil {
 		return fmt.Errorf("marshal legacy load balancer status patch for vpc %s: %w", vpc.Name, err)
 	}
