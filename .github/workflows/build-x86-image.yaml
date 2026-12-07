@@ -3152,9 +3152,11 @@ jobs:
         run: docker load --input kube-ovn.tar
 
       - name: Create Talos cluster
+        env:
+          TALOS_USE_SKOPEO: 'true'
         run: |
           pipx install jinjanator
-          make talos-init-${{ matrix.ip-family }} TALOS_USE_SKOPEO=true
+          make talos-init-${{ matrix.ip-family }}
           kubectl describe node
 
       - name: Install Kube-OVN
