@@ -138,7 +138,7 @@ func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName
 			}
 		}
 
-		if err := configurePodRoutes(routes, containerLink.Attrs().Index); err != nil {
+		if err := configureCustomPodRoutes(routes, containerLink.Attrs().Index, netlink.RouteReplace); err != nil {
 			return err
 		}
 
@@ -215,37 +215,63 @@ func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName
 	return finalRoutes, err
 }
 
-func configurePodRoutes(routes []request.Route, linkIndex int) error {
-	// A gateway can be reachable through another route in the same list.
-	// Install link-scope routes first so Linux can resolve those gateways.
-	for _, withGateway := range []bool{false, true} {
-		for _, r := range routes {
-			if (r.Gateway != "") != withGateway {
-				continue
+func configureCustomPodRoutes(routes []request.Route, linkIndex int, replaceRoute func(*netlink.Route) error) error {
+	parsed := make([]netlink.Route, len(routes))
+	for i, r := range routes {
+		route := &parsed[i]
+		route.LinkIndex = linkIndex
+		if r.Destination != "" {
+			_, dst, err := net.ParseCIDR(r.Destination)
+			if err != nil {
+				return fmt.Errorf("invalid route destination %s: %w", r.Destination, err)
 			}
+			route.Dst = dst
+		}
+		if r.Gateway != "" {
+			route.Gw = net.ParseIP(r.Gateway)
+			if route.Gw == nil {
+				return fmt.Errorf("invalid route gateway %s", r.Gateway)
+			}
+		} else if route.Dst != nil {
+			route.Scope = netlink.SCOPE_LINK
+		}
+	}
 
-			route := netlink.Route{LinkIndex: linkIndex}
-			if r.Destination != "" {
-				_, dst, err := net.ParseCIDR(r.Destination)
-				if err != nil {
-					return fmt.Errorf("invalid route destination %s: %w", r.Destination, err)
+	for i := range parsed {
+		route := &parsed[i]
+		err := replaceRoute(route)
+		if route.Gw != nil && (errors.Is(err, unix.ENETUNREACH) || errors.Is(err, unix.EHOSTUNREACH)) {
+			if onLink := findOnLinkRoute(parsed[i+1:], route.Gw); onLink != nil {
+				if err := replaceRoute(onLink); err != nil {
+					return fmt.Errorf("failed to add on-link route %s: %w", onLink.Dst, err)
 				}
-				route.Dst = dst
+				// Still apply the on-link route at its declared position. Routes
+				// with the same destination must retain their replacement order.
+				err = replaceRoute(route)
 			}
-			if withGateway {
-				route.Gw = net.ParseIP(r.Gateway)
-				if route.Gw == nil {
-					return fmt.Errorf("invalid route gateway %s", r.Gateway)
-				}
-			} else if route.Dst != nil {
-				route.Scope = netlink.SCOPE_LINK
-			}
-			if err := netlink.RouteReplace(&route); err != nil {
-				return fmt.Errorf("failed to add route %+v: %w", r, err)
-			}
+		}
+		if err != nil {
+			return fmt.Errorf("failed to add route %+v: %w", routes[i], err)
 		}
 	}
 	return nil
+}
+
+func findOnLinkRoute(routes []netlink.Route, gateway net.IP) *netlink.Route {
+	var match *netlink.Route
+	longestPrefix := -1
+	for i := range routes {
+		route := &routes[i]
+		if route.Gw != nil || route.Dst == nil || !route.Dst.Contains(gateway) {
+			continue
+		}
+		prefix, _ := route.Dst.Mask.Size()
+		if prefix > longestPrefix {
+			match = route
+			longestPrefix = prefix
+		}
+	}
+	return match
 }
 
 func (csh executionHandler) configureDpdkNic(podName, podNamespace, provider, netns, containerID, ifName, _ string, _ int, ip, _, ingress, egress, ingressBurst, egressBurst, shortSharedDir, socketName, socketConsumption string) error {

@@ -591,7 +591,7 @@ var _ = framework.SerialDescribe("[group:multus]", func() {
 		nadIPv4Gateway, nadIPv6Gateway := util.SplitStringIP(subnet.Spec.Gateway)
 		ipv4RouteDst, ipv6RouteDst := util.SplitStringIP(routeDst)
 		ipv4RouteGw, ipv6RouteGw := util.SplitStringIP(routeGw)
-		routes := make([]request.Route, 0, 4)
+		routes := make([]request.Route, 0, 8)
 		if f.HasIPv4() {
 			routes = append(routes, request.Route{Gateway: nadIPv4Gateway})
 			routes = append(routes, request.Route{Destination: ipv4RouteDst, Gateway: ipv4RouteGw})
@@ -599,6 +599,22 @@ var _ = framework.SerialDescribe("[group:multus]", func() {
 		if f.HasIPv6() {
 			routes = append(routes, request.Route{Gateway: nadIPv6Gateway})
 			routes = append(routes, request.Route{Destination: ipv6RouteDst, Gateway: ipv6RouteGw})
+		}
+		var dependentRoutes []request.Route
+		if !f.VersionPriorTo(1, 18) {
+			if f.HasIPv4() {
+				dependentRoutes = append(dependentRoutes,
+					request.Route{Destination: "198.18.0.0/24"},
+					request.Route{Destination: "198.19.0.0/24", Gateway: "198.18.0.1"},
+				)
+			}
+			if f.HasIPv6() {
+				dependentRoutes = append(dependentRoutes,
+					request.Route{Destination: "2001:db8:200::/64", Gateway: "2001:db8:100::1"},
+					request.Route{Destination: "2001:db8:100::/64"},
+				)
+			}
+			routes = append(routes, dependentRoutes...)
 		}
 
 		ginkgo.By("Creating network attachment definition " + nadName)
@@ -650,10 +666,18 @@ var _ = framework.SerialDescribe("[group:multus]", func() {
 
 		ginkgo.By("Validating pod routes")
 		actualRoutes := make([]request.Route, 0, len(podRoutes))
+		var attachmentRoutes []request.Route
 		for _, r := range podRoutes {
 			if r.Gateway != "" || r.Dst != "" {
-				actualRoutes = append(actualRoutes, request.Route{Destination: r.Dst, Gateway: r.Gateway})
+				route := request.Route{Destination: r.Dst, Gateway: r.Gateway}
+				actualRoutes = append(actualRoutes, route)
+				if r.Dev == "net1" {
+					attachmentRoutes = append(attachmentRoutes, route)
+				}
 			}
+		}
+		for _, route := range dependentRoutes {
+			framework.ExpectContainElement(attachmentRoutes, route)
 		}
 		ipv4CIDR, ipv6CIDR := util.SplitStringIP(pod.Annotations[util.CidrAnnotation])
 		ipv4Gateway, ipv6Gateway := util.SplitStringIP(pod.Annotations[util.GatewayAnnotation])
