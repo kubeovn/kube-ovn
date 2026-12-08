@@ -291,6 +291,7 @@ jobs:
 
       - name: Unit test
         run: |
+          python3 hack/test-ovn-central-runtime.py
           python3 hack/test-ovn-db-mode.py
           python3 hack/test-ovn-db-check.py
           bash dist/images/init-vpc-egress-gateway_test.sh
