@@ -189,7 +189,7 @@ var _ = framework.SerialDescribe("[group:pod]", func() {
 		subnetClient.CreateSync(framework.MakeSubnet(subnetName, "", cidr, "", "", "", nil, nil, []string{namespaceName}))
 		pod := framework.MakePod(namespaceName, podName, nil, map[string]string{
 			util.RoutesAnnotation: string(routes),
-		}, f.KubeOVNImage, []string{"sleep", "infinity"}, nil)
+		}, framework.AgnhostImage, nil, nil)
 		pod = podClient.CreateSync(pod)
 
 		ginkgo.By("Checking the on-link route and the route using its next hop")
