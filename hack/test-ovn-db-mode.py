@@ -210,7 +210,7 @@ esac
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        ENABLE_OVN_LEADER_CHECK="false" if ic and component == "manager" else "true",
                        DEBUG_WRAPPER="valgrind", PREVIOUS_SOCKET_READY=str(previous_socket_ready).lower(),
-                       PREVIOUS_EXIT_FAILS=str(previous_exit_fails).lower(), ENABLE_BIND_LOCAL_IP="true",
+                       PREVIOUS_EXIT_FAILS=str(previous_exit_fails).lower(), ENABLE_BIND_LOCAL_IP=str(ic).lower(),
                        TS_NAME="ts", PROTOCOL="ipv4", TS_CIDR="",
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
             with socket.socket(socket.AF_UNIX) as control:
@@ -328,6 +328,8 @@ esac
                         else:
                             self.assertEqual(exits, [])
                         self.assertIn(f"start_{command_prefix}{component}_ovsdb", commands)
+                        if not ic:
+                            self.assertIn(f"--db-{component}-addr=[::]", commands)
                         self.assertIn("sleep 1\n", commands)
                         self.assertNotIn("sleep 5\n", commands)
 
