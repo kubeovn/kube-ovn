@@ -677,6 +677,23 @@ func TestReleaseOwnedAddressByNicKeepsMACUsedByDifferentIP(t *testing.T) {
 	require.Equal(t, "default/retained", allocator.Subnets[subnet].MacToPod[mac])
 }
 
+func TestReleaseOwnedAddressByNicKeepsMACWithoutSharedIP(t *testing.T) {
+	const subnet, mac = "subnet", "02:00:00:00:00:11"
+	allocator := NewIPAM()
+	require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := allocator.GetStaticAddress("retained", "retained", "192.0.2.2", new(mac), subnet, false)
+	require.NoError(t, err)
+	_, _, _, err = allocator.GetStaticAddress("deleted", "deleted", "192.0.2.3", new(mac), subnet, false)
+	require.NoError(t, err)
+
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("deleted", "deleted", subnet, "192.0.2.3", "", mac))
+	_, _, _, err = allocator.GetStaticAddress("new", "new", "192.0.2.4", new(mac), subnet, true)
+	require.ErrorIs(t, err, ErrConflict)
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("retained", "retained", subnet, "192.0.2.2", "", mac))
+	_, _, _, err = allocator.GetStaticAddress("new", "new", "192.0.2.4", new(mac), subnet, true)
+	require.NoError(t, err)
+}
+
 func TestMacOnlySubnet(t *testing.T) {
 	ipam := NewIPAM()
 	macOnlySubnetName := "macOnlySubnet"

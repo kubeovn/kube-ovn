@@ -37,6 +37,7 @@ type Subnet struct {
 	V6IPToPod    map[string]string
 	NicToMac     map[string]string
 	MacToPod     map[string]string
+	sharedMACs   map[string]struct{}
 	PodToNicList map[string][]string
 	V4Gw         string
 	V6Gw         string
@@ -200,9 +201,10 @@ func (s *Subnet) GetStaticMac(podName, nicName, mac string, checkConflict bool) 
 	if mac == "" {
 		return nil
 	}
+	owner, allocated := s.MacToPod[mac]
 	if checkConflict {
-		if p, ok := s.MacToPod[mac]; ok && p != podName {
-			klog.Errorf("mac %s has been allocated to pod %s", mac, p)
+		if allocated && owner != podName {
+			klog.Errorf("mac %s has been allocated to pod %s", mac, owner)
 			return ErrConflict
 		}
 		// Check if static MAC conflicts with gateway MAC
@@ -210,10 +212,21 @@ func (s *Subnet) GetStaticMac(podName, nicName, mac string, checkConflict bool) 
 			klog.Errorf("static MAC %s conflicts with gateway MAC", mac)
 			return ErrConflict
 		}
+	} else if allocated && owner != podName {
+		// Only unchecked allocations can share a MAC across owners.
+		if s.sharedMACs == nil {
+			s.sharedMACs = make(map[string]struct{})
+		}
+		s.sharedMACs[mac] = struct{}{}
 	}
 	s.MacToPod[mac] = podName
 	s.NicToMac[nicName] = mac
 	return nil
+}
+
+func (s *Subnet) deleteMACOwner(mac string) {
+	delete(s.MacToPod, mac)
+	delete(s.sharedMACs, mac)
 }
 
 func (s *Subnet) pushPodNic(podName, nicName string) {
@@ -614,7 +627,7 @@ func (s *Subnet) releaseV4Addr(podName, nicName string) {
 		mac = m
 		if _, hasV6 := s.V6NicToIP[nicName]; !hasV6 {
 			delete(s.NicToMac, nicName)
-			delete(s.MacToPod, mac)
+			s.deleteMACOwner(mac)
 		}
 	}
 	var changed bool
@@ -663,7 +676,7 @@ func (s *Subnet) releaseV6Addr(podName, nicName string) {
 		mac = m
 		if _, hasV4 := s.V4NicToIP[nicName]; !hasV4 {
 			delete(s.NicToMac, nicName)
-			delete(s.MacToPod, mac)
+			s.deleteMACOwner(mac)
 		}
 	}
 	var changed bool
@@ -707,7 +720,7 @@ func (s *Subnet) releaseAddr(podName, nicName string) {
 	}
 	if mac, ok := s.NicToMac[nicName]; ok {
 		delete(s.NicToMac, nicName)
-		delete(s.MacToPod, mac)
+		s.deleteMACOwner(mac)
 	}
 }
 
@@ -749,6 +762,7 @@ func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4,
 	}
 	v4, v6, mac := s.V4NicToIP[nicName], s.V6NicToIP[nicName], s.NicToMac[nicName]
 	v4Owners, v6Owners, macOwner := s.V4IPToPod[v4.String()], s.V6IPToPod[v6.String()], s.MacToPod[mac]
+	_, sharedMAC := s.sharedMACs[mac]
 	ownsV4 := v4 != nil && slices.Contains(strings.Split(v4Owners, ","), podName)
 	ownsV6 := v6 != nil && slices.Contains(strings.Split(v6Owners, ","), podName)
 	if !ownsV4 {
@@ -786,15 +800,18 @@ func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4,
 		// The reverse MAC index records one owner even when several NICs use the MAC.
 		if macOwner == podName && !s.hasMACOnOtherNIC(podName, nicName, mac) {
 			macOwner = cmp.Or(v4MACOwner, v6MACOwner)
-			if macOwner == "" && (strings.Contains(v4Owners, ",") || strings.Contains(v6Owners, ",")) {
-				// A migration can share the IP and MAC with different NICs.
+			if macOwner == "" && sharedMAC {
+				// Other owners may still use the MAC with a different address.
 				macOwner = s.findOtherMACOwner(podName, mac)
 			}
 		}
 		if macOwner == "" {
-			delete(s.MacToPod, mac)
+			s.deleteMACOwner(mac)
 		} else {
 			s.MacToPod[mac] = macOwner
+			if sharedMAC {
+				s.sharedMACs[mac] = struct{}{}
+			}
 		}
 	}
 	s.popPodNic(podName, nicName)

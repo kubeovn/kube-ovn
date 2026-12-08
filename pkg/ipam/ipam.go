@@ -455,7 +455,7 @@ func (ipam *IPAM) AddOrUpdateSubnet(name, cidrStr, gw string, excludeIps []strin
 		for nicName, mac := range subnet.NicToMac {
 			if subnet.V4NicToIP[nicName] == nil && subnet.V6NicToIP[nicName] == nil {
 				delete(subnet.NicToMac, nicName)
-				delete(subnet.MacToPod, mac)
+				subnet.deleteMACOwner(mac)
 			}
 		}
 		return nil
@@ -733,7 +733,7 @@ func (ipam *IPAM) RenewNicMac(subnetName, podName, nicName string) (string, erro
 	}
 
 	if oldMac, ok := subnet.NicToMac[nicName]; ok {
-		delete(subnet.MacToPod, oldMac)
+		subnet.deleteMACOwner(oldMac)
 		delete(subnet.NicToMac, nicName)
 	}
 	return subnet.GetRandomMac(podName, nicName), nil

@@ -709,13 +709,17 @@ func ipCRMatchesLSP(ip *kubeovnv1.IP, lsp ovnnb.LogicalSwitchPort) bool {
 func deleteOrphanIPCR(ctx context.Context, ips kubeovnclient.IPInterface, observed *kubeovnv1.IP) (*kubeovnv1.IP, error) {
 	var deleted *kubeovnv1.IP
 	current := observed
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	retriable := func(err error) bool {
+		return k8serrors.IsConflict(err) || k8serrors.IsServiceUnavailable(err) ||
+			k8serrors.IsTimeout(err) || k8serrors.IsServerTimeout(err) || k8serrors.IsTooManyRequests(err)
+	}
+	err := retry.OnError(retry.DefaultBackoff, retriable, func() error {
 		if current == nil {
-			var err error
-			current, err = ips.Get(ctx, observed.Name, metav1.GetOptions{})
+			latest, err := ips.Get(ctx, observed.Name, metav1.GetOptions{})
 			if err != nil {
 				return err
 			}
+			current = latest
 			if !sameIPCRAllocation(observed, current) || current.Labels[util.IPReservedLabel] == "true" {
 				return nil
 			}

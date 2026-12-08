@@ -1480,6 +1480,40 @@ func TestMarkAndCleanLSPHandlesIPVersionConflict(t *testing.T) {
 	}
 }
 
+func TestMarkAndCleanLSPRetriesUnavailableIPDelete(t *testing.T) {
+	const portName = "vm.default"
+	ip := &kubeovnv1.IP{
+		Name: portName, UID: "orphan-uid", ResourceVersion: "10",
+		Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "shared-subnet", IPAddress: "192.0.2.2"},
+	}
+	ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
+	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(ip.Spec.Subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := ctrl.ipam.GetStaticAddress("default/vm", portName, ip.Spec.IPAddress, nil, ip.Spec.Subnet, true)
+	require.NoError(t, err)
+	port := ovnnb.LogicalSwitchPort{Name: portName, ExternalIDs: map[string]string{"pod": "default/vm"}}
+	lastNoPodLSP.Insert(observedLSPAllocation(port))
+	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{port}, nil)
+	nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(&port).Return(true, nil)
+
+	client := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
+	attempts := 0
+	client.PrependReactor("delete", "ips", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		preconditions := action.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		require.Equal(t, &metav1.Preconditions{UID: &ip.UID, ResourceVersion: &ip.ResourceVersion}, preconditions)
+		attempts++
+		if attempts == 1 {
+			return true, nil, k8serrors.NewServiceUnavailable("temporary API outage")
+		}
+		return false, nil, nil
+	})
+	require.NoError(t, ctrl.markAndCleanLSP())
+	require.Equal(t, 2, attempts)
+	_, err = client.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err), "expected stale IP CR to be deleted, got %v", err)
+	_, _, _, found := ctrl.ipam.GetPodAddressByNic("default/vm", portName, ip.Spec.Subnet)
+	require.False(t, found)
+}
+
 func TestMarkAndCleanLSPSweepErrors(t *testing.T) {
 	errBoom := errors.New("boom")
 	ip := &kubeovnv1.IP{Name: "orphan", Spec: kubeovnv1.IPSpec{Subnet: util.DefaultSubnet}}

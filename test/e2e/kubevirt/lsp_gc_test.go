@@ -95,17 +95,22 @@ var _ = framework.SerialDescribe("[group:kubevirt] VM port garbage collection", 
 		reusePort := ovs.PodNameToPortName(reuse.Name, namespace, util.OvnProvider)
 		framework.ExpectEqual(ips.Get(reusePort).Spec.IPAddress, attachmentIP.Spec.IPAddress)
 
-		ginkgo.By("Verifying IPAM still rejects a request for the retained VM address")
-		conflict := framework.MakePod(namespace, "conflict-"+framework.RandomSuffix(), nil, map[string]string{
-			util.LogicalSwitchAnnotation: subnetName,
-			util.IPAddressAnnotation:     primaryIP.Spec.IPAddress,
-		}, "", nil, nil)
-		ginkgo.DeferCleanup(pods.DeleteSync, conflict.Name)
-		pods.Create(conflict)
-		events := f.EventClient().WaitToHaveEvent(util.KindPod, conflict.Name, corev1.EventTypeWarning, "AcquireAddressFailed", "kube-ovn-controller", "")
-		framework.ExpectTrue(slices.ContainsFunc(events, func(event corev1.Event) bool {
-			return strings.Contains(event.Message, ipam.ErrConflict.Error())
-		}), "expected an IPAM address conflict, got %v", events)
+		for _, reservation := range []struct{ name, annotation, value string }{
+			{"IP", util.IPAddressAnnotation, primaryIP.Spec.IPAddress},
+			{"MAC", util.MacAddressAnnotation, primaryIP.Spec.MacAddress},
+		} {
+			ginkgo.By("Verifying IPAM rejects a request for the retained VM " + reservation.name)
+			conflict := framework.MakePod(namespace, "conflict-"+framework.RandomSuffix(), nil, map[string]string{
+				util.LogicalSwitchAnnotation: subnetName,
+				reservation.annotation:       reservation.value,
+			}, "", nil, nil)
+			ginkgo.DeferCleanup(pods.DeleteSync, conflict.Name)
+			pods.Create(conflict)
+			events := f.EventClient().WaitToHaveEvent(util.KindPod, conflict.Name, corev1.EventTypeWarning, "AcquireAddressFailed", "kube-ovn-controller", "")
+			framework.ExpectTrue(slices.ContainsFunc(events, func(event corev1.Event) bool {
+				return strings.Contains(event.Message, ipam.ErrConflict.Error())
+			}), "expected an IPAM %s conflict, got %v", reservation.name, events)
+		}
 	})
 })
 
