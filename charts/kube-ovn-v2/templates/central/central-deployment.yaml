@@ -197,9 +197,6 @@ spec:
             timeoutSeconds: 45
       nodeSelector:
         kubernetes.io/os: "linux"
-        {{- if not .Values.central.hcp.enabled }}
-        {{ .Values.masterNodesLabels | toYaml | nindent 8 }}
-        {{- end }}
       volumes:
         {{- if .Values.central.hcp.enabled }}
         - name: run-ovn
