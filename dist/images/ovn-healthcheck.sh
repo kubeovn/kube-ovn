@@ -36,11 +36,9 @@ nb|sb)
     db_file="/etc/ovn/ovn${component}_db.db"
     ctl_socket="/var/run/ovn/ovn${component}_db.ctl"
     if ovsdb-tool db-is-standalone "$db_file"; then
-        storage=$(ovn-appctl -t "$ctl_socket" ovsdb-server/get-db-storage-status "$db_name")
-        if [[ -z "$storage" || "$storage" == *inconsistent* ]]; then
-            echo "${db_name} health check failed: invalid storage status: ${storage}"
-            exit 1
-        fi
+        # shellcheck disable=SC1091
+        source /kube-ovn/ovn-db-runtime.sh
+        check_database_storage "$db_name" "$ctl_socket"
     else
         check_cluster_status "$db_name" "$ctl_socket"
     fi

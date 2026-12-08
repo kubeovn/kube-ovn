@@ -43,7 +43,7 @@ function prepare_database_runtime {
 
     # Only the database behind this role's control socket may be stopped.
     # A numeric PID in a hostPath file can refer to a different pod process.
-    if [[ -S "$socket" ]] && ovn-appctl -T 5 -t "$socket" version >/dev/null 2>&1; then
+    if [[ -S "$socket" ]] && ovn-appctl -T 5 -t "$socket" version >/dev/null; then
         # The server can exit after the version probe or close the connection
         # before replying. Its pidfile lock still gates recovery and startup.
         ovn-appctl -T 5 -t "$socket" exit || echo "Could not confirm shutdown through $socket; checking $pidfile" >&2
@@ -52,6 +52,17 @@ function prepare_database_runtime {
     # Remove only an unlocked pidfile so ovn-ctl cannot skip startup when its
     # stale PID happens to refer to another ovsdb-server.
     database_pidfile "$pidfile" clear
+}
+
+function check_database_storage {
+    local db_name="$1"
+    local socket="$2"
+    local storage
+    storage=$(ovn-appctl -t "$socket" ovsdb-server/get-db-storage-status "$db_name") || return 1
+    if [[ "$storage" != "status: ok" ]]; then
+        echo "${db_name} health check failed: ${storage:-empty storage status}" >&2
+        return 1
+    fi
 }
 
 function wait_for_local_process {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real central startup branches with sandboxed process stubs."""
+"""Exercise Central and IC database startup and probes with sandboxed stubs."""
 
 import fcntl
 import os
@@ -10,126 +10,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class DatabaseModeTest(unittest.TestCase):
-    def test_ic_component_probe_requires_storage_status(self):
-        for component, db_name in (("nb", "OVN_IC_Northbound"), ("sb", "OVN_IC_Southbound")):
-            for storage, expected in (("consistent", 0), ("inconsistent", 1), ("", 1), ("unreachable", 1)):
-                with self.subTest(component=component, storage=storage):
-                    script = (ROOT / "dist/images/ovn-ic-healthcheck.sh").read_text()
-                    stubs = '''ovsdb-tool() {
-    [[ "$1" == db-is-standalone && "$2" == "/etc/ovn/ovn_ic_${OVN_IC_COMPONENT}_db.db" ]]
-}
-ovn-appctl() {
-    [[ "$1" == -t && "$2" == "/var/run/ovn/ovn_ic_${OVN_IC_COMPONENT}_db.ctl" &&
-        "$3" == ovsdb-server/get-db-storage-status && "$4" == "$DB_NAME" &&
-        "$STORAGE_STATUS" != unreachable ]] || return 1
-    echo "$STORAGE_STATUS"
-}
-'''
-                    env = dict(os.environ, OVN_IC_COMPONENT=component, STORAGE_STATUS=storage, DB_NAME=db_name)
-                    result = subprocess.run(["bash", "-c", stubs + script], env=env,
-                                            capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-
-    def test_ic_database_restarts_with_the_configured_listener(self):
-        for component, port in (("nb", 6645), ("sb", 6646)):
-            for pod_ip in ("192.0.2.1", "2001:db8::1"):
-                for ssl in (False, True):
-                    with self.subTest(component=component, pod_ip=pod_ip, ssl=ssl):
-                        result, commands, _ = self.run_start("", ssl, component=component, ic=True,
-                                                             pod_ip=pod_ip, previous_socket_ready=True)
-                        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-                        self.assertEqual(f"--remote=pssl:{port}:[{pod_ip}]" in commands, ssl)
-                        self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in commands, not ssl)
-                        shutdown = f"/ovn_ic_{component}_db.ctl exit"
-                        self.assertLess(commands.index(shutdown), commands.index(f"start_ic_{component}_ovsdb"))
-
-    def test_ic_manager_waits_for_the_nb_socket(self):
-        for socket_ready in (False, True):
-            with self.subTest(socket_ready=socket_ready):
-                result, commands, _ = self.run_start("", ssl=True, component="manager", ic=True,
-                                                     previous_socket_ready=socket_ready)
-                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-                self.assertRegex(commands, r"ovn-appctl -T 1 -t \S+/ovn_ic_nb_db\.ctl version")
-                self.assertEqual("ts-add ts" in commands, socket_ready)
-                if socket_ready:
-                    self.assertIn("--private-key=/var/run/tls/key", commands)
-
-    def run_healthcheck(self, addresses, databases, component="all", socket_ready=True):
-        with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
-            root = Path(tmp)
-            db_dir = root / "db"
-            run_dir = root / "run"
-            bin_dir = root / "bin"
-            for directory in (db_dir, run_dir, bin_dir):
-                directory.mkdir()
-            for name, content in databases.items():
-                (db_dir / name).write_text(content)
-            log = root / "commands"
-            log.touch()
-            stub = '''#!/usr/bin/env bash
-set -euo pipefail
-name=${0##*/}
-printf '%s %s\\n' "$name" "$*" >> "$COMMAND_LOG"
-case "$name" in
-    ovn-ctl)
-        case "$1" in
-            status_northd) ;;
-            status_ovnnb|status_ovnsb) echo running ;;
-        esac ;;
-    ovsdb-tool)
-        case "$1" in
-            db-is-standalone) [[ $(cat "$2") == standalone ]] ;;
-            db-is-clustered) [[ $(cat "$2") == clustered ]] ;;
-        esac ;;
-    ovn-appctl)
-        [[ "$SOCKET_READY" == true ]] || exit 1
-        if [[ "$*" == *cluster/status* ]]; then
-            echo 'Status: cluster'
-            echo 'Role: leader'
-        else
-            echo 'status: ok'
-        fi ;;
-esac
-'''
-            for name in ("ovn-ctl", "ovsdb-tool", "ovn-appctl"):
-                executable = bin_dir / name
-                executable.write_text(stub)
-                executable.chmod(0o755)
-            script = (ROOT / "dist/images" / "ovn-healthcheck.sh").read_text()
-            replacements = {
-                "/kube-ovn/ovn-db-check.py": str(ROOT / "dist/images/ovn-db-check.py"),
-                "/usr/share/ovn/scripts/ovn-ctl": f"{bin_dir}/ovn-ctl",
-                "/etc/ovn": str(db_dir),
-                "/var/run/ovn": str(run_dir),
-            }
-            for old, new in replacements.items():
-                script = script.replace(old, new)
-            healthcheck = root / "ovn-healthcheck.sh"
-            healthcheck.write_text(script)
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
-                       COMMAND_LOG=str(log), NODE_IPS=addresses, OVN_CENTRAL_COMPONENT=component,
-                       SOCKET_READY=str(socket_ready).lower())
-            result = subprocess.run(["bash", str(healthcheck)], env=env,
-                                    capture_output=True, text=True, timeout=10)
-            return result, log.read_text()
-
-    def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
-                  previous_socket_ready=None, ic=False, pod_ip=None, previous_exit_fails=False):
-        with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
-            root = Path(tmp)
-            db_dir = root / "db"
-            run_dir = root / "run"
-            bin_dir = root / "bin"
-            for directory in (db_dir, run_dir, bin_dir):
-                directory.mkdir()
-            for name, content in (databases or {}).items():
-                (db_dir / name).write_text(content)
-            log = root / "commands"
-            log.touch()
-            stub = '''#!/usr/bin/env bash
+STARTUP_STUB = '''#!/usr/bin/env bash
 set -euo pipefail
 name=${0##*/}
 printf '%s %s\\n' "$name" "$*" >> "$COMMAND_LOG"
@@ -166,7 +47,10 @@ case "$name" in
         fi ;;
     ovn-appctl)
         if [[ "${*: -1}" == version ]]; then
-            [[ "$PREVIOUS_SOCKET_READY" == true ]]
+            if [[ "$PREVIOUS_SOCKET_READY" != true ]]; then
+                echo "could not query previous database control socket" >&2
+                exit 1
+            fi
         elif [[ "${*: -1}" == exit && "$PREVIOUS_EXIT_FAILS" == true ]]; then
             echo "previous database already closed its control socket" >&2
             exit 1
@@ -179,9 +63,126 @@ case "$name" in
     sleep|tail) exit 75 ;;
 esac
 '''
-            for name in ("ovn-ctl", "ovsdb-tool", "ovsdb-client", "ovn-nbctl", "ovn-sbctl", "ovn-ic-nbctl", "ovn-appctl", "kube-ovn-leader-checker", "getent", "kube-ovn-tls-reload.sh", "sleep", "tail"):
+
+
+class DatabaseModeTest(unittest.TestCase):
+    def test_split_standalone_probes_require_healthy_storage(self):
+        for ic, prefix in ((False, "ovn"), (True, "ovn_ic_")):
+            for component, suffix in (("nb", "Northbound"), ("sb", "Southbound")):
+                databases = {f"{prefix}{component}_db.db": "standalone"}
+                db_name = f"OVN_IC_{suffix}" if ic else f"OVN_{suffix}"
+                for storage in ("status: ok", "status: inconsistent data", "status: I/O error", "", None):
+                    with self.subTest(ic=ic, component=component, storage=storage):
+                        result, commands = self.run_healthcheck("", databases, component, ic=ic,
+                                                               socket_ready=storage is not None, storage=storage or "")
+                        self.assertEqual(result.returncode == 0, storage == "status: ok",
+                                         result.stdout + result.stderr)
+                        self.assertRegex(commands, rf"ovn-appctl -t \S+/{prefix}{component}_db\.ctl "
+                                                    rf"ovsdb-server/get-db-storage-status {db_name}\n")
+
+    def test_ic_database_restarts_with_the_configured_listener(self):
+        for component, port in (("nb", 6645), ("sb", 6646)):
+            for pod_ip in ("192.0.2.1", "2001:db8::1"):
+                for ssl in (False, True):
+                    with self.subTest(component=component, pod_ip=pod_ip, ssl=ssl):
+                        result, commands, _ = self.run_start("", ssl, component=component, ic=True,
+                                                             pod_ip=pod_ip, previous_socket_ready=True)
+                        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                        self.assertEqual(f"--remote=pssl:{port}:[{pod_ip}]" in commands, ssl)
+                        self.assertEqual(f"--db-ic-{component}-create-insecure-remote=yes" in commands, not ssl)
+                        shutdown = f"/ovn_ic_{component}_db.ctl exit"
+                        self.assertLess(commands.index(shutdown), commands.index(f"start_ic_{component}_ovsdb"))
+
+    def test_ic_manager_waits_for_the_nb_socket(self):
+        for socket_ready in (False, True):
+            with self.subTest(socket_ready=socket_ready):
+                result, commands, _ = self.run_start("", ssl=True, component="manager", ic=True,
+                                                     previous_socket_ready=socket_ready)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertRegex(commands, r"ovn-appctl -T 1 -t \S+/ovn_ic_nb_db\.ctl version")
+                self.assertEqual("ts-add ts" in commands, socket_ready)
+                if socket_ready:
+                    self.assertIn("--private-key=/var/run/tls/key", commands)
+
+    def run_healthcheck(self, addresses, databases, component="all", socket_ready=True, ic=False,
+                        storage="status: ok"):
+        with tempfile.TemporaryDirectory(prefix="ovn-healthcheck-") as tmp:
+            root = Path(tmp)
+            db_dir = root / "db"
+            run_dir = root / "run"
+            bin_dir = root / "bin"
+            for directory in (db_dir, run_dir, bin_dir):
+                directory.mkdir()
+            for name, content in databases.items():
+                (db_dir / name).write_text(content)
+            log = root / "commands"
+            log.touch()
+            stub = '''#!/usr/bin/env bash
+set -euo pipefail
+name=${0##*/}
+printf '%s %s\\n' "$name" "$*" >> "$COMMAND_LOG"
+case "$name" in
+    ovn-ctl)
+        case "$1" in
+            status_northd) ;;
+            status_ovnnb|status_ovnsb) echo running ;;
+        esac ;;
+    ovsdb-tool)
+        case "$1" in
+            db-is-standalone) [[ $(cat "$2") == standalone ]] ;;
+            db-is-clustered) [[ $(cat "$2") == clustered ]] ;;
+        esac ;;
+    ovn-appctl)
+        [[ "$SOCKET_READY" == true ]] || exit 1
+        if [[ "$*" == *cluster/status* ]]; then
+            echo 'Status: cluster'
+            echo 'Role: leader'
+        else
+            echo "$STORAGE_STATUS"
+        fi ;;
+esac
+'''
+            for name in ("ovn-ctl", "ovsdb-tool", "ovn-appctl"):
                 executable = bin_dir / name
                 executable.write_text(stub)
+                executable.chmod(0o755)
+            script_name = "ovn-ic-healthcheck.sh" if ic else "ovn-healthcheck.sh"
+            script = (ROOT / "dist/images" / script_name).read_text()
+            replacements = {
+                "/kube-ovn/ovn-db-check.py": str(ROOT / "dist/images/ovn-db-check.py"),
+                "/kube-ovn/ovn-db-runtime.sh": str(ROOT / "dist/images/ovn-db-runtime.sh"),
+                "/usr/share/ovn/scripts/ovn-ctl": f"{bin_dir}/ovn-ctl",
+                "/etc/ovn": str(db_dir),
+                "/var/run/ovn": str(run_dir),
+            }
+            for old, new in replacements.items():
+                script = script.replace(old, new)
+            healthcheck = root / script_name
+            healthcheck.write_text(script)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
+                       COMMAND_LOG=str(log), NODE_IPS=addresses, OVN_CENTRAL_COMPONENT=component,
+                       OVN_IC_COMPONENT=component, SOCKET_READY=str(socket_ready).lower(),
+                       STORAGE_STATUS=storage)
+            result = subprocess.run(["bash", str(healthcheck)], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            return result, log.read_text()
+
+    def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
+                  previous_socket_ready=None, ic=False, pod_ip=None, previous_exit_fails=False):
+        with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
+            root = Path(tmp)
+            db_dir = root / "db"
+            run_dir = root / "run"
+            bin_dir = root / "bin"
+            for directory in (db_dir, run_dir, bin_dir):
+                directory.mkdir()
+            for name, content in (databases or {}).items():
+                (db_dir / name).write_text(content)
+            log = root / "commands"
+            log.touch()
+            for name in ("ovn-ctl", "ovsdb-tool", "ovsdb-client", "ovn-nbctl", "ovn-sbctl", "ovn-ic-nbctl", "ovn-appctl", "kube-ovn-leader-checker", "getent", "kube-ovn-tls-reload.sh", "sleep", "tail"):
+                executable = bin_dir / name
+                executable.write_text(STARTUP_STUB)
                 executable.chmod(0o755)
             (bin_dir / "ovs-lib").touch()
             for name in ("ovn-db-mode.sh", "ovn-db-ssl-options.sh"):
@@ -327,6 +328,7 @@ esac
                             self.assertRegex(exits[0], rf"^ovn-appctl -T 5 -t \S+/{file_prefix}{component}_db\.ctl exit$")
                         else:
                             self.assertEqual(exits, [])
+                            self.assertIn("could not query previous database control socket", result.stderr)
                         self.assertIn(f"start_{command_prefix}{component}_ovsdb", commands)
                         if not ic:
                             self.assertIn(f"--db-{component}-addr=[::]", commands)
