@@ -14,6 +14,9 @@ address resolution without allowing unknown IPv6 NS to hit the multicast
 snooping flood rules. When flooding is enabled or the switch has no
 unknown ports, retain the original priorities.
 
+Flood requests for virtual port IPs with a valid parent at priority 95 so
+the guest that owns the address can respond.
+
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
 
@@ -74,7 +77,48 @@ index e27b61f..6514078 100644
      } else {
          ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_UNKNOWN, 50,
                        "outport == \"none\"", debug_drop_action(), lflow_ref,
-@@ -21424,6 +21440,8 @@ ovnnb_db_run(struct northd_input *input_data,
+@@ -10578,6 +10578,8 @@
+             return;
+         }
+
++        bool is_ipv6 = addr_is_ipv6(virtual_ip);
++        bool has_parent = false;
+         char *tokstr = xstrdup(virtual_parents);
+         char *save_ptr = NULL;
+         char *vparent;
+@@ -10590,7 +10592,8 @@
+                 continue;
+             }
+
+-            if (!addr_is_ipv6(virtual_ip)) {
++            has_parent = true;
++            if (!is_ipv6) {
+                 ds_clear(match);
+                 ds_put_format(match, "inport == \"%s\" && "
+                         "((arp.op == 1 && arp.spa == %s && "
+@@ -10629,6 +10632,21 @@
+         }
+
+         free(tokstr);
++
++        /* Virtual ports do not answer ARP or ND. Flood requests for the VIP
++         * so the guest that owns the address can respond. */
++        if (!bcast_arp_nd_req_flood && op->od->has_unknown && has_parent
++            && !op->od->has_evpn_vni) {
++            const char *request =
++                is_ipv6 ? "nd_ns_mcast && nd.target =="
++                        : "eth.bcast && arp.op == 1 && arp.tpa ==";
++            ds_clear(match);
++            ds_put_format(match, "%s %s", request, virtual_ip);
++            ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 95,
++                          ds_cstr(match),
++                          "outport = \""MC_FLOOD_L2"\"; output;",
++                          op->lflow_ref, WITH_HINT(&op->nbsp->header_));
++        }
+     } else {
+         /*
+          * Add ARP/ND reply flows if either the
+@@ -21424,6 +21457,8 @@ ovnnb_db_run(struct northd_input *input_data,
  
      use_ct_inv_match = smap_get_bool(input_data->nb_options,
                                       "use_ct_inv_match", true);
