@@ -3,7 +3,15 @@
 {{- $userRequired := $nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution -}}
 {{- $masterRequired := list -}}
 {{- if and (not .Values.central.hcp.enabled) .Values.masterNodesLabels -}}
-  {{- $masterRequired = include "kubeovn.masterNodeRequired" . | fromYamlArray -}}
+  {{- if .Values.masterNodes -}}
+    {{- $expressions := list -}}
+    {{- range $key, $value := .Values.masterNodesLabels -}}
+      {{- $expressions = append $expressions (dict "key" $key "operator" "In" "values" (list ($value | toString))) -}}
+    {{- end -}}
+    {{- $masterRequired = list (dict "matchExpressions" $expressions) -}}
+  {{- else -}}
+    {{- $masterRequired = include "kubeovn.masterNodeRequired" . | fromYamlArray -}}
+  {{- end -}}
   {{- /* Keep custom required terms from placing a database pod outside the configured master nodes. */ -}}
   {{- $userRequired = list -}}
 {{- end -}}
