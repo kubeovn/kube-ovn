@@ -1,12 +1,15 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/ovn-kubernetes/libovsdb/model"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/exp/collection/set"
@@ -22,6 +25,7 @@ import (
 	k8sipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/vswitch"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -224,6 +228,53 @@ func TestInitNodeGatewayRecordsFailureEvent(t *testing.T) {
 	require.Equal(t, addNodeFailedReason, events.Items[0].Reason)
 	require.Contains(t, events.Items[0].Message, "stage=initializeOvn0")
 	require.Contains(t, events.Items[0].Message, failure.Error())
+}
+
+type icGatewayTestTable struct {
+	table.Handle
+	externalIDs map[string]string
+}
+
+func (h *icGatewayTestTable) Table(model.Model) table.Handle { return h }
+
+func (h *icGatewayTestTable) List(_ context.Context, result any) error {
+	*result.(*[]vswitch.OpenvSwitch) = []vswitch.OpenvSwitch{{ExternalIDs: h.externalIDs}}
+	return nil
+}
+
+func (h *icGatewayTestTable) Mutate(_ context.Context, _ string, _ model.Model, mutations ...model.Mutation) error {
+	for _, mutation := range mutations {
+		for key, value := range mutation.Value.(map[string]string) {
+			if mutation.Mutator == ovsdb.MutateOperationDelete {
+				delete(h.externalIDs, key)
+			} else {
+				h.externalIDs[key] = value
+			}
+		}
+	}
+	return nil
+}
+
+func TestInitNodeGatewayRegistersChassisBeforeProbing(t *testing.T) {
+	node := &corev1.Node{
+		Name: "node-1", Labels: map[string]string{util.ICGatewayLabel: "true"},
+		Annotations: map[string]string{
+			util.IPAddressAnnotation: "10.0.0.2", util.CidrAnnotation: "10.0.0.0/24", util.MacAddressAnnotation: "00:00:00:00:00:01",
+			util.PortNameAnnotation: "node-node-1", util.GatewayAnnotation: "10.0.0.1",
+		},
+	}
+	tables := &icGatewayTestTable{externalIDs: map[string]string{"ovn-is-interconn": "false"}}
+	original := configureNodeGateway
+	t.Cleanup(func() { configureNodeGateway = original })
+	probed := false
+	configureNodeGateway = func(_ kubernetes.Interface, _, _, _, _, _ string, _ net.HardwareAddr, _ int, nonPrimary bool, _ table.Provider) error {
+		require.True(t, nonPrimary)
+		require.Equal(t, "true", tables.externalIDs["ovn-is-interconn"])
+		probed = true
+		return nil
+	}
+	require.NoError(t, InitNodeGateway(&Configuration{KubeClient: fake.NewSimpleClientset(node), NodeName: node.Name, EnableNonPrimaryCNI: true, VswitchTables: tables}))
+	require.True(t, probed)
 }
 
 func TestInitNodeGatewayDeduplicatesInvalidAnnotations(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/exp/collection/set"
@@ -74,24 +75,13 @@ func (c *Controller) setICGateway() error {
 		klog.Errorf("failed to get node, %v", err)
 		return err
 	}
-	enable := node.Labels[util.ICGatewayLabel]
-	if c.config.VswitchTables == nil {
-		return errors.New("vswitch table provider is not configured")
-	}
-	if enable == "true" {
-		icEnabled, err := c.config.getOpenVSwitchExternalID("ovn-is-interconn")
-		if err != nil {
-			return fmt.Errorf("failed to get if ic enabled, %w", err)
-		}
-		if strings.Trim(icEnabled, "\"") != "true" {
-			if err := c.config.updateOpenVSwitchExternalIDs("daemon-ic-gateway-enable", map[string]*string{"ovn-is-interconn": new("true")}); err != nil {
-				return fmt.Errorf("failed to enable ic gateway, %w", err)
-			}
-		}
-	} else {
-		if err := c.config.updateOpenVSwitchExternalIDs("daemon-ic-gateway-disable", map[string]*string{"ovn-is-interconn": new("false")}); err != nil {
-			return fmt.Errorf("failed to disable ic gateway, %w", err)
-		}
+	return c.config.setICGateway(node.Labels[util.ICGatewayLabel] == "true")
+}
+
+func (config *Configuration) setICGateway(enable bool) error {
+	value := strconv.FormatBool(enable)
+	if err := config.updateOpenVSwitchExternalIDs("daemon-ic-gateway-update", map[string]*string{"ovn-is-interconn": new(value)}); err != nil {
+		return fmt.Errorf("set IC gateway to %s: %w", value, err)
 	}
 	return nil
 }

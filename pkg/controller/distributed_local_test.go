@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/keymutex"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/controller/distributed"
@@ -30,6 +31,8 @@ func distributedController(t *testing.T, opts *FakeControllerOptions, zone strin
 	require.NoError(t, err)
 	clusterNS := &corev1.Namespace{Name: metav1.NamespaceSystem, UID: "cluster-uid"}
 	require.NoError(t, fc.fakeInformers.namespaceInformer.Informer().GetStore().Add(clusterNS))
+	fc.fakeController.syncSgPortsQueue = newTypedRateLimitingQueue[string]("SyncSgPorts", nil)
+	t.Cleanup(fc.fakeController.syncSgPortsQueue.ShutDown)
 	fc.fakeController.config.EnableDistributedSharedSubnet = true
 	fc.fakeController.config.DistributedZone = zone
 	fc.fakeController.config.DistributedGatewayOwner = "owner"
@@ -82,12 +85,32 @@ func TestDistributedLocalPodRestartRebuildsPortsInEveryZone(t *testing.T) {
 				fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(port, true).Return(existing, nil)
 				options := &ovs.DHCPOptionsUUIDs{}
 				fc.mockOvnClient.EXPECT().UpdateDHCPOptions(subnet, 1500).Return(options, nil)
-				fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions("subnet", port, options, "", "", "", "", 1500).Return(options, false, nil)
+				fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions("subnet", port, options, "", "", "", "", 0).Return(options, false, nil)
 				fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort("subnet", port, "10.0.0.2", "02:00:00:00:00:02", "pod", "default", false, "", "", false, options, "").Return(nil)
 				require.NoError(t, c.reconcileDistributedExistingPodPorts(pod, []*kubeovnNet{{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet}}))
 			})
 		}
 	}
+}
+
+func TestDistributedRemotePortReplacementKeepsPerPortDHCP(t *testing.T) {
+	pod, subnet := podEventFixture()
+	subnet.Spec.Mtu = 1500
+	const override = "router=10.0.0.1"
+	pod.Annotations[fmt.Sprintf(util.DHCPv4OptionsAnnotationTemplate, util.OvnProvider)] = override
+	fc := distributedController(t, nil, "follower")
+	port := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	base := &ovs.DHCPOptionsUUIDs{DHCPv4OptionsUUID: "subnet-dhcp"}
+	custom := &ovs.DHCPOptionsUUIDs{DHCPv4OptionsUUID: "port-dhcp"}
+	gomock.InOrder(
+		fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(port, true).Return(&ovnnb.LogicalSwitchPort{Name: port, Type: "remote"}, nil),
+		fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(port).Return(nil),
+		fc.mockOvnClient.EXPECT().UpdateDHCPOptions(subnet, 1500).Return(base, nil),
+		fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(subnet.Name, port, base, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, override, "", 1500).Return(custom, true, nil),
+		fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(subnet.Name, port, "10.0.0.2", "02:00:00:00:00:02", pod.Name, pod.Namespace, false, "", "", true, custom, subnet.Spec.Vpc).Return(nil),
+	)
+	network := &kubeovnNet{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet}
+	require.NoError(t, fc.fakeController.reconcileLocalPodPort(pod, network, pod.Name, "10.0.0.2", "02:00:00:00:00:02"))
 }
 
 func TestDistributedFollowerWaitsForNodeAllocation(t *testing.T) {
@@ -213,21 +236,36 @@ func TestDistributedOwnerAllocatesRemotePodWithoutLocalPort(t *testing.T) {
 }
 
 func TestDistributedFollowerSubnetHandlerOnlyRendersLocalState(t *testing.T) {
-	subnet := &kubeovnv1.Subnet{Name: "subnet", UID: "subnet-uid", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc", CIDRBlock: "10.0.0.0/24", Gateway: "10.0.0.1", Mtu: 1500, Routed: true, EnableIPv6RA: true}}
+	subnet := &kubeovnv1.Subnet{Name: "subnet", UID: "subnet-uid", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc", CIDRBlock: "10.0.0.0/24", Gateway: "10.0.0.1", Mtu: 1500, Routed: true, EnableIPv6RA: true, Vips: []string{"10.0.0.3"}}}
 	vpc := &kubeovnv1.Vpc{Name: "vpc", UID: "vpc-uid", Status: kubeovnv1.VpcStatus{Router: "vpc"}}
-	fc := distributedController(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Vpcs: []*kubeovnv1.Vpc{vpc}}, "follower")
+	unconfigured := &kubeovnv1.Subnet{Name: "pending", UID: "pending-uid", Spec: kubeovnv1.SubnetSpec{Vpc: vpc.Name, CIDRBlock: "10.0.1.0/24"}}
+	fc := distributedController(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet, unconfigured}, Vpcs: []*kubeovnv1.Vpc{vpc}}, "follower")
 	c := fc.fakeController
 	c.subnetKeyMutex = keymutex.NewHashed(0)
-	fixture := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(fixture, ovs.OVNIcNbCtl), []byte("#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n"), 0o700))
-	t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
-	c.distributedICClient = &ovs.LegacyClient{OvnTimeout: 1, OvnICNbAddress: "tcp:127.0.0.1:16641"}
-	fc.mockOvnClient.EXPECT().CreateBareLogicalSwitch("subnet").Return(nil).Times(2)
-	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPeerPort(gomock.Any(), gomock.Any(), gomock.Any(), "").Return(nil)
-	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPeerPort(gomock.Any(), gomock.Any(), gomock.Any(), "follower").Return(nil)
-	fc.mockOvnClient.EXPECT().UpdateDHCPOptions(gomock.Any(), 1500).Return(&ovs.DHCPOptionsUUIDs{DHCPv4OptionsUUID: "local-row"}, nil)
-	fc.mockOvnClient.EXPECT().UpdateLogicalSwitchACL("subnet", "10.0.0.0/24", nil, false).Return(nil)
-	require.NoError(t, c.handleAddOrUpdateSubnet("subnet"))
+	nb := newInMemoryOVNNbClient(t)
+	c.OVNNbClient = nb
+	transit := distributed.TransitSwitchName(string(vpc.UID), string(subnet.UID))
+	require.NoError(t, nb.CreateBareLogicalSwitch(transit))
+	require.NoError(t, c.handleAddOrUpdateSubnet(subnet.Name))
+	portName := subnet.Name + "-vip-10.0.0.3"
+	port, err := nb.GetLogicalSwitchPort(portName, false)
+	require.NoError(t, err)
+	require.Equal(t, "virtual", port.Type)
+	require.Equal(t, "10.0.0.3", port.Options["virtual-ip"])
+
+	require.NoError(t, nb.SetLogicalSwitchPortVirtualParents(subnet.Name, "stale-parent", "10.0.0.3"))
+	require.NoError(t, c.syncVirtualPort(subnet.Name))
+	port, err = nb.GetLogicalSwitchPort(portName, false)
+	require.NoError(t, err)
+	require.NotContains(t, port.Options, "virtual-parents")
+
+	updated := subnet.DeepCopy()
+	updated.Spec.Vips = nil
+	require.NoError(t, fc.fakeInformers.subnetInformer.Informer().GetStore().Update(updated))
+	require.NoError(t, c.handleAddOrUpdateSubnet(subnet.Name))
+	port, err = nb.GetLogicalSwitchPort(portName, true)
+	require.NoError(t, err)
+	require.Nil(t, port)
 }
 
 func TestDistributedPodInspectionPreservesGlobalAllocation(t *testing.T) {
@@ -274,19 +312,17 @@ func TestDistributedFollowerLearnsJoinSubnetBeforeStaticNodeRestore(t *testing.T
 	fc := distributedController(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Vpcs: []*kubeovnv1.Vpc{vpc}}, "follower")
 	c := fc.fakeController
 	c.subnetKeyMutex = keymutex.NewHashed(0)
-	fixture := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(fixture, ovs.OVNIcNbCtl), []byte("#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n"), 0o700))
-	t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
-	c.distributedICClient = &ovs.LegacyClient{OvnTimeout: 1, OvnICNbAddress: "tcp:127.0.0.1:16641"}
 	require.Empty(t, c.ipam.Subnets)
 	node := &corev1.Node{Name: "follower", Annotations: map[string]string{util.AllocatedAnnotation: "true", util.LogicalSwitchAnnotation: "join", util.IPAddressAnnotation: "10.0.0.2", util.MacAddressAnnotation: "02:00:00:00:00:02"}}
 	_, err := c.ensureNodeJoinNetwork(node)
 	require.ErrorContains(t, err, "NoSubnet")
-	fc.mockOvnClient.EXPECT().CreateBareLogicalSwitch("join").Return(nil).Times(2)
+	fc.mockOvnClient.EXPECT().CreateBareLogicalSwitch("join").Return(nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPeerPort(gomock.Any(), gomock.Any(), gomock.Any(), "").Return(nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPeerPort(gomock.Any(), gomock.Any(), gomock.Any(), "follower").Return(nil)
 	fc.mockOvnClient.EXPECT().UpdateDHCPOptions(gomock.Any(), 1500).Return(&ovs.DHCPOptionsUUIDs{}, nil)
 	fc.mockOvnClient.EXPECT().UpdateLogicalSwitchACL("join", "10.0.0.0/24", nil, false).Return(nil)
+	fc.mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, map[string]string{logicalSwitchKey: "join"}, gomock.Any()).Return(nil, nil)
+	fc.mockOvnClient.EXPECT().CreateVirtualLogicalSwitchPorts("join").Return(nil)
 	require.NoError(t, c.handleAddOrUpdateSubnet("join"))
 	fc.mockOvnClient.EXPECT().CreateBareLogicalSwitchPort("join", util.NodeLspName("follower"), "10.0.0.2", "02:00:00:00:00:02").Return(nil)
 	network, err := c.ensureNodeJoinNetwork(node)
@@ -355,4 +391,111 @@ func TestDistributedFollowerCleansObsoleteVIPPortsWithoutDeletingReplacement(t *
 			require.NoError(t, fc.fakeController.handleDelVirtualIP(old))
 		})
 	}
+}
+
+func TestDistributedFollowerRendersAllocatedMigrationTarget(t *testing.T) {
+	pod, subnet := podEventFixture()
+	pod.Spec.NodeName = "follower"
+	pod.Labels = map[string]string{kubevirtv1.MigrationJobLabel: "migration"}
+	pod.Annotations = map[string]string{
+		kubevirtv1.MigrationJobNameAnnotation: "migration",
+		util.AllocatedAnnotation:              "true", util.IPAddressAnnotation: "10.0.0.2",
+		util.MacAddressAnnotation: "02:00:00:00:00:02", util.LogicalSwitchAnnotation: subnet.Name,
+		fmt.Sprintf(util.SecurityGroupAnnotationTemplate, util.OvnProvider): "new-group",
+	}
+	subnet.Spec.Mtu = 1500
+	fc := distributedController(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*kubeovnv1.Subnet{subnet}}, "follower")
+	port := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	options := &ovs.DHCPOptionsUUIDs{}
+	fc.mockOvnClient.EXPECT().UpdateDHCPOptions(gomock.Any(), 1500).Return(options, nil)
+	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(subnet.Name, port, options, subnet.Spec.CIDRBlock, "", "", "", 0).Return(options, false, nil)
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(port, true).Return(&ovnnb.LogicalSwitchPort{ExternalIDs: map[string]string{"associated_sg_old-group": "true"}}, nil)
+	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(subnet.Name, port, "10.0.0.2", "02:00:00:00:00:02", pod.Name, pod.Namespace, false, "new-group", "", false, options, subnet.Spec.Vpc).Return(nil)
+	c := fc.fakeController
+	require.NoError(t, c.handleAddOrUpdatePod(pod.Namespace+"/"+pod.Name))
+	require.Empty(t, c.ipam.GetPodAddress(pod.Namespace+"/"+pod.Name))
+	require.Equal(t, 2, c.syncSgPortsQueue.Len())
+	groups := make([]string, 0, 2)
+	for range 2 {
+		group, _ := c.syncSgPortsQueue.Get()
+		groups = append(groups, group)
+		c.syncSgPortsQueue.Done(group)
+	}
+	require.ElementsMatch(t, []string{"old-group", "new-group"}, groups)
+}
+
+func TestDistributedFollowerRefreshesLocalGroupsAfterPodDeletion(t *testing.T) {
+	pod := &corev1.Pod{Name: "pod", Namespace: "default", Annotations: map[string]string{util.AAPsAnnotation: "vip"}}
+	vip := &kubeovnv1.Vip{Name: "vip", Spec: kubeovnv1.VipSpec{Namespace: pod.Namespace}}
+	fc := distributedController(t, &FakeControllerOptions{Vips: []*kubeovnv1.Vip{vip}}, "follower")
+	c := fc.fakeController
+	c.deletingPodObjMap = xsync.NewMap[string, *corev1.Pod]()
+	key := pod.Namespace + "/" + pod.Name
+	c.deletingPodObjMap.Store(key, pod)
+	ports := []ovnnb.LogicalSwitchPort{{Name: "pod.default", ExternalIDs: map[string]string{logicalSwitchKey: "subnet", "associated_sg_group": "true"}}}
+	gomock.InOrder(
+		fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": key}).Return(ports, nil),
+		fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort("pod.default").Return(nil),
+	)
+	require.NoError(t, c.handleDeletePod(key))
+	for queue, expected := range map[workqueue.TypedRateLimitingInterface[string]]string{
+		c.syncSgPortsQueue: "group", c.syncVirtualPortsQueue: "subnet", c.updateVirtualParentsQueue: "vip",
+	} {
+		require.Equal(t, 1, queue.Len())
+		item, _ := queue.Get()
+		queue.Done(item)
+		require.Equal(t, expected, item)
+	}
+}
+
+func TestDistributedPodPortGarbageCollectionRefreshesLocalGroups(t *testing.T) {
+	lastPorts := lastNoPodLSP
+	lastNoPodLSP = set.Of[string]()
+	t.Cleanup(func() { lastNoPodLSP = lastPorts })
+	subnet := &kubeovnv1.Subnet{Name: "subnet", Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24", Vips: []string{"10.0.0.3"}}}
+	vip := &kubeovnv1.Vip{Name: "vip", Spec: kubeovnv1.VipSpec{Namespace: "default", Subnet: subnet.Name}, Status: kubeovnv1.VipStatus{V4ip: "10.0.0.4"}}
+	fc := distributedController(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Vips: []*kubeovnv1.Vip{vip}}, "follower")
+	c := fc.fakeController
+	port := ovnnb.LogicalSwitchPort{Name: "pod.default", ExternalIDs: map[string]string{
+		"pod": "default/pod", logicalSwitchKey: subnet.Name, "associated_sg_group": "true", "vips": "10.0.0.3,10.0.0.4",
+	}}
+	gomock.InOrder(
+		fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{port}, nil).Times(2),
+		fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(port.Name).Return(nil),
+		fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{logicalSwitchKey: subnet.Name, "attach-vips": "true"}).Return(nil, nil),
+		fc.mockOvnClient.EXPECT().SetLogicalSwitchPortVirtualParents(subnet.Name, "", "10.0.0.3").Return(nil),
+	)
+	require.NoError(t, c.markAndCleanLSP())
+	require.Zero(t, c.syncVirtualPortsQueue.Len())
+	require.NoError(t, c.markAndCleanLSP())
+	for queue, expected := range map[workqueue.TypedRateLimitingInterface[string]]string{
+		c.syncSgPortsQueue: "group", c.syncVirtualPortsQueue: subnet.Name, c.updateVirtualParentsQueue: vip.Name,
+	} {
+		require.Equal(t, 1, queue.Len())
+		item, _ := queue.Get()
+		queue.Done(item)
+		require.Equal(t, expected, item)
+	}
+	require.NoError(t, c.syncVirtualPort(subnet.Name))
+}
+
+func TestDistributedVIPGarbageCollectionPreservesLivePorts(t *testing.T) {
+	vip := &kubeovnv1.Vip{Name: "live", Spec: kubeovnv1.VipSpec{Namespace: "default", Subnet: "subnet"}, Status: kubeovnv1.VipStatus{V4ip: "10.0.0.2"}}
+	fc := distributedController(t, &FakeControllerOptions{Vips: []*kubeovnv1.Vip{vip}}, "follower")
+	externalIDs := map[string]string{logicalSwitchKey: "subnet"}
+	fc.mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, nil, gomock.Any()).DoAndReturn(func(_ bool, _ map[string]string, filter func(*ovnnb.LogicalSwitchPort) bool) ([]ovnnb.LogicalSwitchPort, error) {
+		ports := []ovnnb.LogicalSwitchPort{
+			{Name: "vip:gone:ipv4", UUID: "deleted-row", Type: "virtual", ExternalIDs: externalIDs},
+			{Name: "vip:live:ipv4", UUID: "kept-row", Type: "virtual", ExternalIDs: externalIDs},
+			{Name: "vip:live:ipv6", UUID: "old-family", Type: "virtual", ExternalIDs: externalIDs},
+		}
+		require.False(t, filter(&ovnnb.LogicalSwitchPort{Name: "subnet-vip-10.0.0.3", Type: "virtual", ExternalIDs: externalIDs}))
+		for i := range ports {
+			require.True(t, filter(&ports[i]))
+		}
+		return ports, nil
+	})
+	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPortByUUID("subnet", "deleted-row").Return(nil)
+	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPortByUUID("subnet", "old-family").Return(nil)
+	require.NoError(t, fc.fakeController.gcDistributedVirtualVipPorts())
 }

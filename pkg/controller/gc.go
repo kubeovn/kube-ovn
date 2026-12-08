@@ -84,6 +84,9 @@ func (c *Controller) periodicGC() {
 	if err := c.gcChassis(); err != nil {
 		klog.Errorf("gc chassis error: %v", err)
 	}
+	if err := c.gcDistributedVirtualVipPorts(); err != nil {
+		klog.Errorf("gc distributed VIP ports: %v", err)
+	}
 	if err := c.gcDistributedTransitSwitches(); err != nil {
 		klog.Errorf("gc distributed transit switches: %v", err)
 	}
@@ -541,10 +544,15 @@ func (c *Controller) markAndCleanLSP() error {
 		klog.Errorf("failed to list virtual ip, %v", err)
 		return err
 	}
+	distributed := c.isDistributedSharedSubnetEnabled()
+	vipsBySubnet := make(map[string][]*kubeovnv1.Vip)
 	vipsMap := make(set.Set[string], len(vips))
 	// lsps of vip types kube-ovn no longer manages, reclaimed with an explicit warning
 	unmanagedVipLsps := make(map[string]string, len(vips))
 	for _, vip := range vips {
+		if distributed && c.canRenderVirtualVip(vip) {
+			vipsBySubnet[vip.Spec.Subnet] = append(vipsBySubnet[vip.Spec.Subnet], vip)
+		}
 		if vip.Spec.Type != "" {
 			subnetName := vip.Spec.Subnet
 			if subnetName == "" {
@@ -601,6 +609,17 @@ func (c *Controller) markAndCleanLSP() error {
 		if err := c.OVNNbClient.DeleteLogicalSwitchPort(lsp.Name); err != nil {
 			klog.Errorf("failed to delete lsp %s: %v", lsp.Name, err)
 			return err
+		}
+		if distributed && lsp.ExternalIDs["pod"] != "" {
+			c.enqueueDeletedPodPortSync(&lsp)
+			namespace, _, _ := strings.Cut(lsp.ExternalIDs["pod"], "/")
+			attachedIPs := strings.Split(lsp.ExternalIDs["vips"], ",")
+			for _, vip := range vipsBySubnet[lsp.ExternalIDs[logicalSwitchKey]] {
+				if vip.Spec.Namespace == namespace && ((vip.Status.V4ip != "" && slices.Contains(attachedIPs, vip.Status.V4ip)) ||
+					(vip.Status.V6ip != "" && slices.Contains(attachedIPs, vip.Status.V6ip))) {
+					c.updateVirtualParentsQueue.Add(vip.Name)
+				}
+			}
 		}
 		if !c.ownsGlobalState() {
 			continue
@@ -660,6 +679,16 @@ func (c *Controller) markAndCleanLSP() error {
 
 	klog.V(4).Infof("finish to gc logical switch ports")
 	return nil
+}
+
+func (c *Controller) enqueueDeletedPodPortSync(port *ovnnb.LogicalSwitchPort) {
+	groups, _ := c.getPortSg(port)
+	for _, group := range groups {
+		c.syncSgPortsQueue.Add(group)
+	}
+	if subnet := port.ExternalIDs[logicalSwitchKey]; subnet != "" {
+		c.syncVirtualPortsQueue.Add(subnet)
+	}
 }
 
 func (c *Controller) gcLoadBalancer() error {

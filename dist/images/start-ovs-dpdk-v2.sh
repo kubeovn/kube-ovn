@@ -198,6 +198,9 @@ ovs-vsctl set open . external-ids:ovn-remote-probe-interval="${OVN_REMOTE_PROBE_
 ovs-vsctl set open . external-ids:ovn-openflow-probe-interval="${OVN_REMOTE_OPENFLOW_INTERVAL}"
 ovs-vsctl set open . external-ids:ovn-match-northd-version="true"
 ovs-vsctl set open . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
+if [[ -n "${NODE_NAME:-}" ]]; then
+  ovs-vsctl set open . external-ids:hostname="${NODE_NAME}"
+fi
 
 # Start ovn-controller
 if [[ "$ENABLE_SSL" == "true" ]]; then

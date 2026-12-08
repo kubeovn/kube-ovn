@@ -67,7 +67,10 @@ func (c *Controller) reconcileDistributedFollowerSubnet(subnet *kubeovnv1.Subnet
 	if subnet.Spec.Routed {
 		acls = nil
 	}
-	return c.OVNNbClient.UpdateLogicalSwitchACL(subnet.Name, subnet.Spec.CIDRBlock, acls, subnet.Spec.AllowEWTraffic && !subnet.Spec.Routed)
+	if err := c.OVNNbClient.UpdateLogicalSwitchACL(subnet.Name, subnet.Spec.CIDRBlock, acls, subnet.Spec.AllowEWTraffic && !subnet.Spec.Routed); err != nil {
+		return err
+	}
+	return c.reconcileVips(subnet)
 }
 
 // Connected VPC routes carry distributed traffic. The legacy per-pod route

@@ -10,7 +10,7 @@ chartArgs=(template distributed "$repoRoot/charts/kube-ovn" --set MASTER_NODES=1
   --set distributed.nbEndpoint=tcp:127.0.0.1:6641
   --set distributed.sbEndpoint=tcp:127.0.0.1:6642
   --set distributed.icNbEndpoint=tcp:192.0.2.1:6645)
-helm "${chartArgs[@]}" > "$fixtureDir/rendered.yaml"
+helm "${chartArgs[@]}" --set HYBRID_DPDK=true > "$fixtureDir/rendered.yaml"
 for field in nbEndpoint sbEndpoint icNbEndpoint gatewayOwner; do
   if helm "${chartArgs[@]}" --set "distributed.$field=" > "$fixtureDir/error" 2>&1; then
     echo "Missing distributed.$field unexpectedly succeeded" >&2
@@ -56,6 +56,12 @@ assert environment["OVN_NB_ADDR"]["value"] == "tcp:127.0.0.1:6641"
 assert environment["OVN_SB_ADDR"]["value"] == "tcp:127.0.0.1:6642"
 assert environment["NODE_NAME"]["valueFrom"]["fieldRef"]["fieldPath"] == "spec.nodeName"
 assert "OVN_DB_IPS" not in environment, "Distributed controller must not discover central databases"
+for workload_name in ("ovs-ovn", "ovs-ovn-dpdk"):
+    ovs = next(doc for doc in documents if doc and doc.get("metadata", {}).get("name") == workload_name and doc.get("kind") == "DaemonSet")
+    ovs_container = next(item for item in ovs["spec"]["template"]["spec"]["containers"] if item["name"] == "openvswitch")
+    ovs_environment = {item["name"]: item for item in ovs_container["env"]}
+    assert ovs_environment["OVN_SB_ADDR"]["value"] == environment["OVN_SB_ADDR"]["value"], workload_name
+    assert "OVN_DB_IPS" not in ovs_environment, workload_name
 arguments = container["args"]
 for argument in ("--distributed-shared-subnet=true", "--distributed-gateway-owner=node-a", "--ovn-ic-nb-addr=tcp:192.0.2.1:6645"):
     assert argument in arguments, f"Missing controller argument {argument}"
@@ -64,4 +70,4 @@ _, default, container = controller(sys.argv[2])
 assert default["kind"] == "Deployment", "Default controller must be a Deployment"
 assert not any(argument.startswith("--distributed-shared-subnet=") for argument in container["args"])
 PYCHART
-echo 'Distributed chart: 9 checks passed'
+echo 'Distributed chart checks passed'

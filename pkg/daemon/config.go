@@ -691,14 +691,6 @@ func (config *Configuration) getOvnMappings(name string) (map[string]string, err
 	return decodeOvnMappings(row.ExternalIDs[name]), nil
 }
 
-func (config *Configuration) getOpenVSwitchExternalID(key string) (string, error) {
-	row, err := config.openVSwitchRow()
-	if err != nil {
-		return "", err
-	}
-	return row.ExternalIDs[key], nil
-}
-
 func (config *Configuration) getVswitchInterfaceExternalID(name, key string) (string, error) {
 	if config == nil || config.VswitchTables == nil {
 		return "", errors.New("vswitch table provider is not configured")

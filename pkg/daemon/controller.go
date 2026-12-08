@@ -1054,6 +1054,11 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 	go wait.Until(c.runUpdatePodWorker, time.Second, stopCh)
 	go wait.Until(c.runUpdateNodeWorker, time.Second, stopCh)
 	if c.config.EnableNonPrimaryCNI {
+		go wait.Until(func() {
+			if err := c.setICGateway(); err != nil {
+				klog.Errorf("failed to reconcile IC gateway: %v", err)
+			}
+		}, 3*time.Second, stopCh)
 		// Non-primary CNI mode only cleans up once at startup because it has no dynamic netfilter state to reconcile.
 		if err := c.cleanupKubeOVNIptablesAndIPSets(); err != nil {
 			klog.Errorf("failed to clean up Kube-OVN netfilter objects in non-primary CNI mode: %v", err)

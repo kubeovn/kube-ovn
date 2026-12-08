@@ -463,6 +463,9 @@ func (c *Controller) ensureNodePortGroups(node *v1.Node, subnets []*kubeovnv1.Su
 }
 
 func (c *Controller) handleNodeAnnotationsForProviderNetworks(node *v1.Node) error {
+	if !c.ownsGlobalState() {
+		return nil
+	}
 	providerNetworks, err := c.providerNetworksLister.List(labels.Everything())
 	if err != nil && !k8serrors.IsNotFound(err) {
 		klog.Errorf("failed to list provider networks: %v", err)
@@ -728,7 +731,7 @@ func (c *Controller) handleUpdateNode(key string) (err error) {
 		klog.Errorf("failed to get node %s: %v", key, err)
 		return err
 	}
-	if !c.isLocalNode(node.Name) {
+	if !c.ownsGlobalState() && !c.isLocalNode(node.Name) {
 		return nil
 	}
 	defer func() { c.recordNodeReconcileFailure(node, "UpdateNodeFailed", err) }()
@@ -736,6 +739,10 @@ func (c *Controller) handleUpdateNode(key string) (err error) {
 	if err = c.handleNodeAnnotationsForProviderNetworks(node); err != nil {
 		klog.Errorf("failed to handle annotations of node %s for provider networks: %v", node.Name, err)
 		return err
+	}
+
+	if !c.isLocalNode(node.Name) {
+		return nil
 	}
 
 	subnets, err := c.subnetsLister.List(labels.Everything())

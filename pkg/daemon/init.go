@@ -111,6 +111,12 @@ func InitNodeGateway(config *Configuration) (err error) {
 			time.Sleep(nodeGatewayInitRetryInterval)
 			continue
 		}
+		// Register the IC chassis before probing the join gateway across zones.
+		if node.Labels[util.ICGatewayLabel] == "true" {
+			if err := config.setICGateway(true); err != nil {
+				return err
+			}
+		}
 		macAddr = node.Annotations[util.MacAddressAnnotation]
 		ip = node.Annotations[util.IPAddressAnnotation]
 		joinCIDR = node.Annotations[util.CidrAnnotation]

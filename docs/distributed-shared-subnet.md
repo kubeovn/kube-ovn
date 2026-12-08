@@ -45,8 +45,9 @@ a DaemonSet. Leave `distributed.zone` empty to derive the zone identity from
 the node name, set `distributed.gatewayOwner` to the node that owns the VPC
 gateway, and provide local `distributed.nbEndpoint`/
 `distributed.sbEndpoint` plus the shared `distributed.icNbEndpoint`. The
-controller creates the per-subnet `Transit_Switch` in the IC NB and then
-creates reciprocal `type=switch` ports in the local NB.
+gateway owner creates each `Transit_Switch` in IC NB. Each controller creates
+reciprocal `type=switch` ports after OVN-IC mirrors the transit switch into
+its local NB.
 
 This is an experimental per-node topology. `distributed.zone` must remain
 empty; arbitrary zone-to-node mappings are unsupported. Every controller's
@@ -57,8 +58,9 @@ to rename a shared central NB.
 Set `distributed.externalInterconnect=true` only after provisioning independent
 NB/SB databases, `ovn-northd`, and `ovn-ic` on every node, plus the shared IC
 NB/SB databases and their interconnect connectivity. Label each participating
-node `ovn.kubernetes.io/ic-gw=true` so its local chassis is advertised to IC.
-The transit-side port requests the chassis by its Kubernetes node name. This
+node `ovn.kubernetes.io/ic-gw=true` so its local chassis is advertised to IC
+before the CNI daemon probes the join gateway. This also applies in
+non-primary CNI mode. The transit-side port requests the chassis by its Kubernetes node name. This
 chart does not provision the databases or interconnect processes. Local endpoints must resolve to the database
 of the current node (for example a loopback address), never a shared Service.
 All NB/SB/IC NB endpoints and the gateway owner are required. The legacy
@@ -76,7 +78,8 @@ OVN-IC removes the local mirrors after their shared rows are deleted.
 
 The owner allocates Pod, node join, and ordinary VIP addresses and writes
 shared annotations and IP CRs. Each zone restores its local VIP ports from
-the recorded allocations. Each zone materializes only ports for its own node;
+the recorded allocations and removes stale virtual ports after a missed delete
+event. Each zone materializes only ports for its own node;
 remote endpoints remain managed by OVN-IC. Fully allocated local Pods are
 reconciled again after restart to rebuild lost local NB ports. DHCP rows are
 always resolved in the local NB; followers never publish their UUIDs into

@@ -14,6 +14,9 @@ import (
 )
 
 func (c *Controller) resyncProviderNetworkStatus() {
+	if !c.ownsGlobalState() {
+		return
+	}
 	klog.V(3).Infof("start to sync ProviderNetwork status")
 	pns, err := c.providerNetworksLister.List(labels.Everything())
 	if err != nil {

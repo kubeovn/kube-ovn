@@ -448,6 +448,47 @@ func (c *Controller) deleteDistributedVirtualVipPorts(vip *kubeovnv1.Vip) error 
 	return c.deleteVirtualVipPorts(vip)
 }
 
+// gcDistributedVirtualVipPorts recovers local cleanup when a zone missed the
+// deletion of a Vip while its controller was offline.
+func (c *Controller) gcDistributedVirtualVipPorts() error {
+	if !c.isDistributedSharedSubnetEnabled() {
+		return nil
+	}
+	ports, err := c.listLogicalSwitchPorts(true, nil, func(port *ovnnb.LogicalSwitchPort) bool {
+		return port.Type == "virtual" && strings.HasPrefix(port.Name, "vip:") && port.ExternalIDs[logicalSwitchKey] != ""
+	})
+	if err != nil {
+		return err
+	}
+	for i := range ports {
+		port := &ports[i]
+		nameAndFamily, _ := strings.CutPrefix(port.Name, "vip:")
+		name, family, _ := strings.Cut(nameAndFamily, ":")
+		if name == "" || (family != "ipv4" && family != "ipv6") {
+			continue
+		}
+		if err := c.gcDistributedVirtualVipPort(name, port); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) gcDistributedVirtualVipPort(name string, port *ovnnb.LogicalSwitchPort) error {
+	c.virtualIPKeyMutex.LockKey(name)
+	defer func() { _ = c.virtualIPKeyMutex.UnlockKey(name) }()
+	vip, err := c.virtualIpsLister.Get(name)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	if vip != nil && c.canRenderVirtualVip(vip) && slices.ContainsFunc(virtualVipPorts(vip), func(desired virtualVipPort) bool {
+		return desired.name == port.Name && vip.Spec.Subnet == port.ExternalIDs[logicalSwitchKey]
+	}) {
+		return nil
+	}
+	return c.OVNNbClient.DeleteLogicalSwitchPortByUUID(port.ExternalIDs[logicalSwitchKey], port.UUID)
+}
+
 // reconcileSwitchLBVipPort makes the subnet router port answer ARP/ND for the vip and
 // removes the logical switch port that older versions created for it. The addresses of the vip
 // itself are always part of the proxy, the lister may still hold a snapshot without them;
@@ -660,7 +701,7 @@ func (c *Controller) virtualVipParents(vip *kubeovnv1.Vip) ([]string, set.Set[st
 	var virtualParents []string
 	parentNodes := make(set.Set[string])
 	for _, pod := range pods {
-		if !c.isLocalNode(pod.Spec.NodeName) {
+		if !c.isLocalNode(pod.Spec.NodeName) || (c.isDistributedSharedSubnetEnabled() && !isPodAlive(pod)) {
 			continue
 		}
 		if pod.Annotations == nil {

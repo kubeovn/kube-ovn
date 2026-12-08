@@ -670,16 +670,12 @@ func (c *Controller) handlePod(key string, forceRoute bool) (err error) {
 		// pod has been deleted
 		return nil
 	}
-	needAllocatePodNets := needAllocateSubnets(pod, podNets)
-	if len(needAllocatePodNets) != 0 && c.isCurrentMigrationSourcePod(pod) {
-		needAllocatePodNets = nil
-	}
-	if len(needAllocatePodNets) != 0 && c.config.EnableDistributedSharedSubnet &&
-		c.config.DistributedZone != c.config.DistributedGatewayOwner {
-		// IP allocation is serialized by the gateway-owner zone. Other zones
-		// wait for the resulting Pod annotations and then render the same IP
-		// locally, avoiding independent allocators selecting duplicate IPs.
-		return nil
+	var needAllocatePodNets []*kubeovnNet
+	if c.ownsGlobalState() {
+		needAllocatePodNets = needAllocateSubnets(pod, podNets)
+		if len(needAllocatePodNets) != 0 && c.isCurrentMigrationSourcePod(pod) {
+			needAllocatePodNets = nil
+		}
 	}
 	if len(needAllocatePodNets) != 0 {
 		if pod, err = c.reconcileAllocateSubnets(pod, needAllocatePodNets); err != nil {
@@ -696,17 +692,17 @@ func (c *Controller) handlePod(key string, forceRoute bool) (err error) {
 			c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=reconcileDistributedExistingPodPorts error=%v", err)
 			return err
 		}
-	}
-
-	// Reconcile per-port DHCP options for pods that carry DHCP annotations.
-	// This handles annotation add/change on already-running pods without requiring a pod restart.
-	if err = c.reconcilePodDHCPOptions(pod, podNets); err != nil {
-		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=reconcilePodDHCPOptions error=%v", err)
-		return err
-	}
-	if err = c.reconcilePodLayer2Forward(pod, podNets, needAllocatePodNets); err != nil {
-		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=reconcilePodLayer2Forward error=%v", err)
-		return err
+	} else {
+		// Reconcile per-port DHCP options for pods that carry DHCP annotations.
+		// This handles annotation add/change on already-running pods without requiring a pod restart.
+		if err = c.reconcilePodDHCPOptions(pod, podNets); err != nil {
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=reconcilePodDHCPOptions error=%v", err)
+			return err
+		}
+		if err = c.reconcilePodLayer2Forward(pod, podNets, needAllocatePodNets); err != nil {
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=reconcilePodLayer2Forward error=%v", err)
+			return err
+		}
 	}
 
 	// check if route subnet is need.
@@ -894,72 +890,152 @@ func (c *Controller) reconcileDistributedExistingPodPorts(pod *v1.Pod, podNets [
 			pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] != "true" {
 			continue
 		}
-		portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
-		existing, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
-		if err != nil {
-			return err
-		}
-		if existing != nil && existing.Type != "" {
-			if existing.Type != "remote" {
-				return fmt.Errorf("local pod port %s has unexpected type %q", portName, existing.Type)
-			}
-			// A rescheduled Pod may still have its former IC remote endpoint.
-			// Its new node owns the normal port; other zones keep IC ownership.
-			if err := c.OVNNbClient.DeleteLogicalSwitchPort(portName); err != nil {
-				return err
-			}
-		}
-		ipStr := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
+		ip := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
 		mac := pod.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, podNet.ProviderName)]
-		if ipStr == "" || mac == "" {
+		if ip == "" || mac == "" {
 			return fmt.Errorf("allocated pod %s/%s has incomplete IP or MAC annotations", pod.Namespace, pod.Name)
 		}
-
-		dhcpV4 := pod.Annotations[fmt.Sprintf(util.DHCPv4OptionsAnnotationTemplate, podNet.ProviderName)]
-		dhcpV6 := pod.Annotations[fmt.Sprintf(util.DHCPv6OptionsAnnotationTemplate, podNet.ProviderName)]
-		localDHCP, err := c.localSubnetDHCPOptionsUUIDs(podNet.Subnet)
-		if err != nil {
+		if err := c.reconcileLocalPodPort(pod, podNet, podName, ip, mac); err != nil {
 			return err
 		}
-		subnetDHCP, dhcpV4, dhcpV6 := dhcpOptionsForPodIPFamily(localDHCP, ipStr, dhcpV4, dhcpV6)
-		mtu, err := c.getSubnetMTU(podNet.Subnet)
-		if err != nil {
-			return err
-		}
-		gateway := podNet.Subnet.Spec.Gateway
-		dhcpOptions, hasPerPortDHCP, err := c.OVNNbClient.ReconcilePortDHCPOptions(
-			podNet.Subnet.Name, portName, subnetDHCP, podNet.Subnet.Spec.CIDRBlock, gateway, dhcpV4, dhcpV6, mtu,
-		)
-		if err != nil {
-			return err
-		}
-		portSecurity := pod.Annotations[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] == "true"
-		securityGroups := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
-		vips := c.getVirtualIPs(pod, []*kubeovnNet{podNet})[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
-		if err := c.OVNNbClient.CreateLogicalSwitchPort(
-			podNet.Subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
-			portSecurity, securityGroups, vips, podNet.Subnet.Spec.EnableDHCP || hasPerPortDHCP,
-			dhcpOptions, podNet.Subnet.Spec.Vpc,
-		); err != nil {
-			return err
-		}
-		if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
-			if err := c.OVNNbClient.EnablePortLayer2forward(portName); err != nil {
-				return err
-			}
-		}
-		if strategy := pod.Annotations[fmt.Sprintf(util.ActivationStrategyTemplate, podNet.ProviderName)]; strategy != "" {
+		if pod.Annotations[fmt.Sprintf(util.ActivationStrategyTemplate, podNet.ProviderName)] != "" {
+			portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
 			if err := c.OVNNbClient.SetLogicalSwitchPortActivationStrategy(portName, pod.Spec.NodeName); err != nil {
 				return err
 			}
 		}
-		for sgName := range strings.SplitSeq(strings.ReplaceAll(securityGroups, " ", ""), ",") {
+	}
+	return nil
+}
+
+// reconcileLocalPodPort configures the same port settings on allocation and replay.
+func (c *Controller) reconcileLocalPodPort(pod *v1.Pod, podNet *kubeovnNet, podName, ipStr, mac string) error {
+	subnet := podNet.Subnet
+	recordFailure := func(stage string, err error) {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkAllocationFailed", "stage=%s error=%v", stage, err)
+	}
+	portSecurity := pod.Annotations[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] == "true"
+
+	vips := c.getVirtualIPs(pod, []*kubeovnNet{podNet})[fmt.Sprintf("%s.%s", subnet.Name, podNet.ProviderName)]
+	for ip := range strings.SplitSeq(vips, ",") {
+		if ip != "" && net.ParseIP(ip) == nil {
+			klog.Errorf("invalid vip address '%s' for pod %s", ip, pod.Name)
+			vips = ""
+			break
+		}
+	}
+
+	portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
+
+	var existingLsp *ovnnb.LogicalSwitchPort
+	distributed := c.isDistributedSharedSubnetEnabled()
+	getExistingPort := func() error {
+		var err error
+		existingLsp, err = c.getLogicalSwitchPort(portName, true)
+		if err != nil {
+			klog.Errorf("failed to get logical switch port %s: %v", portName, err)
+			recordFailure("getLogicalSwitchPort", err)
+		}
+		return err
+	}
+	if distributed {
+		if err := getExistingPort(); err != nil {
+			return err
+		}
+		if existingLsp != nil && existingLsp.Type != "" {
+			if existingLsp.Type != "remote" {
+				return fmt.Errorf("local pod port %s has unexpected type %q", portName, existingLsp.Type)
+			}
+			// Deleting the remote placeholder also removes its per-port DHCP rows.
+			if err := c.deleteLogicalSwitchPort(portName); err != nil {
+				return err
+			}
+		}
+	}
+
+	dhcpOptions, enableDHCP, err := c.reconcileLocalPodPortDHCP(pod, podNet, portName, ipStr)
+	if err != nil {
+		return err
+	}
+
+	if !distributed {
+		if err := getExistingPort(); err != nil {
+			return err
+		}
+	}
+	var oldSgList []string
+	if existingLsp != nil {
+		oldSgList, _ = c.getPortSg(existingLsp)
+	}
+
+	securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
+	if err := c.createLogicalSwitchPort(subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
+		portSecurity, securityGroupAnnotation, vips, enableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", "stage=createLogicalSwitchPort error=%v", err)
+		klog.Errorf("%v", err)
+		return err
+	}
+
+	if securityGroupAnnotation != "" || oldSgList != nil {
+		securityGroups := strings.ReplaceAll(securityGroupAnnotation, " ", "")
+		newSgList := strings.Split(securityGroups, ",")
+		sgNames := util.UnionStringSlice(oldSgList, newSgList)
+		for _, sgName := range sgNames {
 			if sgName != "" {
 				c.syncSgPortsQueue.Add(sgName)
 			}
 		}
 	}
+
+	if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
+		if err := c.enableLogicalSwitchPortLayer2Forward(portName); err != nil {
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "SetOVNPortL2ForwardFailed", "stage=setLogicalSwitchPortLayer2Forward error=%v", err)
+			klog.Errorf("%v", err)
+			return err
+		}
+	}
+
+	if vips != "" {
+		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
+	}
 	return nil
+}
+
+func (c *Controller) reconcileLocalPodPortDHCP(pod *v1.Pod, podNet *kubeovnNet, portName, ipStr string) (*ovs.DHCPOptionsUUIDs, bool, error) {
+	subnet := podNet.Subnet
+	dhcpV4 := pod.Annotations[fmt.Sprintf(util.DHCPv4OptionsAnnotationTemplate, podNet.ProviderName)]
+	dhcpV6 := pod.Annotations[fmt.Sprintf(util.DHCPv6OptionsAnnotationTemplate, podNet.ProviderName)]
+	localDHCP, err := c.localSubnetDHCPOptionsUUIDs(subnet)
+	if err != nil {
+		return nil, false, err
+	}
+	subnetDHCP, dhcpV4, dhcpV6 := dhcpOptionsForPodIPFamily(localDHCP, ipStr, dhcpV4, dhcpV6)
+
+	var mtu int
+	var gateway string
+	if dhcpV4 != "" || dhcpV6 != "" {
+		if mtu, err = c.getSubnetMTU(subnet); err != nil {
+			c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkAllocationFailed", "stage=getSubnetMTU error=%v", err)
+			return nil, false, err
+		}
+		gateway = subnet.Spec.Gateway
+		if subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection {
+			gateway = subnet.Status.U2OInterconnectionIP
+		}
+	}
+
+	dhcpOptions, hasPerPortDHCP, err := c.reconcilePortDHCPOptionsBackend(
+		subnet.Name, portName, subnetDHCP,
+		subnet.Spec.CIDRBlock, gateway, dhcpV4, dhcpV6, mtu,
+	)
+	if err != nil {
+		klog.Errorf("failed to reconcile DHCP options for port %s: %v", portName, err)
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkAllocationFailed", "stage=reconcilePortDHCPOptions error=%v", err)
+		return nil, false, err
+	}
+
+	// A per-port override can enable DHCP even when it is disabled on the subnet.
+	return dhcpOptions, subnet.Spec.EnableDHCP || hasPerPortDHCP, nil
 }
 
 // do the same thing as add pod
@@ -1043,96 +1119,8 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 			}
 
 			if c.isLocalNode(pod.Spec.NodeName) {
-				portSecurity := false
-				if pod.Annotations[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] == "true" {
-					portSecurity = true
-				}
-
-				vips := c.getVirtualIPs(pod, []*kubeovnNet{podNet})[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
-				for ip := range strings.SplitSeq(vips, ",") {
-					if ip != "" && net.ParseIP(ip) == nil {
-						klog.Errorf("invalid vip address '%s' for pod %s", ip, name)
-						vips = ""
-						break
-					}
-				}
-
-				portName := ovs.PodNameToPortName(podName, namespace, podNet.ProviderName)
-
-				dhcpV4 := pod.Annotations[fmt.Sprintf(util.DHCPv4OptionsAnnotationTemplate, podNet.ProviderName)]
-				dhcpV6 := pod.Annotations[fmt.Sprintf(util.DHCPv6OptionsAnnotationTemplate, podNet.ProviderName)]
-				localDHCP, err := c.localSubnetDHCPOptionsUUIDs(subnet)
-				if err != nil {
+				if err := c.reconcileLocalPodPort(pod, podNet, podName, ipStr, mac); err != nil {
 					return nil, err
-				}
-				subnetDHCP, dhcpV4, dhcpV6 := dhcpOptionsForPodIPFamily(localDHCP, ipStr, dhcpV4, dhcpV6)
-
-				var mtu int
-				var gateway string
-				if dhcpV4 != "" || dhcpV6 != "" {
-					if mtu, err = c.getSubnetMTU(subnet); err != nil {
-						recordFailure("getSubnetMTU", err)
-						return nil, err
-					}
-					gateway = subnet.Spec.Gateway
-					if subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection {
-						gateway = subnet.Status.U2OInterconnectionIP
-					}
-				}
-
-				dhcpOptions, hasPerPortDHCP, err := c.reconcilePortDHCPOptionsBackend(
-					subnet.Name, portName, subnetDHCP,
-					subnet.Spec.CIDRBlock, gateway, dhcpV4, dhcpV6, mtu,
-				)
-				if err != nil {
-					klog.Errorf("failed to reconcile DHCP options for port %s: %v", portName, err)
-					recordFailure("reconcilePortDHCPOptions", err)
-					return nil, err
-				}
-
-				// When pod has per-port DHCP options, enable DHCP regardless of subnet setting.
-				enableDHCP := podNet.Subnet.Spec.EnableDHCP || hasPerPortDHCP
-
-				var oldSgList []string
-				existingLsp, err := c.getLogicalSwitchPort(portName, true)
-				if err != nil {
-					klog.Errorf("failed to get logical switch port %s: %v", portName, err)
-					recordFailure("getLogicalSwitchPort", err)
-					return nil, err
-				}
-				if existingLsp != nil {
-					oldSgList, _ = c.getPortSg(existingLsp)
-				}
-
-				securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
-				if err := c.createLogicalSwitchPort(subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
-					portSecurity, securityGroupAnnotation, vips, enableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
-					c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", "stage=createLogicalSwitchPort error=%v", err)
-					klog.Errorf("%v", err)
-					return nil, err
-				}
-
-				if securityGroupAnnotation != "" || oldSgList != nil {
-					securityGroups := strings.ReplaceAll(securityGroupAnnotation, " ", "")
-					newSgList := strings.Split(securityGroups, ",")
-					sgNames := util.UnionStringSlice(oldSgList, newSgList)
-					for _, sgName := range sgNames {
-						if sgName != "" {
-							c.syncSgPortsQueue.Add(sgName)
-						}
-					}
-				}
-
-				if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
-					if err := c.enableLogicalSwitchPortLayer2Forward(portName); err != nil {
-						c.recorder.Eventf(pod, v1.EventTypeWarning, "SetOVNPortL2ForwardFailed", "stage=setLogicalSwitchPortLayer2Forward error=%v", err)
-						klog.Errorf("%v", err)
-						return nil, err
-					}
-				}
-
-				if vips != "" {
-					c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
 				}
 			}
 		}
@@ -1556,23 +1544,6 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		// Pod with same name exists, just return here
 		return nil
 	}
-	if c.config.EnableDistributedSharedSubnet && c.config.DistributedZone != c.config.DistributedGatewayOwner {
-		stage = "listLogicalSwitchPorts"
-		ports, err = c.OVNNbClient.ListNormalLogicalSwitchPorts(true, map[string]string{"pod": podKey})
-		if err != nil {
-			return err
-		}
-		for _, port := range ports {
-			stage = "deleteLogicalSwitchPort"
-			if err = c.OVNNbClient.DeleteLogicalSwitchPort(port.Name); err != nil {
-				return err
-			}
-			changed = true
-			released = append(released, "logicalSwitchPort="+port.Name)
-		}
-		return nil
-	}
-
 	if aaps := pod.Annotations[util.AAPsAnnotation]; aaps != "" {
 		for vipName := range strings.SplitSeq(aaps, ",") {
 			if vip, err := c.virtualIpsLister.Get(vipName); err == nil {
@@ -1583,6 +1554,25 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				c.updateVirtualParentsQueue.Add(vipName)
 			}
 		}
+	}
+
+	if !c.ownsGlobalState() {
+		stage = "listLogicalSwitchPorts"
+		ports, err = c.listNormalLogicalSwitchPorts(true, map[string]string{"pod": podKey})
+		if err != nil {
+			return err
+		}
+		for i := range ports {
+			port := &ports[i]
+			stage = "deleteLogicalSwitchPort"
+			if err = c.deleteLogicalSwitchPort(port.Name); err != nil {
+				return err
+			}
+			c.enqueueDeletedPodPortSync(port)
+			changed = true
+			released = append(released, "logicalSwitchPort="+port.Name)
+		}
+		return nil
 	}
 
 	isStsPod, stsName, stsUID := isStatefulSetPod(pod)
