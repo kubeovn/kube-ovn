@@ -3672,7 +3672,7 @@ false
 []
 </pre>
 </td>
-		<td>Required node affinity terms for HCP or when `masterNodesLabels` is empty. In non-HCP mode, configured `masterNodesLabels` determine required affinity. With explicit `masterNodes`, configure placement to match the same nodes. Match expressions within a term are ANDed, and the terms are ORed.</td>
+		<td>Required node affinity terms for HCP or when `masterNodesLabels` is empty. Non-HCP deployments with automatic discovery match any configured master label. With explicit `masterNodes`, `ovn-central` matches every configured master label by exact value. To use custom required affinity with explicit IPs, clear `masterNodesLabels` and configure affinity for those same nodes. Match expressions within a term are ANDed, and the terms are ORed.</td>
 	</tr>
 	<tr>
 		<td>controller.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution</td>
