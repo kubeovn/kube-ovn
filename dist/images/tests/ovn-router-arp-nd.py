@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check router-owned ARP/ND and flood suppression using the built OVN binaries."""
+"""Check router and virtual port ARP/ND with flood suppression using the built OVN binaries."""
 
 import os
 from pathlib import Path
@@ -17,14 +17,15 @@ def arp(target, source="192.0.2.1", port="localnet.ext", mac="00:00:00:00:00:01"
     )
 
 
-def ns(suffix):
+def neighborSolicitation(suffix, source="2001:db8:1::1", port="localnet.ext",
+                         mac="00:00:00:00:00:01"):
     target = int(suffix, 16)
     return (
-        'inport == "localnet.ext" && eth.src == 00:00:00:00:00:01 && '
+        f'inport == "{port}" && eth.src == {mac} && '
         f"eth.dst == 33:33:ff:00:{target >> 8:02x}:{target & 255:02x} && "
-        f"ip6.src == 2001:db8:1::1 && ip6.dst == ff02::1:ff00:{suffix} && "
+        f"ip6.src == {source} && ip6.dst == ff02::1:ff00:{suffix} && "
         "ip.ttl == 255 && icmp6.type == 135 && icmp6.code == 0 && "
-        f"nd.target == 2001:db8:1::{suffix} && nd.sll == 00:00:00:00:00:01"
+        f"nd.target == 2001:db8:1::{suffix} && nd.sll == {mac}"
     )
 
 
@@ -80,14 +81,14 @@ def checkFlooding(nb, trace):
                 "eth.dst == ff:ff:ff:ff:ff:ff", "eth.dst == 00:00:00:00:01:01"
             ), "arp.op = 2;")
             for target in ("100", "120"):
-                expect(ns(target), "nd_na {")
+                expect(neighborSolicitation(target), "nd_na {")
             expect(arp("192.0.2.100", source="192.0.2.100", port="ext-hub",
                        mac="00:00:00:00:01:01"), 'outport = "_MC_flood_l2";')
             unknown = (
                 arp("192.0.2.200", source="0.0.0.0"),
                 arp("192.0.2.200", source="0.0.0.0", port="vif", mac="00:00:00:00:03:03"),
                 arp("192.0.2.200", source="192.0.2.2", port="ext-hub", mac="00:00:00:00:01:01"),
-                ns("200"),
+                neighborSolicitation("200"),
             )
             for packet in unknown:
                 output = trace(packet)
@@ -111,6 +112,53 @@ def checkFlooding(nb, trace):
     expect(arp("192.0.2.100", port="peer"), "arp.op = 2;")
     expect(arp("192.0.2.200", port="peer"), 'outport = "_MC_flood')
     print("PASS: switch without unknown ports retains native ARP handling", flush=True)
+
+
+def checkVirtualPorts(nb, trace):
+    requester_mac = "00:00:00:00:04:04"
+    parent_mac = "00:00:00:00:05:05"
+    for name, mac, addresses in (
+        ("requester", requester_mac, "192.0.2.40 2001:db8:1::40"),
+        ("parent", parent_mac, "192.0.2.50 2001:db8:1::50"),
+    ):
+        security = f"{mac} {addresses}"
+        nb("lsp-add", "ext", name, "--", "lsp-set-addresses", name, security,
+           "--", "lsp-set-port-security", name, security, "--", "set",
+           "Logical_Switch_Port", name, "up=true")
+    nb("lsp-set-port-security", "parent",
+       f"{parent_mac} 192.0.2.50 2001:db8:1::50 192.0.2.210 2001:db8:1::210")
+    nb("remove", "NB_Global", ".", "options", "bcast_arp_nd_req_flood")
+
+    targets = (
+        ("vip4", "192.0.2.210", arp(
+            "192.0.2.210", "192.0.2.40", "requester", requester_mac)),
+        ("vip6", "2001:db8:1::210", neighborSolicitation(
+            "210", "2001:db8:1::40", "requester", requester_mac)),
+    )
+
+    def expectParent(packet, present):
+        output = trace(packet)
+        if ('/* output to "parent",' in output) != present:
+            raise AssertionError(f"Expected delivery to VIP parent={present}:\n{output}")
+        if not present and 'outport = "_MC_unknown";' not in output:
+            raise AssertionError(f"Expected unknown traffic to stay suppressed:\n{output}")
+
+    for snoop in ("false", "true"):
+        nb("set", "Logical_Switch", "ext", "other_config:mcast_snoop=" + snoop)
+        nb("--wait=sb", "sync")
+        for name, ip, packet in targets:
+            expectParent(packet, False)
+            nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-type", name,
+               "virtual", "--", "lsp-set-options", name, "virtual-ip=" + ip,
+               "virtual-parents=parent")
+            expectParent(packet, True)
+            nb("--wait=sb", "remove", "Logical_Switch_Port", name, "options", "virtual-parents")
+            expectParent(packet, False)
+            nb("--wait=sb", "lsp-set-options", name, "virtual-ip=" + ip, "virtual-parents=parent")
+            expectParent(packet, True)
+            nb("--wait=sb", "lsp-del", name)
+            expectParent(packet, False)
+        print(f"PASS: virtual port ARP/ND and flow cleanup: snooping={snoop}", flush=True)
 
 
 def runTest(directory):
@@ -157,6 +205,7 @@ def runTest(directory):
         start("ovn-northd", "--ovnnb-db=" + database, "--ovnsb-db=" + database,
               "--unixctl=" + str(directory / "northd.ctl"))
         createTopology(nb, sb)
+        checkVirtualPorts(nb, trace)
         checkFlooding(nb, trace)
     except Exception as error:
         if isinstance(error, subprocess.CalledProcessError):

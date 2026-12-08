@@ -8,6 +8,9 @@ rule at priority 95 and their GARP exceptions at priority 105. This preserves
 NAT and LB address resolution without allowing unknown IPv6 NS to hit the
 multicast snooping flood rules.
 
+Flood requests for virtual port IPs with a valid parent at priority 95 so
+the guest that owns the address can respond.
+
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
 
@@ -68,6 +71,46 @@ index f6b7782..478a131 100644
      } else {
          ovn_lflow_add_drop_with_desc(
              lflows, od, S_SWITCH_IN_L2_UNKNOWN, 50, "outport == \"none\"",
+@@ -9592,6 +9592,8 @@
+             return;
+         }
+
++        bool is_ipv6 = addr_is_ipv6(virtual_ip);
++        bool has_parent = false;
+         char *tokstr = xstrdup(virtual_parents);
+         char *save_ptr = NULL;
+         char *vparent;
+@@ -9604,7 +9606,8 @@
+                 continue;
+             }
+
+-            if (!addr_is_ipv6(virtual_ip)) {
++            has_parent = true;
++            if (!is_ipv6) {
+                 ds_clear(match);
+                 ds_put_format(match, "inport == \"%s\" && "
+                         "((arp.op == 1 && arp.spa == %s && "
+@@ -9645,6 +9648,20 @@
+         }
+
+         free(tokstr);
++
++        /* Virtual ports do not answer ARP or ND. Flood requests for the VIP
++         * so the guest that owns the address can respond. */
++        if (!bcast_arp_nd_req_flood && op->od->has_unknown && has_parent) {
++            const char *request =
++                is_ipv6 ? "nd_ns_mcast && nd.target =="
++                        : "eth.bcast && arp.op == 1 && arp.tpa ==";
++            ds_clear(match);
++            ds_put_format(match, "%s %s", request, virtual_ip);
++            ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 95,
++                          ds_cstr(match),
++                          "outport = \""MC_FLOOD_L2"\"; output;",
++                          op->lflow_ref, WITH_HINT(&op->nbsp->header_));
++        }
+     } else {
+         /*
+          * Add ARP/ND reply flows if either the
 @@ -20259,6 +20275,8 @@ ovnnb_db_run(struct northd_input *input_data,
  
      use_ct_inv_match = smap_get_bool(input_data->nb_options,
