@@ -116,7 +116,7 @@ var _ = framework.Describe("[group:slr-ip-port-mapping]", func() {
 		ginkgo.By("Cleaning up any remaining SwitchLBRules for suffix " + suffix)
 		slrs, err := switchLBRuleClient.List(context.TODO(), metav1.ListOptions{})
 		if err != nil {
-			fmt.Fprintf(ginkgo.GinkgoWriter, "failed to list SwitchLBRules for suffix %q during AfterEach cleanup: %v\n", suffix, err)
+			fmt.Fprintf(ginkgo.GinkgoWriter, "failed to list SwitchLBRules for suffix %q during cleanup: %v\n", suffix, err)
 		} else {
 			for i := range slrs.Items {
 				if strings.Contains(slrs.Items[i].Name, suffix) && slrs.Items[i].Spec.Namespace == namespaceName {
