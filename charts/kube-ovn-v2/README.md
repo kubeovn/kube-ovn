@@ -3681,7 +3681,7 @@ false
 []
 </pre>
 </td>
-		<td>- antarctica-west1</td>
+		<td>Required node affinity terms for HCP or when `masterNodesLabels` is empty. In non-HCP mode, configured `masterNodesLabels` determine required affinity. With explicit `masterNodes`, configure placement to match the same nodes. Match expressions within a term are ANDed, and the terms are ORed.</td>
 	</tr>
 	<tr>
 		<td>controller.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution</td>

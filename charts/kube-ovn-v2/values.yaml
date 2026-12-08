@@ -1202,14 +1202,10 @@ central:
     # --     - antarctica-east1
     # --     - antarctica-west1
     preferredDuringSchedulingIgnoredDuringExecution: []
-    # -- User-required node affinity matchExpressions. Each entry should be a series of match expressions to be AND'd together, and all entries will be OR'd together
-    # -- Each entry should look like the following:
-    # -- matchExpressions:
-    # --   - key: topology.kubernetes.io/zone
-    # --     operator: In
-    # --     values:
-    # --     - antarctica-east1
-    # --     - antarctica-west1
+    # -- Required node affinity terms for HCP or when `masterNodesLabels` is empty.
+    # In non-HCP mode, configured `masterNodesLabels` determine required affinity.
+    # With explicit `masterNodes`, configure placement to match the same nodes.
+    # Match expressions within a term are ANDed, and the terms are ORed.
     requiredDuringSchedulingIgnoredDuringExecution: []
 
   # -- ""
