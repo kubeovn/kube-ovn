@@ -98,6 +98,7 @@ tests:
         - "10.0.0.3"
       masterNodesLabels:
         node-role.kubernetes.io/control-plane: ""
+        topology.kubernetes.io/zone: null
     asserts:
       - equal:
           path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
@@ -108,6 +109,10 @@ tests:
                   values:
                     - master
                 - key: node-role.kubernetes.io/control-plane
+                  operator: In
+                  values:
+                    - ""
+                - key: topology.kubernetes.io/zone
                   operator: In
                   values:
                     - ""
@@ -133,8 +138,7 @@ tests:
     set:
       masterNodes:
         - "10.0.0.1"
-      masterNodesLabels:
-        kube-ovn/role: null
+      masterNodesLabels: null
       central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution:
         - matchExpressions:
             - key: topology.kubernetes.io/zone
