@@ -2,6 +2,7 @@
 """Check router and virtual port ARP/ND with flood suppression using the built OVN binaries."""
 
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -128,6 +129,7 @@ def checkVirtualPorts(nb, trace):
     for name, mac, addresses in (
         ("requester", requester_mac, "192.0.2.40 2001:db8:1::40"),
         ("parent", parent_mac, "192.0.2.50 2001:db8:1::50"),
+        ("backup", "00:00:00:00:06:06", "192.0.2.60 2001:db8:1::60"),
     ):
         security = f"{mac} {addresses}"
         nb("lsp-add", "ext", name, "--", "lsp-set-addresses", name, security,
@@ -144,29 +146,37 @@ def checkVirtualPorts(nb, trace):
             "210", "2001:db8:1::40", "requester", requester_mac)),
     )
 
-    def expectParent(packet, present):
+    def expectOutputs(packet, *ports):
         output = trace(packet)
-        if ('/* output to "parent",' in output) != present:
-            raise AssertionError(f"Expected delivery to VIP parent={present}:\n{output}")
-        if not present and 'outport = "_MC_unknown";' not in output:
-            raise AssertionError(f"Expected unknown traffic to stay suppressed:\n{output}")
+        actual = re.findall(r'/\* output to "([^"]+)"', output)
+        if sorted(actual) != sorted(ports):
+            raise AssertionError(f"Expected delivery to {ports}, got {actual}:\n{output}")
 
     for snoop in ("false", "true"):
         nb("set", "Logical_Switch", "ext", "other_config:mcast_snoop=" + snoop)
         nb("--wait=sb", "sync")
         for name, ip, packet in targets:
-            expectParent(packet, False)
+            expectOutputs(packet, "localnet.ext")
             nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-type", name,
                "virtual", "--", "lsp-set-options", name, "virtual-ip=" + ip,
-               "virtual-parents=parent")
-            expectParent(packet, True)
+               "virtual-parents=parent,backup,missing,parent")
+            expectOutputs(packet, "parent", "backup", "localnet.ext")
+            localnet_packet = (arp(ip) if name == "vip4" else neighborSolicitation("210"))
+            expectOutputs(localnet_packet, "parent", "backup")
+            nb("--wait=sb", "lsp-set-enabled", "backup", "disabled")
+            expectOutputs(packet, "parent", "localnet.ext")
+            nb("--wait=sb", "lsp-set-enabled", "backup", "enabled")
+            expectOutputs(packet, "parent", "backup", "localnet.ext")
+            nb("--wait=sb", "lsp-set-options", name, "virtual-ip=" + ip,
+               "virtual-parents=backup")
+            expectOutputs(packet, "backup", "localnet.ext")
             nb("--wait=sb", "remove", "Logical_Switch_Port", name, "options", "virtual-parents")
-            expectParent(packet, False)
+            expectOutputs(packet, "localnet.ext")
             nb("--wait=sb", "lsp-set-options", name, "virtual-ip=" + ip, "virtual-parents=parent")
-            expectParent(packet, True)
+            expectOutputs(packet, "parent", "localnet.ext")
             nb("--wait=sb", "lsp-del", name)
-            expectParent(packet, False)
-        print(f"PASS: virtual port ARP/ND and flow cleanup: snooping={snoop}", flush=True)
+            expectOutputs(packet, "localnet.ext")
+        print(f"PASS: virtual port ARP/ND and parent updates: snooping={snoop}", flush=True)
 
 
 def runTest(directory):
