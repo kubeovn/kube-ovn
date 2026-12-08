@@ -199,6 +199,7 @@ func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfNa
 		return "", "", false, fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, provider)
 	}
 	if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
+		klog.Errorf("validate pod %s/%s failed, %v", pod.Namespace, pod.Name, err)
 		return "", "", false, fmt.Errorf("invalid network annotations for pod %s/%s provider %s: %w", pod.Namespace, pod.Name, provider, err)
 	}
 	return ip, cidr, macOnly, nil

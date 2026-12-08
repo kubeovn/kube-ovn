@@ -185,19 +185,19 @@ func TestHandleAddWaitsForStaticIPAllocation(t *testing.T) {
 				pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: map[string]string{}}
 				if tc.provider != util.OvnProvider {
 					attachment += "." + tc.ifName
+					// A provider-level allocation must not satisfy the interface-level wait.
 					pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, tc.provider)] = "true"
+					pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachment)] = subnet.Name
 				}
 				pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, attachment)] = ip
 				if tc.publishCIDR {
 					pod.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, attachment)] = cidr
-					pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachment)] = subnet.Name
 				}
 
 				recorder := &cniEventRecorder{}
-				handler := cniEventTestHandler(t, nil, subnet, recorder)
 				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 				require.NoError(t, indexer.Add(pod))
-				handler.Controller.podsLister = listerv1.NewPodLister(indexer)
+				handler := cniEventTestHandlerWithPodIndexer(t, indexer, subnet, recorder)
 				client := kubeovnfake.NewSimpleClientset(&kubeovnv1.IP{
 					Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, attachment),
 					Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
@@ -256,10 +256,12 @@ func TestHandleAddRejectsInvalidNetworkAnnotationsAfterWaiting(t *testing.T) {
 		})
 		handler.KubeOvnClient = client
 
+		start := time.Now()
 		response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
 			CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
 			Provider: provider, IfName: "eth0", PrepareOnly: true,
 		})
+		require.GreaterOrEqual(t, time.Since(start), time.Second)
 		require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
 		require.Contains(t, response.Body.String(), "invalid network annotations")
 		require.Contains(t, response.Body.String(), "ingress_rate")
@@ -463,6 +465,11 @@ func cniEventTestHandler(t *testing.T, pod *v1.Pod, subnet *kubeovnv1.Subnet, re
 	if pod != nil {
 		require.NoError(t, podIndexer.Add(pod))
 	}
+	return cniEventTestHandlerWithPodIndexer(t, podIndexer, subnet, recorder)
+}
+
+func cniEventTestHandlerWithPodIndexer(t *testing.T, podIndexer cache.Indexer, subnet *kubeovnv1.Subnet, recorder *cniEventRecorder) *cniServerHandler {
+	t.Helper()
 	subnetIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	if subnet != nil {
 		require.NoError(t, subnetIndexer.Add(subnet))
