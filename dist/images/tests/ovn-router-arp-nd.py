@@ -232,6 +232,33 @@ def checkVirtualChassisCompatibility(nb, sb, trace):
     print("PASS: VIP delivery transitions between legacy and localnet-aware chassis", flush=True)
 
 
+def checkVirtualGarp(nb, trace):
+    address = "192.0.2.210"
+    fromParent = arp(address, address, "parent", "00:00:00:00:05:05")
+    fromLocalnet = arp(address, address)
+    fromOtherVif = arp(address, address, "vif", "00:00:00:00:03:03")
+    addVirtualPort(nb, "announce", address, "parent")
+
+    for snoop in ("false", "true"):
+        nb("--wait=sb", "set", "Logical_Switch", "ext", "other_config:mcast_snoop=" + snoop)
+        for packet, mustExitLocalnet in ((fromParent, True), (fromLocalnet, False)):
+            output = trace(packet)
+            ports = re.findall(r'/\* output to "([^"]+)"', output)
+            if ports.count("requester") != 1 or ports.count("localnet.ext") != int(mustExitLocalnet):
+                raise AssertionError(f"VIP announcement was not delivered correctly:\n{output}")
+            if 'outport = "_MC_flood_l2";' not in output:
+                raise AssertionError(f"VIP announcement did not use L2 flooding:\n{output}")
+
+        output = trace(fromOtherVif)
+        if '/* output to "requester"' in output:
+            raise AssertionError(f"A non-parent VIF triggered VIP announcement flooding:\n{output}")
+
+    nb("--wait=sb", "lsp-del", "announce")
+    if '/* output to "requester"' in trace(fromParent):
+        raise AssertionError("A removed VIP still triggered announcement flooding")
+    print("PASS: virtual IPv4 GARP reaches peers without reflecting to the ingress localnet", flush=True)
+
+
 def runTest(directory):
     directory = Path(directory)
     env = dict(os.environ, OVN_RUNDIR=str(directory), OVS_RUNDIR=str(directory))
@@ -279,6 +306,7 @@ def runTest(directory):
         checkVirtualPorts(nb, trace)
         checkVirtualRouterPrecedence(nb, sb)
         checkVirtualChassisCompatibility(nb, sb, trace)
+        checkVirtualGarp(nb, trace)
         checkFlooding(nb, trace)
     except Exception as error:
         if isinstance(error, subprocess.CalledProcessError):

@@ -18,6 +18,8 @@ Forward virtual port discovery to the union of candidate parents at
 priority 91. Send one copy per localnet and keep the normal tunnel path
 on chassis without a bridge mapping. Use the original unknown
 multicast group while any chassis lacks the new output handling.
+Flood request-type GARPs from candidate parents or a localnet ingress
+so peers can learn the new MAC on IPv4 VIP failover.
 
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
@@ -82,7 +84,7 @@ index 0c75ab2..bd15b4b 100644
 
  struct global_config_tracked_data {
 diff --git a/northd/northd.c b/northd/northd.c
-index 8b51f31..edcd76a 100644
+index 8b51f31..3a20379 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
 @@ -119,6 +119,8 @@ static bool ls_ct_skip_dst_lport_ips = false;
@@ -119,7 +121,7 @@ index 8b51f31..edcd76a 100644
      arp_nd_ns_match(ips, addr_family, &m);
      ds_clone(&match, &m);
 
-@@ -10690,6 +10703,121 @@ build_lswitch_lflows_evpn_l2_unknown(struct ovn_datapath *od,
+@@ -10690,6 +10703,161 @@ build_lswitch_lflows_evpn_l2_unknown(struct ovn_datapath *od,
      }
  }
 
@@ -128,7 +130,7 @@ index 8b51f31..edcd76a 100644
 +static void
 +collect_virtual_port_parents(const struct ovn_port *op,
 +                             const struct hmap *ls_ports,
-+                             bool use_unknown_group, struct shash *vips)
++                             struct shash *vips)
 +{
 +    const char *address = smap_get(&op->nbsp->options, "virtual-ip");
 +    const char *parent_list = smap_get(&op->nbsp->options, "virtual-parents");
@@ -139,10 +141,10 @@ index 8b51f31..edcd76a 100644
 +
 +    char vip[INET6_ADDRSTRLEN + 1];
 +    ipv6_string_mapped(vip, &ip);
-+    struct sset *parents = shash_find_data(vips, vip);
++    struct shash *parents = shash_find_data(vips, vip);
 +    if (!parents) {
 +        parents = xmalloc(sizeof *parents);
-+        sset_init(parents);
++        shash_init(parents);
 +        shash_add(vips, vip, parents);
 +    }
 +
@@ -151,12 +153,42 @@ index 8b51f31..edcd76a 100644
 +    for (char *name = strtok_r(tokens, ",", &save_ptr); name;
 +         name = strtok_r(NULL, ",", &save_ptr)) {
 +        const struct ovn_port *parent = ovn_port_find(ls_ports, name);
-+        if (parent && parent->od == op->od && !parent->nbsp->type[0]
-+            && !(use_unknown_group && parent->has_unknown)) {
-+            sset_add(parents, parent->json_key);
++        if (parent && parent->od == op->od && !parent->nbsp->type[0]) {
++            shash_add_once(parents, parent->key, parent);
 +        }
 +    }
 +    free(tokens);
++}
++
++/* An active parent announces the new MAC using a request-type GARP.
++ * Forward it to all L2 peers so they can replace a stale neighbor entry.
++ * A copy received on localnet must also reach the VIFs on that chassis. */
++static void
++build_virtual_port_garp_flow(struct ovn_datapath *od, const char *vip,
++                             struct shash *parents, struct ds *match,
++                             struct lflow_table *lflows)
++{
++    ds_clear(match);
++    ds_put_format(match, "eth.bcast && arp.op == 1 && arp.spa == %s "
++                  "&& arp.tpa == %s && (inport == {", vip, vip);
++
++    const char *separator = "";
++    struct shash_node *node;
++    SHASH_FOR_EACH (node, parents) {
++        const struct ovn_port *parent = node->data;
++        ds_put_format(match, "%s%s", separator, parent->json_key);
++        separator = ", ";
++    }
++    ds_put_cstr(match, "}");
++    if (ls_has_localnet_port(od)) {
++        ds_put_cstr(match, " || flags.localnet == 1");
++    }
++    ds_put_cstr(match, ")");
++
++    /* Keep the existing router-owned GARP exception at priority 105. */
++    ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, 104, ds_cstr(match),
++                  "outport = \""MC_FLOOD_L2"\"; output;",
++                  od->vip_request_lflows);
 +}
 +
 +/* Build one discovery flow per virtual IP on this switch.  Parent copies
@@ -178,8 +210,7 @@ index 8b51f31..edcd76a 100644
 +    struct ovn_port *op;
 +    HMAP_FOR_EACH (op, dp_node, &od->ports) {
 +        if (!strcmp(op->nbsp->type, "virtual") && lsp_is_enabled(op->nbsp)) {
-+            collect_virtual_port_parents(op, ls_ports,
-+                                         use_unknown_group, &vips);
++            collect_virtual_port_parents(op, ls_ports, &vips);
 +        }
 +    }
 +    if (shash_is_empty(&vips)) {
@@ -193,10 +224,20 @@ index 8b51f31..edcd76a 100644
 +    struct ds actions = DS_EMPTY_INITIALIZER;
 +    struct shash_node *vip;
 +    SHASH_FOR_EACH (vip, &vips) {
-+        struct sset *parents = vip->data;
++        struct shash *parents = vip->data;
++        bool is_ipv6 = addr_is_ipv6(vip->name);
++        if (!is_ipv6 && !shash_is_empty(parents)) {
++            build_virtual_port_garp_flow(od, vip->name, parents, &match,
++                                         lflows);
++        }
++
 +        ds_clear(&actions);
-+        const char *parent;
-+        SSET_FOR_EACH (parent, parents) {
++        struct shash_node *node;
++        SHASH_FOR_EACH (node, parents) {
++            const struct ovn_port *parent = node->data;
++            if (use_unknown_group && parent->has_unknown) {
++                continue;
++            }
 +            ds_put_cstr(&actions, "clone { ");
 +            if (has_localnet) {
 +                ds_put_format(&actions, "flags[%d] = 1; ",
@@ -204,9 +245,10 @@ index 8b51f31..edcd76a 100644
 +                              ? MLF_LOCAL_ONLY_BIT
 +                              : MLF_LOCAL_ONLY_IF_LOCALNET_BIT);
 +            }
-+            ds_put_format(&actions, "outport = %s; next; }; ", parent);
++            ds_put_format(&actions, "outport = %s; next; }; ",
++                          parent->json_key);
 +        }
-+        sset_destroy(parents);
++        shash_destroy(parents);
 +        if (!actions.length) {
 +            continue;
 +        }
@@ -226,7 +268,7 @@ index 8b51f31..edcd76a 100644
 +
 +        /* Above suppression (90) and below router-owned addresses (95). */
 +        ds_clear(&match);
-+        ds_put_format(&match, "%s %s", addr_is_ipv6(vip->name)
++        ds_put_format(&match, "%s %s", is_ipv6
 +                      ? "nd_ns_mcast && nd.target =="
 +                      : "eth.bcast && arp.op == 1 && arp.tpa ==", vip->name);
 +        ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, 91,
@@ -241,7 +283,7 @@ index 8b51f31..edcd76a 100644
  static void
  build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
                                  struct lflow_table *lflows,
-@@ -10701,6 +10829,12 @@ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
+@@ -10701,6 +10869,12 @@ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
                        "outport == \"none\"",
                        "outport = \""MC_UNKNOWN "\"; output;",
                        lflow_ref);
@@ -254,7 +296,7 @@ index 8b51f31..edcd76a 100644
      } else {
          ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_UNKNOWN, 50,
                        "outport == \"none\"", debug_drop_action(), lflow_ref,
-@@ -20213,6 +20347,8 @@ build_lswitch_and_lrouter_iterate_by_ls(struct ovn_datapath *od,
+@@ -20213,6 +20387,8 @@ build_lswitch_and_lrouter_iterate_by_ls(struct ovn_datapath *od,
          build_lswitch_lflows_evpn_l2_unknown(od, lsi->lflows, NULL);
      } else {
          build_lswitch_lflows_l2_unknown(od, lsi->lflows, NULL);
@@ -263,7 +305,7 @@ index 8b51f31..edcd76a 100644
      }
      build_mcast_flood_lswitch(od, lsi->lflows, &lsi->actions, NULL);
  }
-@@ -20872,6 +21008,13 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+@@ -20872,6 +21048,13 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
      struct ls_stateful_record *ls_stateful_rec;
      struct ovn_lb_datapaths *lb_dps;
      struct ovn_port *op;
@@ -277,7 +319,7 @@ index 8b51f31..edcd76a 100644
 
      LR_STATEFUL_TABLE_FOR_EACH (lr_stateful_rec,
                                  lflow_input->lr_stateful_table) {
-@@ -20898,6 +21041,45 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+@@ -20898,6 +21081,45 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
      }
  }
 
@@ -323,7 +365,7 @@ index 8b51f31..edcd76a 100644
  bool
  lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
                                   struct tracked_ovn_ports *trk_lsps,
-@@ -21009,7 +21191,8 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
+@@ -21009,7 +21231,8 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
          }
      }
 
@@ -333,7 +375,7 @@ index 8b51f31..edcd76a 100644
  }
 
  bool
-@@ -21783,6 +21966,8 @@ ovnnb_db_run(struct northd_input *input_data,
+@@ -21783,6 +22006,8 @@ ovnnb_db_run(struct northd_input *input_data,
 
      use_ct_inv_match = smap_get_bool(input_data->nb_options,
                                       "use_ct_inv_match", true);
