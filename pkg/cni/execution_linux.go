@@ -138,29 +138,8 @@ func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName
 			}
 		}
 
-		for _, r := range routes {
-			var dst *net.IPNet
-			if r.Destination != "" {
-				if _, dst, err = net.ParseCIDR(r.Destination); err != nil {
-					return fmt.Errorf("invalid route destination %s: %w", r.Destination, err)
-				}
-			}
-
-			var gw net.IP
-			if r.Gateway != "" {
-				if gw = net.ParseIP(r.Gateway); gw == nil {
-					return fmt.Errorf("invalid route gateway %s", r.Gateway)
-				}
-			}
-
-			route := &netlink.Route{
-				Dst:       dst,
-				Gw:        gw,
-				LinkIndex: containerLink.Attrs().Index,
-			}
-			if err = netlink.RouteReplace(route); err != nil {
-				return fmt.Errorf("failed to add route %+v: %w", r, err)
-			}
+		if err := configurePodRoutes(routes, containerLink.Attrs().Index); err != nil {
+			return err
 		}
 
 		linkRoutes, err := netlink.RouteList(containerLink, netlink.FAMILY_ALL)
@@ -234,6 +213,39 @@ func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName
 	})
 
 	return finalRoutes, err
+}
+
+func configurePodRoutes(routes []request.Route, linkIndex int) error {
+	// A gateway can be reachable through another route in the same list.
+	// Install link-scope routes first so Linux can resolve those gateways.
+	for _, withGateway := range []bool{false, true} {
+		for _, r := range routes {
+			if (r.Gateway != "") != withGateway {
+				continue
+			}
+
+			route := netlink.Route{LinkIndex: linkIndex}
+			if r.Destination != "" {
+				_, dst, err := net.ParseCIDR(r.Destination)
+				if err != nil {
+					return fmt.Errorf("invalid route destination %s: %w", r.Destination, err)
+				}
+				route.Dst = dst
+			}
+			if withGateway {
+				route.Gw = net.ParseIP(r.Gateway)
+				if route.Gw == nil {
+					return fmt.Errorf("invalid route gateway %s", r.Gateway)
+				}
+			} else if route.Dst != nil {
+				route.Scope = netlink.SCOPE_LINK
+			}
+			if err := netlink.RouteReplace(&route); err != nil {
+				return fmt.Errorf("failed to add route %+v: %w", r, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (csh executionHandler) configureDpdkNic(podName, podNamespace, provider, netns, containerID, ifName, _ string, _ int, ip, _, ingress, egress, ingressBurst, egressBurst, shortSharedDir, socketName, socketConsumption string) error {
