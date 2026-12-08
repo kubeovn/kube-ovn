@@ -91,8 +91,7 @@ func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBala
 	}
 	row := &loadBalancerReconcileRow{original: observed, desired: desired}
 	c.pruneResourceLoadBalancerMappings(row)
-	guards, err := c.Where(observed).Wait(ovsdb.WaitConditionEqual, new(0), observed,
-		&observed.Name, &observed.Protocol, &observed.ExternalIDs, &observed.Vips, &observed.IPPortMappings, &observed.HealthCheck)
+	guards, err := c.loadBalancerSnapshotWait(observed)
 	if err != nil {
 		return logFmt("guard VIP cleanup on load balancer %s: %w", observed.Name, err)
 	}
@@ -236,15 +235,11 @@ func (c *OVNNbClient) resourceLoadBalancerRows(reconciliation LoadBalancerReconc
 			// The complete desired VIP map supersedes old representations.
 			continue
 		}
-		row, err := c.resourceLoadBalancerRow(rows, deletion.LoadBalancer)
+		row, err := c.resourceLoadBalancerLegacyRow(rows, deletion.LoadBalancer)
 		if err != nil {
 			return nil, err
 		}
-		if row.original == nil {
-			delete(rows, deletion.LoadBalancer)
-			continue
-		}
-		if row.deleted {
+		if row == nil {
 			continue
 		}
 		delete(row.desired.Vips, deletion.VIP)
@@ -281,17 +276,32 @@ func (c *OVNNbClient) resourceLoadBalancerEmptyRows(rows map[string]*loadBalance
 		if _, ok := seen[name]; ok {
 			continue
 		}
-		row, err := c.resourceLoadBalancerRow(rows, name)
+		row, err := c.resourceLoadBalancerLegacyRow(rows, name)
 		if err != nil {
 			return err
 		}
-		if row.original == nil {
-			delete(rows, name)
-		} else if len(row.desired.Vips) == 0 {
+		if row != nil && len(row.desired.Vips) == 0 {
 			row.deleted = true
 		}
 	}
 	return nil
+}
+
+func (c *OVNNbClient) resourceLoadBalancerLegacyRow(rows map[string]*loadBalancerReconcileRow, name string) (*loadBalancerReconcileRow, error) {
+	if row := rows[name]; row != nil {
+		// Owned rows are already planned. Legacy operations must not alter them.
+		if row.deleted {
+			return nil, nil
+		}
+		return row, nil
+	}
+	lb, err := c.GetLoadBalancer(name, true)
+	if err != nil || lb == nil || !LoadBalancerMayBeLegacy(lb) {
+		return nil, err
+	}
+	row := &loadBalancerReconcileRow{original: lb, desired: cloneLoadBalancer(lb)}
+	rows[name] = row
+	return row, nil
 }
 
 func (c *OVNNbClient) resourceLoadBalancerRow(rows map[string]*loadBalancerReconcileRow, name string) (*loadBalancerReconcileRow, error) {
@@ -553,7 +563,7 @@ func (c *OVNNbClient) resourceLoadBalancerRowOps(row *loadBalancerReconcileRow, 
 	if row.deleted && resourceLoadBalancerOwnedBy(old, owner) {
 		return c.resourceLoadBalancerDeleteOps(old, ovnnb.LoadBalancerTable, old.UUID, owner)
 	}
-	fields := []any{&old.Protocol, &old.SelectionFields, &old.Options, &old.ExternalIDs, &old.Vips, &old.IPPortMappings, &old.HealthCheck}
+	fields := []any{&old.Name, &old.Protocol, &old.SelectionFields, &old.Options, &old.ExternalIDs, &old.Vips, &old.IPPortMappings, &old.HealthCheck}
 	guards, err := c.Where(old).Wait(ovsdb.WaitConditionEqual, new(0), old, fields...)
 	if err != nil {
 		return nil, err

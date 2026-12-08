@@ -255,27 +255,46 @@ func (c *OVNNbClient) LogicalSwitchDelPort(lsName, lspName string) error {
 
 // LogicalSwitchUpdateLoadBalancers add several lb to or from logical switch once
 func (c *OVNNbClient) LogicalSwitchUpdateLoadBalancers(lsName string, op ovsdb.Mutator, lbNames ...string) error {
-	if len(lbNames) == 0 {
+	return c.LogicalSwitchUpdateLoadBalancersWithLegacy(lsName, op, lbNames, nil)
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy updates switch references and
+// verifies the name and owner metadata of each legacy candidate in the transaction.
+func (c *OVNNbClient) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName string, op ovsdb.Mutator, lbNames, legacyLBNames []string) error {
+	if len(lbNames) == 0 && len(legacyLBNames) == 0 {
 		return nil
 	}
-
 	ls, err := c.GetLogicalSwitch(lsName, true)
-	if err != nil {
+	if err != nil || ls == nil {
 		return err
 	}
-	if ls == nil {
-		return nil
-	}
-
 	lbUUIDs, err := c.loadBalancerUUIDs(lbNames...)
 	if err != nil {
 		return err
 	}
-
+	var guards []ovsdb.Operation
+	for _, name := range legacyLBNames {
+		lb, err := c.GetLoadBalancer(name, true)
+		if err != nil {
+			return err
+		}
+		if lb == nil || !LoadBalancerMayBeLegacy(lb) || slices.Contains(lbUUIDs, lb.UUID) {
+			continue
+		}
+		wait, err := c.Where(lb).Wait(ovsdb.WaitConditionEqual, new(0), lb, &lb.Name, &lb.ExternalIDs)
+		if err != nil {
+			return logFmt("guard attachment of legacy load balancer %s: %w", lb.Name, err)
+		}
+		guards = append(guards, wait...)
+		lbUUIDs = append(lbUUIDs, lb.UUID)
+	}
 	ops, err := c.LogicalSwitchUpdateLoadBalancerOp(lsName, lbUUIDs, op)
+	if len(ops) != 0 {
+		ops = append(guards, ops...)
+	}
 	return c.transactGenerated("ls-lb-update", ops, err,
-		wrapErr("generate operations for logical switch %s update lbs %v: %w", lsName, lbNames),
-		wrapErr("logical switch %s update lbs %v: %w", lsName, lbNames),
+		wrapErr("generate operations for logical switch %s update load balancers: %w", lsName),
+		wrapErr("logical switch %s update load balancers: %w", lsName),
 	)
 }
 

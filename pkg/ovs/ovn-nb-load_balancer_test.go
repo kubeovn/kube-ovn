@@ -283,11 +283,27 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerIfUnchanged() {
 	require.NoError(t, err)
 	require.Equal(t, "new", remaining.ExternalIDs["owner"])
 
+	require.NoError(t, nbClient.LoadBalancerAddVip(lbName, "10.96.0.10:80", "10.0.0.2:8080"))
 	deleted, err = nbClient.DeleteLoadBalancerIfUnchanged(remaining)
 	require.NoError(t, err)
-	require.True(t, deleted)
-	_, err = nbClient.GetLoadBalancer(lbName, true)
+	require.False(t, deleted, "a VIP added after the snapshot must protect the row")
+	remaining, err = nbClient.GetLoadBalancer(lbName, false)
 	require.NoError(t, err)
+	require.Contains(t, remaining.Vips, "10.96.0.10:80")
+
+	renamed := *remaining
+	renamed.Name = lbName + "-renamed"
+	require.NoError(t, nbClient.UpdateLoadBalancer(&renamed, &renamed.Name))
+	deleted, err = nbClient.DeleteLoadBalancerIfUnchanged(remaining)
+	require.NoError(t, err)
+	require.False(t, deleted, "a renamed row must survive deletion planned under its old name")
+
+	deleted, err = nbClient.DeleteLoadBalancerIfUnchanged(&renamed)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	remaining, err = nbClient.GetLoadBalancer(renamed.Name, true)
+	require.NoError(t, err)
+	require.Nil(t, remaining)
 }
 
 func (suite *OvnClientTestSuite) testDeleteLoadBalancerVIPsIfUnchanged() {

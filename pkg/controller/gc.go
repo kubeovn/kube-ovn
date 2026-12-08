@@ -656,6 +656,15 @@ func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[strin
 	}
 	for _, cachedVpc := range vpcs {
 		vpc := cachedVpc.DeepCopy()
+		legacyLBs, protectedLBs, err := c.legacyVpcLoadBalancerAttachmentNames(vpc)
+		if err != nil {
+			return err
+		}
+		// Keep names observed after the initial DNAT list as well.
+		for _, name := range protectedLBs {
+			vpcLbs.Insert(name)
+		}
+		legacyLBs = slices.DeleteFunc(legacyLBs, vpcLbs.Contains)
 		for _, subnetName := range vpc.Status.Subnets {
 			subnet, err := c.subnetsLister.Get(subnetName)
 			if err != nil {
@@ -668,8 +677,7 @@ func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[strin
 			if !isOvnSubnet(subnet) {
 				continue
 			}
-			lbs := []string{vpc.Status.TCPLoadBalancer, vpc.Status.TCPSessionLoadBalancer, vpc.Status.UDPLoadBalancer, vpc.Status.UDPSessionLoadBalancer, vpc.Status.SctpLoadBalancer, vpc.Status.SctpSessionLoadBalancer}
-			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationDelete, lbs...); err != nil {
+			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancersWithLegacy(subnetName, ovsdb.MutateOperationDelete, nil, legacyLBs); err != nil {
 				klog.Error(err)
 				return err
 			}
@@ -731,7 +739,9 @@ func (c *Controller) gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys set.Set[string
 		return err
 	}
 	for _, vpc := range vpcs {
-		regular, session := c.legacyVpcLoadBalancerNames(vpc)
+		// Retain all configured names independently of the DNAT cache reads
+		// made during cleanup. The GC snapshot can predate a DNAT addition.
+		regular, session := c.configuredLegacyVpcLoadBalancerNames(vpc)
 		for _, loadBalancers := range []map[corev1.Protocol]string{regular, session} {
 			for _, name := range loadBalancers {
 				if name != "" {
@@ -740,6 +750,10 @@ func (c *Controller) gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys set.Set[string
 			}
 		}
 		if err := c.cleanupLegacyVpcLoadBalancers(vpc); err != nil {
+			if k8serrors.IsConflict(err) {
+				klog.Warningf("preserving newer VPC %s status after legacy load balancer cleanup conflict: %v", vpc.Name, err)
+				continue
+			}
 			return err
 		}
 	}
@@ -770,11 +784,61 @@ func (c *Controller) deleteGarbageCollectedLoadBalancers(filter func(*ovnnb.Load
 		return err
 	}
 	for i := range lbs {
-		if _, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(&lbs[i]); err != nil {
+		lb := &lbs[i]
+		live, err := c.loadBalancerOwnerPreventsGC(lb)
+		if err != nil {
+			return err
+		}
+		if live {
+			continue
+		}
+		if _, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(lb); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Workers can create an owned row after startup GC lists its informer objects.
+func (c *Controller) loadBalancerOwnerPreventsGC(lb *ovnnb.LoadBalancer) (bool, error) {
+	ids := lb.ExternalIDs
+	name, uid := ids[serviceLBNameExternalID], ids[serviceLBOwnerExternalID]
+	if name == "" || uid == "" {
+		return false, nil
+	}
+	kind := ids[serviceLBOwnerKindID]
+	if kind != dnatLBOwnerKind && !c.config.EnableOvnLB {
+		return false, nil
+	}
+
+	ctx := context.Background()
+	var owner metav1.Object
+	var err error
+	switch kind {
+	case dnatLBOwnerKind:
+		if dnatLoadBalancerExternalIDOwnerKey(lb) == "" {
+			return false, nil
+		}
+		owner, err = c.config.KubeOvnClient.KubeovnV1().OvnDnatRules().Get(ctx, name, metav1.GetOptions{})
+	case serviceLBOwnerKind:
+		owner, err = c.config.KubeClient.CoreV1().Services(ids[serviceLBNamespaceID]).Get(ctx, name, metav1.GetOptions{})
+	case switchLBRuleLBOwnerKind:
+		owner, err = c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(ctx, name, metav1.GetOptions{})
+	case routerLBRuleLBOwnerKind:
+		owner, err = c.config.KubeOvnClient.KubeovnV1().RouterLBRules().Get(ctx, name, metav1.GetOptions{})
+	default:
+		return false, nil
+	}
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get %s %s before garbage collecting load balancer %s: %w", kind, name, lb.Name, err)
+	}
+	if svc, ok := owner.(*corev1.Service); ok {
+		return serviceUsesScopedLB(svc) && serviceOwnsScopedLB(svc, lb), nil
+	}
+	return string(owner.GetUID()) == uid, nil
 }
 
 func (c *Controller) gcAddressSet() error {

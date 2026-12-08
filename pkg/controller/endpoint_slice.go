@@ -652,12 +652,14 @@ func (c *Controller) reconcileServiceVIPHealthCheck(ctx *endpointSliceReconcileC
 
 func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileContext, state *serviceEndpointVIPState) error {
 	if reconcileCtx.lbReconciliation != nil {
-		c.planServiceEndpointVIP(reconcileCtx, state)
-		return nil
+		return c.planServiceEndpointVIP(reconcileCtx, state)
 	}
 	svc := reconcileCtx.service
 	klog.Infof("add vip endpoint %s, backends %v to LB %s", state.vip, state.backends, state.lb)
-	candidates := c.serviceLBMigrationCandidates(svc, state.port.Protocol, reconcileCtx.vpc, state.trafficClass)
+	candidates, err := c.serviceLBMigrationCandidates(svc, state.port.Protocol, reconcileCtx.vpc, state.trafficClass)
+	if err != nil {
+		return err
+	}
 	if serviceLB, ok := c.OVNNbClient.(interface {
 		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error
 	}); ok {
@@ -691,17 +693,19 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 
 func (c *Controller) deleteServiceEndpointVIP(reconcileCtx *endpointSliceReconcileContext, state *serviceEndpointVIPState) error {
 	if reconcileCtx.lbReconciliation != nil {
-		c.planServiceEndpointVIP(reconcileCtx, state)
-		return nil
+		return c.planServiceEndpointVIP(reconcileCtx, state)
 	}
-	if err := c.OVNNbClient.LoadBalancerDeleteVip(state.lb, state.vip, true); err != nil {
-		return fmt.Errorf("delete vip %s from load balancer %s: %w", state.vip, state.lb, err)
+	lb, err := c.OVNNbClient.GetLoadBalancer(state.lb, true)
+	if err != nil {
+		return fmt.Errorf("get load balancer %s for vip %s: %w", state.lb, state.vip, err)
+	}
+	if serviceMayDeleteVIP(reconcileCtx.service, lb) {
+		if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, []string{state.vip}); err != nil {
+			return fmt.Errorf("delete vip %s from load balancer %s: %w", state.vip, state.lb, err)
+		}
 	}
 	if err := c.deleteServiceLBMigrationVIP(reconcileCtx.service, state.port.Protocol, state.lb, state.vip, reconcileCtx.vpc, state.trafficClass); err != nil {
 		return fmt.Errorf("delete migrated vip %s: %w", state.vip, err)
-	}
-	if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(state.lb, state.vip); err != nil {
-		return fmt.Errorf("delete ip port mapping for vip %s from load balancer %s: %w", state.vip, state.lb, err)
 	}
 	return nil
 }
@@ -1414,7 +1418,10 @@ func (c *Controller) reconcileServiceExternalLocalTemplate(reconcileCtx *endpoin
 			base := fmt.Sprintf("%s%s_%s", prefix, strings.ToLower(string(port.Protocol)), util.Sha256Hash([]byte(vip))[:8])
 			vipVariable, backendVariable := base+"_vip", base+"_backends"
 			templateVIP := "^" + vipVariable + ":" + strconv.Itoa(int(port.Port))
-			candidates := c.serviceLBMigrationCandidates(svc, port.Protocol, reconcileCtx.vpc, serviceLBExternalTraffic)
+			candidates, err := c.serviceLBMigrationCandidates(svc, port.Protocol, reconcileCtx.vpc, serviceLBExternalTraffic)
+			if err != nil {
+				return err
+			}
 			migrations = append(migrations, ovs.TemplateVIPMigration{
 				LoadBalancer:     lbName,
 				VIP:              templateVIP,
@@ -1507,7 +1514,10 @@ func (c *Controller) reconcileServiceTrafficDistribution(svc *v1.Service, endpoi
 				base := fmt.Sprintf("%s%s_%s", prefix, strings.ToLower(string(port.Protocol)), util.Sha256Hash([]byte(vip))[:8])
 				vipVariable, backendVariable := base+"_vip", base+"_backends"
 				templateVIP := "^" + vipVariable + ":" + strconv.Itoa(int(port.Port))
-				candidates := c.serviceLBMigrationCandidates(svc, port.Protocol, vpc, serviceLBInternalTraffic)
+				candidates, err := c.serviceLBMigrationCandidates(svc, port.Protocol, vpc, serviceLBInternalTraffic)
+				if err != nil {
+					return err
+				}
 				backends := topologyBackends(endpointSlices, port, lbVip)
 				templateBackends := []string{"^" + backendVariable}
 				if len(backends) == 0 {

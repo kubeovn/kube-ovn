@@ -1264,6 +1264,20 @@ func (mr *MockLogicalSwitchMockRecorder) LogicalSwitchUpdateLoadBalancers(lsName
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancers", reflect.TypeOf((*MockLogicalSwitch)(nil).LogicalSwitchUpdateLoadBalancers), varargs...)
 }
 
+// LogicalSwitchUpdateLoadBalancersWithLegacy mocks base method.
+func (m *MockLogicalSwitch) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName string, op ovsdb.Mutator, lbNames, legacyLBNames []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LogicalSwitchUpdateLoadBalancersWithLegacy", lsName, op, lbNames, legacyLBNames)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy indicates an expected call of LogicalSwitchUpdateLoadBalancersWithLegacy.
+func (mr *MockLogicalSwitchMockRecorder) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName, op, lbNames, legacyLBNames any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancersWithLegacy", reflect.TypeOf((*MockLogicalSwitch)(nil).LogicalSwitchUpdateLoadBalancersWithLegacy), lsName, op, lbNames, legacyLBNames)
+}
+
 // LogicalSwitchUpdateOtherConfig mocks base method.
 func (m *MockLogicalSwitch) LogicalSwitchUpdateOtherConfig(lsName string, op ovsdb.Mutator, otherConfig map[string]string) error {
 	m.ctrl.T.Helper()
@@ -5854,6 +5868,20 @@ func (mr *MockNbClientMockRecorder) LogicalSwitchUpdateLoadBalancers(lsName, op 
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{lsName, op}, lbNames...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancers", reflect.TypeOf((*MockNbClient)(nil).LogicalSwitchUpdateLoadBalancers), varargs...)
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy mocks base method.
+func (m *MockNbClient) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName string, op ovsdb.Mutator, lbNames, legacyLBNames []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LogicalSwitchUpdateLoadBalancersWithLegacy", lsName, op, lbNames, legacyLBNames)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy indicates an expected call of LogicalSwitchUpdateLoadBalancersWithLegacy.
+func (mr *MockNbClientMockRecorder) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName, op, lbNames, legacyLBNames any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancersWithLegacy", reflect.TypeOf((*MockNbClient)(nil).LogicalSwitchUpdateLoadBalancersWithLegacy), lsName, op, lbNames, legacyLBNames)
 }
 
 // LogicalSwitchUpdateOtherConfig mocks base method.
