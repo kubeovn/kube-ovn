@@ -14,6 +14,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -51,6 +52,13 @@ func (c *Controller) enqueueUpdateCnp(oldObj, newObj any) {
 	oldCnp := oldObj.(*v1beta1.ClusterNetworkPolicy)
 	newCnp := newObj.(*v1beta1.ClusterNetworkPolicy)
 	c.indexClusterNetworkPolicy(newCnp)
+
+	// A relist can report deletion and creation under the same name as one update.
+	if oldCnp.UID != newCnp.UID {
+		c.deleteCnpQueue.Add(oldCnp)
+		c.addCnpQueue.Add(newCnp.Name)
+		return
+	}
 
 	// If the CNP was modified in a way that needs the ACLs to be re-created, we enqueue the CNP to be re-created
 	// from scratch and skip the update logic entirely.
@@ -290,11 +298,13 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 		return err
 	}
 
-	// Reconcile DNSNameResolvers for all collected domain names
+	var domains []string
 	if c.config.EnableDNSNameResolver {
-		if err := c.reconcileDNSNameResolversForANP(cnpName, getCnpDomainsNames(cnp)); err != nil {
-			klog.Errorf("failed to reconcile DNSNameResolvers for CNP %s: %v", cnp.Name, err)
-			return err
+		domains = getCnpDomainsNames(cnp)
+		if len(domains) != 0 {
+			if err := c.reconcileDNSNameResolversForCNP(cnpName, domains); err != nil {
+				return fmt.Errorf("failed to reconcile DNSNameResolvers for CNP %s: %w", cnpName, err)
+			}
 		}
 	}
 
@@ -387,6 +397,18 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 		return fmt.Errorf("failed to delete unused egress address set for cnp %s: %w", key, err)
 	}
 
+	c.priorityMapMutex.Lock()
+	entry := c.cnpPriorityByName[cnp.Name]
+	entry.applied = true
+	c.cnpPriorityByName[cnp.Name] = entry
+	c.priorityMapMutex.Unlock()
+
+	// Rules without domains can be applied before cleaning up obsolete resolvers.
+	if c.config.EnableDNSNameResolver && len(domains) == 0 {
+		if err := c.reconcileDNSNameResolversForCNP(cnpName, nil); err != nil {
+			return fmt.Errorf("failed to clean up DNSNameResolvers for CNP %s: %w", cnpName, err)
+		}
+	}
 	return nil
 }
 
@@ -477,13 +499,21 @@ func (c *Controller) handleDeleteCnp(cnp *v1beta1.ClusterNetworkPolicy) error {
 
 	klog.Infof("handle delete cluster network policy %s", cnp.Name)
 
-	// Delete the CNP from the priority mapping
 	c.priorityMapMutex.Lock()
-	err := c.deleteCnpPriorityMapEntries(cnp)
-	c.priorityMapMutex.Unlock()
-	if err != nil {
-		// Do not exit on errors, try to go as far as possible in the deletion
-		klog.Errorf("failed to delete priorityMapEntries: %v", err)
+	entry, registered := c.cnpPriorityByName[cnp.Name]
+	if registered && entry.uid != cnp.UID {
+		c.priorityMapMutex.Unlock()
+		// The replacement retains its priority reservation. Its full reconcile
+		// must succeed before stale deletes can leave the OVN resources in place.
+		if entry.applied {
+			return nil
+		}
+	} else {
+		err := c.removeCnpPriorityMapEntry(cnp.Name)
+		c.priorityMapMutex.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 
 	cnpName := getCnpName(cnp.Name)
@@ -1077,81 +1107,80 @@ func shouldRecreateCnpACLs(oldCnp, newCnp *v1beta1.ClusterNetworkPolicy) bool {
 	return false
 }
 
-// getCnpPriorityMaps returns the maps linking CNPs in a specific tier with their priority
-func (c *Controller) getCnpPriorityMaps(tier v1beta1.Tier) (map[int32]string, map[string]int32, error) {
+// cnpPriorityEntry records the CNP identity and priority accepted by the controller.
+type cnpPriorityEntry struct {
+	uid      types.UID
+	tier     v1beta1.Tier
+	priority int32
+	applied  bool // this UID has completed an OVN reconcile
+}
+
+func (c *Controller) getCnpPriorityMap(tier v1beta1.Tier) (map[int32]string, error) {
 	switch tier {
 	case v1beta1.AdminTier:
-		return c.anpPrioNameMap, c.anpNamePrioMap, nil
+		return c.anpPrioNameMap, nil
 	case v1beta1.BaselineTier:
-		return c.bnpPrioNameMap, c.bnpNamePrioMap, nil
+		return c.bnpPrioNameMap, nil
 	default:
-		return nil, nil, fmt.Errorf("unknown cnp tier %s", tier)
+		return nil, fmt.Errorf("unknown cnp tier %s", tier)
 	}
 }
 
-// updateCnpPriorityMapEntries updates the entries of a ClusterNetworkPolicy in the priority maps of all tiers
 func (c *Controller) updateCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy) error {
-	// Wipe the CNP from all the priority maps (this handles both tier change and priority change)
-	if err := c.wipeCnpPriorityMapEntries(cnp); err != nil {
-		return fmt.Errorf("failed to handle tier change for cnp %s: %w", cnp.Name, err)
-	}
-
-	// Handle priority changes within the (possibly changed) CNP tier
-	priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
+	tier, priority := cnp.Spec.Tier, cnp.Spec.Priority
+	priorityNameMap, err := c.getCnpPriorityMap(tier)
 	if err != nil {
-		return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
+		return err
+	}
+	// Preserve OVN ownership across retries for the same UID only.
+	old := c.cnpPriorityByName[cnp.Name]
+	if err := c.removeCnpPriorityMapEntry(cnp.Name); err != nil {
+		return err
 	}
 
-	// Keep ANP/BANP priority entries intact while allowing CNPs in the same
-	// tier to share a priority.
-	if existingName, exists := priorityNameMap[cnp.Spec.Priority]; !exists || existingName == cnp.Name || c.cnpsLister == nil || c.isCnpName(existingName, cnp.Spec.Tier) {
-		priorityNameMap[cnp.Spec.Priority] = cnp.Name
+	if owner, exists := priorityNameMap[priority]; !exists || owner == cnp.Name || c.isCnpPriorityOwner(owner, tier, priority) {
+		priorityNameMap[priority] = cnp.Name
 	}
-	namePriorityMap[cnp.Name] = cnp.Spec.Priority
-
+	c.cnpPriorityByName[cnp.Name] = cnpPriorityEntry{
+		uid: cnp.UID, tier: tier, priority: priority, applied: old.uid == cnp.UID && old.applied,
+	}
 	return nil
 }
 
-// deleteCnpPriorityMapEntries deletes entries of a ClusterNetworkPolicy in the priority maps
-func (c *Controller) deleteCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy) error {
-	priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
+func (c *Controller) removeCnpPriorityMapEntry(name string) error {
+	entry, exists := c.cnpPriorityByName[name]
+	if !exists {
+		return nil
+	}
+	// The delete event may carry a tier or priority that never reached reconciliation.
+	priorityNameMap, err := c.getCnpPriorityMap(entry.tier)
 	if err != nil {
-		return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
+		return fmt.Errorf("failed to get the recorded priority map for cnp %s: %w", name, err)
+	}
+	delete(c.cnpPriorityByName, name)
+	if priorityNameMap[entry.priority] != name || c.hasAnpPriorityEntry(name, entry.tier, entry.priority) {
+		return nil
 	}
 
-	if existingName, exists := priorityNameMap[cnp.Spec.Priority]; exists && (existingName == cnp.Name || c.cnpsLister == nil) {
-		delete(priorityNameMap, cnp.Spec.Priority)
-		c.restoreCnpPriorityMapEntry(priorityNameMap, cnp.Spec.Tier, cnp.Spec.Priority)
+	delete(priorityNameMap, entry.priority)
+	// Retain shared ownership using registered state, even while an update is queued.
+	for candidateName, candidate := range c.cnpPriorityByName {
+		if candidate.tier == entry.tier && candidate.priority == entry.priority {
+			priorityNameMap[entry.priority] = candidateName
+			break
+		}
 	}
-	delete(namePriorityMap, cnp.Name)
-
 	return nil
 }
 
-// wipeCnpPriorityMapEntries removes a ClusterNetworkPolicy from every priority map in all tiers
-func (c *Controller) wipeCnpPriorityMapEntries(cnp *v1beta1.ClusterNetworkPolicy) error {
-	tiers := []v1beta1.Tier{v1beta1.AdminTier, v1beta1.BaselineTier}
+func (c *Controller) hasAnpPriorityEntry(name string, tier v1beta1.Tier, priority int32) bool {
+	legacyPriority, exists := c.anpNamePrioMap[name]
+	return tier == v1beta1.AdminTier && exists && legacyPriority == priority
+}
 
-	// For each exiting CNP tier, we wipe the CNP from the associated priority maps
-	for _, tier := range tiers {
-		priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(tier)
-		if err != nil {
-			return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
-		}
-
-		// Only delete by priority when the CNP actually has an entry in this tier;
-		// otherwise the zero value 0 would wipe the entry of the CNP legitimately
-		// registered at priority 0 in this tier.
-		if priority, ok := namePriorityMap[cnp.Name]; ok {
-			if existingName, exists := priorityNameMap[priority]; exists && (existingName == cnp.Name || c.cnpsLister == nil) {
-				delete(priorityNameMap, priority)
-				c.restoreCnpPriorityMapEntry(priorityNameMap, tier, priority)
-			}
-			delete(namePriorityMap, cnp.Name)
-		}
-	}
-
-	return nil
+func (c *Controller) isCnpPriorityOwner(name string, tier v1beta1.Tier, priority int32) bool {
+	entry, exists := c.cnpPriorityByName[name]
+	return exists && entry.tier == tier && entry.priority == priority && !c.hasAnpPriorityEntry(name, tier, priority)
 }
 
 // validateCnpConfig verifies a CNP is correctly written and doesn't conflict with any other
@@ -1163,7 +1192,7 @@ func (c *Controller) validateCnpConfig(cnp *v1beta1.ClusterNetworkPolicy) error 
 		return errors.New("DNSNameResolver is disabled but domain names are specified")
 	}
 	// Get the priority map of the CNP
-	priorityNameMap, _, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
+	priorityNameMap, err := c.getCnpPriorityMap(cnp.Spec.Tier)
 	if err != nil {
 		err := fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
 		klog.Error(err)
@@ -1171,7 +1200,7 @@ func (c *Controller) validateCnpConfig(cnp *v1beta1.ClusterNetworkPolicy) error 
 	}
 
 	// Check the CNP respects priority rules. CNPs in the same tier may share a
-	// priority; ANP/BANP entries in the shared map must remain unique.
+	// priority. Legacy ANP ownership remains exclusive.
 	if err := c.validateCnpPriority(priorityNameMap, cnp); err != nil {
 		return err
 	}
@@ -1192,15 +1221,14 @@ func (c *Controller) validateCnpConfig(cnp *v1beta1.ClusterNetworkPolicy) error 
 }
 
 // validateCnpPriority applies the CNP-specific priority semantics to the
-// controller's shared priority map. CNPs may share a priority, while ANP and
-// BANP entries remain conflicts in their respective tiers.
+// controller's shared priority map. CNPs may share a priority within their tier.
 func (c *Controller) validateCnpPriority(priorityNameMap map[int32]string, cnp *v1beta1.ClusterNetworkPolicy) error {
 	if priorityNameMap == nil || cnp == nil {
 		return checkCnpPriorities(priorityNameMap, cnp)
 	}
 
 	if existingName, exists := priorityNameMap[cnp.Spec.Priority]; exists && existingName != cnp.Name {
-		if !c.isCnpName(existingName, cnp.Spec.Tier) {
+		if !c.isCnpPriorityOwner(existingName, cnp.Spec.Tier, cnp.Spec.Priority) {
 			return checkCnpPriorities(priorityNameMap, cnp)
 		}
 	}
@@ -1208,55 +1236,9 @@ func (c *Controller) validateCnpPriority(priorityNameMap map[int32]string, cnp *
 	return checkCnpPriorities(map[int32]string{}, cnp)
 }
 
-func (c *Controller) isCnpName(name string, tier v1beta1.Tier) bool {
-	if c.cnpsLister == nil {
-		return false
-	}
-	cnp, err := c.cnpsLister.Get(name)
-	if err != nil || cnp.Spec.Tier != tier {
-		return false
-	}
-
-	// Names are cluster-scoped independently for ANP/BANP and CNP. A same-name
-	// object in the corresponding legacy lister means the shared map entry may
-	// belong to the legacy policy, so keep the conflict conservative.
-	switch tier {
-	case v1beta1.AdminTier:
-		if c.anpsLister != nil {
-			if _, err := c.anpsLister.Get(name); err == nil {
-				return false
-			}
-		}
-	case v1beta1.BaselineTier:
-		if c.banpsLister != nil {
-			if _, err := c.banpsLister.Get(name); err == nil {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func (c *Controller) restoreCnpPriorityMapEntry(priorityNameMap map[int32]string, tier v1beta1.Tier, priority int32) {
-	if c.cnpsLister == nil {
-		return
-	}
-
-	cnps, err := c.cnpsLister.List(labels.Everything())
-	if err != nil {
-		return
-	}
-	for _, cnp := range cnps {
-		if cnp.Spec.Tier == tier && cnp.Spec.Priority == priority {
-			priorityNameMap[priority] = cnp.Name
-			return
-		}
-	}
-}
-
 // checkCnpPriorities enforces exclusive priority ownership for the supplied
 // policy. validateCnpPriority uses this strict check only when the shared map
-// entry belongs to an ANP or BANP (CNPs in the same tier may share a priority).
+// entry belongs to a legacy ANP (CNPs in the same tier may share a priority).
 func checkCnpPriorities(priorityNameMap map[int32]string, cnp *v1beta1.ClusterNetworkPolicy) error {
 	// Sanitize the function input
 	if priorityNameMap == nil || cnp == nil {
@@ -1265,7 +1247,6 @@ func checkCnpPriorities(priorityNameMap map[int32]string, cnp *v1beta1.ClusterNe
 		return err
 	}
 
-	// The behavior is undefined if two CNP objects of the same tier have the same priority
 	if cnpName, exist := priorityNameMap[cnp.Spec.Priority]; exist && cnpName != cnp.Name {
 		err := fmt.Errorf("can not create cnp %s with priority %d, cnp %s already exists with the same priority", cnp.Name, cnp.Spec.Priority, cnpName)
 		klog.Error(err)
