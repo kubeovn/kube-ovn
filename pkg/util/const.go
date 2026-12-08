@@ -49,8 +49,8 @@ const (
 	// VpcNatGatewayInitInstanceAnnotation records the container instance the init command
 	// completed on, so a replacement instance initializes again.
 	VpcNatGatewayInitInstanceAnnotation = "ovn.kubernetes.io/vpc_nat_gw_init_instance"
-	// VpcNatGatewayActiveAnnotation marks the Pod elected as the active replica of an
-	// ActiveBackup NAT gateway, once it holds the EIPs.
+	// VpcNatGatewayActiveAnnotation records the role of a replica of an ActiveBackup NAT gateway:
+	// "true" once it holds the EIPs as the active replica, "false" once its EIPs are removed.
 	VpcNatGatewayActiveAnnotation = "ovn.kubernetes.io/vpc_nat_gw_active"
 	// Deprecated: container restarts are detected from Pod status.
 	VpcNatGatewayContainerRestartAnnotation = "ovn.kubernetes.io/vpc_nat_gw_container_restarted"
@@ -295,6 +295,7 @@ const (
 	EgressGatewayDropPolicyPriority     = 29090
 	EgressGatewayPolicyPriority         = 29100
 	EgressGatewayLocalPolicyPriority    = 29150
+	NatGatewayStandbyPolicyPriority     = 29180 // shadowed by the drop policy, only makes OVN probe the standby replicas
 	NatGatewayDropPolicyPriority        = 29190
 	NatGatewayPolicyPriority            = 29200
 	NatGatewayVipPolicyPriority         = 29210 // routes VPC traffic destined for a share DNAT VIP to the gateway

@@ -91,7 +91,7 @@ func (c *Controller) reconcilePortDHCPOptionsBackend(
 
 func (c *Controller) reconcileGatewayBFDWithCleanupBackend(
 	bfdIP, lrpName string, nextHops set.Set[string], minTX, minRX, multiplier int32, externalIDs map[string]string,
-) (map[string]string, error) {
+) (set.Set[string], error) {
 	if c.OVNNbTables == nil {
 		if c.OVNNbClient == nil {
 			return nil, errors.New("OVN NB table provider is nil")

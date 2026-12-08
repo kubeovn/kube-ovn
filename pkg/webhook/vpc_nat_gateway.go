@@ -689,7 +689,30 @@ func validateNatGwHAMode(gw *ovnv1.VpcNatGateway) error {
 	if gw.Spec.BgpSpeaker.Enabled && gw.Spec.BgpSpeaker.EnableGracefulRestart {
 		return fmt.Errorf("haMode %s cannot be used with bgpSpeaker.enableGracefulRestart", gw.Spec.HAMode)
 	}
+	if gw.Spec.BgpSpeaker.Enabled && bgpSpeakerArgsEnableGracefulRestart(gw.Spec.BgpSpeaker.ExtraArgs) {
+		return fmt.Errorf("haMode %s cannot be used with --graceful-restart in bgpSpeaker.extraArgs", gw.Spec.HAMode)
+	}
 	return nil
+}
+
+// bgpSpeakerArgsEnableGracefulRestart reports whether the speaker arguments enable graceful
+// restart: the last --graceful-restart flag wins, as when the speaker parses them.
+func bgpSpeakerArgsEnableGracefulRestart(args []string) bool {
+	enabled := false
+	for _, arg := range args {
+		name, value, hasValue := strings.Cut(arg, "=")
+		if name != "--graceful-restart" {
+			continue
+		}
+		if !hasValue {
+			enabled = true
+			continue
+		}
+		// The speaker refuses an invalid value: count it as enabled to be safe
+		parsed, err := strconv.ParseBool(value)
+		enabled = err != nil || parsed
+	}
+	return enabled
 }
 
 func (v *ValidatingHook) getNatGwNamePrefix(ctx context.Context) (string, error) {

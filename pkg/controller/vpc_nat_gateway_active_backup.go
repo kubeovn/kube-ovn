@@ -11,9 +11,20 @@ package controller
 // moves the EIP addresses with the eip-add and eip-del commands of the gateway script.
 //
 // The controller is the arbiter. The active replica stays active while it is healthy, otherwise
-// the oldest healthy replica takes over. The role is recorded on the Pod once it holds the EIPs
-// (VpcNatGatewayActiveAnnotation) rather than in the gateway status: it lives and dies with the
-// replica, and the status is rewritten as a whole by other handlers from a possibly stale cache.
+// the oldest healthy replica takes over. A failover promotes the new replica and moves the routes
+// to it before demoting the former one, whose node may be gone and take long to answer. Once a
+// replica that may have answered ARP for the EIPs is demoted, the active one announces them again,
+// so that no peer keeps the former holder in its ARP cache.
+//
+// The roles only change under the role lock of the gateway (withNatGwRoleLock), which the EIP
+// additions take as well: an EIP is added to the replica that is active at that time, and every
+// reconcile makes sure the active replica holds all the EIPs and the others none.
+//
+// The role is recorded on the Pods (VpcNatGatewayActiveAnnotation) rather than in the gateway
+// status: it lives and dies with the replica, and the status is rewritten as a whole by other
+// handlers from a possibly stale cache. Demoted replicas keep a "false" role, which tells a later
+// switch to ActiveActive that they lack the EIPs. The active replica is also given a deletion cost,
+// so that a scale down or a rollout removes the standby replicas first.
 
 import (
 	"context"
@@ -34,25 +45,31 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+// Roles of the replicas of an ActiveBackup gateway, see VpcNatGatewayActiveAnnotation.
+const (
+	natGwRoleActive  = "true"
+	natGwRoleStandby = "false"
+)
+
 // isNatGwActivePod reports whether the Pod holds the EIPs of an ActiveBackup gateway.
 func isNatGwActivePod(pod *corev1.Pod) bool {
-	return pod.Annotations[util.VpcNatGatewayActiveAnnotation] == "true"
+	return pod.Annotations[util.VpcNatGatewayActiveAnnotation] == natGwRoleActive
+}
+
+// natGwPodHasRole reports whether the Pod was given a role by an ActiveBackup gateway.
+func natGwPodHasRole(pod *corev1.Pod) bool {
+	_, ok := pod.Annotations[util.VpcNatGatewayActiveAnnotation]
+	return ok
 }
 
 // natGwPodHealthy reports whether a replica can carry the traffic: running, ready, initialized
 // and, when bfdUp is not nil (BFD enabled), seen up by OVN on one of its addresses.
 func natGwPodHealthy(pod *corev1.Pod, bfdUp set.Set[string]) bool {
-	if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil || natGwPodPendingInit(pod) {
+	if !podReady(pod) || pod.DeletionTimestamp != nil || natGwPodPendingInit(pod) {
 		return false
 	}
-	ready := false
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodReady {
-			ready = cond.Status == corev1.ConditionTrue
-		}
-	}
-	if !ready || bfdUp == nil {
-		return ready
+	if bfdUp == nil {
+		return true
 	}
 	for _, podIP := range pod.Status.PodIPs {
 		if bfdUp.Contains(podIP.IP) {
@@ -154,30 +171,46 @@ func (c *Controller) natGwEipAddrs(gw *kubeovnv1.VpcNatGateway) ([]string, error
 	return addrs, nil
 }
 
-// setNatGwActiveAnnotation records, or clears, the active role on a replica. The given Pod is
-// updated as well, so that the rest of the reconcile sees the new role.
-func (c *Controller) setNatGwActiveAnnotation(pod *corev1.Pod, active bool) error {
-	var value any
-	if active {
-		value = "true"
+// natGwActiveDeletionCost is the deletion cost of the active replica: higher than the default of
+// the standby replicas, so the ReplicaSet deletes them first.
+const natGwActiveDeletionCost = "100"
+
+// setNatGwRole records the role of a replica: active, standby, or none once the gateway is back to
+// ActiveActive. The given Pod is updated as well, so that the rest of the reconcile sees the role.
+func (c *Controller) setNatGwRole(pod *corev1.Pod, role string) error {
+	patch := util.KVPatch{util.VpcNatGatewayActiveAnnotation: nil, corev1.PodDeletionCost: nil}
+	if role != "" {
+		patch[util.VpcNatGatewayActiveAnnotation] = role
 	}
-	if err := util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name,
-		util.KVPatch{util.VpcNatGatewayActiveAnnotation: value}); err != nil {
-		return fmt.Errorf("failed to set the active role of pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	if role == natGwRoleActive {
+		patch[corev1.PodDeletionCost] = natGwActiveDeletionCost
 	}
-	if active {
-		if pod.Annotations == nil {
-			pod.Annotations = map[string]string{}
+	if err := util.PatchAnnotations(c.config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
+		return fmt.Errorf("failed to set the role of pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	for key, value := range patch {
+		if value == nil {
+			delete(pod.Annotations, key)
+		} else {
+			pod.Annotations[key] = value.(string)
 		}
-		pod.Annotations[util.VpcNatGatewayActiveAnnotation] = "true"
-	} else {
-		delete(pod.Annotations, util.VpcNatGatewayActiveAnnotation)
 	}
 	return nil
 }
 
+// withNatGwRoleLock runs fn under the role lock of the gateway, see natGwRoleKeyMutex.
+func (c *Controller) withNatGwRoleLock(gwName string, fn func() error) error {
+	c.natGwRoleKeyMutex.LockKey(gwName)
+	defer func() { _ = c.natGwRoleKeyMutex.UnlockKey(gwName) }()
+	return fn()
+}
+
 // reconcileNatGwActiveBackup elects the active replica of the gateway and moves the EIPs to it.
-// It returns the replica the traffic must be routed to, nil in ActiveActive mode.
+// It returns the replica the traffic must be routed to, nil in ActiveActive mode. The other
+// replicas keep their EIPs until demoteNatGwStandbyPods, to be called once the routes moved.
 func (c *Controller) reconcileNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) (*corev1.Pod, error) {
 	if !util.IsNatGwActiveBackup(gw) {
 		return nil, c.restoreNatGwActiveActive(gw, pods)
@@ -194,55 +227,78 @@ func (c *Controller) reconcileNatGwActiveBackup(gw *kubeovnv1.VpcNatGateway, pod
 		klog.Warningf("nat gw %s has no healthy replica to elect", gw.Name)
 		return natGwActivePod(pods), nil
 	}
+	// The active replica is given every EIP on each reconcile, which also covers an EIP that was
+	// added to the former active replica during a failover. eip-add only announces the addresses
+	// it adds with a gratuitous ARP, which moves them in the ARP caches of the peers.
 	addrs, err := c.natGwEipAddrs(gw)
 	if err != nil {
 		return nil, err
 	}
-
-	// Demote the other replicas first, and on every reconcile: a replica may still hold EIPs
-	// from a previous term, from ActiveActive mode, or from an EIP added during the election.
-	for _, pod := range pods {
-		if pod == active || pod.DeletionTimestamp != nil {
-			continue
-		}
-		wasActive := isNatGwActivePod(pod)
-		if !wasActive && natGwPodPendingInit(pod) {
-			// Not configured yet, so it holds no EIP and cannot run the script anyway.
-			continue
-		}
-		if len(addrs) != 0 {
-			if err = c.execNatGwRules(pod, natGwEipDel, addrs); err != nil {
-				if wasActive {
-					// The former active replica may still answer for the EIPs: fence it.
-					c.fenceNatGwPod(gw, pod, err)
-				} else {
-					klog.Errorf("failed to remove eips from standby pod %s/%s of nat gw %s: %v", pod.Namespace, pod.Name, gw.Name, err)
-				}
-				continue
-			}
-		}
-		if wasActive {
-			if err = c.setNatGwActiveAnnotation(pod, false); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if isNatGwActivePod(active) {
-		return active, nil
-	}
-	// eip-add also sends gratuitous ARPs, which moves the EIPs in the ARP caches of the peers.
 	if len(addrs) != 0 {
 		if err = c.execNatGwRules(active, natGwEipAdd, addrs); err != nil {
 			return nil, fmt.Errorf("failed to move eips of nat gw %s to pod %s: %w", gw.Name, active.Name, err)
 		}
 	}
-	if err = c.setNatGwActiveAnnotation(active, true); err != nil {
+	if isNatGwActivePod(active) {
+		return active, nil
+	}
+	if err = c.setNatGwRole(active, natGwRoleActive); err != nil {
 		return nil, err
 	}
 	c.recordResourceEvent(gw, corev1.EventTypeNormal, "ActiveInstanceElected",
 		fmt.Sprintf("Pod %s is the active instance of VpcNatGateway %s", active.Name, gw.Name))
 	return active, nil
+}
+
+// demoteNatGwStandbyPods removes the EIPs from every replica but the active one. It runs on every
+// reconcile: a replica may still hold EIPs from a previous term, from ActiveActive mode, or from
+// an EIP added during the election. Once a replica that may have held the EIPs is demoted, the
+// active replica announces them again: the demoted replica may have answered ARP requests after
+// the promotion, and its peers would keep it in their ARP cache.
+func (c *Controller) demoteNatGwStandbyPods(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod, active *corev1.Pod) error {
+	if !util.IsNatGwActiveBackup(gw) || active == nil || !isNatGwActivePod(active) {
+		return nil
+	}
+	addrs, err := c.natGwEipAddrs(gw)
+	if err != nil {
+		return err
+	}
+	reannounce := false
+	for _, pod := range pods {
+		wasActive := isNatGwActivePod(pod)
+		// Not configured yet, a replica holds no EIP and cannot run the script anyway.
+		if pod == active || pod.DeletionTimestamp != nil || (!wasActive && natGwPodPendingInit(pod)) {
+			continue
+		}
+		// A standby replica holds no EIP; any other one may hold them: the former active
+		// replica, or a replica left from ActiveActive mode.
+		mayHoldEips := pod.Annotations[util.VpcNatGatewayActiveAnnotation] != natGwRoleStandby
+		if len(addrs) != 0 {
+			if err = c.execNatGwRules(pod, natGwEipDel, addrs); err != nil {
+				if wasActive {
+					// The former active replica may still answer for the EIPs: fence it.
+					c.fenceNatGwPod(gw, pod, err)
+					reannounce = true
+				} else {
+					klog.Errorf("failed to remove eips from standby pod %s/%s of nat gw %s: %v", pod.Namespace, pod.Name, gw.Name, err)
+				}
+				continue
+			}
+			reannounce = reannounce || mayHoldEips
+		}
+		if mayHoldEips {
+			if err = c.setNatGwRole(pod, natGwRoleStandby); err != nil {
+				return err
+			}
+		}
+	}
+	if reannounce {
+		// Not worth failing the reconcile for: the EIPs were announced when they were added.
+		if err = c.execNatGwRules(active, natGwEipGarp, addrs); err != nil {
+			klog.Warningf("failed to announce the eips of nat gw %s from pod %s/%s again: %v", gw.Name, active.Namespace, active.Name, err)
+		}
+	}
+	return nil
 }
 
 // fenceNatGwPod deletes a former active replica that could not be demoted. The kubelet stops it,
@@ -260,9 +316,10 @@ func (c *Controller) fenceNatGwPod(gw *kubeovnv1.VpcNatGateway, pod *corev1.Pod,
 }
 
 // restoreNatGwActiveActive gives the EIPs back to every replica once a gateway leaves
-// ActiveBackup mode, then clears the active role.
+// ActiveBackup mode, then clears the roles. Any role left on a replica means that the gateway
+// was in ActiveBackup mode and that some replica may lack the EIPs.
 func (c *Controller) restoreNatGwActiveActive(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
-	if !slices.ContainsFunc(pods, isNatGwActivePod) {
+	if !slices.ContainsFunc(pods, natGwPodHasRole) {
 		return nil
 	}
 	addrs, err := c.natGwEipAddrs(gw)
@@ -280,8 +337,8 @@ func (c *Controller) restoreNatGwActiveActive(gw *kubeovnv1.VpcNatGateway, pods 
 		}
 	}
 	for _, pod := range pods {
-		if isNatGwActivePod(pod) {
-			if err = c.setNatGwActiveAnnotation(pod, false); err != nil {
+		if natGwPodHasRole(pod) {
+			if err = c.setNatGwRole(pod, ""); err != nil {
 				return err
 			}
 		}

@@ -170,8 +170,9 @@ func genGatewayBFDDContainer(image, bfdIP string, minTX, minRX, multiplier int32
 		},
 		LivenessProbe: &corev1.Probe{
 			Exec: &corev1.ExecAction{
-				// Restart bfdd when its local session table remains empty.
-				Command: []string{"bash", "/kube-ovn/bfdd-healthcheck.sh"},
+				// Only check that bfdd answers: it creates its sessions passively when OVN probes it,
+				// so having none is normal while OVN does not probe this replica.
+				Command: []string{"bfdd-control", "status"},
 			},
 			InitialDelaySeconds: 1,
 			PeriodSeconds:       5,
@@ -400,7 +401,7 @@ func cleanupStaleBFD(ovnClient gatewayBFDClient, staleBFDIDs set.Set[string]) er
 //   - externalIDs: External IDs for tagging BFD sessions (should include gateway-specific identifiers)
 //
 // Returns:
-//   - bfdMap: Map of nexthop IP to active BFD UUID
+//   - bfdIDs: Set of active BFD UUIDs
 //   - error: Any error encountered during reconciliation or cleanup
 func reconcileGatewayBFDWithCleanup(
 	ovnClient gatewayBFDClient,
@@ -409,9 +410,9 @@ func reconcileGatewayBFDWithCleanup(
 	nextHops set.Set[string],
 	minTX, minRX, multiplier int32,
 	externalIDs map[string]string,
-) (map[string]string, error) {
+) (set.Set[string], error) {
 	// Reconcile OVN BFD entries
-	_, bfdMap, staleBFDIDs, err := reconcileGatewayBFD(
+	bfdIDs, _, staleBFDIDs, err := reconcileGatewayBFD(
 		ovnClient,
 		bfdIP,
 		lrpName,
@@ -430,7 +431,7 @@ func reconcileGatewayBFDWithCleanup(
 		return nil, err
 	}
 
-	return bfdMap, nil
+	return bfdIDs, nil
 }
 
 // getWorkloadNodes returns the list of nodes where the workload's pods are currently running.
@@ -675,6 +676,75 @@ func reconcileNatGatewayPolicies(
 	return nil
 }
 
+// reconcileNatGatewayStandbyPolicies reconciles the policies routing the internal CIDRs to the
+// standby replicas of an ActiveBackup gateway, with their BFD sessions. OVN only probes a BFD
+// session whose destination is a next hop of a policy, so these policies are what keeps the
+// standby replicas probed: a failover then elects a replica whose path is known to work, and
+// does not wait for its session to come up. They never carry traffic, as they are below the drop
+// policy with the same matches: they must only exist while the drop policy does.
+// No policy is kept when standbyNextHops or internalCIDRs is empty.
+func reconcileNatGatewayStandbyPolicies(
+	ovnClient gatewayPolicyClient,
+	gwName, lrName string,
+	af int,
+	bfdIDs set.Set[string],
+	internalCIDRs []string,
+	standbyNextHops map[string]string,
+	externalIDs map[string]string,
+) error {
+	if len(internalCIDRs) == 0 || len(standbyNextHops) == 0 {
+		if err := ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs); err != nil {
+			klog.Errorf("failed to delete standby policies for NAT gateway %s: %v", gwName, err)
+			return err
+		}
+		return nil
+	}
+
+	policies, err := ovnClient.ListLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs, false)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+
+	matches := set.Of[string]()
+	for _, cidr := range internalCIDRs {
+		matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
+	}
+	nextHops := set.Collect(maps.Values(standbyNextHops))
+	for _, policy := range policies {
+		if !matches.Contains(policy.Match) {
+			if err = ovnClient.DeleteLogicalRouterPolicyByUUID(lrName, policy.UUID); err != nil {
+				err = fmt.Errorf("failed to delete ovn lr policy %q: %w", policy.Match, err)
+				klog.Error(err)
+				return err
+			}
+			klog.V(3).Infof("deleted standby policy for NAT gateway %s: match %s", gwName, policy.Match)
+			continue
+		}
+		matches.Delete(policy.Match)
+		if nextHops.Equal(set.Of(policy.Nexthops...)) && bfdIDs.Equal(set.Of(policy.BFDSessions...)) {
+			continue
+		}
+		policy.Nexthops, policy.BFDSessions = slices.Collect(nextHops.All()), slices.Collect(bfdIDs.All())
+		if err = ovnClient.UpdateLogicalRouterPolicy(policy, &policy.Nexthops, &policy.BFDSessions); err != nil {
+			err = fmt.Errorf("failed to update standby logical router policy %s: %w", policy.UUID, err)
+			klog.Error(err)
+			return err
+		}
+		klog.V(3).Infof("updated standby policy for NAT gateway %s: match %s, nexthops %v", gwName, policy.Match, policy.Nexthops)
+	}
+
+	for match := range matches.All() {
+		if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayStandbyPolicyPriority, match,
+			ovnnb.LogicalRouterPolicyActionReroute, slices.Collect(nextHops.All()), slices.Collect(bfdIDs.All()), externalIDs); err != nil {
+			klog.Error(err)
+			return err
+		}
+		klog.V(3).Infof("added standby policy for NAT gateway %s: match %s, nexthops %v", gwName, match, slices.Collect(nextHops.All()))
+	}
+	return nil
+}
+
 // reconcileNatGatewayPolicies uses the same reconciliation algorithm for table
 // providers and legacy clients; only the OVN access operations differ.
 func (c *Controller) reconcileNatGatewayPolicies(
@@ -685,4 +755,15 @@ func (c *Controller) reconcileNatGatewayPolicies(
 		return fmt.Errorf("OVN NB table provider is nil for NAT gateway %q", gwName)
 	}
 	return reconcileNatGatewayPolicies(gatewayTableClient{c}, gwName, lrName, af, bfdEnabled, bfdIDs, internalCIDRs, nextHops, externalIDs)
+}
+
+// reconcileNatGatewayStandbyPolicies is the controller entry point of reconcileNatGatewayStandbyPolicies.
+func (c *Controller) reconcileNatGatewayStandbyPolicies(
+	gwName, lrName string, af int, bfdIDs set.Set[string],
+	internalCIDRs []string, standbyNextHops, externalIDs map[string]string,
+) error {
+	if c.OVNNbTables == nil {
+		return fmt.Errorf("OVN NB table provider is nil for NAT gateway %q", gwName)
+	}
+	return reconcileNatGatewayStandbyPolicies(gatewayTableClient{c}, gwName, lrName, af, bfdIDs, internalCIDRs, standbyNextHops, externalIDs)
 }

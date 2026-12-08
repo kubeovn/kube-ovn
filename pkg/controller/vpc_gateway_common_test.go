@@ -55,7 +55,7 @@ func TestGenGatewayBFDDContainer(t *testing.T) {
 	assert.NotNil(t, container.StartupProbe)
 	assert.NotNil(t, container.LivenessProbe)
 	assert.NotNil(t, container.ReadinessProbe)
-	assert.Equal(t, []string{"bash", "/kube-ovn/bfdd-healthcheck.sh"}, container.LivenessProbe.Exec.Command)
+	assert.Equal(t, []string{"bfdd-control", "status"}, container.LivenessProbe.Exec.Command, "bfdd without sessions is alive: it only creates them when probed")
 	assert.Equal(t, int32(1), container.LivenessProbe.InitialDelaySeconds)
 	assert.Equal(t, int32(5), container.LivenessProbe.PeriodSeconds)
 	assert.Equal(t, int32(10), container.LivenessProbe.TimeoutSeconds, "liveness probe must terminate blocked bfdd-control calls")

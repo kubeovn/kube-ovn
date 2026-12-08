@@ -86,6 +86,7 @@ func TestFilterHeldEIPs(t *testing.T) {
 	v6Only := &kubeovnv1.IptablesEIP{Spec: kubeovnv1.IptablesEIPSpec{V6ip: "2001:db8::11"}}
 	eips := []*kubeovnv1.IptablesEIP{held, notHeld, v6Only}
 
-	require.Equal(t, []*kubeovnv1.IptablesEIP{held, v6Only}, filterHeldEIPs(eips, set.Of("192.0.2.10")))
+	require.Equal(t, []*kubeovnv1.IptablesEIP{held}, filterHeldEIPs(eips, set.Of("192.0.2.10")),
+		"an EIP without IPv4 is held by no replica")
 	require.Len(t, eips, 3, "the input is left untouched")
 }

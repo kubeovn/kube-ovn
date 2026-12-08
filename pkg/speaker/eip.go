@@ -76,10 +76,11 @@ func (c *Controller) announceEIPs(eips []*v1.IptablesEIP) error {
 }
 
 // filterHeldEIPs returns the EIPs whose IPv4 address is held by a local interface. The gateway
-// only holds IPv4 EIP addresses, so an EIP without one is kept as is.
+// only holds the IPv4 address of an EIP: an EIP without one is held by no replica, and announcing
+// it would make every replica of the gateway announce it.
 func filterHeldEIPs(eips []*v1.IptablesEIP, localIPs set.Set[string]) []*v1.IptablesEIP {
 	return slices.DeleteFunc(slices.Clone(eips), func(eip *v1.IptablesEIP) bool {
-		return eip.Spec.V4ip != "" && !localIPs.Contains(eip.Spec.V4ip)
+		return eip.Spec.V4ip == "" || !localIPs.Contains(eip.Spec.V4ip)
 	})
 }
 

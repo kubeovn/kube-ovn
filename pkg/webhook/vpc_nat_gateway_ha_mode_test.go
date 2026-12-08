@@ -30,6 +30,36 @@ func TestValidateNatGwHAMode(t *testing.T) {
 			},
 			wantErr: "enableGracefulRestart",
 		},
+		{
+			name: "ActiveBackup with BGP graceful restart in extra args",
+			spec: ovnv1.VpcNatGatewaySpec{
+				Replicas: 2, HAMode: ovnv1.VpcNatGatewayHAModeActiveBackup,
+				BgpSpeaker: ovnv1.VpcBgpSpeaker{Enabled: true, ExtraArgs: []string{"-v5", "--graceful-restart"}},
+			},
+			wantErr: "--graceful-restart",
+		},
+		{
+			name: "ActiveBackup with BGP graceful restart enabled by value in extra args",
+			spec: ovnv1.VpcNatGatewaySpec{
+				Replicas: 2, HAMode: ovnv1.VpcNatGatewayHAModeActiveBackup,
+				BgpSpeaker: ovnv1.VpcBgpSpeaker{Enabled: true, ExtraArgs: []string{"--graceful-restart=false", "--graceful-restart=true"}},
+			},
+			wantErr: "--graceful-restart",
+		},
+		{
+			name: "ActiveBackup with BGP graceful restart disabled in extra args",
+			spec: ovnv1.VpcNatGatewaySpec{
+				Replicas: 2, HAMode: ovnv1.VpcNatGatewayHAModeActiveBackup,
+				BgpSpeaker: ovnv1.VpcBgpSpeaker{Enabled: true, ExtraArgs: []string{"--graceful-restart", "--graceful-restart=false"}},
+			},
+		},
+		{
+			name: "ActiveActive with BGP graceful restart in extra args",
+			spec: ovnv1.VpcNatGatewaySpec{
+				Replicas:   2,
+				BgpSpeaker: ovnv1.VpcBgpSpeaker{Enabled: true, ExtraArgs: []string{"--graceful-restart"}},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

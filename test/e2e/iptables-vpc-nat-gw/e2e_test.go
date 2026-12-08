@@ -4169,12 +4169,15 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		pods := runningNatGwPods()
 		framework.ExpectEqual(len(pods), 2, "Both NAT gateway replicas should be running")
 		flowOwner, peer := pods[0].Name, pods[1].Name
-		// The entry an SNATed connection leaves behind: the reply comes back to the EIP.
+		// The entry an SNATed connection leaves behind: the reply comes back to the EIP. --src-nat
+		// flags the entry as source NATed, like the kernel does for an iptables SNAT: conntrackd only
+		// sends the NAT address of flagged entries, so without it the peer would rebuild the reply
+		// tuple from the original one and the EIP would be lost.
 		_, _, err := framework.KubectlExec(framework.KubeOvnNamespace, flowOwner,
 			"conntrack", "-I", "-s", internalIP, "-d", remoteIP, "-r", remoteIP, "-q", eip.Status.IP,
 			"-p", "tcp", "--sport", natPort, "--dport", "80",
 			"--reply-port-src", "80", "--reply-port-dst", natPort,
-			"--state", "ESTABLISHED", "-u", "SEEN_REPLY", "-t", "600")
+			"--state", "ESTABLISHED", "-u", "SEEN_REPLY", "-t", "600", "--src-nat", eip.Status.IP)
 		framework.ExpectNoError(err, "Failed to open a flow on pod %s", flowOwner)
 
 		ginkgo.By("6. Verifying the flow reaches the other replica")
