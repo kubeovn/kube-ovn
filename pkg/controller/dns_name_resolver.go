@@ -155,20 +155,30 @@ func getResolvedAddressesFromDNSNameResolver(dnsNameResolver *kubeovnv1.DNSNameR
 	return v4Addresses, v6Addresses, nil
 }
 
-// reconcileDNSNameResolversForANP reconciles DNSNameResolver CRs for an ANP
-// It ensures that only the desired domain names have corresponding DNSNameResolvers
+// reconcileDNSNameResolversForANP reconciles the resolvers for an ANP using the informer cache.
 func (c *Controller) reconcileDNSNameResolversForANP(anpName string, desiredDomainNames []string) error {
-	return c.reconcileDNSNameResolversForNP(anpName, desiredDomainNames, adminNetworkPolicyKey)
+	selector := labels.SelectorFromSet(labels.Set{adminNetworkPolicyKey: anpName})
+	existing, err := c.dnsNameResolversLister.List(selector)
+	if err != nil {
+		return fmt.Errorf("failed to list existing DNSNameResolvers for NP %s: %w", anpName, err)
+	}
+	return c.reconcileDNSNameResolvers(anpName, desiredDomainNames, existing, c.dnsNameResolversLister.Get)
 }
 
-func (c *Controller) reconcileDNSNameResolversForNP(npName string, desiredDomainNames []string, key string) error {
-	// Get existing DNSNameResolvers for this NP
-	labelSelector := labels.SelectorFromSet(labels.Set{key: npName})
-	existingDNSResolvers, err := c.dnsNameResolversLister.List(labelSelector)
+func (c *Controller) reconcileDNSNameResolversForCNP(cnpName string, desiredDomainNames []string) error {
+	// A previous UID may have changed the resolvers before the cache catches up.
+	client := c.config.KubeOvnClient.KubeovnV1().DNSNameResolvers()
+	selector := labels.SelectorFromSet(labels.Set{adminNetworkPolicyKey: cnpName})
+	existing, err := client.List(context.TODO(), metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
-		return fmt.Errorf("failed to list existing DNSNameResolvers for NP %s: %w", npName, err)
+		return fmt.Errorf("failed to list existing DNSNameResolvers for CNP %s: %w", cnpName, err)
 	}
+	return c.reconcileDNSNameResolvers(cnpName, desiredDomainNames, rowPointers(existing.Items), func(name string) (*kubeovnv1.DNSNameResolver, error) {
+		return client.Get(context.TODO(), name, metav1.GetOptions{})
+	})
+}
 
+func (c *Controller) reconcileDNSNameResolvers(npName string, desiredDomainNames []string, existingDNSResolvers []*kubeovnv1.DNSNameResolver, getResolver func(string) (*kubeovnv1.DNSNameResolver, error)) error {
 	// Create sets for comparison
 	desiredDomainSet := set.Of[string](desiredDomainNames...)
 	existingDomainSet := set.Of[string]()
@@ -193,7 +203,7 @@ func (c *Controller) reconcileDNSNameResolversForNP(npName string, desiredDomain
 
 	// Create new DNSNameResolvers
 	for _, domainName := range slices.Sorted(domainsToCreate.All()) {
-		if err := c.createOrUpdateDNSNameResolver(npName, domainName); err != nil {
+		if err := c.createOrUpdateDNSNameResolver(npName, domainName, getResolver); err != nil {
 			return fmt.Errorf("failed to create DNSNameResolver for domain %s: %w", domainName, err)
 		}
 	}
@@ -201,11 +211,11 @@ func (c *Controller) reconcileDNSNameResolversForNP(npName string, desiredDomain
 	return nil
 }
 
-func (c *Controller) createOrUpdateDNSNameResolver(anpName, domainName string) error {
+func (c *Controller) createOrUpdateDNSNameResolver(anpName, domainName string, getResolver func(string) (*kubeovnv1.DNSNameResolver, error)) error {
 	dnsNameResolverName := generateDNSNameResolverName(anpName, domainName)
 
 	// Check if DNSNameResolver already exists
-	existing, err := c.dnsNameResolversLister.Get(dnsNameResolverName)
+	existing, err := getResolver(dnsNameResolverName)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return fmt.Errorf("failed to get DNSNameResolver %s: %w", dnsNameResolverName, err)
 	}
