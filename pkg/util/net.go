@@ -422,6 +422,14 @@ func GetIPAddrWithMaskForCNI(ip, cidr string) (string, bool, error) {
 	return ipAddr, false, err
 }
 
+func getCIDRMask(cidr string) (string, error) {
+	_, mask, ok := strings.Cut(cidr, "/")
+	if !ok || mask == "" || strings.Contains(mask, "/") {
+		return "", fmt.Errorf("invalid CIDR %q", cidr)
+	}
+	return mask, nil
+}
+
 func GetIPAddrWithMask(ip, cidr string) (string, error) {
 	var ipAddr string
 	ips := strings.Split(ip, ",")
@@ -429,8 +437,16 @@ func GetIPAddrWithMask(ip, cidr string) (string, error) {
 		cidrBlocks := strings.Split(cidr, ",")
 		if len(cidrBlocks) == 2 {
 			if len(ips) == 2 {
-				v4IP := fmt.Sprintf("%s/%s", ips[0], strings.Split(cidrBlocks[0], "/")[1])
-				v6IP := fmt.Sprintf("%s/%s", ips[1], strings.Split(cidrBlocks[1], "/")[1])
+				v4Mask, err := getCIDRMask(cidrBlocks[0])
+				if err != nil {
+					return "", err
+				}
+				v6Mask, err := getCIDRMask(cidrBlocks[1])
+				if err != nil {
+					return "", err
+				}
+				v4IP := fmt.Sprintf("%s/%s", ips[0], v4Mask)
+				v6IP := fmt.Sprintf("%s/%s", ips[1], v6Mask)
 				ipAddr = v4IP + "," + v6IP
 			} else {
 				err := fmt.Errorf("ip %s should be dualstack", ip)
@@ -440,7 +456,11 @@ func GetIPAddrWithMask(ip, cidr string) (string, error) {
 		}
 	} else {
 		if len(ips) == 1 {
-			ipAddr = fmt.Sprintf("%s/%s", ip, strings.Split(cidr, "/")[1])
+			mask, err := getCIDRMask(cidr)
+			if err != nil {
+				return "", err
+			}
+			ipAddr = fmt.Sprintf("%s/%s", ip, mask)
 		} else {
 			err := fmt.Errorf("ip %s should be singlestack", ip)
 			klog.Error(err)
