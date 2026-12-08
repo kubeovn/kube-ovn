@@ -889,6 +889,11 @@ func TestConntrackdStartScript(t *testing.T) {
 	for _, protocol := range []string{"tcp", "udp", "icmp"} {
 		assert.Regexp(t, `(?m)^\s+`+protocol+`$`, content, "protocol %s must be synchronized", protocol)
 	}
+	// conntrackd keeps the flows learned from the peers out of its internal cache, which is what a
+	// replacement Pod gets: rebuild it from the kernel table, and ask the peers again once they did.
+	assert.Contains(t, content, `conntrackd -C "$CONNTRACKD_CONF" -R`)
+	assert.Contains(t, content, `conntrackd -C "$CONNTRACKD_CONF" -n`)
+	assert.Contains(t, content, `trap 'kill -TERM "$conntrackd_pid"`, "the stop signal must reach conntrackd")
 	// The channel is bound to the IPv4 address even on a dual-stack gateway subnet.
 	assert.Contains(t, content, `grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'`)
 

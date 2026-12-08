@@ -26,6 +26,8 @@ set -eo pipefail
 #   CONNTRACK_SYNC_INTERFACE  - interface the entries are synchronized over (default: eth0)
 #   CONNTRACK_SYNC_GROUP      - IPv4 multicast group the replicas synchronize over
 #   CONNTRACK_SYNC_PORT       - UDP port the replicas synchronize over (default: 3780)
+#   CONNTRACK_RESYNC_INTERVAL - seconds between two rebuilds of the internal cache from the kernel
+#                               table (default: 10), see resync_loop
 
 SYNC_INTERFACE=${CONNTRACK_SYNC_INTERFACE:-eth0}
 SYNC_GROUP=${CONNTRACK_SYNC_GROUP}
@@ -164,4 +166,39 @@ General {
 }
 EOF
 
-exec conntrackd -C "$CONNTRACKD_CONF"
+# conntrackd skips the kernel events of the entries it writes itself, so the flows a replica learns
+# from its peers never enter its internal cache, and the internal cache is all it sends to a peer
+# asking for a resync. A replacement Pod would then get none of the flows of the replica it
+# replaces, and they would be lost at the next failover. Rebuilding the internal cache from the
+# kernel table (-R) brings them in; it is local and sends nothing to the peers. A new replica asks
+# its peers again (-n) once every one of them rebuilt its cache after it started, which covers the
+# flows they learned between their last rebuild and its StartupResync.
+RESYNC_INTERVAL=${CONNTRACK_RESYNC_INTERVAL:-10}
+
+function resync_loop() {
+    local rounds=0
+    while sleep "$RESYNC_INTERVAL"; do
+        if ! conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1; then
+            >&2 echo "WARNING: failed to rebuild the conntrackd internal cache from the kernel table"
+        fi
+        rounds=$((rounds + 1))
+        if [ "$rounds" -eq 2 ] && ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
+            >&2 echo "WARNING: failed to request a resync from the peers"
+        fi
+    done
+}
+
+conntrackd -C "$CONNTRACKD_CONF" &
+conntrackd_pid=$!
+trap 'kill -TERM "$conntrackd_pid" 2>/dev/null' TERM INT
+resync_loop &
+resync_pid=$!
+
+# A trapped signal interrupts wait before conntrackd exits: wait until it does.
+status=0
+wait "$conntrackd_pid" || status=$?
+while kill -0 "$conntrackd_pid" 2>/dev/null; do
+    wait "$conntrackd_pid" || status=$?
+done
+kill "$resync_pid" 2>/dev/null || true
+exit "$status"

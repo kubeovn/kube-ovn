@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strconv"
@@ -566,7 +567,8 @@ func natGwVipPolicyRouteLine(vpcName, vip string) string {
 }
 
 // natGwVipPolicyRouteNextHops returns the next hops of a policy route line printed by
-// ovn-nbctl lr-policy-list (the tokens after the reroute action, which may be comma separated).
+// ovn-nbctl lr-policy-list: the addresses after the reroute action, which may be comma separated.
+// Other tokens are skipped, such as the "bfd" marker of a policy with BFD sessions.
 //
 // TODO: this depends on the human readable column layout of lr-policy-list. Parse a machine
 // readable form (--format=json or --format=csv with explicit columns) if that layout ever changes.
@@ -579,7 +581,7 @@ func natGwVipPolicyRouteNextHops(line string) []string {
 	var nextHops []string
 	for field := range strings.FieldsSeq(after) {
 		for hop := range strings.SplitSeq(field, ",") {
-			if hop != "" {
+			if net.ParseIP(hop) != nil {
 				nextHops = append(nextHops, hop)
 			}
 		}
@@ -589,15 +591,18 @@ func natGwVipPolicyRouteNextHops(line string) []string {
 }
 
 // natGwInternalPolicyNextHops returns the sorted next hops of the policy route that sends the
-// traffic of an internal CIDR to the NAT gateway, nil when the route is absent.
+// traffic of an internal CIDR to the NAT gateway, nil when the route is absent. The standby policy
+// of an ActiveBackup gateway has the same match at a lower priority: it is not this route.
 func natGwInternalPolicyNextHops(vpcName, cidr string) []string {
 	stdout, _, err := framework.NBExec(fmt.Sprintf("ovn-nbctl lr-policy-list %s", vpcName))
 	if err != nil {
 		framework.Logf("failed to list policies of vpc %s: %v", vpcName, err)
 		return nil
 	}
+	priority := strconv.Itoa(util.NatGatewayPolicyPriority)
 	for line := range strings.SplitSeq(string(stdout), "\n") {
-		if strings.Contains(line, "ip4.src == "+cidr) && strings.Contains(line, "reroute") {
+		fields := strings.Fields(line)
+		if len(fields) != 0 && fields[0] == priority && strings.Contains(line, "ip4.src == "+cidr) && strings.Contains(line, "reroute") {
 			return natGwVipPolicyRouteNextHops(line)
 		}
 	}
@@ -4082,29 +4087,29 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 
 		ginkgo.By("Creating custom HA VPC " + ctVpcName)
 		vpc := framework.MakeVpc(ctVpcName, "", false, false, nil)
-		_ = vpcClient.CreateSync(vpc)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up custom vpc " + ctVpcName)
 			vpcClient.DeleteSync(ctVpcName)
 		})
+		_ = vpcClient.CreateSync(vpc)
 
 		ginkgo.By("Creating custom overlay subnet " + ctOverlaySubnetName)
 		overlaySubnet := framework.MakeSubnet(ctOverlaySubnetName, "", overlaySubnetV4Cidr, overlaySubnetV4Gw, ctVpcName, "", nil, nil, nil)
-		_ = subnetClient.CreateSync(overlaySubnet)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up custom overlay subnet " + ctOverlaySubnetName)
 			subnetClient.DeleteSync(ctOverlaySubnetName)
 		})
+		_ = subnetClient.CreateSync(overlaySubnet)
 
 		ginkgo.By("1. Creating HA vpc nat gw with conntrack synchronization " + ctVpcNatGwName)
 		vpcNatGw := framework.MakeVpcNatGatewayWithAnnotations(ctVpcNatGwName, ctVpcName, ctOverlaySubnetName, "", networkAttachDefName, "", nil)
 		vpcNatGw.Spec.Replicas = 2
 		vpcNatGw.Spec.ConntrackSync.Enabled = true
-		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up custom vpc nat gw " + ctVpcNatGwName)
 			vpcNatGwClient.DeleteSync(ctVpcNatGwName)
 		})
+		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
 
 		ginkgo.By("2. Waiting for both replicas to run conntrackd")
 		gomega.Eventually(func() bool {
@@ -4136,20 +4141,20 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		randomSuffix := framework.RandomSuffix()
 		eipName := "ct-eip-" + randomSuffix
 		eip := framework.MakeIptablesEIP(eipName, "", "", "", ctVpcNatGwName, "", "")
-		_ = iptablesEIPClient.CreateSync(eip)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up eip " + eipName)
 			iptablesEIPClient.DeleteSync(eipName)
 		})
+		_ = iptablesEIPClient.CreateSync(eip)
 		eip = iptablesEIPClient.Get(eipName)
 
 		snatName := "ct-snat-" + randomSuffix
 		snat := framework.MakeIptablesSnatRule(snatName, eipName, overlaySubnetV4Cidr)
-		_ = iptablesSnatRuleClient.CreateSync(snat)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up snat " + snatName)
 			iptablesSnatRuleClient.DeleteSync(snatName)
 		})
+		_ = iptablesSnatRuleClient.CreateSync(snat)
 
 		// The conntrack table is shared with the gateway container, which is the one kubectl exec
 		// lands in: the entries conntrackd receives are visible from there.
@@ -4265,19 +4270,19 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		ginkgo.By("Creating custom HA VPC with BFD enabled " + abVpcName)
 		vpc := framework.MakeVpc(abVpcName, "", false, true, nil)
 		vpc.Spec.BFDPort = &apiv1.BFDPort{Enabled: true, IP: bfdIP}
-		_ = vpcClient.CreateSync(vpc)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up custom vpc " + abVpcName)
 			vpcClient.DeleteSync(abVpcName)
 		})
+		_ = vpcClient.CreateSync(vpc)
 
 		ginkgo.By("Creating custom overlay subnet " + abOverlaySubnetName)
 		overlaySubnet := framework.MakeSubnet(abOverlaySubnetName, "", overlaySubnetV4Cidr, overlaySubnetV4Gw, abVpcName, "", nil, nil, nil)
-		_ = subnetClient.CreateSync(overlaySubnet)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up custom overlay subnet " + abOverlaySubnetName)
 			subnetClient.DeleteSync(abOverlaySubnetName)
 		})
+		_ = subnetClient.CreateSync(overlaySubnet)
 
 		ginkgo.By("1. Creating an active/backup vpc nat gw with BFD " + abVpcNatGwName)
 		vpcNatGw := framework.MakeVpcNatGatewayWithAnnotations(abVpcNatGwName, abVpcName, abOverlaySubnetName, "", networkAttachDefName, "", nil)
@@ -4285,20 +4290,20 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		vpcNatGw.Spec.HAMode = apiv1.VpcNatGatewayHAModeActiveBackup
 		vpcNatGw.Spec.BFD = apiv1.VpcNatGatewayBFDConfig{Enabled: true, MinRX: 1000, MinTX: 1000, Multiplier: 3}
 		vpcNatGw.Spec.InternalSubnets = []string{abOverlaySubnetName}
-		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up custom vpc nat gw " + abVpcNatGwName)
 			vpcNatGwClient.DeleteSync(abVpcNatGwName)
 		})
+		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
 
 		ginkgo.By("2. Creating an EIP")
 		eipName := "ab-eip-" + framework.RandomSuffix()
 		eip := framework.MakeIptablesEIP(eipName, "", "", "", abVpcNatGwName, "", "")
-		_ = iptablesEIPClient.CreateSync(eip)
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Cleaning up eip " + eipName)
 			iptablesEIPClient.DeleteSync(eipName)
 		})
+		_ = iptablesEIPClient.CreateSync(eip)
 		eipIP := iptablesEIPClient.Get(eipName).Status.IP
 
 		ginkgo.By("3. Verifying a single active replica holds the EIP and receives the traffic")
@@ -4799,4 +4804,22 @@ func init() {
 func TestE2E(t *testing.T) {
 	k8sframework.AfterReadingAllFlags(&k8sframework.TestContext)
 	e2e.RunE2ETests(t)
+}
+
+func TestNatGwVipPolicyRouteNextHops(t *testing.T) {
+	// Lines as printed by ovn-nbctl lr-policy-list
+	tests := []struct {
+		name string
+		line string
+		want []string
+	}{
+		{name: "policy with BFD sessions", line: "     29200                             ip4.src == 10.0.7.0/24         reroute                  10.0.7.3               bfd", want: []string{"10.0.7.3"}},
+		{name: "ECMP policy", line: "     29210                             ip4.dst == 10.96.0.10         reroute                  10.0.7.3, 10.0.7.2", want: []string{"10.0.7.2", "10.0.7.3"}},
+		{name: "drop policy", line: "     29190                             ip4.src == 10.0.7.0/24            drop"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gomega.NewWithT(t).Expect(natGwVipPolicyRouteNextHops(tt.line)).To(gomega.Equal(tt.want))
+		})
+	}
 }
