@@ -8,8 +8,9 @@ rule at priority 95 and their GARP exceptions at priority 105. This preserves
 NAT and LB address resolution without allowing unknown IPv6 NS to hit the
 multicast snooping flood rules.
 
-Flood requests for virtual port IPs with a valid parent at priority 95 so
-the guest that owns the address can respond.
+Forward requests for virtual port IPs to their candidate parent ports at
+priority 95. On bridged switches, keep one copy per localnet for parents
+on other chassis.
 
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
@@ -71,43 +72,62 @@ index f6b7782..478a131 100644
      } else {
          ovn_lflow_add_drop_with_desc(
              lflows, od, S_SWITCH_IN_L2_UNKNOWN, 50, "outport == \"none\"",
-@@ -9592,6 +9592,8 @@
+@@ -9592,6 +9592,11 @@
              return;
          }
 
 +        bool is_ipv6 = addr_is_ipv6(virtual_ip);
-+        bool has_parent = false;
++        bool forward_vip = !bcast_arp_nd_req_flood && op->od->has_unknown;
++        bool has_localnet = op->od->n_localnet_ports > 0;
++        struct ds vip_actions = DS_EMPTY_INITIALIZER;
++        struct sset parents = SSET_INITIALIZER(&parents);
          char *tokstr = xstrdup(virtual_parents);
          char *save_ptr = NULL;
          char *vparent;
-@@ -9604,7 +9606,8 @@
+@@ -9604,7 +9609,17 @@
                  continue;
              }
 
 -            if (!addr_is_ipv6(virtual_ip)) {
-+            has_parent = true;
++            if (forward_vip && !vp->nbsp->type[0] && sset_add(&parents, vp->key)) {
++                ds_put_cstr(&vip_actions, "clone { ");
++                if (has_localnet) {
++                    ds_put_format(&vip_actions, "flags[%d] = 1; ",
++                                  MLF_LOCAL_ONLY_BIT);
++                }
++                ds_put_format(&vip_actions, "outport = %s; next; }; ",
++                              vp->json_key);
++            }
++
 +            if (!is_ipv6) {
                  ds_clear(match);
                  ds_put_format(match, "inport == \"%s\" && "
                          "((arp.op == 1 && arp.spa == %s && "
-@@ -9645,6 +9648,20 @@
+@@ -9645,6 +9660,27 @@
          }
 
          free(tokstr);
 +
-+        /* Virtual ports do not answer ARP or ND. Flood requests for the VIP
-+         * so the guest that owns the address can respond. */
-+        if (!bcast_arp_nd_req_flood && op->od->has_unknown && has_parent) {
++        /* On bridged switches, send one copy per localnet port to reach
++         * parents on other chassis. The local-only flag on the parent
++         * copies prevents remote output from repeating that VLAN flood. */
++        if (vip_actions.length) {
++            for (size_t i = 0; i < op->od->n_localnet_ports; i++) {
++                struct ovn_port *localnet = op->od->localnet_ports[i];
++                ds_put_format(&vip_actions, "clone { outport = %s; next; }; ",
++                              localnet->json_key);
++            }
 +            const char *request =
 +                is_ipv6 ? "nd_ns_mcast && nd.target =="
 +                        : "eth.bcast && arp.op == 1 && arp.tpa ==";
 +            ds_clear(match);
 +            ds_put_format(match, "%s %s", request, virtual_ip);
 +            ovn_lflow_add_with_hint(lflows, op->od, S_SWITCH_IN_L2_LKUP, 95,
-+                                    ds_cstr(match),
-+                                    "outport = \""MC_FLOOD_L2"\"; output;",
++                                    ds_cstr(match), ds_cstr(&vip_actions),
 +                                    &op->nbsp->header_, op->lflow_ref);
 +        }
++        sset_destroy(&parents);
++        ds_destroy(&vip_actions);
      } else {
          /*
           * Add ARP/ND reply flows if either the
