@@ -196,6 +196,7 @@ func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfNa
 	// A static IP can appear before allocation. External DHCP can complete with only a MAC.
 	macOnly = ip == "" && cidr == "" && annotation(util.MacAddressAnnotationTemplate) != ""
 	if annotation(util.AllocatedAnnotationTemplate) != "true" || (ip == "" && !macOnly) {
+		klog.Infof("wait address for pod %s/%s provider %s", pod.Namespace, pod.Name, provider)
 		return "", "", false, fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, provider)
 	}
 	if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
@@ -282,7 +283,6 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 
 		ip, cidr, macOnly, allocationErr = podNetworkAllocationForCNI(pod, podRequest.Provider, podRequest.IfName, appendIfName)
 		if allocationErr != nil {
-			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
 			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
 			time.Sleep(time.Second)
 			continue
