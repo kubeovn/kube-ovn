@@ -299,11 +299,13 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 		return err
 	}
 
-	// Reconcile DNSNameResolvers for all collected domain names
+	var domains []string
 	if c.config.EnableDNSNameResolver {
-		if err := c.reconcileDNSNameResolversForANP(cnpName, getCnpDomainsNames(cnp)); err != nil {
-			klog.Errorf("failed to reconcile DNSNameResolvers for CNP %s: %v", cnp.Name, err)
-			return err
+		domains = getCnpDomainsNames(cnp)
+		if len(domains) != 0 {
+			if err := c.reconcileDNSNameResolversForCNP(cnpName, domains); err != nil {
+				return fmt.Errorf("failed to reconcile DNSNameResolvers for CNP %s: %w", cnpName, err)
+			}
 		}
 	}
 
@@ -402,6 +404,13 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 	entry.applied = true
 	c.cnpPriorityByName[cnp.Name] = entry
 	c.priorityMapMutex.Unlock()
+
+	// Rules without domains can be applied before cleaning up obsolete resolvers.
+	if c.config.EnableDNSNameResolver && len(domains) == 0 {
+		if err := c.reconcileDNSNameResolversForCNP(cnpName, nil); err != nil {
+			return fmt.Errorf("failed to clean up DNSNameResolvers for CNP %s: %w", cnpName, err)
+		}
+	}
 	return nil
 }
 
@@ -1240,7 +1249,6 @@ func checkCnpPriorities(priorityNameMap map[int32]string, cnp *v1beta1.ClusterNe
 		return err
 	}
 
-	// The behavior is undefined if two CNP objects of the same tier have the same priority
 	if cnpName, exist := priorityNameMap[cnp.Spec.Priority]; exist && cnpName != cnp.Name {
 		err := fmt.Errorf("can not create cnp %s with priority %d, cnp %s already exists with the same priority", cnp.Name, cnp.Spec.Priority, cnpName)
 		klog.Error(err)

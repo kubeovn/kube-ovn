@@ -7,12 +7,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/keymutex"
 	"sigs.k8s.io/network-policy-api/apis/v1beta1"
 	cnplister "sigs.k8s.io/network-policy-api/pkg/client/listers/apis/v1beta1"
 
+	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 )
 
@@ -282,6 +285,32 @@ func TestCnpDeleteDuringSameNameRecreation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCnpAppliesWithoutDomainsWhenResolverListFails(t *testing.T) {
+	fake := newFakeController(t)
+	c := fake.fakeController
+	client := kubeovnfake.NewSimpleClientset()
+	listErr := errors.New("list DNSNameResolvers failed")
+	client.PrependReactor("list", "dnsnameresolvers", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, listErr
+	})
+	c.config.KubeOvnClient = client
+	c.config.EnableDNSNameResolver = true
+	c.cnpKeyMutex = keymutex.NewHashed(1)
+	c.anpPrioNameMap = make(map[int32]string)
+	c.cnpPriorityByName = make(map[string]cnpPriorityEntry)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	c.cnpsLister = cnplister.NewClusterNetworkPolicyLister(indexer)
+	cnp := &v1beta1.ClusterNetworkPolicy{
+		Name: "example", UID: "policy",
+		Spec: v1beta1.ClusterNetworkPolicySpec{Tier: v1beta1.AdminTier, Priority: 10},
+	}
+	require.NoError(t, indexer.Add(cnp))
+
+	fake.expectEmptyCnpReconcile(cnp.Name, nil)
+	require.ErrorIs(t, c.handleAddCnp(cnp.Name), listErr)
+	require.True(t, c.cnpPriorityByName[cnp.Name].applied)
 }
 
 func (fake *fakeController) expectEmptyCnpReconcile(name string, egressErr error) {
