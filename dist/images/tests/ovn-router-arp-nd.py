@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check router and virtual port ARP/ND with flood suppression using the built OVN binaries."""
 
+from ipaddress import IPv6Address
 import os
 import re
 from pathlib import Path
@@ -18,15 +19,16 @@ def arp(target, source="192.0.2.1", port="localnet.ext", mac="00:00:00:00:00:01"
     )
 
 
-def neighborSolicitation(suffix, source="2001:db8:1::1", port="localnet.ext",
+def neighborSolicitation(target, source="2001:db8:1::1", port="localnet.ext",
                          mac="00:00:00:00:00:01"):
-    target = int(suffix, 16)
+    suffix = IPv6Address(target).packed[-3:]
+    multicast = IPv6Address(int(IPv6Address("ff02::1:ff00:0")) | int.from_bytes(suffix, "big"))
     return (
         f'inport == "{port}" && eth.src == {mac} && '
-        f"eth.dst == 33:33:ff:00:{target >> 8:02x}:{target & 255:02x} && "
-        f"ip6.src == {source} && ip6.dst == ff02::1:ff00:{suffix} && "
+        f"eth.dst == 33:33:ff:{suffix.hex(':')} && "
+        f"ip6.src == {source} && ip6.dst == {multicast} && "
         "ip.ttl == 255 && icmp6.type == 135 && icmp6.code == 0 && "
-        f"nd.target == 2001:db8:1::{suffix} && nd.sll == {mac}"
+        f"nd.target == {target} && nd.sll == {mac}"
     )
 
 
@@ -82,7 +84,7 @@ def checkFlooding(nb, trace):
                 "eth.dst == ff:ff:ff:ff:ff:ff", "eth.dst == 00:00:00:00:01:01"
             ), "arp.op = 2;")
             for target in ("100", "120"):
-                expect(neighborSolicitation(target), "nd_na {")
+                expect(neighborSolicitation("2001:db8:1::" + target), "nd_na {")
             garp = expect(
                 arp("192.0.2.100", source="192.0.2.100", port="ext-hub",
                     mac="00:00:00:00:01:01"),
@@ -97,7 +99,7 @@ def checkFlooding(nb, trace):
                 arp("192.0.2.200", source="0.0.0.0"),
                 arp("192.0.2.200", source="0.0.0.0", port="vif", mac="00:00:00:00:03:03"),
                 arp("192.0.2.200", source="192.0.2.2", port="ext-hub", mac="00:00:00:00:01:01"),
-                neighborSolicitation("200"),
+                neighborSolicitation("2001:db8:1::200"),
             )
             for packet in unknown:
                 output = trace(packet)
@@ -123,27 +125,35 @@ def checkFlooding(nb, trace):
     print("PASS: switch without unknown ports retains native ARP handling", flush=True)
 
 
+def addVif(nb, name, mac, addresses):
+    security = f"{mac} {addresses}"
+    nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-addresses", name, security,
+       "--", "lsp-set-port-security", name, security, "--", "set",
+       "Logical_Switch_Port", name, "up=true")
+
+
+def addVirtualPort(nb, name, address, parents):
+    nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-type", name, "virtual",
+       "--", "lsp-set-options", name, "virtual-ip=" + address, "virtual-parents=" + parents)
+
+
 def checkVirtualPorts(nb, trace):
-    requester_mac = "00:00:00:00:04:04"
-    parent_mac = "00:00:00:00:05:05"
-    for name, mac, addresses in (
-        ("requester", requester_mac, "192.0.2.40 2001:db8:1::40"),
-        ("parent", parent_mac, "192.0.2.50 2001:db8:1::50"),
-        ("backup", "00:00:00:00:06:06", "192.0.2.60 2001:db8:1::60"),
-    ):
-        security = f"{mac} {addresses}"
-        nb("lsp-add", "ext", name, "--", "lsp-set-addresses", name, security,
-           "--", "lsp-set-port-security", name, security, "--", "set",
-           "Logical_Switch_Port", name, "up=true")
-    nb("lsp-set-port-security", "parent",
-       f"{parent_mac} 192.0.2.50 2001:db8:1::50 192.0.2.210 2001:db8:1::210")
+    requesterMac = "00:00:00:00:04:04"
+    parentMac = "00:00:00:00:05:05"
+    backupMac = "00:00:00:00:06:06"
+    address4 = "192.0.2.210"
+    address6 = "2001:db8:1::210"
+    localnet = "localnet.ext"
+    addVif(nb, "requester", requesterMac, "192.0.2.40 2001:db8:1::40")
+    addVif(nb, "parent", parentMac, "192.0.2.50 2001:db8:1::50")
+    nb("lsp-set-port-security", "parent", f"{parentMac} 192.0.2.50 2001:db8:1::50 {address4} {address6}")
     nb("remove", "NB_Global", ".", "options", "bcast_arp_nd_req_flood")
 
     targets = (
-        ("vip4", "192.0.2.210", arp(
-            "192.0.2.210", "192.0.2.40", "requester", requester_mac)),
-        ("vip6", "2001:db8:1::210", neighborSolicitation(
-            "210", "2001:db8:1::40", "requester", requester_mac)),
+        (address4, address4, arp(address4, "192.0.2.40", "requester", requesterMac), arp(address4)),
+        (address6, IPv6Address(address6).exploded,
+         neighborSolicitation(address6, "2001:db8:1::40", "requester", requesterMac),
+         neighborSolicitation(address6)),
     )
 
     def expectOutputs(packet, *ports):
@@ -153,30 +163,50 @@ def checkVirtualPorts(nb, trace):
             raise AssertionError(f"Expected delivery to {ports}, got {actual}:\n{output}")
 
     for snoop in ("false", "true"):
-        nb("set", "Logical_Switch", "ext", "other_config:mcast_snoop=" + snoop)
-        nb("--wait=sb", "sync")
-        for name, ip, packet in targets:
-            expectOutputs(packet, "localnet.ext")
-            nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-type", name,
-               "virtual", "--", "lsp-set-options", name, "virtual-ip=" + ip,
-               "virtual-parents=parent,backup,missing,parent")
-            expectOutputs(packet, "parent", "backup", "localnet.ext")
-            localnet_packet = (arp(ip) if name == "vip4" else neighborSolicitation("210"))
-            expectOutputs(localnet_packet, "parent", "backup")
+        nb("--wait=sb", "set", "Logical_Switch", "ext", "other_config:mcast_snoop=" + snoop)
+        for address, equivalent, guestPacket, localnetPacket in targets:
+            expectOutputs(guestPacket, localnet)
+            addVirtualPort(nb, "vip", address, "parent,missing,parent")
+            expectOutputs(guestPacket, "parent", localnet)
+            addVirtualPort(nb, "duplicate", equivalent, "backup")
+            expectOutputs(guestPacket, "parent", localnet)
+            addVif(nb, "backup", backupMac, "192.0.2.60 2001:db8:1::60")
+            expectOutputs(guestPacket, "parent", "backup", localnet)
+            expectOutputs(localnetPacket, "parent", "backup")
             nb("--wait=sb", "lsp-set-enabled", "backup", "disabled")
-            expectOutputs(packet, "parent", "localnet.ext")
+            expectOutputs(guestPacket, "parent", localnet)
             nb("--wait=sb", "lsp-set-enabled", "backup", "enabled")
-            expectOutputs(packet, "parent", "backup", "localnet.ext")
-            nb("--wait=sb", "lsp-set-options", name, "virtual-ip=" + ip,
+            expectOutputs(guestPacket, "parent", "backup", localnet)
+            nb("--wait=sb", "lsp-set-options", "duplicate", "virtual-ip=" + equivalent,
+               "virtual-parents=parent,backup")
+            expectOutputs(guestPacket, "parent", "backup", localnet)
+            nb("--wait=sb", "lsp-del", "backup")
+            expectOutputs(guestPacket, "parent", localnet)
+            addVif(nb, "backup", backupMac, "192.0.2.60 2001:db8:1::60")
+            nb("--wait=sb", "lsp-set-options", "duplicate", "virtual-ip=" + equivalent,
                "virtual-parents=backup")
-            expectOutputs(packet, "backup", "localnet.ext")
-            nb("--wait=sb", "remove", "Logical_Switch_Port", name, "options", "virtual-parents")
-            expectOutputs(packet, "localnet.ext")
-            nb("--wait=sb", "lsp-set-options", name, "virtual-ip=" + ip, "virtual-parents=parent")
-            expectOutputs(packet, "parent", "localnet.ext")
-            nb("--wait=sb", "lsp-del", name)
-            expectOutputs(packet, "localnet.ext")
-        print(f"PASS: virtual port ARP/ND and parent updates: snooping={snoop}", flush=True)
+            nb("--wait=sb", "lsp-del", "vip")
+            expectOutputs(guestPacket, "backup", localnet)
+            nb("--wait=sb", "remove", "Logical_Switch_Port", "duplicate", "options", "virtual-parents")
+            expectOutputs(guestPacket, localnet)
+            nb("--wait=sb", "lsp-del", "duplicate", "--", "lsp-del", "backup")
+        print(f"PASS: exact virtual VIP recipients with shared IPs and parent churn: snooping={snoop}", flush=True)
+
+
+def checkVirtualRouterPrecedence(nb, sb):
+    for address in ("192.0.2.100", "2001:db8:1::100"):
+        addVirtualPort(nb, "overlap", address, "parent")
+        priorities = {}
+        for line in sb("lflow-list", "ext").splitlines():
+            if "ls_in_l2_lkup" not in line or f"== {address})" not in line:
+                continue
+            for port in ("parent", "ext-hub"):
+                if f'outport = "{port}"' in line:
+                    priorities[port] = int(re.search(r"priority=\s*(\d+)", line).group(1))
+        if not 90 < priorities.get("parent", 0) < priorities.get("ext-hub", 0):
+            raise AssertionError(f"Expected router priority above virtual VIP {address}: {priorities}")
+        nb("--wait=sb", "lsp-del", "overlap")
+    print("PASS: router-owned addresses retain higher priority than a virtual VIP", flush=True)
 
 
 def runTest(directory):
@@ -224,6 +254,7 @@ def runTest(directory):
               "--unixctl=" + str(directory / "northd.ctl"))
         createTopology(nb, sb)
         checkVirtualPorts(nb, trace)
+        checkVirtualRouterPrecedence(nb, sb)
         checkFlooding(nb, trace)
     except Exception as error:
         if isinstance(error, subprocess.CalledProcessError):
