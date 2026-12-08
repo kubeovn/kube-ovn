@@ -63,16 +63,17 @@ a dry-run/template call and return nothing.
 {{- if $nodes -}}
 {{- $ips := list -}}
 {{- range $node := $nodes.items -}}
-  {{- range $label, $value := $.Values.masterNodesLabels }}
-  {{- if and (hasKey $node.metadata.labels $label) (or (eq ($value | toString) "") (eq (index $node.metadata.labels $label) ($value | toString))) -}}
-    {{- range $address := $node.status.addresses -}}
-      {{- if eq $address.type "InternalIP" -}}
-        {{- $ips = append $ips $address.address -}}
-        {{- break -}}
+  {{- range $label, $value := $.Values.masterNodesLabels -}}
+    {{- if and (hasKey $node.metadata.labels $label) (or (eq ($value | toString) "") (eq (index $node.metadata.labels $label) ($value | toString))) -}}
+      {{- range $address := $node.status.addresses -}}
+        {{- if eq $address.type "InternalIP" -}}
+          {{- $ips = append $ips $address.address -}}
+          {{- break -}}
+        {{- end -}}
       {{- end -}}
+      {{- break -}}
     {{- end -}}
   {{- end -}}
-  {{- end }}
 {{- end -}}
 {{- if and (eq (len $ips) 0) (not $.Values.masterNodes) -}}
   {{- fail (printf "No nodes found with label '%s'. Please check your masterNodesLabels configuration or ensure master nodes are properly labeled." $.Values.masterNodesLabels) -}}

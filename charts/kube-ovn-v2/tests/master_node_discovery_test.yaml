@@ -1,0 +1,62 @@
+suite: Master node discovery (v2)
+templates:
+  - central/central-deployment.yaml
+  - controller/controller-deployment.yaml
+tests:
+  - it: discovers each node once when multiple master labels match
+    release:
+      upgrade: true
+    set:
+      masterNodesLabels:
+        node-role.kubernetes.io/control-plane: "true"
+    kubernetesProvider:
+      scheme:
+        "v1/Node":
+          gvr:
+            version: v1
+            resource: nodes
+          namespaced: false
+      objects:
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: node-100
+            labels:
+              node-role.kubernetes.io/control-plane: "true"
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.100
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: node-101
+            labels:
+              kube-ovn/role: master
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.101
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: node-102
+            labels:
+              kube-ovn/role: master
+              node-role.kubernetes.io/control-plane: "true"
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.102
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "NODE_IPS")].value
+          value: 192.168.16.100,192.168.16.101,192.168.16.102
+        template: central/central-deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name == "OVN_DB_IPS")].value
+          value: 192.168.16.100,192.168.16.101,192.168.16.102
+        template: controller/controller-deployment.yaml
