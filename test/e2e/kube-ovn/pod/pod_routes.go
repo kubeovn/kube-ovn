@@ -169,4 +169,39 @@ var _ = framework.SerialDescribe("[group:pod]", func() {
 			framework.ExpectContainElement(actualRoutes, r)
 		}
 	})
+
+	framework.ConformanceIt("should install custom routes via an on-link next hop", func() {
+		f.SkipVersionPriorTo(1, 17, "This test requires Kube-OVN v1.17 or later")
+		if !f.HasIPv4() {
+			ginkgo.Skip("This test requires IPv4")
+		}
+
+		const onLink = "198.18.0.0/24"
+		const nextHop = "198.18.0.1"
+		const destination = "198.19.0.0/24"
+		routes, err := json.Marshal([]request.Route{
+			{Destination: destination, Gateway: nextHop},
+			{Destination: onLink},
+		})
+		framework.ExpectNoError(err)
+
+		ginkgo.By("Creating a pod whose gateway route is listed before its on-link route")
+		subnetClient.CreateSync(framework.MakeSubnet(subnetName, "", cidr, "", "", "", nil, nil, []string{namespaceName}))
+		pod := framework.MakePod(namespaceName, podName, nil, map[string]string{
+			util.RoutesAnnotation: string(routes),
+		}, f.KubeOVNImage, []string{"sleep", "infinity"}, nil)
+		pod = podClient.CreateSync(pod)
+
+		ginkgo.By("Checking the on-link route and the route using its next hop")
+		podRoutes, err := iproute.RouteShow("", "eth0", func(cmd ...string) ([]byte, []byte, error) {
+			return framework.KubectlExec(pod.Namespace, pod.Name, cmd...)
+		})
+		framework.ExpectNoError(err)
+		routesByDestination := make(map[string]iproute.Route, len(podRoutes))
+		for _, route := range podRoutes {
+			routesByDestination[route.Dst] = route
+		}
+		framework.ExpectEqual(routesByDestination[onLink].Scope, "link")
+		framework.ExpectEqual(routesByDestination[destination].Gateway, nextHop)
+	})
 })
