@@ -109,3 +109,26 @@ tests:
           path: spec.template.spec.nodeSelector
           value:
             kubernetes.io/os: "linux"
+
+  - it: uses custom required affinity when master labels are cleared and IPs are explicit
+    template: central/central-deployment.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      masterNodesLabels:
+        kube-ovn/role: null
+      central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution:
+        - matchExpressions:
+            - key: topology.kubernetes.io/zone
+              operator: In
+              values:
+                - zone-a
+    asserts:
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: topology.kubernetes.io/zone
+                  operator: In
+                  values:
+                    - zone-a
