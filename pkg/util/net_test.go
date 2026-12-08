@@ -888,6 +888,26 @@ func TestGetStringIP(t *testing.T) {
 	}
 }
 
+func TestGetIPAddrWithMaskRejectsInvalidCIDRMasks(t *testing.T) {
+	for _, tc := range []struct {
+		name, ip, cidr string
+	}{
+		{name: "empty CIDR", ip: "2001:db8::2"},
+		{name: "single-stack CIDR without slash", ip: "192.0.2.2", cidr: "192.0.2.0"},
+		{name: "single-stack CIDR without prefix length", ip: "192.0.2.2", cidr: "192.0.2.0/"},
+		{name: "single-stack CIDR with extra slash", ip: "192.0.2.2", cidr: "192.0.2.0/24/8"},
+		{name: "dual-stack CIDR without IPv4 mask", ip: "192.0.2.2,2001:db8::2", cidr: "192.0.2.0,2001:db8::/64"},
+		{name: "dual-stack CIDR with extra slash", ip: "192.0.2.2,2001:db8::2", cidr: "192.0.2.0/24,2001:db8::/64/32"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, noIPAM, err := GetIPAddrWithMaskForCNI(tc.ip, tc.cidr)
+			require.Error(t, err)
+			require.Empty(t, got)
+			require.False(t, noIPAM)
+		})
+	}
+}
+
 func TestGetIPAddrWithMask(t *testing.T) {
 	tests := []struct {
 		name string
