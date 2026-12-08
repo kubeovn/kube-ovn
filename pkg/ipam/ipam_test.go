@@ -694,6 +694,45 @@ func TestReleaseOwnedAddressByNicKeepsMACWithoutSharedIP(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestReleaseOwnedMACOnlyNICPreservesRemainingOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstNIC, secondNIC string
+		deleteFirst               bool
+	}{
+		{name: "separate NICs first owner", firstNIC: "first", secondNIC: "second", deleteFirst: true},
+		{name: "separate NICs second owner", firstNIC: "first", secondNIC: "second"},
+		{name: "same NIC first owner", firstNIC: "shared", secondNIC: "shared", deleteFirst: true},
+		{name: "same NIC second owner", firstNIC: "shared", secondNIC: "shared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const subnet, mac = "subnet", "02:00:00:00:00:11"
+			allocator := NewIPAM()
+			require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "", "", nil))
+			_, _, _, err := allocator.GetStaticAddress("first", tc.firstNIC, "", new(mac), subnet, false)
+			require.NoError(t, err)
+			_, _, _, err = allocator.GetStaticAddress("second", tc.secondNIC, "", new(mac), subnet, false)
+			require.NoError(t, err)
+			// A conflicting request for an existing NIC must not create a third owner.
+			_, _, _, err = allocator.GetStaticAddress("conflict", tc.secondNIC, "", new(mac), subnet, true)
+			require.ErrorIs(t, err, ErrConflict)
+			require.NotContains(t, allocator.Subnets[subnet].PodToNicList, "conflict")
+			deleted, retained := "second", "first"
+			deletedNIC, retainedNIC := tc.secondNIC, tc.firstNIC
+			if tc.deleteFirst {
+				deleted, retained = retained, deleted
+				deletedNIC, retainedNIC = retainedNIC, deletedNIC
+			}
+			require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(deleted, deletedNIC, subnet, "", "", mac))
+			_, _, gotMAC, found := allocator.GetPodAddressByNic(retained, retainedNIC, subnet)
+			require.True(t, found)
+			require.Equal(t, mac, gotMAC)
+			require.Equal(t, retained, allocator.Subnets[subnet].MacToPod[mac])
+			require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(retained, retainedNIC, subnet, "", "", mac))
+			require.NotContains(t, allocator.Subnets[subnet].MacToPod, mac)
+		})
+	}
+}
+
 func TestMacOnlySubnet(t *testing.T) {
 	ipam := NewIPAM()
 	macOnlySubnetName := "macOnlySubnet"

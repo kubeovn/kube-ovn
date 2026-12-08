@@ -1514,6 +1514,112 @@ func TestMarkAndCleanLSPRetriesUnavailableIPDelete(t *testing.T) {
 	require.False(t, found)
 }
 
+func TestMarkAndCleanLSPHandlesDeletedIPCR(t *testing.T) {
+	for _, deleteErr := range []error{
+		k8serrors.NewTimeoutError("response lost", 0),
+		k8serrors.NewNotFound(schema.GroupResource{Resource: "ips"}, "vm.default"),
+	} {
+		t.Run(deleteErr.Error(), func(t *testing.T) {
+			ip := &kubeovnv1.IP{
+				Name: "vm.default", UID: "orphan-uid", ResourceVersion: "10",
+				Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "subnet", IPAddress: "192.0.2.2"},
+			}
+			ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
+			require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(ip.Spec.Subnet, "192.0.2.0/24", "192.0.2.1", nil))
+			_, _, _, err := ctrl.ipam.GetStaticAddress("default/vm", ip.Name, ip.Spec.IPAddress, nil, ip.Spec.Subnet, true)
+			require.NoError(t, err)
+			port := ovnnb.LogicalSwitchPort{Name: ip.Name, ExternalIDs: map[string]string{"pod": "default/vm"}}
+			lastNoPodLSP.Insert(observedLSPAllocation(port))
+			nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{port}, nil)
+			nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(&port).Return(true, nil)
+			client := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
+			client.PrependReactor("delete", "ips", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+				require.NoError(t, client.Tracker().Delete(kubeovnv1.SchemeGroupVersion.WithResource("ips"), "", ip.Name))
+				return true, nil, deleteErr
+			})
+			require.NoError(t, ctrl.markAndCleanLSP())
+			require.Empty(t, ctrl.pendingOrphanIPs)
+			_, _, _, found := ctrl.ipam.GetPodAddressByNic("default/vm", ip.Name, ip.Spec.Subnet)
+			require.False(t, found)
+		})
+	}
+}
+
+func TestMarkAndCleanLSPResumesIPCleanupAfterAPIOutage(t *testing.T) {
+	const portName = "vm.default"
+	ip := &kubeovnv1.IP{
+		Name: portName, UID: "orphan-uid", ResourceVersion: "10",
+		Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "shared-subnet", IPAddress: "192.0.2.2"},
+	}
+	ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
+	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(ip.Spec.Subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := ctrl.ipam.GetStaticAddress("default/vm", portName, ip.Spec.IPAddress, nil, ip.Spec.Subnet, true)
+	require.NoError(t, err)
+	port := ovnnb.LogicalSwitchPort{Name: portName, ExternalIDs: map[string]string{"pod": "default/vm"}}
+	lastNoPodLSP.Insert(observedLSPAllocation(port))
+	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{port}, nil)
+	nbClient.EXPECT().DeleteLogicalSwitchPortIfUnchanged(&port).Return(true, nil)
+	client := ctrl.config.KubeOvnClient.(*kubeovnfake.Clientset)
+	unavailable := true
+	client.PrependReactor("delete", "ips", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if unavailable {
+			return true, nil, k8serrors.NewServiceUnavailable("API outage")
+		}
+		return false, nil, nil
+	})
+	require.Error(t, ctrl.markAndCleanLSP())
+	require.Contains(t, ctrl.pendingOrphanIPs, portName)
+	unavailable = false
+	nbClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return(nil, nil)
+	nbClient.EXPECT().LogicalSwitchPortExists(portName).Return(false, nil)
+	require.NoError(t, ctrl.markAndCleanLSP())
+	require.Empty(t, ctrl.pendingOrphanIPs)
+	_, err = client.KubeovnV1().IPs().Get(t.Context(), portName, metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err))
+	_, _, _, found := ctrl.ipam.GetPodAddressByNic("default/vm", portName, ip.Spec.Subnet)
+	require.False(t, found)
+}
+
+func TestRetryOrphanIPCleanupKeepsRetainedRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name                                              string
+		retained, portExists, replaced, reserved, updated bool
+	}{
+		{name: "desired again", retained: true},
+		{name: "port restored", portExists: true},
+		{name: "IP CR replaced", replaced: true},
+		{name: "IP CR reserved", reserved: true},
+		{name: "IP CR updated", updated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := &kubeovnv1.IP{
+				Name: "vm.default", UID: "uid", ResourceVersion: "10",
+				Spec: kubeovnv1.IPSpec{PodName: "vm", Namespace: "default", Subnet: "subnet", IPAddress: "192.0.2.2"},
+			}
+			current := ip.DeepCopy()
+			if tc.replaced {
+				current.UID = "replacement"
+			}
+			if tc.reserved {
+				current.Labels = map[string]string{util.IPReservedLabel: "true"}
+			}
+			if tc.updated {
+				current.ResourceVersion = "11"
+			}
+			ctrl, nbClient := newMarkAndCleanLSPTestController(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{current}})
+			ctrl.pendingOrphanIPs = map[string]orphanIPCleanup{ip.Name: {ip: ip, podKey: "default/vm"}}
+			if !tc.retained {
+				nbClient.EXPECT().LogicalSwitchPortExists(ip.Name).Return(tc.portExists, nil)
+			}
+			require.NoError(t, ctrl.retryOrphanIPCleanup(func(string) bool { return tc.retained }))
+			require.Empty(t, ctrl.pendingOrphanIPs)
+			got, err := ctrl.config.KubeOvnClient.KubeovnV1().IPs().Get(t.Context(), ip.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, current.UID, got.UID)
+		})
+	}
+}
+
 func TestMarkAndCleanLSPSweepErrors(t *testing.T) {
 	errBoom := errors.New("boom")
 	ip := &kubeovnv1.IP{Name: "orphan", Spec: kubeovnv1.IPSpec{Subnet: util.DefaultSubnet}}

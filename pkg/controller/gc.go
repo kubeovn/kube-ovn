@@ -3,6 +3,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -44,6 +45,12 @@ func observedLSPAllocation(lsp ovnnb.LogicalSwitchPort) lspAllocation {
 }
 
 var lastNoPodLSP = set.Of[lspAllocation]()
+
+// orphanIPCleanup records the IP observed before a successful LSP deletion.
+type orphanIPCleanup struct {
+	ip     *kubeovnv1.IP
+	podKey string
+}
 
 func (c *Controller) gc() error {
 	if c.config.GCInterval == 0 {
@@ -536,6 +543,10 @@ func (c *Controller) markAndCleanLSP() error {
 		return err
 	}
 
+	pendingErr := c.retryOrphanIPCleanup(func(name string) bool {
+		return ipMap.Contains(name) || vipsMap.Contains(name)
+	})
+
 	noPodLSP := set.Of[lspAllocation]()
 	lspMap := make(set.Set[string], len(lsps))
 	for _, lsp := range lsps {
@@ -554,7 +565,7 @@ func (c *Controller) markAndCleanLSP() error {
 				"only switch_lb_vip keeps a logical switch port", lsp.Name, vipName)
 		}
 		if err := c.gcOrphanLogicalSwitchPort(lsp); err != nil {
-			return err
+			return errors.Join(pendingErr, err)
 		}
 	}
 	c.enqueueMissingNodeLSPs(nodeLspMap, lspMap)
@@ -571,7 +582,7 @@ func (c *Controller) markAndCleanLSP() error {
 	}
 
 	klog.V(4).Infof("finish to gc logical switch ports")
-	return nil
+	return pendingErr
 }
 
 func (c *Controller) getVIPLSPsForGC() (set.Set[string], map[string]string, error) {
@@ -641,25 +652,82 @@ func (c *Controller) gcOrphanLogicalSwitchPort(lsp ovnnb.LogicalSwitchPort) erro
 		return nil
 	}
 
-	klog.Infof("gc ip %s", ipCR.Name)
-	ipCR, err = deleteOrphanIPCR(ctx, ips, ipCR)
-	if err != nil || ipCR == nil {
+	cleanup := orphanIPCleanup{ip: ipCR, podKey: lsp.ExternalIDs["pod"]}
+	if err := c.finishOrphanIPCleanup(cleanup); err != nil {
+		if c.pendingOrphanIPs == nil {
+			c.pendingOrphanIPs = make(map[string]orphanIPCleanup)
+		}
+		c.pendingOrphanIPs[ipCR.Name] = cleanup
 		return err
 	}
-	if ipCR.Spec.Subnet == "" {
-		klog.Errorf("ip %s has no subnet", ipCR.Name)
-		return nil
+	return nil
+}
+
+func (c *Controller) retryOrphanIPCleanup(isRetained func(string) bool) error {
+	var result error
+	for name, cleanup := range c.pendingOrphanIPs {
+		if isRetained(name) {
+			delete(c.pendingOrphanIPs, name)
+			continue
+		}
+		exists, err := c.OVNNbClient.LogicalSwitchPortExists(name)
+		if err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		if exists {
+			delete(c.pendingOrphanIPs, name)
+			continue
+		}
+		current, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), name, metav1.GetOptions{})
+		switch {
+		case k8serrors.IsNotFound(err):
+			// The earlier delete may have succeeded despite an API error.
+			c.releaseOrphanIPAllocation(cleanup.podKey, cleanup.ip)
+		case err != nil:
+			result = errors.Join(result, err)
+			continue
+		case !sameIPCRAllocation(cleanup.ip, current) || current.ResourceVersion != cleanup.ip.ResourceVersion || current.Labels[util.IPReservedLabel] == "true":
+			// Across GC passes, require the original version as well as the allocation.
+			// Any intervening update may have adopted the IP CR.
+		default:
+			options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}}
+			err := c.config.KubeOvnClient.KubeovnV1().IPs().Delete(context.Background(), name, options)
+			if err != nil && !k8serrors.IsNotFound(err) {
+				result = errors.Join(result, err)
+				continue
+			}
+			c.releaseOrphanIPAllocation(cleanup.podKey, current)
+		}
+		delete(c.pendingOrphanIPs, name)
+	}
+	return result
+}
+
+func (c *Controller) finishOrphanIPCleanup(cleanup orphanIPCleanup) error {
+	klog.Infof("gc ip %s", cleanup.ip.Name)
+	ip, err := deleteOrphanIPCR(context.Background(), c.config.KubeOvnClient.KubeovnV1().IPs(), cleanup.ip)
+	if err != nil || ip == nil {
+		return err
+	}
+	c.releaseOrphanIPAllocation(cleanup.podKey, ip)
+	return nil
+}
+
+func (c *Controller) releaseOrphanIPAllocation(podKey string, ip *kubeovnv1.IP) {
+	if ip.Spec.Subnet == "" {
+		klog.Errorf("ip %s has no subnet", ip.Name)
+		return
 	}
 	// The IP controller releases allocations for namespaced IPs with a finalizer.
 	// Release directly for older IP CRs that are deleted without finalization.
-	if ipCR.Spec.Namespace != "" && (slices.Contains(ipCR.Finalizers, util.KubeOVNControllerFinalizer) ||
-		slices.Contains(ipCR.Finalizers, util.DeprecatedFinalizerName)) {
-		return nil
+	if ip.Spec.Namespace != "" && (slices.Contains(ip.Finalizers, util.KubeOVNControllerFinalizer) ||
+		slices.Contains(ip.Finalizers, util.DeprecatedFinalizerName)) {
+		return
 	}
-	if podKey := lsp.ExternalIDs["pod"]; podKey != "" {
-		c.releaseIPCRAllocation(podKey, ipCR)
+	if podKey != "" {
+		c.releaseIPCRAllocation(podKey, ip)
 	}
-	return nil
 }
 
 func ipCRMatchesLSP(ip *kubeovnv1.IP, lsp ovnnb.LogicalSwitchPort) bool {
@@ -716,6 +784,10 @@ func deleteOrphanIPCR(ctx context.Context, ips kubeovnclient.IPInterface, observ
 	err := retry.OnError(retry.DefaultBackoff, retriable, func() error {
 		if current == nil {
 			latest, err := ips.Get(ctx, observed.Name, metav1.GetOptions{})
+			if k8serrors.IsNotFound(err) {
+				deleted = observed
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -725,7 +797,7 @@ func deleteOrphanIPCR(ctx context.Context, ips kubeovnclient.IPInterface, observ
 			}
 		}
 		options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}}
-		if err := ips.Delete(ctx, current.Name, options); err != nil {
+		if err := ips.Delete(ctx, current.Name, options); err != nil && !k8serrors.IsNotFound(err) {
 			current = nil
 			return err
 		}
