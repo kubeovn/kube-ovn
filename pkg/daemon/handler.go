@@ -187,6 +187,23 @@ func appendIfNameForAnnotations(annotations map[string]string, provider, ifName 
 	return false
 }
 
+func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfName bool) (ip, cidr string, macOnly bool, err error) {
+	annotation := func(template string) string {
+		return util.GetAnnotationWithIfNameOverride(pod.Annotations, provider, ifName, template, appendIfName)
+	}
+	ip = annotation(util.IPAddressAnnotationTemplate)
+	cidr = annotation(util.CidrAnnotationTemplate)
+	// A static IP can appear before allocation. External DHCP can complete with only a MAC.
+	macOnly = ip == "" && cidr == "" && annotation(util.MacAddressAnnotationTemplate) != ""
+	if annotation(util.AllocatedAnnotationTemplate) != "true" || (ip == "" && !macOnly) {
+		return "", "", false, fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, provider)
+	}
+	if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
+		return "", "", false, fmt.Errorf("invalid network annotations for pod %s/%s provider %s: %w", pod.Namespace, pod.Name, provider, err)
+	}
+	return ip, cidr, macOnly, nil
+}
+
 func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Response) {
 	podRequest := request.CniRequest{}
 	if err := req.ReadEntity(&podRequest); err != nil {
@@ -221,9 +238,9 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 	var gatewayCheckMode int
 	var macAddr, ip, ipAddr, cidr, gw, subnet, ingress, egress, ingressBurst, egressBurst, providerNetwork, ifName, nicType, podNicName, vmName, latency, limit, loss, jitter, u2oInterconnectionIP, oldPodName string
 	var routes []request.Route
-	var addressReady, isDefaultRoute, noIPAM, macOnly, routedSubnet bool
+	var isDefaultRoute, noIPAM, macOnly, routedSubnet bool
 	var pod *v1.Pod
-	var err error
+	var err, allocationErr error
 
 	var appendIfName bool
 
@@ -262,27 +279,11 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			return
 		}
 
-		ip = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName)
-		cidr = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.CidrAnnotationTemplate, appendIfName)
-		allocated := util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.AllocatedAnnotationTemplate, appendIfName) == "true"
-		// A static IP annotation can be present before the controller publishes the allocation.
-		// For external DHCP, a completed allocation can contain only a MAC address.
-		macOnly = allocated && ip == "" && cidr == "" &&
-			util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.MacAddressAnnotationTemplate, appendIfName) != ""
-		addressReady = allocated && (ip != "" || macOnly)
-		if !addressReady {
+		ip, cidr, macOnly, allocationErr = podNetworkAllocationForCNI(pod, podRequest.Provider, podRequest.IfName, appendIfName)
+		if allocationErr != nil {
 			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
-			// wait controller assign an address
 			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
-			time.Sleep(1 * time.Second)
-			continue
-		}
-
-		if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
-			klog.Errorf("validate pod %s/%s failed, %v", podRequest.PodNamespace, podRequest.PodName, err)
-			// wait controller assign an address
-			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
-			time.Sleep(1 * time.Second)
+			time.Sleep(time.Second)
 			continue
 		}
 
@@ -377,11 +378,10 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		break
 	}
 
-	if !addressReady {
-		err := fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, podRequest.Provider)
-		klog.Error(err)
-		recordFailure("wait-address", err)
-		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); err != nil {
+	if allocationErr != nil {
+		klog.Error(allocationErr)
+		recordFailure("wait-address", allocationErr)
+		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: allocationErr.Error()}); err != nil {
 			klog.Errorf("failed to write response, %v", err)
 		}
 		return

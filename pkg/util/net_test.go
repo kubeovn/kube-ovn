@@ -1136,13 +1136,15 @@ func TestGetIPAddrWithMaskForCNIHostMask(t *testing.T) {
 	}
 }
 
-func TestGetIPAddrWithMaskRequiresCIDRMask(t *testing.T) {
+func TestGetIPAddrWithMaskRejectsInvalidCIDRMasks(t *testing.T) {
 	for _, tc := range []struct {
 		name, ip, cidr string
 	}{
 		{name: "empty CIDR", ip: "2001:db8::2"},
 		{name: "single-stack CIDR without slash", ip: "192.0.2.2", cidr: "192.0.2.0"},
 		{name: "single-stack CIDR without prefix length", ip: "192.0.2.2", cidr: "192.0.2.0/"},
+		{name: "single-stack CIDR with multiple slashes", ip: "192.0.2.2", cidr: "192.0.2.0/24/8"},
+		{name: "dual-stack IPv6 CIDR with multiple slashes", ip: "192.0.2.2,2001:db8::2", cidr: "192.0.2.0/24,2001:db8::/64/32"},
 		{name: "dual-stack IPv4 CIDR without slash", ip: "192.0.2.2,2001:db8::2", cidr: "192.0.2.0,2001:db8::/64"},
 		{name: "dual-stack IPv6 CIDR without slash", ip: "192.0.2.2,2001:db8::2", cidr: "192.0.2.0/24,2001:db8::"},
 	} {
@@ -1272,6 +1274,12 @@ func TestGetIPAddrWithMaskForCNI(t *testing.T) {
 			wantAddr:  "2001:db8::1/32",
 			wantNoIP:  false,
 			wantError: false,
+		},
+		{
+			name:      "Dual-stack CIDR with multiple slashes returns error",
+			ip:        "2001:db8::1",
+			cidr:      "192.168.1.0/24,2001:db8::/32/64",
+			wantError: true,
 		},
 		{
 			name:      "Dual-stack CIDR without mask returns error",

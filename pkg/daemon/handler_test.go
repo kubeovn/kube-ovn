@@ -147,13 +147,10 @@ func TestHandleAddPrepareOnlyReturnsPlanWithoutExecutingHostNetworking(t *testin
 		Provider: provider, IfName: "net1", ContainerID: "1234567890abcdef",
 		NetNs: "/missing/netns", PrepareOnly: true,
 	})
-	require.Equal(t, http.StatusOK, response.Code)
-	var cniResponse request.CniResponse
-	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
-	require.NotNil(t, cniResponse.Plan)
-	require.Equal(t, "net1", cniResponse.Plan.IfName)
-	require.Equal(t, "10.0.0.2", cniResponse.Plan.IP)
-	require.Empty(t, cniResponse.Plan.Subnet)
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, "net1", plan.IfName)
+	require.Equal(t, "10.0.0.2", plan.IP)
+	require.Empty(t, plan.Subnet)
 	// A Pod waiting for IP allocation can start terminating before prepare
 	// returns. It must never receive another executable attachment plan.
 	pod.DeletionTimestamp = new(metav1.Now())
@@ -167,26 +164,35 @@ func TestHandleAddPrepareOnlyReturnsPlanWithoutExecutingHostNetworking(t *testin
 }
 
 func TestHandleAddWaitsForStaticIPAllocation(t *testing.T) {
+	const provider = "attachnet.default.ovn"
 	for _, tc := range []struct {
-		name      string
-		allocated bool
+		name, provider, ifName string
+		publishCIDR            bool
+		allocate               bool
 	}{
-		{name: "allocation arrives", allocated: true},
-		{name: "allocation times out"},
+		{name: "primary allocation arrives", provider: util.OvnProvider, ifName: "eth0", allocate: true},
+		{name: "interface allocation arrives with CIDR already set", provider: provider, ifName: "net1", publishCIDR: true, allocate: true},
+		{name: "interface allocation times out with CIDR already set", provider: provider, ifName: "net1", publishCIDR: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const (
-					provider   = "macvlan.default"
-					ifName     = "net1"
-					attachment = provider + "." + ifName
-					ip         = "2001:db8::2"
+					ip   = "2001:db8::2"
+					cidr = "2001:db8::/64"
 				)
-				pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: map[string]string{
-					fmt.Sprintf(util.IPAddressAnnotationTemplate, attachment): ip,
-					fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):   "true",
-				}}
-				subnet := &kubeovnv1.Subnet{Name: "underlay", Spec: kubeovnv1.SubnetSpec{Provider: provider}}
+				attachment := tc.provider
+				subnet := &kubeovnv1.Subnet{Name: "subnet", Spec: kubeovnv1.SubnetSpec{Provider: tc.provider, CIDRBlock: cidr}}
+				pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: map[string]string{}}
+				if tc.provider != util.OvnProvider {
+					attachment += "." + tc.ifName
+					pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, tc.provider)] = "true"
+				}
+				pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, attachment)] = ip
+				if tc.publishCIDR {
+					pod.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, attachment)] = cidr
+					pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachment)] = subnet.Name
+				}
+
 				recorder := &cniEventRecorder{}
 				handler := cniEventTestHandler(t, nil, subnet, recorder)
 				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
@@ -199,33 +205,67 @@ func TestHandleAddWaitsForStaticIPAllocation(t *testing.T) {
 				handler.KubeOvnClient = client
 
 				var updateErr error
-				if tc.allocated {
+				if tc.allocate {
 					allocatedPod := pod.DeepCopy()
 					allocatedPod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, attachment)] = "true"
-					allocatedPod.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, attachment)] = "2001:db8::/64"
+					allocatedPod.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, attachment)] = cidr
+					allocatedPod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachment)] = subnet.Name
+					allocatedPod.Annotations[fmt.Sprintf(util.RoutedAnnotationTemplate, attachment)] = "true"
 					time.AfterFunc(time.Millisecond, func() { updateErr = indexer.Update(allocatedPod) })
 				}
+				start := time.Now()
 				response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
 					CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
-					Provider: provider, IfName: ifName, PrepareOnly: true,
+					Provider: tc.provider, IfName: tc.ifName, PrepareOnly: true,
 				})
-				if !tc.allocated {
+				if !tc.allocate {
 					require.Equal(t, http.StatusInternalServerError, response.Code)
 					require.Contains(t, response.Body.String(), "no address allocated")
 					require.Contains(t, requireSingleCNIEvent(t, recorder).message, "stage=wait-address")
 					require.Empty(t, client.Actions())
 					return
 				}
+				require.GreaterOrEqual(t, time.Since(start), time.Millisecond)
 				synctest.Wait()
 				require.NoError(t, updateErr)
-				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-				var cniResponse request.CniResponse
-				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
-				require.NotNil(t, cniResponse.Plan)
-				require.Equal(t, ip, cniResponse.Plan.IP)
+				plan := requireCNIPlan(t, response)
+				require.Equal(t, ip+"/64", plan.IPAddr)
+				require.Equal(t, subnet.Name, plan.Subnet)
+				require.False(t, plan.IPAMOnly)
 			})
 		})
 	}
+}
+
+func TestHandleAddRejectsInvalidNetworkAnnotationsAfterWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const provider = util.OvnProvider
+		subnet := &kubeovnv1.Subnet{Name: "subnet", Spec: kubeovnv1.SubnetSpec{Provider: provider}}
+		pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: map[string]string{
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):   "true",
+			util.IPAddressAnnotation:                                  "192.0.2.2",
+			util.CidrAnnotation:                                       "192.0.2.0/24",
+			util.LogicalSwitchAnnotation:                              subnet.Name,
+			fmt.Sprintf(util.IngressRateAnnotationTemplate, provider): "-1",
+		}}
+		recorder := &cniEventRecorder{}
+		handler := cniEventTestHandler(t, pod, subnet, recorder)
+		client := kubeovnfake.NewSimpleClientset(&kubeovnv1.IP{
+			Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, provider),
+			Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+		})
+		handler.KubeOvnClient = client
+
+		response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+			CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+			Provider: provider, IfName: "eth0", PrepareOnly: true,
+		})
+		require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+		require.Contains(t, response.Body.String(), "invalid network annotations")
+		require.Contains(t, response.Body.String(), "ingress_rate")
+		require.Contains(t, requireSingleCNIEvent(t, recorder).message, "stage=wait-address")
+		require.Empty(t, client.Actions())
+	})
 }
 
 func TestHandleAddAllowsMACOnlyAllocation(t *testing.T) {
@@ -245,12 +285,9 @@ func TestHandleAddAllowsMACOnlyAllocation(t *testing.T) {
 			CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
 			Provider: util.OvnProvider, IfName: "eth0", PrepareOnly: true,
 		})
-		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-		var cniResponse request.CniResponse
-		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
-		require.NotNil(t, cniResponse.Plan)
-		require.Equal(t, mac, cniResponse.Plan.MacAddress)
-		require.Empty(t, cniResponse.Plan.IP)
+		plan := requireCNIPlan(t, response)
+		require.Equal(t, mac, plan.MacAddress)
+		require.Empty(t, plan.IP)
 		require.Empty(t, client.Actions())
 	})
 }
@@ -284,11 +321,8 @@ func TestHandleAddAllowsLegacyOvnProviderWithLogicalSwitch(t *testing.T) {
 		Provider: provider, IfName: "net1", ContainerID: "1234567890abcdef",
 		NetNs: "/missing/netns", PrepareOnly: true,
 	})
-	require.Equal(t, http.StatusOK, response.Code)
-	var cniResponse request.CniResponse
-	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
-	require.NotNil(t, cniResponse.Plan)
-	require.Equal(t, subnet, cniResponse.Plan.Subnet)
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, subnet, plan.Subnet)
 }
 
 func TestHandleCommitRecordsSuccessEvent(t *testing.T) {
@@ -469,6 +503,15 @@ func serveCNIRequest(t *testing.T, handler *cniServerHandler, path string, podRe
 	response := httptest.NewRecorder()
 	createHandler(handler).ServeHTTP(response, request)
 	return response
+}
+
+func requireCNIPlan(t *testing.T, response *httptest.ResponseRecorder) *request.CNIPlan {
+	t.Helper()
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var cniResponse request.CniResponse
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
+	require.NotNil(t, cniResponse.Plan)
+	return cniResponse.Plan
 }
 
 func requireSingleCNIEvent(t *testing.T, recorder *cniEventRecorder) recordedCNIEvent {
