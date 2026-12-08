@@ -6,7 +6,8 @@
   {{- if .Values.masterNodes -}}
     {{- $expressions := list -}}
     {{- range $key, $value := .Values.masterNodesLabels -}}
-      {{- $expressions = append $expressions (dict "key" $key "operator" "In" "values" (list ($value | toString))) -}}
+      {{- $labelValue := ternary "" (toString $value) (kindIs "invalid" $value) -}}
+      {{- $expressions = append $expressions (dict "key" $key "operator" "In" "values" (list $labelValue)) -}}
     {{- end -}}
     {{- $masterRequired = list (dict "matchExpressions" $expressions) -}}
   {{- else -}}
