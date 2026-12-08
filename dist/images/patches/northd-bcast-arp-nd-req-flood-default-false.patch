@@ -72,19 +72,21 @@ index 4e89a47..5ac58f0 100644
          return true;
      }
 diff --git a/northd/en-global-config.h b/northd/en-global-config.h
-index 0c75ab2..bd15b4b 100644
+index 0c75ab2..e301a79 100644
 --- a/northd/en-global-config.h
 +++ b/northd/en-global-config.h
-@@ -23,6 +23,7 @@ struct chassis_features {
+@@ -23,6 +23,9 @@ struct chassis_features {
      bool ct_next_zone;
      bool ct_label_flush;
      bool ct_state_save;
++
++    /* All local chassis support mapped-localnet VIP request output. */
 +    bool vip_request_localnet;
  };
 
  struct global_config_tracked_data {
 diff --git a/northd/northd.c b/northd/northd.c
-index 8b51f31..3a20379 100644
+index 8b51f31..56f7ae2 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
 @@ -119,6 +119,8 @@ static bool ls_ct_skip_dst_lport_ips = false;
@@ -121,7 +123,7 @@ index 8b51f31..3a20379 100644
      arp_nd_ns_match(ips, addr_family, &m);
      ds_clone(&match, &m);
 
-@@ -10690,6 +10703,161 @@ build_lswitch_lflows_evpn_l2_unknown(struct ovn_datapath *od,
+@@ -10690,6 +10703,163 @@ build_lswitch_lflows_evpn_l2_unknown(struct ovn_datapath *od,
      }
  }
 
@@ -162,7 +164,9 @@ index 8b51f31..3a20379 100644
 +
 +/* An active parent announces the new MAC using a request-type GARP.
 + * Forward it to all L2 peers so they can replace a stale neighbor entry.
-+ * A copy received on localnet must also reach the VIFs on that chassis. */
++ * A copy received on localnet must also reach the VIFs on that chassis.
++ * Use 'match' as scratch space and attach the flow to 'od->vip_request_lflows'.
++ */
 +static void
 +build_virtual_port_garp_flow(struct ovn_datapath *od, const char *vip,
 +                             struct shash *parents, struct ds *match,
@@ -283,7 +287,7 @@ index 8b51f31..3a20379 100644
  static void
  build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
                                  struct lflow_table *lflows,
-@@ -10701,6 +10869,12 @@ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
+@@ -10701,6 +10871,12 @@ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
                        "outport == \"none\"",
                        "outport = \""MC_UNKNOWN "\"; output;",
                        lflow_ref);
@@ -296,7 +300,7 @@ index 8b51f31..3a20379 100644
      } else {
          ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_UNKNOWN, 50,
                        "outport == \"none\"", debug_drop_action(), lflow_ref,
-@@ -20213,6 +20387,8 @@ build_lswitch_and_lrouter_iterate_by_ls(struct ovn_datapath *od,
+@@ -20213,6 +20389,8 @@ build_lswitch_and_lrouter_iterate_by_ls(struct ovn_datapath *od,
          build_lswitch_lflows_evpn_l2_unknown(od, lsi->lflows, NULL);
      } else {
          build_lswitch_lflows_l2_unknown(od, lsi->lflows, NULL);
@@ -305,7 +309,7 @@ index 8b51f31..3a20379 100644
      }
      build_mcast_flood_lswitch(od, lsi->lflows, &lsi->actions, NULL);
  }
-@@ -20872,6 +21048,13 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+@@ -20872,6 +21050,13 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
      struct ls_stateful_record *ls_stateful_rec;
      struct ovn_lb_datapaths *lb_dps;
      struct ovn_port *op;
@@ -319,13 +323,15 @@ index 8b51f31..3a20379 100644
 
      LR_STATEFUL_TABLE_FOR_EACH (lr_stateful_rec,
                                  lflow_input->lr_stateful_table) {
-@@ -20898,6 +21081,45 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+@@ -20898,6 +21083,47 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
      }
  }
 
 +/* Virtual port changes currently trigger full northd processing.  The
 + * incremental path can still report an updated virtual port when one of its
-+ * VIF parents has been created or deleted. */
++ * VIF parents has been created or deleted.  Rebuild the VIP request flows
++ * of those switches.  Return false if they cannot be synced incrementally.
++ */
 +static bool
 +update_virtual_port_request_flows(struct ovsdb_idl_txn *ovnsb_txn,
 +                                  struct hmapx *updated_ports,
@@ -365,7 +371,7 @@ index 8b51f31..3a20379 100644
  bool
  lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
                                   struct tracked_ovn_ports *trk_lsps,
-@@ -21009,7 +21231,8 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
+@@ -21009,7 +21235,8 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
          }
      }
 
@@ -375,7 +381,7 @@ index 8b51f31..3a20379 100644
  }
 
  bool
-@@ -21783,6 +22006,8 @@ ovnnb_db_run(struct northd_input *input_data,
+@@ -21783,6 +22010,8 @@ ovnnb_db_run(struct northd_input *input_data,
 
      use_ct_inv_match = smap_get_bool(input_data->nb_options,
                                       "use_ct_inv_match", true);

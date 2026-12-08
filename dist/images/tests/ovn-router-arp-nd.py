@@ -47,6 +47,9 @@ def createTopology(nb, sb):
        "lsp-set-options", "ext-hub", "router-port=hub-ext")
     nb("lsp-add", "ext", "vif", "--", "lsp-set-addresses", "vif",
        "00:00:00:00:03:03 192.0.2.30", "--", "set", "Logical_Switch_Port", "vif", "up=true")
+    addVif(nb, "requester", "00:00:00:00:04:04", "192.0.2.40 2001:db8:1::40")
+    addVif(nb, "parent", "00:00:00:00:05:05", "192.0.2.50 2001:db8:1::50",
+           "192.0.2.210 2001:db8:1::210")
     for kind, external, internal in (
         ("snat", "192.0.2.100", "10.0.0.0/24"),
         ("dnat", "192.0.2.110", "10.0.0.10"),
@@ -138,16 +141,16 @@ def addVirtualPort(nb, name, address, parents):
        "--", "lsp-set-options", name, "virtual-ip=" + address, "virtual-parents=" + parents)
 
 
+def outputPorts(output):
+    return re.findall(r'/\* output to "([^"]+)"', output)
+
 def checkVirtualPorts(nb, trace):
     requesterMac = "00:00:00:00:04:04"
-    parentMac = "00:00:00:00:05:05"
     backupMac = "00:00:00:00:06:06"
     address4 = "192.0.2.210"
     address6 = "2001:db8:1::210"
     localnet = "localnet.ext"
     vipAddresses = f"{address4} {address6}"
-    addVif(nb, "requester", requesterMac, "192.0.2.40 2001:db8:1::40")
-    addVif(nb, "parent", parentMac, "192.0.2.50 2001:db8:1::50", vipAddresses)
     nb("remove", "NB_Global", ".", "options", "bcast_arp_nd_req_flood")
 
     targets = (
@@ -159,7 +162,7 @@ def checkVirtualPorts(nb, trace):
 
     def expectOutputs(packet, *ports):
         output = trace(packet)
-        actual = re.findall(r'/\* output to "([^"]+)"', output)
+        actual = outputPorts(output)
         if sorted(actual) != sorted(ports):
             raise AssertionError(f"Expected delivery to {ports}, got {actual}:\n{output}")
 
@@ -225,7 +228,7 @@ def checkVirtualChassisCompatibility(nb, sb, trace):
         usesUnknownGroup = 'outport = "_MC_unknown";' in output
         if usesUnknownGroup == supported:
             raise AssertionError(f"Unexpected VIP delivery with chassis support={supported}:\n{output}")
-        actual = re.findall(r'/\* output to "([^"]+)"', output)
+        actual = outputPorts(output)
         if sorted(actual) != ["localnet.ext", "parent"]:
             raise AssertionError(f"Unexpected VIP recipients with chassis support={supported}: {actual}")
     nb("--wait=sb", "lsp-del", "compat")
@@ -243,18 +246,18 @@ def checkVirtualGarp(nb, trace):
         nb("--wait=sb", "set", "Logical_Switch", "ext", "other_config:mcast_snoop=" + snoop)
         for packet, mustExitLocalnet in ((fromParent, True), (fromLocalnet, False)):
             output = trace(packet)
-            ports = re.findall(r'/\* output to "([^"]+)"', output)
+            ports = outputPorts(output)
             if ports.count("requester") != 1 or ports.count("localnet.ext") != int(mustExitLocalnet):
                 raise AssertionError(f"VIP announcement was not delivered correctly:\n{output}")
             if 'outport = "_MC_flood_l2";' not in output:
                 raise AssertionError(f"VIP announcement did not use L2 flooding:\n{output}")
 
         output = trace(fromOtherVif)
-        if '/* output to "requester"' in output:
+        if "requester" in outputPorts(output):
             raise AssertionError(f"A non-parent VIF triggered VIP announcement flooding:\n{output}")
 
     nb("--wait=sb", "lsp-del", "announce")
-    if '/* output to "requester"' in trace(fromParent):
+    if "requester" in outputPorts(trace(fromParent)):
         raise AssertionError("A removed VIP still triggered announcement flooding")
     print("PASS: virtual IPv4 GARP reaches peers without reflecting to the ingress localnet", flush=True)
 
