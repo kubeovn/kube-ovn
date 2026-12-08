@@ -103,10 +103,10 @@ index f6b7782..478a131 100644
 +                        : "eth.bcast && arp.op == 1 && arp.tpa ==";
 +            ds_clear(match);
 +            ds_put_format(match, "%s %s", request, virtual_ip);
-+            ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 95,
-+                          ds_cstr(match),
-+                          "outport = \""MC_FLOOD_L2"\"; output;",
-+                          op->lflow_ref, WITH_HINT(&op->nbsp->header_));
++            ovn_lflow_add_with_hint(lflows, op->od, S_SWITCH_IN_L2_LKUP, 95,
++                                    ds_cstr(match),
++                                    "outport = \""MC_FLOOD_L2"\"; output;",
++                                    &op->nbsp->header_, op->lflow_ref);
 +        }
      } else {
          /*
