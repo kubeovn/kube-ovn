@@ -142,7 +142,6 @@ func TestCreateOrUpdateIPCRPersistsReplacementNodeOwner(t *testing.T) {
 		}},
 		Spec: kubeovnv1.IPSpec{
 			PodName: node.Name, NodeName: node.Name, Subnet: subnet, IPAddress: joinIP, V4IPAddress: joinIP, MacAddress: mac,
-			AttachIPs: []string{}, AttachMacs: []string{}, AttachSubnets: []string{},
 		},
 	}
 	_, err = ctrl.config.KubeOvnClient.KubeovnV1().IPs().Create(context.Background(), ip, metav1.CreateOptions{})
@@ -180,7 +179,6 @@ func TestCreateOrUpdateIPCREnqueuesSubnetStatus(t *testing.T) {
 				Spec: kubeovnv1.IPSpec{
 					PodName: "pod-a", Namespace: "default", NodeName: "node-a", Subnet: subnet,
 					IPAddress: podIP, V4IPAddress: podIP, MacAddress: tt.recordedMac,
-					AttachIPs: []string{}, AttachMacs: []string{}, AttachSubnets: []string{},
 				},
 			}
 			fakeCtrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{IPs: []*kubeovnv1.IP{ip}})
@@ -266,13 +264,13 @@ func TestEnqueueUpdateIPRecordsImmutableFieldChangeEvent(t *testing.T) {
 		mutate  func(*kubeovnv1.IP)
 		message string
 	}{
-		{name: "namespace", mutate: func(ip *kubeovnv1.IP) { ip.Spec.Namespace = "other" }, message: "ip test-ip namespace can not change"},
-		{name: "pod name", mutate: func(ip *kubeovnv1.IP) { ip.Spec.PodName = "pod-b" }, message: "ip test-ip podName can not change"},
-		{name: "pod type", mutate: func(ip *kubeovnv1.IP) { ip.Spec.PodType = util.KindVirtualMachine }, message: "ip test-ip podType can not change"},
-		{name: "MAC address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.MacAddress = "00:00:00:DD:EE:FF" }, message: "ip test-ip macAddress can not change"},
-		{name: "IPv4 address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.V4IPAddress = "10.0.0.3" }, message: "ip test-ip v4IPAddress can not change"},
+		{name: "namespace", mutate: func(ip *kubeovnv1.IP) { ip.Spec.Namespace = "other" }, message: "ip test-ip namespace changed from default to other"},
+		{name: "pod name", mutate: func(ip *kubeovnv1.IP) { ip.Spec.PodName = "pod-b" }, message: "ip test-ip podName changed from pod-a to pod-b"},
+		{name: "pod type", mutate: func(ip *kubeovnv1.IP) { ip.Spec.PodType = util.KindVirtualMachine }, message: "ip test-ip podType changed from StatefulSet to VirtualMachine"},
+		{name: "MAC address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.MacAddress = "00:00:00:DD:EE:FF" }, message: "ip test-ip macAddress changed from 00:00:00:AA:BB:CC to 00:00:00:DD:EE:FF"},
+		{name: "IPv4 address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.V4IPAddress = "10.0.0.3" }, message: "ip test-ip v4IPAddress changed from 10.0.0.2 to 10.0.0.3"},
 		{name: "uppercase IPv6 address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.V6IPAddress = "FD00::2" }, message: "ip test-ip v6 ip address FD00::2 can not contain upper case"},
-		{name: "IPv6 address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.V6IPAddress = "fd00::3" }, message: "ip test-ip v6IPAddress can not change"},
+		{name: "IPv6 address", mutate: func(ip *kubeovnv1.IP) { ip.Spec.V6IPAddress = "fd00::3" }, message: "ip test-ip v6IPAddress changed from fd00::2 to fd00::3"},
 	}
 
 	for _, tt := range tests {

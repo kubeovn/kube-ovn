@@ -236,7 +236,7 @@ func TestOvnDBPreStartRejoinsLiveClusterWithHeaderServerID(t *testing.T) {
 `, `
 grep -q 'joined-with-live-cluster-id' "$TEST_DB_FILE"
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
 ! compgen -G "$TEST_DB_FILE.failed-rejoin-*" >/dev/null
 `)
@@ -269,27 +269,38 @@ func TestOvnDBPreStartRetriesTransientLiveClusterIDLookup(t *testing.T) {
 grep -q 'joined-after-transient-lookup-failures' "$TEST_DB_FILE"
 test "$(cat "$TEST_LOOKUP_COUNTER")" -eq 7
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 `)
 		})
 	}
 }
 
 func TestOvnDBPreStartUsesMatchingRaftHeader(t *testing.T) {
-	dbDir := t.TempDir()
-	hdrFile := filepath.Join(dbDir, "ovnnb_db.hdr")
-	if err := os.WriteFile(hdrFile, []byte(raftHeaderJSON(validClusterID, validServerID)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	for name, config := range map[string]string{
+		"missing local configuration":  "",
+		"existing local configuration": "existing-local-config",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dbDir := t.TempDir()
+			hdrFile := filepath.Join(dbDir, "ovnnb_db.hdr")
+			configFile := filepath.Join(dbDir, "ovnnb_local_config.db")
+			require.NoError(t, os.WriteFile(hdrFile, []byte(raftHeaderJSON(validClusterID, validServerID)), 0o600))
+			if config != "" {
+				require.NoError(t, os.WriteFile(configFile, []byte(config), 0o600))
+			}
 
-	runOvnDBPreStartHarness(t, dbDir, validClusterID, `
+			runOvnDBPreStartHarness(t, dbDir, validClusterID, `
         rejoin-cluster) printf 'rejoined-from-header' > "$2" ;;
         --cid) return 99 ;;
 `, `
 grep -q 'rejoined-from-header' "$TEST_DB_FILE"
 test -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
-	`)
+`)
+			data, err := os.ReadFile(configFile)
+			require.NoError(t, err)
+			require.Equal(t, config, string(data))
+		})
+	}
 }
 
 func TestOvnDBPreStartUsesValidRaftHeaderWithoutReachablePeer(t *testing.T) {
@@ -305,7 +316,7 @@ func TestOvnDBPreStartUsesValidRaftHeaderWithoutReachablePeer(t *testing.T) {
 `, `
 grep -q 'rejoined-without-reachable-peer' "$TEST_DB_FILE"
 test -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 `)
 }
 
@@ -327,7 +338,7 @@ func TestOvnDBPreStartFallsBackWhenMatchingRaftHeaderCannotRejoin(t *testing.T) 
 `, `
 grep -q 'joined-after-rejoin-failure' "$TEST_DB_FILE"
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 compgen -G "$TEST_DB_FILE.failed-rejoin-*" >/dev/null
 compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
 `)

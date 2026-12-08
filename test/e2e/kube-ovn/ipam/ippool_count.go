@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	"golang.org/x/exp/collection/set"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -29,7 +30,7 @@ func (t *ipamTest) resizeCountPool() {
 	families := len(strings.Split(t.cidr, ","))
 	framework.ExpectHaveLen(ippool.Status.IPs, families*3)
 	framework.ExpectTrue(ippool.Status.IsReady(), "ippool should be ready")
-	unique := make(map[string]struct{}, len(ippool.Status.IPs))
+	unique := make(set.Set[string], len(ippool.Status.IPs))
 	for _, ip := range ippool.Status.IPs {
 		_, duplicated := unique[ip]
 		framework.ExpectFalse(duplicated, "ippool recorded %s twice", ip)

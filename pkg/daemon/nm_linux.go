@@ -2,17 +2,21 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/kubeovn/dbus/v5"
 	"github.com/kubeovn/gonetworkmanager/v3"
-	"github.com/scylladb/go-set/strset"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/mod/semver"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+
+	"github.com/kubeovn/kube-ovn/pkg/nmhelper"
 )
 
 const (
@@ -23,26 +27,60 @@ const (
 	nmDBusObjectPathIPConfig6 = gonetworkmanager.NetworkManagerObjectPath + "/IP6Config/"
 )
 
+// errNetworkManagerUnavailable means that the helper is enabled but cni-server
+// has not reached NetworkManager yet.
+var errNetworkManagerUnavailable = errors.New("the NetworkManager helper is enabled, but cni-server cannot use NetworkManager on this node")
+
 type networkManagerSyncer struct {
-	manager   gonetworkmanager.NetworkManager
-	workqueue workqueue.TypedInterface[string]
-	devices   *strset.Set
-	bridgeMap map[string]string
-	lock      sync.Mutex
+	enabled bool
+	// connectLock serializes connect. manager is set once under it and never
+	// cleared, so read it only after connect returns nil.
+	connectLock sync.Mutex
+	manager     gonetworkmanager.NetworkManager
+	workqueue   workqueue.TypedInterface[string]
+	devices     set.Set[string]
+	bridgeMap   map[string]string
+	lock        sync.Mutex
 }
 
-func newNetworkManagerSyncer() *networkManagerSyncer {
+// newNetworkManagerSyncer returns a syncer that does nothing unless the
+// NetworkManager helper is enabled, so that with the switch off cni-server makes
+// no D-Bus, NetworkManager or netlink calls for NetworkManager.
+func newNetworkManagerSyncer(enableHelper bool) *networkManagerSyncer {
+	if !enableHelper {
+		return &networkManagerSyncer{}
+	}
+	return &networkManagerSyncer{
+		enabled:   true,
+		workqueue: workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Name: "NetworkManagerSyncer"}),
+		devices:   set.Of[string](),
+		bridgeMap: make(map[string]string),
+	}
+}
+
+// connect connects to NetworkManager unless it already has. SetManaged calls it
+// every time until it works, because NetworkManager may start after cni-server.
+func (n *networkManagerSyncer) connect() error {
+	n.connectLock.Lock()
+	defer n.connectLock.Unlock()
+	if n.manager != nil {
+		return nil
+	}
+	manager, err := connectNetworkManager()
+	if err != nil {
+		return fmt.Errorf("%w: %w; start NetworkManager or disable the helper", errNetworkManagerUnavailable, err)
+	}
+	n.manager = manager
+	n.watch()
+	return nil
+}
+
+func connectNetworkManager() (gonetworkmanager.NetworkManager, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 
-	syncer := &networkManagerSyncer{}
-
-	_, err := dbus.SystemBus(dbus.WithContext(ctx))
-	if err != nil {
-		if ctx.Err() != context.DeadlineExceeded {
-			klog.Errorf("failed to connect to system bus: %v", err)
-		}
-		return syncer
+	if _, err := dbus.SystemBus(dbus.WithContext(ctx)); err != nil {
+		return nil, fmt.Errorf("failed to connect to system bus: %w", err)
 	}
 
 	// wait for the connection to be closed, so we can create NetworkManager client again
@@ -50,29 +88,21 @@ func newNetworkManagerSyncer() *networkManagerSyncer {
 
 	manager, err := gonetworkmanager.NewNetworkManager()
 	if err != nil {
-		klog.V(3).Infof("failed to connect to NetworkManager: %v", err)
-		return syncer
+		return nil, fmt.Errorf("failed to connect to NetworkManager: %w", err)
 	}
 
 	running, err := manager.Running()
 	if err != nil {
-		klog.V(3).Infof("failed to check NetworkManager running state: %v", err)
-		return syncer
+		return nil, fmt.Errorf("failed to check NetworkManager running state: %w", err)
 	}
 	if !running {
-		klog.V(3).Info("NetworkManager is not running, ignore")
-		return syncer
+		return nil, errors.New("NetworkManager is not running")
 	}
-
-	syncer.manager = manager
-	syncer.workqueue = workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Name: "NetworkManagerSyncer"})
-	syncer.devices = strset.New()
-	syncer.bridgeMap = make(map[string]string)
-	return syncer
+	return manager, nil
 }
 
 func (n *networkManagerSyncer) Run(handler func(nic, bridge string, delNonExistent bool) (int, error)) {
-	if n.manager == nil {
+	if !n.enabled {
 		return
 	}
 
@@ -81,6 +111,13 @@ func (n *networkManagerSyncer) Run(handler func(nic, bridge string, delNonExiste
 		}
 	}()
 
+	if err := n.connect(); err != nil {
+		klog.Warningf("%v; ProviderNetwork setup on this node retries the connection", err)
+	}
+}
+
+// watch queues the devices whose IP configuration NetworkManager changes.
+func (n *networkManagerSyncer) watch() {
 	go func() {
 		ch := n.manager.Subscribe()
 		defer n.manager.Unsubscribe()
@@ -138,7 +175,7 @@ func (n *networkManagerSyncer) Run(handler func(nic, bridge string, delNonExiste
 			}
 
 			n.lock.Lock()
-			if !n.devices.Has(name) {
+			if !n.devices.Contains(name) {
 				n.lock.Unlock()
 				continue
 			}
@@ -161,7 +198,7 @@ func (n *networkManagerSyncer) ProcessNextItem(handler func(nic, bridge string, 
 
 	var bridge string
 	n.lock.Lock()
-	if !n.devices.Has(nic) {
+	if !n.devices.Contains(nic) {
 		n.lock.Unlock()
 		return true
 	}
@@ -176,13 +213,13 @@ func (n *networkManagerSyncer) ProcessNextItem(handler func(nic, bridge string, 
 }
 
 func (n *networkManagerSyncer) AddDevice(nicName, bridge string) error {
-	if n.manager == nil {
+	if !n.enabled {
 		return nil
 	}
 
 	n.lock.Lock()
 	klog.V(3).Infof("adding device %s with bridge %s", nicName, bridge)
-	n.devices.Add(nicName)
+	n.devices.Insert(nicName)
 	n.bridgeMap[nicName] = bridge
 	n.lock.Unlock()
 
@@ -190,19 +227,22 @@ func (n *networkManagerSyncer) AddDevice(nicName, bridge string) error {
 }
 
 func (n *networkManagerSyncer) RemoveDevice(nicName string) {
-	if n.manager == nil {
+	if !n.enabled {
 		return
 	}
 
 	n.lock.Lock()
-	n.devices.Remove(nicName)
+	n.devices.Delete(nicName)
 	delete(n.bridgeMap, nicName)
 	n.lock.Unlock()
 }
 
 func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
-	if n.manager == nil {
+	if !n.enabled {
 		return nil
+	}
+	if err := n.connect(); err != nil {
+		return err
 	}
 
 	link, err := netlink.LinkByName(name)
@@ -304,12 +344,17 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 	deviceType, err := device.GetPropertyDeviceType()
 	if err != nil {
 		klog.Errorf("get device %s property device-type failed: %v", name, err)
-		return nil
+		return err
 	}
 
 	if deviceType != gonetworkmanager.NmDeviceTypeTeam {
 		klog.Infof(`setting device %s NetworkManager property "managed" to %v`, name, managed)
-		if err = device.SetPropertyManaged(managed); err != nil {
+		if managed {
+			err = device.SetPropertyManaged(true)
+		} else {
+			err = setUnmanaged(nmhelper.Socket, name)
+		}
+		if err != nil {
 			klog.Errorf("failed to set device property managed to %v: %v", managed, err)
 			return err
 		}
@@ -317,5 +362,14 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 		klog.Infof("device %s is a team interface, not setting NetworkManager property \"unmanaged\"", name)
 	}
 
+	return nil
+}
+
+// setUnmanaged asks the nm-helper container to set a device unmanaged; it is
+// the only such write, cni-server never does it itself.
+func setUnmanaged(socket, name string) error {
+	if err := nmhelper.SetUnmanaged(socket, name); err != nil {
+		return fmt.Errorf("failed to set %s unmanaged: %w", name, err)
+	}
 	return nil
 }

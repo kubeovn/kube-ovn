@@ -1,15 +1,16 @@
 package pinger
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
 
+	"golang.org/x/exp/collection/sorted"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnsb"
@@ -77,17 +78,17 @@ func checkPortBindings(config *Configuration, setMetrics bool) error {
 		klog.Error(err)
 		return err
 	}
-	klog.Infof("ports in ovs: %v", strings.Join(ovsBindings.SortedList(), ", "))
+	klog.Infof("ports in ovs: %v", strings.Join(slices.Sorted(ovsBindings.All()), ", "))
 
 	sbBindings, err := checkSBBindings(config)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	klog.Infof("ports in sb: %v", strings.Join(sbBindings.SortedList(), ", "))
+	klog.Infof("ports in sb: %v", strings.Join(slices.Sorted(sbBindings.All()), ", "))
 
 	if misMatch := ovsBindings.Difference(sbBindings); misMatch.Len() > 0 {
-		err = fmt.Errorf("%d ports not exist in ovn-sb-bindings: %s", misMatch.Len(), strings.Join(misMatch.SortedList(), ", "))
+		err = fmt.Errorf("%d ports not exist in ovn-sb-bindings: %s", misMatch.Len(), strings.Join(slices.Sorted(misMatch.All()), ", "))
 		klog.Error(err)
 		if setMetrics {
 			inconsistentPortBindingGauge.WithLabelValues(config.NodeName).Set(float64(misMatch.Len()))
@@ -102,7 +103,7 @@ func checkPortBindings(config *Configuration, setMetrics bool) error {
 	return nil
 }
 
-func checkOvsBindings(config *Configuration) (set.Set[string], error) {
+func checkOvsBindings(config *Configuration) (*sorted.Set[string], error) {
 	provider, err := getVswitchProvider(config)
 	if err != nil {
 		return nil, err
@@ -113,7 +114,7 @@ func checkOvsBindings(config *Configuration) (set.Set[string], error) {
 	}, &interfaces); err != nil {
 		return nil, fmt.Errorf("failed to list OVS interfaces: %w", err)
 	}
-	result := set.New[string]()
+	result := sorted.NewSet[string](cmp.Compare)
 	for iface := range slices.Values(interfaces) {
 		if ifaceID := strings.TrimSpace(iface.ExternalIDs["iface-id"]); ifaceID != "" {
 			result.Insert(ifaceID)
@@ -142,7 +143,7 @@ func getChassis(hostname string, providers ...table.Provider) (string, error) {
 	return rows[0].UUID, nil
 }
 
-func getLogicalPort(chassisUUID string, providers ...table.Provider) (set.Set[string], error) {
+func getLogicalPort(chassisUUID string, providers ...table.Provider) (*sorted.Set[string], error) {
 	provider, err := firstSBProvider(providers...)
 	if err != nil {
 		return nil, err
@@ -154,7 +155,7 @@ func getLogicalPort(chassisUUID string, providers ...table.Provider) (set.Set[st
 		return nil, fmt.Errorf("failed to list logical ports for chassis UUID %q: %w", chassisUUID, err)
 	}
 
-	ports := set.New[string]()
+	ports := sorted.NewSet[string](cmp.Compare)
 	for row := range slices.Values(rows) {
 		if row.LogicalPort != "" {
 			ports.Insert(row.LogicalPort)
@@ -163,7 +164,7 @@ func getLogicalPort(chassisUUID string, providers ...table.Provider) (set.Set[st
 	return ports, nil
 }
 
-func checkSBBindings(config *Configuration) (set.Set[string], error) {
+func checkSBBindings(config *Configuration) (*sorted.Set[string], error) {
 	provider, err := getSBProvider()
 	if err != nil {
 		return nil, err

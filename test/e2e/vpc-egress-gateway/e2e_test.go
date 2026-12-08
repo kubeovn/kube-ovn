@@ -18,13 +18,12 @@ import (
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	dockernetwork "github.com/moby/moby/api/types/network"
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/dynamic"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/component-base/logs"
@@ -35,7 +34,6 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework/config"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -850,7 +848,6 @@ func registerVpcEgressGatewayObservabilityTest(
 						Metrics: apiv1.VpcEgressGatewayObservabilityFeature{Enabled: true},
 						Log:     apiv1.VpcEgressGatewayConntrackLog{Enabled: true},
 					},
-					ServiceMonitor: apiv1.VpcEgressGatewayServiceMonitor{Labels: map[string]string{"e2e": "vpc-egress-observability"}},
 				}
 			},
 		)
@@ -1383,7 +1380,7 @@ func bfddStatusHasAllExpectedPeersUp(output string, peerIPs []string) bool {
 	if _, err := fmt.Sscanf(lines[0], "There are %d sessions:", &reported); err != nil || reported == 0 {
 		return false
 	}
-	observed := make(map[string]struct{}, reported)
+	observed := make(set.Set[string], reported)
 	sessionCount := 0
 	for _, line := range lines[1:] {
 		var remote, state string
@@ -1508,11 +1505,6 @@ func validateVpcEgressObservability(f *framework.Framework, veg *apiv1.VpcEgress
 	configMap, err := f.ClientSet.CoreV1().ConfigMaps(veg.Namespace).Get(context.Background(), resourceName, metav1.GetOptions{})
 	framework.ExpectNoError(err)
 	framework.ExpectContainSubstring(configMap.Data["config.json"], `"interfaceMetrics":{"enabled":true}`)
-	service, err := f.ClientSet.CoreV1().Services(veg.Namespace).Get(context.Background(), resourceName, metav1.GetOptions{})
-	framework.ExpectNoError(err)
-	framework.ExpectEqual(service.Spec.ClusterIP, corev1.ClusterIPNone)
-	framework.ExpectTrue(service.Spec.PublishNotReadyAddresses)
-	framework.ExpectEqual(service.Spec.Ports[0].TargetPort.IntVal, int32(10666))
 
 	for _, pod := range workloadPods {
 		found := false
@@ -1552,19 +1544,6 @@ func validateVpcEgressObservability(f *framework.Framework, veg *apiv1.VpcEgress
 	condition := veg.Status.Conditions.GetCondition(apiv1.ObservabilityConfigured)
 	framework.ExpectNotNil(condition)
 	framework.ExpectEqual(condition.Status, corev1.ConditionTrue)
-	serviceMonitorCondition := veg.Status.Conditions.GetCondition(apiv1.ServiceMonitorReady)
-	framework.ExpectNotNil(serviceMonitorCondition)
-	if serviceMonitorCondition.Status == corev1.ConditionTrue {
-		config, err := k8sframework.LoadConfig()
-		framework.ExpectNoError(err)
-		dynamicClient, err := dynamic.NewForConfig(config)
-		framework.ExpectNoError(err)
-		serviceMonitor, err := dynamicClient.Resource(schema.GroupVersionResource{Group: "monitoring.coreos.com", Version: "v1", Resource: "servicemonitors"}).Namespace(veg.Namespace).Get(context.Background(), resourceName, metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		framework.ExpectEqual(serviceMonitor.GetLabels()["e2e"], "vpc-egress-observability")
-	} else {
-		framework.ExpectEqual(serviceMonitorCondition.Reason, "ServiceMonitorCRDNotInstalled")
-	}
 }
 
 func validateVpcEgressObservabilityHotReload(f *framework.Framework, veg *apiv1.VpcEgressGateway, originalPods []corev1.Pod, initialReloads map[string]float64) {
@@ -1949,13 +1928,13 @@ func waitVpcEgressObserverFlowLog(f *framework.Framework, veg *apiv1.VpcEgressGa
 	err := wait.PollUntilContextTimeout(context.Background(), time.Second, time.Minute, false, func(ctx context.Context) (bool, error) {
 		observations := vpcEgressObserverFlowObservations(ctx, f, veg, pods)
 		for key, observation := range observations {
-			if observation.events.HasAll(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd) {
+			if set.Of(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd).Difference(observation.events).Len() == 0 {
 				selectedKey = key
 				return true, nil
 			}
 		}
 		for key, observation := range observations {
-			if observation.start == nil || observation.events.Has(apiv1.ObservabilityEventEnd) {
+			if observation.start == nil || observation.events.Contains(apiv1.ObservabilityEventEnd) {
 				continue
 			}
 			stdout, stderr, err := deleteVpcEgressObserverConntrackFlow(f, veg.Namespace, key.pod, *observation.start)
@@ -1973,7 +1952,7 @@ func waitVpcEgressObserverFlowLog(f *framework.Framework, veg *apiv1.VpcEgressGa
 	err = wait.PollUntilContextTimeout(context.Background(), time.Second, time.Minute, false, func(ctx context.Context) (bool, error) {
 		observations := vpcEgressObserverFlowObservations(ctx, f, veg, pods)
 		observation := observations[selectedKey]
-		return observation != nil && observation.events.HasAll(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd), nil
+		return observation != nil && set.Of(apiv1.ObservabilityEventStart, apiv1.ObservabilityEventEnd).Difference(observation.events).Len() == 0, nil
 	})
 	if err != nil {
 		for _, pod := range pods {
@@ -1999,7 +1978,7 @@ func vpcEgressObserverFlowObservations(ctx context.Context, f *framework.Framewo
 			}
 			key := vpcEgressObserverFlowKey{pod: pod.Name, zone: *record.Zone, id: *record.ConntrackID}
 			if observations[key] == nil {
-				observations[key] = &vpcEgressObserverFlowObservation{events: set.New[string]()}
+				observations[key] = &vpcEgressObserverFlowObservation{events: set.Of[string]()}
 			}
 			observations[key].events.Insert(record.Event)
 			if record.Event == apiv1.ObservabilityEventStart {

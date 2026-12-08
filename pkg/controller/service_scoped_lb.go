@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -10,13 +11,14 @@ import (
 	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
@@ -25,20 +27,20 @@ import (
 )
 
 const (
-	serviceLBOwnerExternalID = "kube-ovn.io/lb-owner-uid"
-	serviceLBOwnerKindID     = "kube-ovn.io/lb-owner-kind"
-	serviceLBNamespaceID     = "kube-ovn.io/lb-owner-namespace"
-	serviceLBNameExternalID  = "kube-ovn.io/lb-owner-name"
-	serviceLBVPCExternalID   = "kube-ovn.io/lb-vpc"
-	serviceLBScopeExternalID = "kube-ovn.io/lb-attachment-scope"
-	serviceLBVersionID       = "kube-ovn.io/service-lb-version"
+	serviceLBOwnerExternalID = ovs.LoadBalancerOwnerUIDExternalID
+	serviceLBOwnerKindID     = ovs.LoadBalancerOwnerKindExternalID
+	serviceLBNamespaceID     = ovs.LoadBalancerOwnerNamespaceExternalID
+	serviceLBNameExternalID  = ovs.LoadBalancerOwnerNameExternalID
+	serviceLBVPCExternalID   = ovs.LoadBalancerVPCExternalID
+	serviceLBScopeExternalID = ovs.LoadBalancerAttachmentScopeExternalID
+	serviceLBVersionID       = ovs.LoadBalancerOwnerVersionExternalID
 	serviceLBVersion         = "v1"
 	maxOVNLBSessionTimeout   = 65535
 	serviceTemplateVarRoot   = "kube_ovn_svc_"
 
-	serviceLBOwnerKind      = "service"
-	switchLBRuleLBOwnerKind = "switchlbrule"
-	routerLBRuleLBOwnerKind = "routerlbrule"
+	serviceLBOwnerKind      = ovs.LoadBalancerOwnerKindService
+	switchLBRuleLBOwnerKind = ovs.LoadBalancerOwnerKindSwitchLBRule
+	routerLBRuleLBOwnerKind = ovs.LoadBalancerOwnerKindRouterLBRule
 )
 
 type serviceLBOwner struct {
@@ -64,10 +66,13 @@ func subnetEnablesServiceLB(subnet *kubeovnv1.Subnet, defaultEnable bool) bool {
 }
 
 func serviceUsesScopedLB(svc *v1.Service) bool {
+	if svc.Spec.Type == v1.ServiceTypeExternalName {
+		return false
+	}
 	if svc.Annotations[util.SwitchLBRuleVipsAnnotation] != "" || svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" {
 		return true
 	}
-	return svc.Spec.Type != v1.ServiceTypeExternalName && svc.Spec.ClusterIP != v1.ClusterIPNone
+	return svc.Spec.ClusterIP != v1.ClusterIPNone
 }
 
 func serviceRejectsEmptyBackends(svc *v1.Service, trafficClass serviceLBTrafficClass) bool {
@@ -174,6 +179,10 @@ func (owner serviceLBOwner) ownsLoadBalancer(lb *ovnnb.LoadBalancer) bool {
 
 func serviceOwnsScopedLB(svc *v1.Service, lb *ovnnb.LoadBalancer) bool {
 	return serviceScopedLBOwner(svc).ownsLoadBalancer(lb)
+}
+
+func serviceMayDeleteVIP(svc *v1.Service, lb *ovnnb.LoadBalancer) bool {
+	return lb != nil && !ovs.LoadBalancerHasForeignVendor(lb) && (!ovs.LoadBalancerHasOwnerMetadata(lb) || serviceOwnsScopedLB(svc, lb))
 }
 
 func serviceUsesDistributedLB(svc *v1.Service) bool {
@@ -307,7 +316,7 @@ func serviceScopedExternalLBFamilies(svc *v1.Service) []string {
 	if svc.Spec.Type != v1.ServiceTypeLoadBalancer {
 		return []string{""}
 	}
-	seen := make(map[string]struct{})
+	seen := make(set.Set[string])
 	families := make([]string, 0, 2)
 	add := func(ip string) {
 		family := strings.ToLower(util.CheckProtocol(ip))
@@ -334,7 +343,7 @@ func serviceScopedExternalLBFamilies(svc *v1.Service) []string {
 
 func serviceTemplateLBAddressFamilies(svc *v1.Service) []string {
 	families := make([]string, 0, len(svc.Spec.ClusterIPs))
-	seen := make(map[string]struct{}, len(svc.Spec.ClusterIPs))
+	seen := make(set.Set[string], len(svc.Spec.ClusterIPs))
 	for _, clusterIP := range util.ServiceClusterIPs(*svc) {
 		family := strings.ToLower(util.CheckProtocol(clusterIP))
 		if family == "" {
@@ -388,7 +397,7 @@ func vpcLoadBalancerNames(vpc *kubeovnv1.Vpc) (map[v1.Protocol]string, map[v1.Pr
 	return regular, session
 }
 
-func (c *Controller) legacyVpcLoadBalancerNames(vpc *kubeovnv1.Vpc) (map[v1.Protocol]string, map[v1.Protocol]string) {
+func (c *Controller) configuredLegacyVpcLoadBalancerNames(vpc *kubeovnv1.Vpc) (map[v1.Protocol]string, map[v1.Protocol]string) {
 	regular, session := vpcLoadBalancerNames(vpc)
 	expected := c.GenVpcLoadBalancer(vpc.Name)
 	expectedRegular := map[v1.Protocol]string{
@@ -412,6 +421,42 @@ func (c *Controller) legacyVpcLoadBalancerNames(vpc *kubeovnv1.Vpc) (map[v1.Prot
 		}
 	}
 	return regular, session
+}
+
+func (c *Controller) legacyVpcLoadBalancerNames(vpc *kubeovnv1.Vpc) (map[v1.Protocol]string, map[v1.Protocol]string, error) {
+	regular, session := c.configuredLegacyVpcLoadBalancerNames(vpc)
+	err := c.excludeDnatLoadBalancerNames(regular, session)
+	return regular, session, err
+}
+
+func (c *Controller) excludeDnatLoadBalancerNames(groups ...map[v1.Protocol]string) error {
+	for _, names := range groups {
+		for protocol, name := range names {
+			claimed, err := c.loadBalancerHasDnatRule(name)
+			if err != nil {
+				return err
+			}
+			if claimed {
+				names[protocol] = ""
+			}
+		}
+	}
+	return nil
+}
+
+// A DNAT rule can claim a legacy-looking name before its worker sets owner metadata.
+func (c *Controller) loadBalancerHasDnatRule(name string) (bool, error) {
+	if name == "" || c.ovnDnatRulesLister == nil {
+		return false, nil
+	}
+	_, err := c.ovnDnatRulesLister.Get(name)
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check DNAT rule for load balancer %s: %w", name, err)
+	}
+	return true, nil
 }
 
 func (c *Controller) ensureServiceScopedLB(svc *v1.Service, protocol v1.Protocol, family string) (string, error) {
@@ -547,7 +592,7 @@ func (c *Controller) serviceScopedLoadBalancerNamesForVPC(vpcName string) ([]str
 	if err != nil {
 		return nil, fmt.Errorf("list services for scoped load balancers in vpc %s: %w", vpcName, err)
 	}
-	names := make(map[string]struct{})
+	names := make(set.Set[string])
 	for _, svc := range services {
 		ownerKind := serviceScopedLBOwner(svc).kind
 		if !serviceUsesScopedLB(svc) || serviceVPCName(svc, c.config.ClusterRouter) != vpcName {
@@ -667,9 +712,8 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 		if err != nil {
 			return err
 		}
-		desiredSwitches := set.New[string](logicalSwitch)
-		desiredSwitches.Insert(attachSubnets...)
-		for _, switchName := range desiredSwitches.SortedList() {
+		desiredSwitches := sortedStringSet(append([]string{logicalSwitch}, attachSubnets...)...)
+		for switchName := range desiredSwitches.All() {
 			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(switchName, ovsdb.MutateOperationInsert, lbNames...); err != nil {
 				return fmt.Errorf("attach resource-scoped load balancers to logical switch %s: %w", switchName, err)
 			}
@@ -682,7 +726,7 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 			if !isOvnSubnet(subnet) {
 				continue
 			}
-			if desiredSwitches.Has(subnet.Name) {
+			if desiredSwitches.Contains(subnet.Name) {
 				continue
 			}
 			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(subnet.Name, ovsdb.MutateOperationDelete, lbNames...); err != nil {
@@ -728,7 +772,7 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 		// the legacy VPC LB attachment. Attaching an internal LB to the router
 		// makes host-network Service requests enter OVN through the join port and
 		// changes the source address observed by the backend to the join IP.
-		externalNames := make(map[string]struct{})
+		externalNames := make(set.Set[string])
 		if svc.Spec.Type == v1.ServiceTypeLoadBalancer {
 			for _, port := range svc.Spec.Ports {
 				for _, family := range serviceScopedExternalLBFamilies(svc) {
@@ -811,7 +855,7 @@ func (c *Controller) deleteServiceScopedLBTrafficClass(svc *v1.Service, protocol
 }
 
 func (c *Controller) deleteServiceScopedLBExternalTraffic(svc *v1.Service) error {
-	protocols := make(map[v1.Protocol]struct{}, len(svc.Spec.Ports))
+	protocols := make(set.Set[v1.Protocol], len(svc.Spec.Ports))
 	for _, port := range svc.Spec.Ports {
 		protocols[port.Protocol] = struct{}{}
 	}
@@ -830,9 +874,9 @@ func serviceLBTrafficClassForVIP(classes map[string]serviceLBTrafficClass, vip s
 	return serviceLBInternalTraffic
 }
 
-func (c *Controller) serviceLBMigrationCandidates(svc *v1.Service, protocol v1.Protocol, vpc *kubeovnv1.Vpc, trafficClass serviceLBTrafficClass) []string {
+func (c *Controller) serviceLBMigrationCandidates(svc *v1.Service, protocol v1.Protocol, vpc *kubeovnv1.Vpc, trafficClass serviceLBTrafficClass) ([]string, error) {
 	candidates := make([]string, 0, 6)
-	seen := make(map[string]struct{}, 6)
+	seen := make(set.Set[string], 6)
 	add := func(name string) {
 		if name == "" {
 			return
@@ -843,7 +887,10 @@ func (c *Controller) serviceLBMigrationCandidates(svc *v1.Service, protocol v1.P
 		seen[name] = struct{}{}
 		candidates = append(candidates, name)
 	}
-	regular, session := c.legacyVpcLoadBalancerNames(vpc)
+	regular, session, err := c.legacyVpcLoadBalancerNames(vpc)
+	if err != nil {
+		return nil, err
+	}
 	add(regular[protocol])
 	add(session[protocol])
 	if serviceUsesScopedLB(svc) {
@@ -859,11 +906,14 @@ func (c *Controller) serviceLBMigrationCandidates(svc *v1.Service, protocol v1.P
 			}
 		}
 	}
-	return candidates
+	return candidates, nil
 }
 
 func (c *Controller) cleanupLegacyVpcLoadBalancers(vpc *kubeovnv1.Vpc) error {
-	regular, session := c.legacyVpcLoadBalancerNames(vpc)
+	regular, session, err := c.legacyVpcLoadBalancerNames(vpc)
+	if err != nil {
+		return err
+	}
 	statusFields := map[string]string{
 		"tcpLoadBalancer":         regular[v1.ProtocolTCP],
 		"udpLoadBalancer":         regular[v1.ProtocolUDP],
@@ -881,14 +931,16 @@ func (c *Controller) cleanupLegacyVpcLoadBalancers(vpc *kubeovnv1.Vpc) error {
 		if err != nil {
 			return fmt.Errorf("get legacy vpc load balancer %s: %w", name, err)
 		}
-		if lb != nil && len(lb.Vips) != 0 {
-			continue
-		}
 		if lb != nil {
-			if err := c.OVNNbClient.DeleteLoadBalancers(func(candidate *ovnnb.LoadBalancer) bool {
-				return candidate.Name == name
-			}); err != nil {
+			if len(lb.Vips) != 0 || !ovs.LoadBalancerMayBeLegacy(lb) {
+				continue
+			}
+			deleted, err := c.OVNNbClient.DeleteLoadBalancerIfUnchanged(lb)
+			if err != nil {
 				return fmt.Errorf("delete empty legacy vpc load balancer %s: %w", name, err)
+			}
+			if !deleted {
+				continue
 			}
 		}
 		cleared[field] = ""
@@ -896,7 +948,11 @@ func (c *Controller) cleanupLegacyVpcLoadBalancers(vpc *kubeovnv1.Vpc) error {
 	if len(cleared) == 0 {
 		return nil
 	}
-	body, err := jsonv2.Marshal(map[string]any{"status": cleared})
+	patch := map[string]any{"status": cleared}
+	if vpc.ResourceVersion != "" {
+		patch["metadata"] = map[string]string{"resourceVersion": vpc.ResourceVersion}
+	}
+	body, err := jsonv2.Marshal(patch)
 	if err != nil {
 		return fmt.Errorf("marshal legacy load balancer status patch for vpc %s: %w", vpc.Name, err)
 	}
@@ -917,8 +973,11 @@ func (c *Controller) deleteLegacyVpcVIPs(vpcName string, vips []string) error {
 		}
 		return fmt.Errorf("get vpc %s for legacy load balancer cleanup: %w", vpcName, err)
 	}
-	regular, session := c.legacyVpcLoadBalancerNames(vpc)
-	seen := make(map[string]struct{}, len(regular)+len(session))
+	regular, session, err := c.legacyVpcLoadBalancerNames(vpc)
+	if err != nil {
+		return err
+	}
+	seen := make(set.Set[string], len(regular)+len(session))
 	for _, loadBalancers := range []map[v1.Protocol]string{regular, session} {
 		for _, name := range loadBalancers {
 			if name == "" {
@@ -943,7 +1002,7 @@ func (c *Controller) deleteStaleServiceScopedLoadBalancers(svc *v1.Service) erro
 	if owner.uid == "" {
 		return nil
 	}
-	desired := make(map[string]struct{}, len(svc.Spec.Ports)*4)
+	desired := make(set.Set[string], len(svc.Spec.Ports)*4)
 	for _, name := range serviceScopedLBNames(svc) {
 		desired[name] = struct{}{}
 	}
@@ -959,7 +1018,7 @@ func (c *Controller) deleteStaleServiceScopedLoadBalancers(svc *v1.Service) erro
 	return nil
 }
 
-func (c *Controller) cleanupServiceScopedLBVIPs(svc *v1.Service, desired map[string]map[string]struct{}) error {
+func (c *Controller) cleanupServiceScopedLBVIPs(svc *v1.Service, desired map[string]set.Set[string]) error {
 	owner := serviceScopedLBOwner(svc)
 	lbs, err := c.OVNNbClient.ListLoadBalancers(owner.ownsLoadBalancer)
 	if err != nil {
@@ -985,7 +1044,7 @@ func (c *Controller) cleanupServiceScopedLBVIPs(svc *v1.Service, desired map[str
 }
 
 func (c *Controller) gcServiceTrafficDistributionVariables(services []*v1.Service) error {
-	activePrefixes := make(map[string]struct{}, len(services))
+	activePrefixes := make(set.Set[string], len(services))
 	for _, svc := range services {
 		if serviceUsesTemplateLB(svc) {
 			activePrefixes[serviceTrafficDistributionVariablePrefix(svc)] = struct{}{}
@@ -1011,8 +1070,12 @@ func (c *Controller) gcServiceTrafficDistributionVariables(services []*v1.Servic
 }
 
 func (c *Controller) deleteServiceLBMigrationVIP(svc *v1.Service, protocol v1.Protocol, currentLB, vip string, vpc *kubeovnv1.Vpc, trafficClass serviceLBTrafficClass) error {
-	seen := make(map[string]struct{})
-	for _, legacyLB := range c.serviceLBMigrationCandidates(svc, protocol, vpc, trafficClass) {
+	seen := make(set.Set[string])
+	candidates, err := c.serviceLBMigrationCandidates(svc, protocol, vpc, trafficClass)
+	if err != nil {
+		return err
+	}
+	for _, legacyLB := range candidates {
 		if legacyLB == "" || legacyLB == currentLB {
 			continue
 		}
@@ -1020,14 +1083,14 @@ func (c *Controller) deleteServiceLBMigrationVIP(svc *v1.Service, protocol v1.Pr
 			continue
 		}
 		seen[legacyLB] = struct{}{}
-		exists, err := c.OVNNbClient.LoadBalancerExists(legacyLB)
+		lb, err := c.OVNNbClient.GetLoadBalancer(legacyLB, true)
 		if err != nil {
-			return fmt.Errorf("check old load balancer %s for vip %s: %w", legacyLB, vip, err)
+			return fmt.Errorf("get old load balancer %s for vip %s: %w", legacyLB, vip, err)
 		}
-		if !exists {
+		if !serviceMayDeleteVIP(svc, lb) {
 			continue
 		}
-		if err := c.OVNNbClient.LoadBalancerDeleteVip(legacyLB, vip, true); err != nil {
+		if err := c.OVNNbClient.DeleteLoadBalancerVIPsIfUnchanged(lb, []string{vip}); err != nil {
 			return fmt.Errorf("delete vip %s from old load balancer %s: %w", vip, legacyLB, err)
 		}
 	}
@@ -1036,7 +1099,7 @@ func (c *Controller) deleteServiceLBMigrationVIP(svc *v1.Service, protocol v1.Pr
 
 func serviceScopedLBNames(svc *v1.Service) []string {
 	names := make([]string, 0, len(svc.Spec.Ports)*2)
-	seen := make(map[string]struct{}, len(svc.Spec.Ports))
+	seen := make(set.Set[string], len(svc.Spec.Ports))
 	ownerKind := serviceScopedLBOwner(svc).kind
 	for _, port := range svc.Spec.Ports {
 		trafficClasses := []serviceLBTrafficClass{serviceLBInternalTraffic}
@@ -1070,4 +1133,12 @@ func serviceScopedLBNames(svc *v1.Service) []string {
 		}
 	}
 	return names
+}
+
+func sortedStringSet(items ...string) *sorted.Set[string] {
+	values := sorted.NewSet[string](cmp.Compare)
+	for _, item := range items {
+		values.Insert(item)
+	}
+	return values
 }

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,7 +25,6 @@ import (
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/config"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega/format"
@@ -165,7 +165,10 @@ func cmdClusterStatus(db string) string {
 	return fmt.Sprintf("ovn-appctl -t /var/run/ovn/ovn%s_db.ctl cluster/status %s", db, dbNames[db])
 }
 
-func dbHealthCheckCommand(dbFile string) string {
+func dbHealthCheckCommand(dbFile string, useLegacyCheck bool) string {
+	if useLegacyCheck {
+		return "ovsdb-tool check-cluster " + dbFile
+	}
 	return "python3 /kube-ovn/ovn-db-check.py " + dbFile
 }
 
@@ -187,6 +190,28 @@ func setCentralReplicas(client *framework.DeploymentClient, name string, replica
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	framework.ExpectNoError(client.SetScaleContext(ctx, name, replicas))
+}
+
+func waitForDatabaseProcessToStop(node *kind.Node, dbFileHost string) {
+	ginkgo.GinkgoHelper()
+
+	dbFileName := filepath.Base(dbFileHost)
+	framework.WaitUntil(time.Second, 30*time.Second, func(context.Context) (bool, error) {
+		stdout, stderr, err := node.Exec("sh", "-c", fmt.Sprintf(`
+command -v ps >/dev/null || exit 2
+if ps -eo args= | grep '[o]vsdb-server' | grep -F -- %q >/dev/null; then
+		echo running
+fi
+`, dbFileName))
+		if err != nil {
+			return false, fmt.Errorf("check ovsdb-server process on node %s: stdout=%q stderr=%q: %w", node.Name(), stdout, stderr, err)
+		}
+		if strings.TrimSpace(string(stdout)) != "" {
+			framework.Logf("waiting for ovsdb-server process using %s to stop on node %s", dbFileName, node.Name())
+			return false, nil
+		}
+		return true, nil
+	}, fmt.Sprintf("ovsdb-server process using %s to stop on node %s", dbFileName, node.Name()))
 }
 
 func clusterStatusHasAllServers(output string, expected int) bool {
@@ -371,7 +396,7 @@ func getDbSidsFromClusterStatusWithTimeout(f *framework.Framework, deploy *appsv
 
 	dbSids := make(map[string]set.Set[string], len(dbServers))
 	for db, servers := range dbServers {
-		dbSids[db] = set.New(slices.Collect(maps.Keys(servers))...)
+		dbSids[db] = set.Collect(maps.Keys(servers))
 	}
 	framework.Logf("ovn db server ids from cluster status:\n%s", format.Object(dbSids, 2))
 	return dbSids
@@ -393,7 +418,7 @@ func getDbSids(f *framework.Framework, deploy *appsv1.Deployment) map[string]set
 
 	dbSids := make(map[string]set.Set[string])
 	for _, db := range [...]string{"nb", "sb"} {
-		dbSids[db] = set.New[string]()
+		dbSids[db] = set.Of[string]()
 		cmd := fmt.Sprintf(`ovsdb-tool db-sid %q`, dbFilePath(db))
 		for pod := range slices.Values(pods.Items) {
 			ginkgo.By("Getting ovn" + db + " db server id from pod " + pod.Name)
@@ -429,10 +454,12 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.ExpectNoError(err)
 	framework.ExpectHaveLen(pods.Items, int(replicas))
 
-	// Use the same validator as the OVN health probe. A preserved zero-filled
-	// Raft tail is a supported recovery state even though raw check-cluster
-	// reports the truncated suffix as a semantic error.
-	checkCmd := dbHealthCheckCommand(dbFile)
+	// Use the validator available in the target image. A preserved zero-filled
+	// Raft tail is a supported recovery state in v1.15 and later even though
+	// raw check-cluster reports the truncated suffix as a semantic error.
+	// ovn-db-check.py was added to the image in v1.15. Keep the HA suite
+	// compatible with release-1.14 images by using the native validator there.
+	checkCmd := dbHealthCheckCommand(dbFile, f.VersionPriorTo(1, 15))
 	for _, pod := range pods.Items {
 		ginkgo.By("Waiting for db file " + dbFile + " on node " + pod.Spec.NodeName + " to be healthy before corruption")
 		var lastStdout, lastStderr string
@@ -448,7 +475,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 		}
 	}
 
-	nodes := set.New[string]()
+	nodes := set.Of[string]()
 	for _, pod := range pods.Items {
 		nodes.Insert(pod.Spec.NodeName)
 	}
@@ -473,7 +500,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.ExpectNoError(err)
 	framework.ExpectHaveLen(pods.Items, int(replicas-1))
 
-	newNodes := set.New[string]()
+	newNodes := set.Of[string]()
 	for _, pod := range pods.Items {
 		newNodes.Insert(pod.Spec.NodeName)
 	}
@@ -481,8 +508,12 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	ginkgo.By("Getting the node where ovn-central pod is removed")
 	diffNodes := nodes.Difference(newNodes)
 	framework.ExpectHaveLen(diffNodes, 1)
-	nodeName := diffNodes.UnsortedList()[0]
+	nodeName := slices.Collect(diffNodes.All())[0]
 	framework.Logf("node with ovn-central pod removed: %s", nodeName)
+
+	framework.ExpectHaveKey(kindNodes, nodeName, "getting kind node by name")
+	ginkgo.By("Waiting for the removed ovn-central database process to stop")
+	waitForDatabaseProcessToStop(kindNodes[nodeName], dbFileHost)
 
 	ginkgo.By("Getting file info of db file " + dbFileHost + " on node " + nodeName + " before corruption")
 	birth, size := getFileInfo(kindNodes[nodeName], dbFileHost)
@@ -490,7 +521,6 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 		dbFileHost, nodeName, birth, size)
 
 	ginkgo.By("Corrupting db file " + dbFileHost + " on node " + nodeName)
-	framework.ExpectHaveKey(kindNodes, nodeName, "getting kind node by name")
 	node := kindNodes[nodeName]
 	dbKind := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(dbFile), "_db.db"), "ovn")
 	headerFileHost := raftHeaderFileHostPath(dbKind)
@@ -516,6 +546,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 			}
 			return len(pods.Items) == 0, nil
 		}, "all ovn-central pods to stop before restoring database files")
+		waitForDatabaseProcessToStop(kindNodes[nodeName], dbFileHost)
 
 		ginkgo.By("Restoring the original database and raft header")
 		stdout, stderr, err := node.Exec("cp", dbBackupFileHost, dbFileHost)
@@ -550,9 +581,16 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 		ginkgo.By("Waiting for deployment ovn-central to be ready")
 		deployClient.RolloutStatus(deploy.Name)
 	} else {
-		ginkgo.By("Waiting for the corrupted ovn-central member to restart without rewriting its database")
-		framework.WaitUntil(time.Second, 60*time.Second, func(_ context.Context) (bool, error) {
-			pods, err := getCentralPods(deployClient, deploy)
+		containerName := "ovn-" + dbKind
+		if !slices.ContainsFunc(deploy.Spec.Template.Spec.Containers, func(container corev1.Container) bool {
+			return container.Name == containerName
+		}) {
+			containerName = "ovn-central"
+		}
+		restartMessage := fmt.Sprintf("corrupted %s container on %s to restart and remain unready", containerName, nodeName)
+		ginkgo.By("Waiting for the " + restartMessage)
+		framework.WaitUntil(time.Second, 60*time.Second, func(ctx context.Context) (bool, error) {
+			pods, err := deployClient.GetAllPodsContext(ctx, deploy)
 			if err != nil || len(pods.Items) != int(replicas) {
 				return false, err
 			}
@@ -561,13 +599,13 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 					continue
 				}
 				for _, status := range pod.Status.ContainerStatuses {
-					if status.Name == "ovn-central" && status.RestartCount > 0 {
+					if status.Name == containerName && status.RestartCount > 0 && !status.Ready {
 						return true, nil
 					}
 				}
 			}
 			return false, nil
-		}, "corrupted ovn-central member to restart")
+		}, restartMessage)
 		gotBirth, gotSize := getFileInfo(node, dbFileHost)
 		framework.ExpectEqual(gotBirth, corruptedBirth, "corrupted database birth time must remain unchanged")
 		framework.ExpectEqual(gotSize, corruptedSize, "corrupted database size must remain unchanged")

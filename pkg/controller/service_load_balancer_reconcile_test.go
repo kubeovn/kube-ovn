@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
 	metallbv1beta1 "go.universe.tf/metallb/api/v1beta1"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -429,6 +431,43 @@ func TestServiceLoadBalancerReconciliationPreservesAffinityFields(t *testing.T) 
 	}
 }
 
+func TestServiceLoadBalancerMigrationPreservesDnatBeforeOwnerBackfill(t *testing.T) {
+	ctrl, nb, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	const vip = "10.96.0.10:80"
+	ctrl.config.ClusterTCPLoadBalancer = "cluster-tcp-loadbalancer"
+	ctrl.config.ClusterTCPSessionLoadBalancer = "cluster-tcp-session-loadbalancer"
+	legacy := ctrl.GenVpcLoadBalancer("vpc")
+	vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{
+		TCPLoadBalancer: legacy.TCPLoadBalancer, TCPSessionLoadBalancer: legacy.TCPSessLoadBalancer,
+	}}))
+	ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+	dnats := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	require.NoError(t, dnats.Add(&kubeovnv1.OvnDnatRule{
+		Name: legacy.TCPLoadBalancer, UID: "dnat-owner",
+		Status: kubeovnv1.OvnDnatRuleStatus{Ready: true, Vpc: "vpc", V4Ip: "10.96.0.10"},
+	}))
+	ctrl.ovnDnatRulesLister = kubeovnlister.NewOvnDnatRuleLister(dnats)
+	require.NoError(t, nb.CreateLoadBalancer(legacy.TCPLoadBalancer, "tcp"))
+	require.NoError(t, nb.LoadBalancerAddVip(legacy.TCPLoadBalancer, vip, "10.0.0.3:8080"))
+	require.NoError(t, nb.LogicalRouterUpdateLoadBalancers("vpc", ovsdb.MutateOperationInsert, legacy.TCPLoadBalancer))
+	require.NoError(t, nb.CreateLoadBalancer(legacy.TCPSessLoadBalancer, "tcp"))
+	require.NoError(t, nb.LoadBalancerAddVip(legacy.TCPSessLoadBalancer, vip, "10.0.0.2:8080"))
+	// Keep a second VIP so this test exercises migration independently of empty-row cleanup.
+	require.NoError(t, nb.LoadBalancerAddVip(legacy.TCPSessLoadBalancer, "10.96.0.99:80", "10.0.0.9:8080"))
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	dnatLB, err := nb.GetLoadBalancer(legacy.TCPLoadBalancer, false)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.3:8080", dnatLB.Vips[vip])
+	legacyLB, err := nb.GetLoadBalancer(legacy.TCPSessLoadBalancer, false)
+	require.NoError(t, err)
+	require.NotContains(t, legacyLB.Vips, vip)
+	scopedLB, err := nb.GetLoadBalancer(serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBInternalTraffic), false)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.2:8080", scopedLB.Vips[vip])
+}
+
 func TestDeleteServiceLoadBalancerStateCleansEmptyLegacyLoadBalancers(t *testing.T) {
 	for _, kind := range []string{serviceLBOwnerKind, switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
 		t.Run(kind, func(t *testing.T) {
@@ -745,6 +784,465 @@ func TestServiceLoadBalancerExternalRejectWithDistributedInternalTraffic(t *test
 	require.Empty(t, internal.Vips)
 }
 
+func TestEndpointSliceReconcileSkipsServicesWithoutOVNLoadBalancers(t *testing.T) {
+	for _, serviceType := range []corev1.ServiceType{corev1.ServiceTypeClusterIP, corev1.ServiceTypeLoadBalancer, corev1.ServiceTypeExternalName} {
+		t.Run(string(serviceType), func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeLoadBalancer, false)
+			svc.Spec.Type = serviceType
+			svc.Spec.ClusterIP = corev1.ClusterIPNone
+			svc.Spec.ClusterIPs = nil
+			if serviceType != corev1.ServiceTypeLoadBalancer {
+				svc.Status.LoadBalancer.Ingress = nil
+			}
+			if serviceType == corev1.ServiceTypeExternalName {
+				svc.Spec.ClusterIP = ""
+				svc.Spec.ExternalName = "example.com"
+				svc.Annotations[util.RouterLBRuleVipsAnnotation] = "172.19.0.100"
+			}
+
+			const legacyLB = "cluster-tcp-loadbalancer"
+			vpc, err := ctrl.vpcsLister.Get("vpc")
+			require.NoError(t, err)
+			vpc = vpc.DeepCopy()
+			vpc.Status.TCPLoadBalancer = legacyLB
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(vpc))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(indexer)
+			require.NoError(t, nbClient.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nbClient.LoadBalancerAddVip(legacyLB, "172.19.0.100:80", "10.0.0.9:8080"))
+			before, err := nbClient.ListLoadBalancers(nil)
+			require.NoError(t, err)
+
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			after, err := nbClient.ListLoadBalancers(nil)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+func TestExternalNameServiceUpdateCleansOnlyReleasedVIPs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		oldType    corev1.ServiceType
+		reassigned bool
+		ownerIDs   map[string]string
+	}{
+		{name: "ExternalName update", oldType: corev1.ServiceTypeExternalName},
+		{name: "ClusterIP released", oldType: corev1.ServiceTypeClusterIP},
+		{name: "ClusterIP reassigned", oldType: corev1.ServiceTypeClusterIP, reassigned: true},
+		{name: "legacy name reused by DNAT", oldType: corev1.ServiceTypeClusterIP, ownerIDs: map[string]string{serviceLBOwnerKindID: dnatLBOwnerKind, serviceLBOwnerExternalID: "dnat-uid"}},
+		{name: "legacy name reused by foreign vendor", oldType: corev1.ServiceTypeClusterIP, ownerIDs: map[string]string{"vendor": "other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nbClient, oldSvc, endpoints := serviceLBReconcileFixture(t, tc.oldType, false)
+			const (
+				vipFromAnnotation = "172.19.0.100:80"
+				clusterVIP        = "10.96.0.10:80"
+				unrelatedPortVIP  = "10.96.0.10:82"
+				backend           = "10.0.0.9:8080"
+			)
+			if tc.oldType == corev1.ServiceTypeClusterIP {
+				require.NoError(t, ctrl.reconcileServiceEndpointSlices(oldSvc, endpoints))
+			} else {
+				oldSvc.Spec.ClusterIP = ""
+				oldSvc.Spec.ClusterIPs = nil
+				oldSvc.Spec.ExternalName = "old.example.com"
+				oldSvc.Annotations[util.RouterLBRuleVipsAnnotation] = "172.19.0.100"
+			}
+			legacy := &kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{
+				TCPLoadBalancer: "cluster-tcp-loadbalancer", TCPSessionLoadBalancer: "cluster-tcp-session-loadbalancer",
+				UDPLoadBalancer: "cluster-udp-loadbalancer",
+			}}
+			ctrl.config.ClusterTCPLoadBalancer = legacy.Status.TCPLoadBalancer
+			ctrl.config.ClusterTCPSessionLoadBalancer = legacy.Status.TCPSessionLoadBalancer
+			ctrl.config.ClusterUDPLoadBalancer = legacy.Status.UDPLoadBalancer
+			ctrl.config.ClusterUDPSessionLoadBalancer = "cluster-udp-session-loadbalancer"
+			legacy.Status.UDPSessionLoadBalancer = ctrl.config.ClusterUDPSessionLoadBalancer
+			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, vpcs.Add(legacy))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+			for _, name := range []string{legacy.Status.TCPLoadBalancer, legacy.Status.TCPSessionLoadBalancer} {
+				require.NoError(t, nbClient.CreateLoadBalancer(name, "tcp"))
+				require.NoError(t, nbClient.LoadBalancerAddVip(name, vipFromAnnotation, backend))
+				require.NoError(t, nbClient.LoadBalancerAddVip(name, clusterVIP, backend))
+				require.NoError(t, nbClient.LoadBalancerAddVip(name, unrelatedPortVIP, backend))
+			}
+			if tc.ownerIDs != nil {
+				require.NoError(t, nbClient.SetLoadBalancerExternalIDs(legacy.Status.TCPLoadBalancer, tc.ownerIDs))
+			}
+			require.NoError(t, nbClient.CreateLoadBalancer(legacy.Status.UDPLoadBalancer, "udp"))
+			require.NoError(t, nbClient.LoadBalancerAddVip(legacy.Status.UDPLoadBalancer, clusterVIP, backend))
+			newSvc := oldSvc.DeepCopy()
+			newSvc.Spec.Type = corev1.ServiceTypeExternalName
+			newSvc.Spec.ClusterIP = ""
+			newSvc.Spec.ClusterIPs = nil
+			newSvc.Spec.ExternalName = "new.example.com"
+			newSvc.Annotations[util.RouterLBRuleVipsAnnotation] = "172.19.0.100"
+			newSvc.Annotations[util.VpcAnnotation] = "new-vpc"
+			oldSvc.ResourceVersion, newSvc.ResourceVersion = "1", "2"
+			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, services.Add(newSvc))
+			ctrl.servicesLister = corelisters.NewServiceLister(services)
+			ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-external-name-update", nil)
+			t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+			ctrl.enqueueUpdateService(oldSvc, newSvc)
+			require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+			update, shutdown := ctrl.updateServiceQueue.Get()
+			require.False(t, shutdown)
+			defer ctrl.updateServiceQueue.Done(update)
+			if tc.reassigned {
+				replacement := oldSvc.DeepCopy()
+				replacement.Name, replacement.UID = "new-owner", "new-owner-uid"
+				require.NoError(t, services.Add(replacement))
+			}
+			require.NoError(t, ctrl.handleUpdateService(update))
+
+			for _, name := range []string{legacy.Status.TCPLoadBalancer, legacy.Status.TCPSessionLoadBalancer} {
+				lb, err := nbClient.GetLoadBalancer(name, false)
+				require.NoError(t, err)
+				require.Equal(t, backend, lb.Vips[vipFromAnnotation])
+				require.Equal(t, backend, lb.Vips[unrelatedPortVIP])
+				if tc.oldType == corev1.ServiceTypeExternalName || tc.reassigned || (name == legacy.Status.TCPLoadBalancer && tc.ownerIDs != nil) {
+					require.Equal(t, backend, lb.Vips[clusterVIP])
+				} else {
+					require.NotContains(t, lb.Vips, clusterVIP)
+				}
+			}
+			udpLB, err := nbClient.GetLoadBalancer(legacy.Status.UDPLoadBalancer, false)
+			require.NoError(t, err)
+			require.Equal(t, backend, udpLB.Vips[clusterVIP])
+			owned, err := nbClient.ListLoadBalancers(serviceScopedLBOwner(oldSvc).ownsLoadBalancer)
+			require.NoError(t, err)
+			require.Empty(t, owned)
+		})
+	}
+}
+
+func TestReleasedServiceVIPCleanupMatchesIPv6Addresses(t *testing.T) {
+	const (
+		legacyLB = "cluster-tcp-loadbalancer"
+		shortIP  = "2001:db8::10"
+		longIP   = "2001:0db8:0000:0000:0000:0000:0000:0010"
+		backend  = "[2001:db8::20]:8080"
+	)
+	for _, tc := range []struct {
+		name      string
+		legacyIP  string
+		ingressIP string
+	}{
+		{name: "claim with another spelling", legacyIP: shortIP, ingressIP: longIP},
+		{name: "release with another spelling", legacyIP: longIP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nb, oldSvc, _ := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+			oldSvc.ResourceVersion = "1"
+			oldSvc.Spec.ClusterIP, oldSvc.Spec.ClusterIPs = shortIP, []string{shortIP}
+			ctrl.config.ClusterTCPLoadBalancer = legacyLB
+			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+			require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacyLB}}))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+
+			vip := util.JoinHostPort(tc.legacyIP, 80)
+			markerOnlyVIP := util.JoinHostPort(tc.legacyIP, 81)
+			otherVIP := util.JoinHostPort(tc.legacyIP, 82)
+			require.NoError(t, nb.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, vip, backend))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, otherVIP, backend))
+			require.NoError(t, nb.SetLoadBalancerExternalIDs(legacyLB, map[string]string{localExternalVIPKeyPrefix + markerOnlyVIP: "node"}))
+			healthCheckVIP := util.JoinHostPort(shortIP, 80)
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, healthCheckVIP, nil))
+			_, healthCheck, err := nb.GetLoadBalancerHealthCheck(legacyLB, healthCheckVIP, false)
+			require.NoError(t, err)
+			require.NotNil(t, healthCheck)
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, otherVIP, nil))
+
+			external := oldSvc.DeepCopy()
+			external.ResourceVersion = "2"
+			external.Spec.Type = corev1.ServiceTypeExternalName
+			external.Spec.ClusterIP, external.Spec.ClusterIPs = "", nil
+			external.Spec.ExternalName = "example.com"
+			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, services.Add(external))
+			if tc.ingressIP != "" {
+				replacement := oldSvc.DeepCopy()
+				replacement.Name, replacement.UID = "new-owner", "new-owner-uid"
+				replacement.Spec.Type = corev1.ServiceTypeLoadBalancer
+				replacement.Spec.ClusterIP, replacement.Spec.ClusterIPs = "2001:db8::30", []string{"2001:db8::30"}
+				replacement.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: tc.ingressIP}}
+				require.NoError(t, services.Add(replacement))
+			}
+			ctrl.servicesLister = corelisters.NewServiceLister(services)
+			ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-ipv6-released-vip", nil)
+			t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+			ctrl.enqueueUpdateService(oldSvc, external)
+			require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+			update, shutdown := ctrl.updateServiceQueue.Get()
+			require.False(t, shutdown)
+			defer ctrl.updateServiceQueue.Done(update)
+			require.NoError(t, ctrl.handleUpdateService(update))
+
+			lb, err := nb.GetLoadBalancer(legacyLB, false)
+			require.NoError(t, err)
+			require.Equal(t, backend, lb.Vips[otherVIP])
+			_, otherHealthCheck, err := nb.GetLoadBalancerHealthCheck(legacyLB, otherVIP, false)
+			require.NoError(t, err)
+			require.NotNil(t, otherHealthCheck)
+			if tc.ingressIP == "" {
+				require.NotContains(t, lb.Vips, vip)
+				require.NotContains(t, lb.ExternalIDs, localExternalVIPKeyPrefix+markerOnlyVIP)
+				require.NotContains(t, lb.HealthCheck, healthCheck.UUID)
+			} else {
+				require.Equal(t, backend, lb.Vips[vip])
+				require.Equal(t, "node", lb.ExternalIDs[localExternalVIPKeyPrefix+markerOnlyVIP])
+				require.Contains(t, lb.HealthCheck, healthCheck.UUID)
+			}
+		})
+	}
+}
+
+type serviceLBReadClient struct {
+	*ovs.OVNNbClient
+	beforeRead func(string) error
+}
+
+func (c *serviceLBReadClient) GetLoadBalancer(name string, ignoreNotFound bool) (*ovnnb.LoadBalancer, error) {
+	if err := c.beforeRead(name); err != nil {
+		return nil, err
+	}
+	return c.OVNNbClient.GetLoadBalancer(name, ignoreNotFound)
+}
+
+func TestReleasedServiceVIPCleanupUsesCurrentClaims(t *testing.T) {
+	const (
+		legacyLB   = "cluster-tcp-loadbalancer"
+		vip        = "10.96.0.10:80"
+		oldBackend = "10.0.0.9:8080"
+		newBackend = "10.0.0.10:8080"
+	)
+	for _, tc := range []struct {
+		name        string
+		laterIP     string
+		staysScoped bool
+		deleted     bool
+		takeover    bool
+		wantBackend string
+	}{
+		{name: "another Service claims the VIP during the OVN read", takeover: true, wantBackend: newBackend},
+		{name: "Service transitions back to ClusterIP with a different VIP", laterIP: "10.96.0.20"},
+		{name: "Service transitions back to ClusterIP and reclaims the VIP", laterIP: "10.96.0.10", wantBackend: oldBackend},
+		{name: "Service is deleted before the release is processed", deleted: true},
+		{name: "a scoped update leaves legacy cleanup to endpoint reconciliation", laterIP: "10.96.0.20", staysScoped: true, wantBackend: oldBackend},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nb, oldSvc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+			if tc.deleted {
+				require.NoError(t, ctrl.reconcileServiceEndpointSlices(oldSvc, endpoints))
+			}
+			ctrl.config.ClusterTCPLoadBalancer = legacyLB
+			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+			require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacyLB}}))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+			require.NoError(t, nb.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, vip, oldBackend))
+
+			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			ctrl.servicesLister = corelisters.NewServiceLister(services)
+			ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-released-service-vip", nil)
+			t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+			oldSvc.ResourceVersion = "1"
+			external := oldSvc.DeepCopy()
+			external.ResourceVersion = "2"
+			external.Spec.Type = corev1.ServiceTypeExternalName
+			external.Spec.ClusterIP, external.Spec.ClusterIPs = "", nil
+			external.Spec.ExternalName = "example.com"
+			require.NoError(t, services.Add(external))
+			if !tc.staysScoped {
+				ctrl.enqueueUpdateService(oldSvc, external)
+			}
+			if tc.deleted {
+				require.NoError(t, services.Delete(external))
+			}
+			if tc.laterIP != "" {
+				latest := oldSvc.DeepCopy()
+				latest.ResourceVersion = "3"
+				latest.Spec.ClusterIP, latest.Spec.ClusterIPs = tc.laterIP, []string{tc.laterIP}
+				require.NoError(t, services.Update(latest))
+				if tc.staysScoped {
+					ctrl.enqueueUpdateService(oldSvc, latest)
+				} else {
+					ctrl.enqueueUpdateService(external, latest)
+				}
+			}
+			if tc.takeover {
+				ctrl.OVNNbClient = &serviceLBReadClient{OVNNbClient: nb, beforeRead: func(name string) error {
+					require.Equal(t, legacyLB, name)
+					replacement := oldSvc.DeepCopy()
+					replacement.Name, replacement.UID = "new-owner", "new-owner-uid"
+					require.NoError(t, services.Add(replacement))
+					return nb.LoadBalancerAddVip(name, vip, newBackend)
+				}}
+			}
+
+			require.Positive(t, ctrl.updateServiceQueue.Len())
+			update, shutdown := ctrl.updateServiceQueue.Get()
+			require.False(t, shutdown)
+			defer ctrl.updateServiceQueue.Done(update)
+			require.NoError(t, ctrl.handleUpdateService(update))
+			lb, err := nb.GetLoadBalancer(legacyLB, false)
+			require.NoError(t, err)
+			if tc.wantBackend == "" {
+				require.NotContains(t, lb.Vips, vip)
+			} else {
+				require.Equal(t, tc.wantBackend, lb.Vips[vip])
+			}
+			owned, err := nb.ListLoadBalancers(serviceScopedLBOwner(oldSvc).ownsLoadBalancer)
+			require.NoError(t, err)
+			require.Empty(t, owned)
+		})
+	}
+}
+
+func TestReleasedServiceVIPCleanupFailureDoesNotRetainScopedLoadBalancers(t *testing.T) {
+	ctrl, nb, oldSvc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(oldSvc, endpoints))
+	owner := serviceScopedLBOwner(oldSvc)
+	before, err := nb.ListLoadBalancers(owner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, before)
+
+	const legacyLB = "cluster-tcp-loadbalancer"
+	ctrl.config.ClusterTCPLoadBalancer = legacyLB
+	vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacyLB}}))
+	ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+	readErr := errors.New("cannot read the legacy load balancer")
+	ctrl.OVNNbClient = &serviceLBReadClient{OVNNbClient: nb, beforeRead: func(name string) error {
+		require.Equal(t, legacyLB, name)
+		return readErr
+	}}
+
+	oldSvc.ResourceVersion = "1"
+	external := oldSvc.DeepCopy()
+	external.ResourceVersion = "2"
+	external.Spec.Type = corev1.ServiceTypeExternalName
+	external.Spec.ClusterIP, external.Spec.ClusterIPs = "", nil
+	external.Spec.ExternalName = "example.com"
+	services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, services.Add(external))
+	ctrl.servicesLister = corelisters.NewServiceLister(services)
+	ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-released-service-vip-error", nil)
+	t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+	ctrl.enqueueUpdateService(oldSvc, external)
+	require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+	update, shutdown := ctrl.updateServiceQueue.Get()
+	require.False(t, shutdown)
+	defer ctrl.updateServiceQueue.Done(update)
+
+	require.ErrorIs(t, ctrl.handleUpdateService(update), readErr)
+	remaining, err := nb.ListLoadBalancers(owner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+}
+
+func TestReleasedServiceVIPCleanupPreservesRecreatedService(t *testing.T) {
+	ctrl, nb, oldSvc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(oldSvc, endpoints))
+	oldOwner := serviceScopedLBOwner(oldSvc)
+	oldLBs, err := nb.ListLoadBalancers(oldOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, oldLBs)
+
+	oldSvc.ResourceVersion = "1"
+	external := oldSvc.DeepCopy()
+	external.ResourceVersion = "2"
+	external.Spec.Type = corev1.ServiceTypeExternalName
+	external.Spec.ClusterIP, external.Spec.ClusterIPs = "", nil
+	external.Spec.ExternalName = "example.com"
+	ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-recreated-service-vip", nil)
+	t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+	ctrl.enqueueUpdateService(oldSvc, external)
+	require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+
+	recreated := oldSvc.DeepCopy()
+	recreated.UID = "recreated-service-uid"
+	recreated.ResourceVersion = "3"
+	// A different protocol gives the replacement its own LB name while the old rows still exist.
+	recreated.Spec.Ports = []corev1.ServicePort{{Name: "sctp", Protocol: corev1.ProtocolSCTP, Port: 90}}
+	services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, services.Add(recreated))
+	ctrl.servicesLister = corelisters.NewServiceLister(services)
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(recreated, nil))
+	newOwner := serviceScopedLBOwner(recreated)
+	newLBs, err := nb.ListLoadBalancers(newOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.NotEmpty(t, newLBs)
+
+	update, shutdown := ctrl.updateServiceQueue.Get()
+	require.False(t, shutdown)
+	defer ctrl.updateServiceQueue.Done(update)
+	require.NoError(t, ctrl.handleUpdateService(update))
+
+	remainingOld, err := nb.ListLoadBalancers(oldOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.Empty(t, remainingOld)
+	remainingNew, err := nb.ListLoadBalancers(newOwner.ownsLoadBalancer)
+	require.NoError(t, err)
+	require.ElementsMatch(t, newLBs, remainingNew)
+}
+
+func TestServiceUpdatePreservesRuleLoadBalancersWithoutVIPAnnotation(t *testing.T) {
+	for _, kind := range []string{switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
+		t.Run(kind, func(t *testing.T) {
+			ctrl, nb, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeClusterIP, false)
+			svc.Name = generateSvcName("rule")
+			annotation := util.SwitchLBRuleVipsAnnotation
+			if kind == routerLBRuleLBOwnerKind {
+				svc.Name = generateRlrSvcName("rule")
+				annotation = util.RouterLBRuleVipsAnnotation
+			}
+			setServiceScopedLBOwner(svc, kind, "rule", "rule-uid")
+			svc.Spec.ClusterIP, svc.Spec.ClusterIPs = corev1.ClusterIPNone, nil
+			svc.Annotations[util.ServiceHealthCheck] = "false"
+			svc.Annotations[annotation] = "10.96.0.10"
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			ruleLBs, err := nb.ListLoadBalancers(serviceScopedLBOwner(svc).ownsLoadBalancer)
+			require.NoError(t, err)
+			require.NotEmpty(t, ruleLBs)
+
+			const legacyLB = "cluster-tcp-loadbalancer"
+			ctrl.config.ClusterTCPLoadBalancer = legacyLB
+			vpcs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+			require.NoError(t, vpcs.Add(&kubeovnv1.Vpc{Name: "vpc", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacyLB}}))
+			ctrl.vpcsLister = kubeovnlister.NewVpcLister(vpcs)
+			require.NoError(t, nb.CreateLoadBalancer(legacyLB, "tcp"))
+			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, "10.96.0.10:80", "10.0.0.9:8080"))
+			before, err := nb.ListLoadBalancers(nil)
+			require.NoError(t, err)
+
+			svc.ResourceVersion = "1"
+			updated := svc.DeepCopy()
+			updated.ResourceVersion = "2"
+			delete(updated.Annotations, annotation)
+			services := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, services.Add(updated))
+			ctrl.servicesLister = corelisters.NewServiceLister(services)
+			ctrl.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("test-rule-service-vip", nil)
+			t.Cleanup(ctrl.updateServiceQueue.ShutDown)
+			ctrl.enqueueUpdateService(svc, updated)
+			require.Equal(t, 1, ctrl.updateServiceQueue.Len())
+			update, shutdown := ctrl.updateServiceQueue.Get()
+			require.False(t, shutdown)
+			defer ctrl.updateServiceQueue.Done(update)
+			require.NoError(t, ctrl.handleUpdateService(update))
+
+			remaining, err := nb.ListLoadBalancers(nil)
+			require.NoError(t, err)
+			require.ElementsMatch(t, before, remaining)
+		})
+	}
+}
+
 func TestRuleServiceLoadBalancersAreAtomic(t *testing.T) {
 	for _, kind := range []string{switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
 		t.Run(kind, func(t *testing.T) {
@@ -884,7 +1382,7 @@ func TestServiceLoadBalancerCompatibilityPathDisablesHealthCheck(t *testing.T) {
 	mapping := IPPortMapping{"10.0.0.2": "backend.default"}
 	ctx := &endpointSliceReconcileContext{
 		service: svc, vpc: &kubeovnv1.Vpc{Name: "vpc"},
-		desiredScopedVIPs: make(map[string]map[string]struct{}),
+		desiredScopedVIPs: make(map[string]set.Set[string]),
 	}
 	state := &serviceEndpointVIPState{
 		lb: lbName, vip: vip, port: svc.Spec.Ports[0],

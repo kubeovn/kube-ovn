@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"sync"
+
+	"golang.org/x/exp/collection/set"
 )
 
 // subnetRuntimeEventFanout mirrors dependency changes to the opt-in Subnet
@@ -11,13 +13,13 @@ type subnetRuntimeEventFanout struct {
 	mu          sync.Mutex
 	nextID      uint64
 	subscribers map[uint64]func(string)
-	pending     map[string]struct{}
+	pending     set.Set[string]
 }
 
 func newSubnetRuntimeEventFanout() *subnetRuntimeEventFanout {
 	return &subnetRuntimeEventFanout{
 		subscribers: make(map[uint64]func(string)),
-		pending:     make(map[string]struct{}),
+		pending:     make(set.Set[string]),
 	}
 }
 

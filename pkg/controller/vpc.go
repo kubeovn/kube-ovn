@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -664,7 +665,7 @@ func (c *Controller) handleUpdateVpcExternal(vpc *kubeovnv1.Vpc, defaultExternal
 	if vpc.Spec.EnableExternal {
 		switch {
 		case len(vpc.Spec.ExtraExternalSubnets) > 0:
-			seen := make(map[string]struct{}, len(vpc.Spec.ExtraExternalSubnets))
+			seen := make(set.Set[string], len(vpc.Spec.ExtraExternalSubnets))
 			for _, s := range vpc.Spec.ExtraExternalSubnets {
 				if _, ok := seen[s]; !ok {
 					seen[s] = struct{}{}
@@ -682,7 +683,7 @@ func (c *Controller) handleUpdateVpcExternal(vpc *kubeovnv1.Vpc, defaultExternal
 
 	// Determine actually connected subnets by checking OVN NB for existing LRPs.
 	// Candidates: default subnet + anything previously or currently desired.
-	seen := map[string]struct{}{c.config.ExternalGatewaySwitch: {}}
+	seen := set.Set[string]{c.config.ExternalGatewaySwitch: {}}
 	candidates := []string{c.config.ExternalGatewaySwitch}
 	for _, s := range append(vpc.Status.ExtraExternalSubnets, vpc.Spec.ExtraExternalSubnets...) {
 		if _, ok := seen[s]; !ok {

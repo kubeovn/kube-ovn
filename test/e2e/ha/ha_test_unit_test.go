@@ -144,8 +144,18 @@ Servers:
 
 func TestDbHealthCheckCommand(t *testing.T) {
 	const dbFile = "/etc/ovn/ovnnb_db.db"
-	want := "python3 /kube-ovn/ovn-db-check.py /etc/ovn/ovnnb_db.db"
-	if got := dbHealthCheckCommand(dbFile); got != want {
-		t.Fatalf("dbHealthCheckCommand() = %q, want %q", got, want)
+	for _, tt := range []struct {
+		name   string
+		legacy bool
+		want   string
+	}{
+		{name: "release-1.14 and earlier", legacy: true, want: "ovsdb-tool check-cluster /etc/ovn/ovnnb_db.db"},
+		{name: "release-1.15 and later", want: "python3 /kube-ovn/ovn-db-check.py /etc/ovn/ovnnb_db.db"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := dbHealthCheckCommand(dbFile, tt.legacy); got != tt.want {
+				t.Fatalf("dbHealthCheckCommand() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

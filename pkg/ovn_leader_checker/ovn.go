@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"golang.org/x/exp/collection/set"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -693,7 +694,7 @@ func updateTS(cfg *Configuration) error {
 	if err := cfg.icNbTables.Table(&ovnicnb.TransitSwitch{}).List(context.Background(), &transitSwitches); err != nil {
 		return fmt.Errorf("list IC transit switches: %w", err)
 	}
-	existing := make(map[string]struct{}, len(transitSwitches))
+	existing := make(set.Set[string], len(transitSwitches))
 	for _, transitSwitch := range transitSwitches {
 		existing[transitSwitch.Name] = struct{}{}
 	}

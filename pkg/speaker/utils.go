@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/osrg/gobgp/v4/api"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -26,7 +26,7 @@ func addExpectedPrefix(ip string, expectedPrefixes prefixMap) {
 	}
 
 	if afi := prefixToAFI(prefix); expectedPrefixes[afi] == nil {
-		expectedPrefixes[afi] = set.New(prefix.String())
+		expectedPrefixes[afi] = set.Of(prefix.String())
 	} else {
 		expectedPrefixes[afi].Insert(prefix.String())
 	}

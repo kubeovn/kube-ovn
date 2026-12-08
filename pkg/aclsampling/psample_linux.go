@@ -12,6 +12,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/sys/unix"
 )
 
@@ -220,7 +221,7 @@ func parsePSampleMessage(message []byte) (*PacketSample, error) {
 	}
 
 	sample := &PacketSample{}
-	seen := make(map[uint16]struct{}, len(attrs))
+	seen := make(set.Set[uint16], len(attrs))
 	for _, attr := range attrs {
 		attrType := attr.Attr.Type & psampleNetlinkTypeMask
 		known, attrErr := parsePSampleAttribute(sample, attrType, attr.Value)

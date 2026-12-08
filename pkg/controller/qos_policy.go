@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -437,15 +438,15 @@ func (c *Controller) validateQosPolicy(qosPolicy *kubeovnv1.QoSPolicy) error {
 		qosPolicy.Spec.BindingType != kubeovnv1.QoSBindingTypeNatGw {
 		return fmt.Errorf("invalid binding type %q: must be EIP or NATGW", qosPolicy.Spec.BindingType)
 	}
-	names := make(map[string]struct{}, len(qosPolicy.Spec.BandwidthLimitRules))
-	directions := make(map[kubeovnv1.QoSPolicyRuleDirection]struct{}, 2)
-	identities := make(map[struct {
+	names := make(set.Set[string], len(qosPolicy.Spec.BandwidthLimitRules))
+	directions := make(set.Set[kubeovnv1.QoSPolicyRuleDirection], 2)
+	identities := make(set.Set[struct {
 		direction  kubeovnv1.QoSPolicyRuleDirection
 		iface      string
 		priority   int
 		matchType  kubeovnv1.QoSPolicyRuleMatchType
 		matchValue string
-	}]struct{}, len(qosPolicy.Spec.BandwidthLimitRules))
+	}], len(qosPolicy.Spec.BandwidthLimitRules))
 	for _, rule := range qosPolicy.Spec.BandwidthLimitRules {
 		if _, ok := names[rule.Name]; ok {
 			return fmt.Errorf("duplicate bandwidth rule name %q", rule.Name)

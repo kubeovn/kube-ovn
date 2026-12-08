@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
@@ -70,7 +71,7 @@ var (
 func InitNodeGateway(config *Configuration) (err error) {
 	var portName, ip, joinCIDR, macAddr, gw, ipAddr string
 	var node *corev1.Node
-	annotationFailures := make(map[nodeFailureKey]struct{})
+	annotationFailures := make(set.Set[nodeFailureKey])
 	defer func() {
 		if err != nil {
 			if eventErr := recordNodeFailureEventSync(config.KubeClient, node, config.NodeName, addNodeFailedReason, "initializeOvn0", err); eventErr != nil {
@@ -140,7 +141,7 @@ func InitMirror(config *Configuration) error {
 func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []string, exchangeLinkName, macLearningFallback bool) (int, error) { // create and configure external bridge
 	brName := util.ExternalBridgeName(provider)
 	if exchangeLinkName {
-		exchanged, err := c.changeProviderNicName(nic, brName)
+		exchanged, err := c.changeProviderNicName(nic, brName, false)
 		if err != nil {
 			klog.Errorf("failed to change provider nic name from %s to %s: %v", nic, brName, err)
 			return 0, err
@@ -204,7 +205,7 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 		// Even if no OVS bridge exists, check if a NIC was renamed to br-<provider>
 		// and needs to be restored (e.g., exchangeLinkName was used but bridge setup failed).
 		if br := util.ExternalBridgeName(provider); br != brName {
-			if _, err = c.changeProviderNicName(br, brName); err != nil {
+			if _, err = c.changeProviderNicName(br, brName, true); err != nil {
 				klog.Errorf("failed to change provider nic name from %s to %s: %v", br, brName, err)
 				return err
 			}
@@ -212,7 +213,7 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 			// In exchangeLinkName mode, when mapping was never stored (setup failed before
 			// addOvnMapping), both br and brName equal ExternalBridgeName(provider). The NIC
 			// may have been renamed to br-<provider> and needs to be restored to its original name.
-			if _, err = c.changeProviderNicName(br, nic); err != nil {
+			if _, err = c.changeProviderNicName(br, nic, true); err != nil {
 				klog.Errorf("failed to restore provider nic name from %s to %s: %v", br, nic, err)
 				return err
 			}
@@ -246,7 +247,7 @@ func (c *Controller) ovsCleanProviderNetwork(provider, nic string) error {
 		klog.Infof("ovs bridge %s has been deleted", brName)
 
 		if br := util.ExternalBridgeName(provider); br != brName {
-			if _, err = c.changeProviderNicName(br, brName); err != nil {
+			if _, err = c.changeProviderNicName(br, brName, true); err != nil {
 				klog.Errorf("failed to change provider nic name from %s to %s: %v", br, brName, err)
 				return err
 			}

@@ -554,6 +554,14 @@ func (suite *OvnClientTestSuite) Test_DeleteLoadBalancers() {
 	suite.testDeleteLoadBalancers()
 }
 
+func (suite *OvnClientTestSuite) Test_DeleteLoadBalancerIfUnchanged() {
+	suite.testDeleteLoadBalancerIfUnchanged()
+}
+
+func (suite *OvnClientTestSuite) Test_DeleteLoadBalancerVIPsIfUnchanged() {
+	suite.testDeleteLoadBalancerVIPsIfUnchanged()
+}
+
 func (suite *OvnClientTestSuite) Test_DeleteLoadBalancer() {
 	suite.testDeleteLoadBalancer()
 }

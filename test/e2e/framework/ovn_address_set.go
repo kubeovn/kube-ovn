@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/utils/set"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -136,7 +136,7 @@ func WaitForAddressSetIPs(ippoolName string, ips []string) {
 
 		addresses := sets[setNames[0]]
 		actualEntries := util.NormalizeAddressSetEntries(strings.Join(addresses, " "))
-		return actualEntries.Equal(set.New(expectedEntries...)), nil
+		return actualEntries.Equal(set.Of(expectedEntries...)), nil
 	})
 }
 

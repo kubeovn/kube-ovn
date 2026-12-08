@@ -12,6 +12,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -48,7 +49,7 @@ func (c *Controller) deleteNamed[T any](names []string, prototype *T, method str
 	if len(names) == 0 {
 		return nil
 	}
-	wanted := make(map[string]struct{}, len(names))
+	wanted := make(set.Set[string], len(names))
 	for _, name := range names {
 		wanted[name] = struct{}{}
 	}
@@ -181,7 +182,7 @@ func (c *Controller) getAddressSet(name string, ignoreNotFound bool) (*ovnnb.Add
 }
 
 func normalizeAddressSetAddresses(addresses []string) []string {
-	unique := make(map[string]struct{}, len(addresses))
+	unique := make(set.Set[string], len(addresses))
 	for _, address := range addresses {
 		if strings.ContainsRune(address, '/') {
 			if _, network, err := net.ParseCIDR(address); err != nil {
@@ -687,7 +688,7 @@ func (c *Controller) createMissingACLs(parent string, attached []string, desired
 	if err != nil {
 		return err
 	}
-	has := make(map[string]struct{}, len(existing))
+	has := make(set.Set[string], len(existing))
 	for _, row := range existing {
 		has[aclIdentity(&row)] = struct{}{}
 	}
@@ -784,7 +785,7 @@ func (c *Controller) createNodeACL(pgName, nodeIPStr, joinIPStr string) error {
 			return err
 		}
 	}
-	seen := make(map[string]struct{}, len(existing))
+	seen := make(set.Set[string], len(existing))
 	for _, row := range existing {
 		seen[aclIdentity(&row)] = struct{}{}
 	}
@@ -833,7 +834,7 @@ func (c *Controller) setNetPolACLLog(pgName string, logEnable, isIngress bool) e
 		priority = mustParseACLInt(util.EgressDefaultDrop)
 	}
 	match := ovs.NewAndACLMatch(ovs.NewACLMatch(portDirection, "==", "@"+pgName, ""), ovs.NewACLMatch("ip", "", "", "")).String()
-	allowed := make(map[string]struct{}, len(pg.ACLs))
+	allowed := make(set.Set[string], len(pg.ACLs))
 	for _, uuid := range pg.ACLs {
 		allowed[uuid] = struct{}{}
 	}
@@ -1543,7 +1544,7 @@ func (c *Controller) addLogicalRouterStaticRoute(lrName, routeTable, policy, ipP
 	if err != nil {
 		return err
 	}
-	existing := make(map[string]struct{}, len(routes))
+	existing := make(set.Set[string], len(routes))
 	var toDelete []string
 	for _, route := range routes {
 		if slices.Contains(nexthops, route.Nexthop) {
@@ -2319,7 +2320,7 @@ func (c *Controller) updatePortGroupPorts(name string, operation ovsdb.Mutator, 
 	if err != nil {
 		return err
 	}
-	uuidSet := make(map[string]struct{}, len(portNames))
+	uuidSet := make(set.Set[string], len(portNames))
 	for _, portName := range portNames {
 		lsp, err := c.getLogicalSwitchPort(portName, true)
 		if err != nil {
@@ -2347,7 +2348,7 @@ func (c *Controller) setPortGroupPorts(name string, portNames []string) error {
 	if err != nil {
 		return err
 	}
-	expected := make(map[string]struct{}, len(portNames))
+	expected := make(set.Set[string], len(portNames))
 	for _, portName := range portNames {
 		lsp, err := c.getLogicalSwitchPort(portName, true)
 		if err != nil {
@@ -2357,7 +2358,7 @@ func (c *Controller) setPortGroupPorts(name string, portNames []string) error {
 			expected[lsp.UUID] = struct{}{}
 		}
 	}
-	actual := make(map[string]struct{}, len(pg.Ports))
+	actual := make(set.Set[string], len(pg.Ports))
 	for _, uuid := range pg.Ports {
 		actual[uuid] = struct{}{}
 	}
@@ -2648,7 +2649,7 @@ func equalStringSet(left, right []string) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	seen := make(map[string]struct{}, len(left))
+	seen := make(set.Set[string], len(left))
 	for _, value := range left {
 		seen[value] = struct{}{}
 	}
@@ -2771,7 +2772,7 @@ func (c *Controller) batchDeleteLogicalRouterPolicies(lrName string, policies []
 	if err != nil {
 		return err
 	}
-	wanted := make(map[string]struct{}, len(policies))
+	wanted := make(set.Set[string], len(policies))
 	for _, policy := range policies {
 		if policy != nil {
 			wanted[fmt.Sprintf("%d\x00%s", policy.Priority, policy.Match)] = struct{}{}
@@ -3161,7 +3162,7 @@ func (c *Controller) setNBGlobalIPSec(enabled bool, legacy ...func() error) erro
 
 func (c *Controller) loadBalancerUUIDs(names ...string) ([]string, error) {
 	uuids := make([]string, 0, len(names))
-	seen := make(map[string]struct{}, len(names))
+	seen := make(set.Set[string], len(names))
 	for _, name := range names {
 		if name == "" {
 			continue
@@ -3466,7 +3467,7 @@ func (c *Controller) deleteLoadBalancerIPPortMapping(lbName, vip string) error {
 	if !ok {
 		return nil
 	}
-	targets := make(map[string]struct{})
+	targets := make(set.Set[string])
 	for backend := range strings.SplitSeq(backends, ",") {
 		ip, _, splitErr := net.SplitHostPort(backend)
 		if splitErr == nil {

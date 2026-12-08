@@ -12,7 +12,7 @@ import (
 	gobgp "github.com/osrg/gobgp/v4/pkg/server"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
-	"k8s.io/utils/set"
+	"golang.org/x/exp/collection/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
@@ -70,7 +70,7 @@ func TestReconcileRoutesAddsAndWithdrawsIPv4Routes(t *testing.T) {
 	}}
 
 	require.NoError(t, controller.reconcileRoutes(prefixMap{
-		api.Family_AFI_IP: set.New(prefix),
+		api.Family_AFI_IP: set.Of(prefix),
 	}))
 	routes := listTestPrefixNextHops(t, controller.config.BgpServer, api.Family_AFI_IP)
 	require.Contains(t, routes, prefix)
@@ -78,7 +78,7 @@ func TestReconcileRoutesAddsAndWithdrawsIPv4Routes(t *testing.T) {
 	require.True(t, net.ParseIP(routerID).Equal(routes[prefix][0]))
 
 	require.NoError(t, controller.reconcileRoutes(prefixMap{
-		api.Family_AFI_IP: set.New[string](),
+		api.Family_AFI_IP: set.Of[string](),
 	}))
 	require.NotContains(t, listTestPrefixNextHops(t, controller.config.BgpServer, api.Family_AFI_IP), prefix)
 }
@@ -102,7 +102,7 @@ func TestReconcileRoutesRefreshesIPv4NextHop(t *testing.T) {
 			return []netlink.Route{{Src: nextHop}}, nil
 		},
 	}}
-	expectedPrefixes := prefixMap{api.Family_AFI_IP: set.New(prefix)}
+	expectedPrefixes := prefixMap{api.Family_AFI_IP: set.Of(prefix)}
 
 	require.NoError(t, controller.reconcileRoutes(expectedPrefixes))
 	routes := listTestPrefixNextHops(t, controller.config.BgpServer, api.Family_AFI_IP)
@@ -379,7 +379,7 @@ func TestReconcileRoutesAddsAndWithdrawsIPv4RoutesWithConfiguredNextHop(t *testi
 
 	// Announce: the route must carry the user-configured next hop, not the router ID.
 	require.NoError(t, controller.reconcileRoutes(prefixMap{
-		api.Family_AFI_IP: set.New(prefix),
+		api.Family_AFI_IP: set.Of(prefix),
 	}))
 	routes := listTestPrefixNextHops(t, controller.config.BgpServer, api.Family_AFI_IP)
 	require.Contains(t, routes, prefix)
@@ -388,7 +388,7 @@ func TestReconcileRoutesAddsAndWithdrawsIPv4RoutesWithConfiguredNextHop(t *testi
 
 	// Withdraw: the route must be removed, matched and withdrawn using the same configured next hop.
 	require.NoError(t, controller.reconcileRoutes(prefixMap{
-		api.Family_AFI_IP: set.New[string](),
+		api.Family_AFI_IP: set.Of[string](),
 	}))
 	require.NotContains(t, listTestPrefixNextHops(t, controller.config.BgpServer, api.Family_AFI_IP), prefix)
 }

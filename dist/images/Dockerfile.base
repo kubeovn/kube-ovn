@@ -187,7 +187,7 @@ ARG CNI_PLUGINS_VERSION=v1.10.0
 # renovate: datasource=github-releases depName=kubectl packageName=kubernetes/kubernetes versioning=semver
 ARG KUBECTL_VERSION=v1.37.3
 # renovate: datasource=github-releases depName=gobgp packageName=osrg/gobgp versioning=semver
-ARG GOBGP_VERSION=4.11.0
+ARG GOBGP_VERSION=4.12.0
 # renovate: datasource=github-releases depName=dumb-init packageName=Yelp/dumb-init versioning=semver
 ARG DUMB_INIT_VERSION="1.2.5"
 RUN apk --no-cache add curl jq

@@ -6,9 +6,8 @@ import (
 	"slices"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -50,11 +49,11 @@ func (c *OVNNbClient) AddLogicalRouterStaticRoute(lrName, routeTable, policy, ip
 		return logErr(err)
 	}
 
-	existing := strset.New()
+	existing := set.Of[string]()
 	var toDel []string
 	for _, route := range routes {
 		if slices.Contains(nexthops, route.Nexthop) {
-			existing.Add(route.Nexthop)
+			existing.Insert(route.Nexthop)
 		} else {
 			if route.BFD != nil && bfdID != nil && *route.BFD != *bfdID {
 				continue
@@ -64,7 +63,7 @@ func (c *OVNNbClient) AddLogicalRouterStaticRoute(lrName, routeTable, policy, ip
 	}
 	var toAdd []*ovnnb.LogicalRouterStaticRoute
 	for _, nexthop := range nexthops {
-		if !existing.Has(nexthop) {
+		if !existing.Contains(nexthop) {
 			route, err := c.newLogicalRouterStaticRoute(lrName, routeTable, policy, ipPrefix, nexthop, bfdID, externalIDs)
 			if err != nil {
 				return logErr(err)
@@ -304,9 +303,9 @@ func (c *OVNNbClient) listLogicalRouterStaticRoutesByFilter(lrName string, filte
 
 // batchListLogicalRouterStaticRoutesForDelete batch list route which match the given condition when need delete static route
 func (c *OVNNbClient) batchListLogicalRouterStaticRoutesForDelete(staticRoutes map[string]string, lrStaticRoute []string) ([]*ovnnb.LogicalRouterStaticRoute, error) {
-	lrStaticRouteSet := set.New(lrStaticRoute...)
+	lrStaticRouteSet := set.Of(lrStaticRoute...)
 	fnFilter := func(route *ovnnb.LogicalRouterStaticRoute) bool {
-		if !lrStaticRouteSet.Has(route.UUID) {
+		if !lrStaticRouteSet.Contains(route.UUID) {
 			return false
 		}
 

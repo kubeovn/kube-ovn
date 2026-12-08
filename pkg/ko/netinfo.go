@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -201,7 +202,7 @@ func (c *Client) podNetNS(ctx context.Context, target Target, pod *corev1.Pod) (
 	if err != nil && !c.ComponentFree {
 		return "", fmt.Errorf("find OVS interfaces for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
-	paths := make(map[string]struct{}, len(rows))
+	paths := make(set.Set[string], len(rows))
 	for _, row := range rows {
 		externalIDs := ovsMap(row["external_ids"])
 		if path := externalIDs["pod_netns"]; path != "" {

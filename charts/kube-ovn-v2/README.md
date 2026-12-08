@@ -1636,8 +1636,10 @@ false
   "enableLiveMigrationOptimization": true,
   "enableLoadbalancer": true,
   "enableLoadbalancerService": false,
+  "enableMacLearningFallback": true,
   "enableNatGateways": true,
   "enableNetworkPolicies": true,
+  "enableNmHelper": false,
   "enableOvnInterconnections": false,
   "enableOvnIpsec": false,
   "enableRecompute": false,
@@ -1731,6 +1733,15 @@ false
 			<td>Enable Kube-OVN loadbalancer services (one forwarding Pod per LoadBalancer Service). Mutually exclusive with enableGwNftableLoadbalancerService; it needs a ClusterIP data plane behind it, either enableLoadbalancer or enableGwNftableServiceClusterIp.</td>
 		</tr>
 		<tr>
+			<td>features.enableMacLearningFallback</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Enable fallback to the legacy MAC learning mode.</td>
+		</tr>
+		<tr>
 			<td>features.enableNatGateways</td>
 			<td>bool</td>
 			<td><pre lang="json">
@@ -1747,6 +1758,15 @@ true
 </pre>
 </td>
 			<td>Enable Kube-OVN network policies</td>
+		</tr>
+		<tr>
+			<td>features.enableNmHelper</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Enable the NetworkManager helper, which sets ProviderNetwork NICs unmanaged as root. When disabled, cni-server does not use NetworkManager</td>
 		</tr>
 		<tr>
 			<td>features.enableOvnInterconnections</td>

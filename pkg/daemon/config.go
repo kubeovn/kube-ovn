@@ -36,10 +36,11 @@ import (
 
 // Configuration is the daemon conf
 type Configuration struct {
-	InstallCNIConfig bool
-	CniConfDir       string
-	CniConfFile      string
-	CniConfName      string
+	InstallCNIConfig    bool
+	EnableTunnelNotrack bool
+	CniConfDir          string
+	CniConfFile         string
+	CniConfName         string
 
 	// interface being used for tunnel
 	tunnelIface     string
@@ -84,6 +85,7 @@ type Configuration struct {
 	TCPConnCheckPort              int32
 	UDPConnCheckPort              int32
 	EnableTProxy                  bool
+	EnableNMHelper                bool
 	EnableRecompute               bool
 	SetGeneveTxOff                bool
 	SetVxlanTxOff                 bool
@@ -130,7 +132,7 @@ func ParseFlags() *Configuration {
 		argEnablePprof           = pflag.Bool("enable-pprof", false, "Enable pprof")
 		argPprofPort             = pflag.Int32("pprof-port", 10665, "The port to get profiling data")
 		argSecureServing         = pflag.Bool("secure-serving", false, "Enable secure serving")
-		argMacLearningFallback   = pflag.Bool("mac-learning-fallback", false, "Fallback to the legacy MAC learning mode")
+		argMacLearningFallback   = pflag.Bool("mac-learning-fallback", true, "Fallback to the legacy MAC learning mode")
 
 		argsNetworkType                  = pflag.String("network-type", util.NetworkTypeGeneve, "Tunnel encapsulation protocol in overlay networks")
 		argsDefaultProviderName          = pflag.String("default-provider-name", "provider", "The vlan or vxlan type default provider interface name")
@@ -145,6 +147,7 @@ func ParseFlags() *Configuration {
 		argUDPConnectivityCheckPort      = pflag.Int32("udp-conn-check-port", 8101, "UDP connectivity Check Port")
 		argEnableRecompute               = pflag.Bool("enable-recompute", false, "Enable periodic ovn-controller recompute")
 		argEnableTProxy                  = pflag.Bool("enable-tproxy", false, "enable tproxy for vpc pod probes")
+		argEnableNMHelper                = pflag.Bool("enable-nm-helper", false, "use NetworkManager for ProviderNetwork NICs through the nm-helper container; when false, cni-server does not use NetworkManager")
 		argSetGeneveTxOff                = pflag.Bool("set-geneve-tx-off", false, "Whether to set genev_sys_6081 tx off")
 		argSetVxlanTxOff                 = pflag.Bool("set-vxlan-tx-off", false, "Whether to set vxlan_sys_4789 tx off")
 		argLogPerm                       = pflag.String("log-perm", "640", "The permission for the log file")
@@ -156,6 +159,7 @@ func ParseFlags() *Configuration {
 		argTLSMaxVersion           = pflag.String("tls-max-version", "", "The maximum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
 		argTLSCipherSuites         = pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suite names to use for secure serving (e.g., 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384'). Names must match Go's crypto/tls package. See Go documentation for available suites. If not set, defaults are used. Users are responsible for selecting secure cipher suites.")
 		argNonPrimaryCNI           = pflag.Bool("non-primary-cni-mode", false, "Use Kube-OVN in non primary cni mode. When true, skip setting NetworkUnavailable node condition")
+		argEnableTunnelNotrack     = pflag.Bool("enable-tunnel-notrack", true, "Enable NOTRACK for overlay tunnel traffic to avoid connection tracking overhead. Note: Must be set to false in intermediate NAT scenarios (e.g. VPC NAT Gateway) where overlay tunnel traffic requires conntrack.")
 		argEnableACLSampling       = pflag.Bool("enable-acl-sampling", false, "Enable experimental local ACL sample delivery")
 		argACLSamplingSetID        = pflag.Uint32("acl-sampling-set-id", aclsampling.DefaultSetID, "Observation domain ID used by ACL sample collectors")
 		argACLSamplingLocalGroupID = pflag.Uint32("acl-sampling-local-group-id", aclsampling.DefaultLocalGroupID, "Local psample group ID used to deliver ACL samples")
@@ -227,6 +231,7 @@ func ParseFlags() *Configuration {
 		TCPConnCheckPort:          *argTCPConnectivityCheckPort,
 		UDPConnCheckPort:          *argUDPConnectivityCheckPort,
 		EnableTProxy:              *argEnableTProxy,
+		EnableNMHelper:            *argEnableNMHelper,
 		EnableRecompute:           *argEnableRecompute,
 		SetGeneveTxOff:            *argSetGeneveTxOff,
 		SetVxlanTxOff:             *argSetVxlanTxOff,
@@ -235,6 +240,7 @@ func ParseFlags() *Configuration {
 		TLSMaxVersion:             *argTLSMaxVersion,
 		TLSCipherSuites:           *argTLSCipherSuites,
 		EnableNonPrimaryCNI:       *argNonPrimaryCNI,
+		EnableTunnelNotrack:       *argEnableTunnelNotrack,
 		ACLSampling: aclsampling.NodeConfig{
 			Enabled:      *argEnableACLSampling,
 			SetID:        *argACLSamplingSetID,

@@ -8,6 +8,7 @@ IMAGE_PULL_POLICY="IfNotPresent"
 addresses=$(kubectl get no -lkube-ovn/role=master --no-headers -o wide | awk '{print $6}' | tr \\n ',' | sed 's/,$//')
 count=$(kubectl get no -lkube-ovn/role=master --no-headers | wc -l)
 OVN_LEADER_PROBE_INTERVAL=${OVN_LEADER_PROBE_INTERVAL:-5}
+ENABLE_SSL=${ENABLE_SSL:-false}
 
 cat <<EOF > ovn-ic-server.yaml
 ---
@@ -79,11 +80,12 @@ spec:
               name: host-config-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
+      shareProcessNamespace: true
       containers:
         - name: ovn-ic-server
           image: "$REGISTRY/kube-ovn:$VERSION"
           imagePullPolicy: $IMAGE_PULL_POLICY
-          command: ["/kube-ovn/start-ic-db.sh"]
+          command: ["/kube-ovn/start-ic-component.sh"]
           securityContext:
             privileged: false
             runAsUser: 65534
@@ -92,8 +94,10 @@ spec:
                 - NET_BIND_SERVICE
                 - SYS_NICE
           env:
+            - name: OVN_IC_COMPONENT
+              value: "manager"
             - name: ENABLE_SSL
-              value: "false"
+              value: "$ENABLE_SSL"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS
@@ -134,22 +138,114 @@ spec:
               name: localtime
             - mountPath: /var/run/tls
               name: kube-ovn-tls
+        - name: ovn-ic-nb
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command: ["/kube-ovn/start-ic-component.sh"]
+          securityContext:
+            privileged: false
+            runAsUser: 65534
+            capabilities:
+              add: [NET_BIND_SERVICE, SYS_NICE]
+          env:
+            - name: OVN_IC_COMPONENT
+              value: "nb"
+            - name: ENABLE_SSL
+              value: "$ENABLE_SSL"
+            - name: TS_NUM
+              value: "$TS_NUM"
+            - name: NODE_IPS
+              value: $addresses
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: OVN_LEADER_PROBE_INTERVAL
+              value: "$OVN_LEADER_PROBE_INTERVAL"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 1, memory: 768Mi}
+          volumeMounts:
+            - {mountPath: /var/run/ovn, name: host-run-ovn}
+            - {mountPath: /etc/ovn, name: host-config-ovn}
+            - {mountPath: /var/log/ovn, name: host-log-ovn}
+            - {mountPath: /var/run/tls, name: kube-ovn-tls}
+          startupProbe:
+            exec: {command: [bash, /kube-ovn/ovn-ic-healthcheck.sh]}
+            periodSeconds: 15
+            timeoutSeconds: 45
+            failureThreshold: 40
           readinessProbe:
-            exec:
-              command:
-                - bash
-                - /kube-ovn/ovn-ic-healthcheck.sh
+            exec: {command: [bash, /kube-ovn/ovn-ic-healthcheck.sh]}
             periodSeconds: 15
             timeoutSeconds: 45
           livenessProbe:
-            exec:
-              command:
-                - bash
-                - /kube-ovn/ovn-ic-healthcheck.sh
-            initialDelaySeconds: 30
+            exec: {command: [bash, /kube-ovn/ovn-ic-healthcheck.sh]}
             periodSeconds: 15
-            failureThreshold: 5
-            timeoutSeconds: 4
+            timeoutSeconds: 45
+            failureThreshold: 10
+        - name: ovn-ic-sb
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command: ["/kube-ovn/start-ic-component.sh"]
+          securityContext:
+            privileged: false
+            runAsUser: 65534
+            capabilities:
+              add: [NET_BIND_SERVICE, SYS_NICE]
+          env:
+            - name: OVN_IC_COMPONENT
+              value: "sb"
+            - name: ENABLE_SSL
+              value: "$ENABLE_SSL"
+            - name: TS_NUM
+              value: "$TS_NUM"
+            - name: NODE_IPS
+              value: $addresses
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: OVN_LEADER_PROBE_INTERVAL
+              value: "$OVN_LEADER_PROBE_INTERVAL"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 1, memory: 768Mi}
+          volumeMounts:
+            - {mountPath: /var/run/ovn, name: host-run-ovn}
+            - {mountPath: /etc/ovn, name: host-config-ovn}
+            - {mountPath: /var/log/ovn, name: host-log-ovn}
+            - {mountPath: /var/run/tls, name: kube-ovn-tls}
+          startupProbe:
+            exec: {command: [bash, /kube-ovn/ovn-ic-healthcheck.sh]}
+            periodSeconds: 15
+            timeoutSeconds: 45
+            failureThreshold: 40
+          readinessProbe:
+            exec: {command: [bash, /kube-ovn/ovn-ic-healthcheck.sh]}
+            periodSeconds: 15
+            timeoutSeconds: 45
+          livenessProbe:
+            exec: {command: [bash, /kube-ovn/ovn-ic-healthcheck.sh]}
+            periodSeconds: 15
+            timeoutSeconds: 45
+            failureThreshold: 10
       nodeSelector:
         kubernetes.io/os: "linux"
         kube-ovn/role: "master"

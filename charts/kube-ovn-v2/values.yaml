@@ -231,6 +231,9 @@ features:
   # -- Enable Kube-OVN nftable share DNAT based loadbalancer services on vpc nat gateway. Mutually exclusive with enableLoadbalancerService.
   # @section -- Opt-in/out Features
   enableGwNftableLoadbalancerService: false
+  # -- Enable fallback to the legacy MAC learning mode.
+  # @section -- Opt-in/out Features
+  enableMacLearningFallback: true
   # -- Enable ClusterIP services through nftable share DNAT on a VPC NAT gateway. Mutually exclusive with enableLoadbalancer.
   # @section -- Opt-in/out Features
   enableGwNftableServiceClusterIp: false
@@ -246,6 +249,9 @@ features:
   # -- Enable TProxy
   # @section -- Opt-in/out Features
   enableTproxy: false
+  # -- Enable the NetworkManager helper, which sets ProviderNetwork NICs unmanaged as root. When disabled, cni-server does not use NetworkManager
+  # @section -- Opt-in/out Features
+  enableNmHelper: false
   # -- Enable periodic ovn-controller recompute
   # @section -- Opt-in/out Features
   enableRecompute: false
@@ -264,6 +270,9 @@ features:
   # -- Allow a /32 address to be selected as the tunnel source (required on clouds that assign /32 to the host interface)
   # @section -- Opt-in/out Features
   enableHostTunnelSrc: false
+  # -- Enable NOTRACK for overlay tunnel traffic to avoid connection tracking overhead
+  # @section -- Opt-in/out Features
+  enableTunnelNotrack: true
 
   ENABLE_BIND_LOCAL_IP: true
   LS_DNAT_MOD_DL_DST: true
@@ -1144,7 +1153,41 @@ central:
     limits:
       cpu: "3"
       memory: "4Gi"
-      ephemeral-storage: 1Gi
+  # Resources are split across the independent database, northd, and manager
+  # containers. The totals match the legacy single-container defaults.
+  componentResources:
+    manager:
+      requests:
+        cpu: "50m"
+        memory: "32Mi"
+      limits:
+        cpu: "200m"
+        memory: "256Mi"
+        ephemeral-storage: "256Mi"
+    nb:
+      requests:
+        cpu: "100m"
+        memory: "64Mi"
+      limits:
+        cpu: "1"
+        memory: "1536Mi"
+        ephemeral-storage: "256Mi"
+    sb:
+      requests:
+        cpu: "100m"
+        memory: "64Mi"
+      limits:
+        cpu: "1"
+        memory: "1024Mi"
+        ephemeral-storage: "256Mi"
+    northd:
+      requests:
+        cpu: "50m"
+        memory: "40Mi"
+      limits:
+        cpu: "800m"
+        memory: "1280Mi"
+        ephemeral-storage: "256Mi"
 
   # -- Node affinity configuration for ovn-central.
   # -- More information on formatting nodeAffinity can be found at https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#node-affinity

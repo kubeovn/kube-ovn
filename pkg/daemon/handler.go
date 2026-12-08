@@ -187,15 +187,23 @@ func appendIfNameForAnnotations(annotations map[string]string, provider, ifName 
 	return false
 }
 
-// isMacOnlyAllocation reports whether the controller allocated only a MAC address
-// for the given provider/interface (BYO-DHCP / external DHCP on an underlay subnet
-// without a CIDR): the pod is marked allocated and has a MAC, but no IP or CIDR.
-// Such NICs must not block on the address/route wait loops in handleAdd.
-func isMacOnlyAllocation(annotations map[string]string, provider, ifName string, appendIfName bool) bool {
-	return util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.IPAddressAnnotationTemplate, appendIfName) == "" &&
-		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.AllocatedAnnotationTemplate, appendIfName) == "true" &&
-		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.MacAddressAnnotationTemplate, appendIfName) != "" &&
-		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.CidrAnnotationTemplate, appendIfName) == ""
+func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfName bool) (ip, cidr string, macOnly bool, err error) {
+	annotation := func(template string) string {
+		return util.GetAnnotationWithIfNameOverride(pod.Annotations, provider, ifName, template, appendIfName)
+	}
+	ip = annotation(util.IPAddressAnnotationTemplate)
+	cidr = annotation(util.CidrAnnotationTemplate)
+	// A static IP can appear before allocation. External DHCP can complete with only a MAC.
+	macOnly = ip == "" && cidr == "" && annotation(util.MacAddressAnnotationTemplate) != ""
+	if annotation(util.AllocatedAnnotationTemplate) != "true" || (ip == "" && !macOnly) {
+		klog.Infof("wait address for pod %s/%s provider %s", pod.Namespace, pod.Name, provider)
+		return "", "", false, fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, provider)
+	}
+	if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
+		klog.Errorf("validate pod %s/%s failed, %v", pod.Namespace, pod.Name, err)
+		return "", "", false, fmt.Errorf("invalid network annotations for pod %s/%s provider %s: %w", pod.Namespace, pod.Name, provider, err)
+	}
+	return ip, cidr, macOnly, nil
 }
 
 func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Response) {
@@ -234,7 +242,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 	var routes []request.Route
 	var isDefaultRoute, noIPAM, macOnly, routedSubnet bool
 	var pod *v1.Pod
-	var err error
+	var err, allocationErr error
 
 	var appendIfName bool
 
@@ -273,29 +281,13 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			return
 		}
 
-		ip = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName)
-		// MAC-only mode (BYO-DHCP / external DHCP): for an underlay subnet without a CIDR,
-		// the controller allocates only a MAC address, leaving the IP and CIDR annotations
-		// empty while still marking the pod as allocated. Such pods must not block on the
-		// address/route wait loops below.
-		macOnly = isMacOnlyAllocation(pod.Annotations, podRequest.Provider, podRequest.IfName, appendIfName)
-		if ip == "" && !macOnly {
-			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
-			// wait controller assign an address
+		ip, cidr, macOnly, allocationErr = podNetworkAllocationForCNI(pod, podRequest.Provider, podRequest.IfName, appendIfName)
+		if allocationErr != nil {
 			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
-			time.Sleep(1 * time.Second)
+			time.Sleep(time.Second)
 			continue
 		}
 
-		if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
-			klog.Errorf("validate pod %s/%s failed, %v", podRequest.PodNamespace, podRequest.PodName, err)
-			// wait controller assign an address
-			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
-			time.Sleep(1 * time.Second)
-			continue
-		}
-
-		cidr = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.CidrAnnotationTemplate, appendIfName)
 		gw = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.GatewayAnnotationTemplate, appendIfName)
 		subnet = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.LogicalSwitchAnnotationTemplate, appendIfName)
 		ingress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IngressRateAnnotationTemplate, appendIfName)
@@ -387,11 +379,10 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		break
 	}
 
-	if !macOnly && util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName) == "" {
-		err := fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, podRequest.Provider)
-		klog.Error(err)
-		recordFailure("wait-address", err)
-		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); err != nil {
+	if allocationErr != nil {
+		klog.Error(allocationErr)
+		recordFailure("wait-address", allocationErr)
+		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: allocationErr.Error()}); err != nil {
 			klog.Errorf("failed to write response, %v", err)
 		}
 		return
@@ -726,11 +717,8 @@ func (csh cniServerHandler) UpdateIPCR(podRequest request.CniRequest, subnet, ip
 				ipCR.Labels = map[string]string{}
 			}
 			ipCR.Spec.NodeName = csh.Config.NodeName
-			ipCR.Spec.AttachIPs = []string{}
 			ipCR.Labels[subnet] = ""
 			ipCR.Labels[util.NodeNameLabel] = csh.Config.NodeName
-			ipCR.Spec.AttachSubnets = []string{}
-			ipCR.Spec.AttachMacs = []string{}
 			if _, err := csh.KubeOvnClient.KubeovnV1().IPs().Update(context.Background(), ipCR, metav1.UpdateOptions{}); err != nil {
 				err = fmt.Errorf("failed to update ip crd for %s, %w", ip, err)
 				klog.Error(err)

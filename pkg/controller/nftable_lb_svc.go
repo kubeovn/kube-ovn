@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -461,7 +462,7 @@ func buildNftableLbIdentities(records map[string]*kubeovnv1.IptablesDnatRule, ei
 // for them.
 func (c *Controller) programNftableLbServiceDirect(svc *v1.Service, gateway, eipIP string,
 	desired map[string]*kubeovnv1.IptablesDnatRule, existing []*kubeovnv1.IptablesDnatRule,
-	protected map[string]struct{},
+	protected set.Set[string],
 ) error {
 	pods, err := c.getNatGwPods(gateway, c.natGwNamespaceByName(gateway), false)
 	if err != nil {
@@ -470,7 +471,7 @@ func (c *Controller) programNftableLbServiceDirect(svc *v1.Service, gateway, eip
 
 	// Program the identities in a stable order so a failure retries the same way.
 	identities := buildNftableLbIdentities(desired, eipIP)
-	wanted := make(map[string]struct{}, len(identities))
+	wanted := make(set.Set[string], len(identities))
 	for _, key := range slices.Sorted(maps.Keys(identities)) {
 		identity := identities[key]
 		wanted[key] = struct{}{}
@@ -527,8 +528,8 @@ func (c *Controller) existingNftableLbSvcRules(namespace, name string) ([]*kubeo
 // another Service's identity on the same gateway, or on the same EIP under a different port, is
 // never touched by this pass. protected covers the remaining case, an identity this Service
 // programmed that another one owns now.
-func nftableLbStaleIdentities(wanted map[string]struct{}, existing []*kubeovnv1.IptablesDnatRule,
-	protected map[string]struct{},
+func nftableLbStaleIdentities(wanted set.Set[string], existing []*kubeovnv1.IptablesDnatRule,
+	protected set.Set[string],
 ) []*nftableLbIdentity {
 	identities := nftableLbExistingIdentities(existing)
 	stale := make([]*nftableLbIdentity, 0, len(identities))
@@ -925,7 +926,7 @@ func (c *Controller) resolveNftableLbConflicts(svc *v1.Service, key string, desi
 	// ready endpoints temporarily, but it must still lose a contested identity and must
 	// not publish an EIP that routes to another Service's backends.
 	wanted := nftableLbSvcIdentities(svc, eipName)
-	selfIdentities := make(map[string]struct{}, len(wanted))
+	selfIdentities := make(set.Set[string], len(wanted))
 	for _, id := range wanted {
 		selfIdentities[id] = struct{}{}
 	}
@@ -979,10 +980,10 @@ func (c *Controller) resolveNftableLbConflicts(svc *v1.Service, key string, desi
 // compete: a terminating owner must not block its successor. selfIdentities names the identities
 // selfKey currently declares; only those seed selfKey as a candidate, so a stale record of an
 // identity the Service no longer declares does not make it look like that identity's owner.
-func (c *Controller) nftableLbEipIdentityOwners(selfKey, eipName string, identities []string, selfIdentities map[string]struct{}) (map[string]string, error) {
-	owners := make(map[string]map[string]struct{}, len(identities))
+func (c *Controller) nftableLbEipIdentityOwners(selfKey, eipName string, identities []string, selfIdentities set.Set[string]) (map[string]string, error) {
+	owners := make(map[string]set.Set[string], len(identities))
 	for _, id := range identities {
-		owners[id] = map[string]struct{}{}
+		owners[id] = set.Set[string]{}
 		if _, declared := selfIdentities[id]; declared {
 			owners[id][selfKey] = struct{}{}
 		}
@@ -1037,7 +1038,7 @@ func nftableLbRecordGateway(rule *kubeovnv1.IptablesDnatRule) string {
 // gateways named by its records plus the gateway the Service durably names. The latter is what keeps
 // cleanup working when the accounting records have already been deleted.
 func nftableLbCleanupGateways(svc *v1.Service, rules []*kubeovnv1.IptablesDnatRule) []string {
-	gateways := make(map[string]struct{})
+	gateways := make(set.Set[string])
 	for _, rule := range rules {
 		if gw := nftableLbRecordGateway(rule); gw != "" {
 			gateways[gw] = struct{}{}
@@ -1135,8 +1136,8 @@ func nftableLbEipIdentityRefsFromRecords(records []*kubeovnv1.IptablesDnatRule) 
 // nftableLbDeclaredEipIdentities returns the EIP identities the Service currently declares, keyed by
 // nftableLbDnatIdentity. A stale accounting record of an identity the Service no longer declares
 // must not make the Service look like a candidate for that identity's ownership.
-func nftableLbDeclaredEipIdentities(svc *v1.Service) map[string]struct{} {
-	declared := make(map[string]struct{})
+func nftableLbDeclaredEipIdentities(svc *v1.Service) set.Set[string] {
+	declared := make(set.Set[string])
 	eipName := svc.Annotations[util.EipAnnotation]
 	if eipName == "" {
 		return declared
@@ -1155,23 +1156,23 @@ func nftableLbDeclaredEipIdentities(svc *v1.Service) map[string]struct{} {
 // selfIdentities names the identities the caller still declares (nil during teardown, where the
 // Service releases every identity to its successor). It decides which identities the caller may
 // claim as its own while reconciling.
-func (c *Controller) nftableLbForeignEipIdentities(selfKey string, refs []nftableLbEipIdentityRef, selfIdentities map[string]struct{}) (map[string]struct{}, error) {
+func (c *Controller) nftableLbForeignEipIdentities(selfKey string, refs []nftableLbEipIdentityRef, selfIdentities set.Set[string]) (set.Set[string], error) {
 	byEip := make(map[string][]string)
-	keysOf := make(map[string]map[string]struct{})
+	keysOf := make(map[string]set.Set[string])
 	for _, ref := range refs {
 		if ref.eipName == "" {
 			continue
 		}
 		id := nftableLbDnatIdentity(ref.eipName, ref.port, ref.protocol)
 		if _, seen := keysOf[id]; !seen {
-			keysOf[id] = map[string]struct{}{}
+			keysOf[id] = set.Set[string]{}
 			byEip[ref.eipName] = append(byEip[ref.eipName], id)
 		}
 		if ref.eipIP != "" {
 			keysOf[id][nftableLbDnatIdentity(ref.eipIP, ref.port, ref.protocol)] = struct{}{}
 		}
 	}
-	foreign := make(map[string]struct{})
+	foreign := make(set.Set[string])
 	for eipName, ids := range byEip {
 		owners, err := c.nftableLbEipIdentityOwners(selfKey, eipName, ids, selfIdentities)
 		if err != nil {
@@ -1210,7 +1211,7 @@ func nftableLbDnatIdentity(eip, externalPort, protocol string) string {
 }
 
 // chooseNftableLbOwner deterministically selects the lexicographically smallest Service key.
-func chooseNftableLbOwner(owners map[string]struct{}) string {
+func chooseNftableLbOwner(owners set.Set[string]) string {
 	best := ""
 	for owner := range owners {
 		if best == "" || owner < best {

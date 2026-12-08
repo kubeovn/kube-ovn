@@ -12,6 +12,7 @@ import (
 
 	dockernetwork "github.com/moby/moby/api/types/network"
 	"github.com/onsi/ginkgo/v2"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -125,7 +126,7 @@ func underlayExcludeIPs(f *framework.Framework, network *dockernetwork.Inspect, 
 	ginkgo.GinkgoHelper()
 
 	excludeIPs := make([]string, 0, len(network.Containers)*2+len(nodes)*2)
-	seen := make(map[string]struct{}, cap(excludeIPs))
+	seen := make(set.Set[string], cap(excludeIPs))
 	appendIP := func(ip string) {
 		if ip == "" {
 			return
@@ -657,6 +658,91 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(links, 1, "should get eth0 information")
 		framework.ExpectEqual(links[0].Mtu, docker.MTU)
+	})
+
+	framework.ConformanceIt("should release IPAM address after VLAN lookup failure", func() {
+		f.SkipVersionPriorTo(1, 15, "Releasing the allocation after VLAN lookup failure requires the Pod deletion fix")
+
+		ginkgo.By("Selecting an underlay CIDR from the Kind docker network")
+		network, err := docker.NetworkInspect(dockerNetworkName)
+		framework.ExpectNoError(err, "inspecting the Kind docker network")
+		protocol := apiv1.ProtocolIPv4
+		if !f.HasIPv4() {
+			protocol = apiv1.ProtocolIPv6
+		}
+		var cidr, gateway string
+		for _, config := range network.IPAM.Config {
+			if util.CheckProtocol(config.Subnet.String()) == protocol {
+				cidr = config.Subnet.String()
+				gateway = config.Gateway.String()
+				break
+			}
+		}
+		framework.ExpectNotEmpty(cidr, "the Kind docker network must provide a %s CIDR", protocol)
+
+		kindNodes, err := kind.ListNodes(clusterName, "")
+		framework.ExpectNoError(err, "listing Kind nodes")
+		excludeIPs := util.ExpandExcludeIPs(underlayExcludeIPs(f, network, kindNodes, network.ID), cidr)
+		excludeIPs = append(excludeIPs, reservedStartIPsForCIDRBlock(cidr, underlayReservedStartIPCount)...)
+		excludeIPs = append(excludeIPs, gateway)
+		excluded, err := ipam.NewIPRangeListFrom(excludeIPs...)
+		framework.ExpectNoError(err, "parsing excluded underlay addresses")
+		firstIP, err := util.FirstIP(cidr)
+		framework.ExpectNoError(err)
+		lastIP, err := util.LastIP(cidr)
+		framework.ExpectNoError(err)
+		usable, err := ipam.NewIPRangeListFrom(firstIP + ".." + lastIP)
+		framework.ExpectNoError(err)
+		available := usable.Separate(excluded)
+		framework.ExpectTrue(available.Len() > 0, "the underlay subnet must have an unused address")
+		fixedIP := available.At(0).Start().String()
+
+		ginkgo.By("Creating provider network " + providerNetworkName)
+		providerNetworkClient.CreateSync(makeProviderNetwork(providerNetworkName, false, linkMap))
+
+		ginkgo.By("Creating VLAN " + vlanName)
+		vlanClient.Create(framework.MakeVlan(vlanName, providerNetworkName, 0))
+
+		ginkgo.By("Creating a valid underlay subnet " + subnetName)
+		subnet := framework.MakeSubnet(subnetName, vlanName, cidr, gateway, "", "", excludeIPs, nil, []string{namespaceName})
+		subnet = subnetClient.CreateSync(subnet)
+		framework.ExpectTrue(subnet.Status.IsReady(), "the valid VLAN should make the subnet ready")
+
+		ginkgo.By("Changing the subnet to a missing VLAN")
+		invalidSubnet := subnet.DeepCopy()
+		invalidSubnet.Spec.Vlan = "missing-vlan-" + framework.RandomSuffix()
+		invalidSubnet = subnetClient.Patch(subnet, invalidSubnet, 30*time.Second)
+		framework.ExpectTrue(subnetClient.WaitConditionToBe(subnetName, apiv1.Ready, false, 2*time.Minute), "the subnet should become not ready")
+
+		ginkgo.By("Creating a Pod with a fixed IP while VLAN lookup fails")
+		annotations := map[string]string{
+			util.LogicalSwitchAnnotation: subnetName,
+			util.IPAddressAnnotation:     fixedIP,
+		}
+		podClient.Create(framework.MakePrivilegedPod(namespaceName, podName, nil, annotations, f.KubeOVNImage, []string{"sleep", "600"}, nil))
+		eventClient.WaitToHaveEvent("Pod", podName, corev1.EventTypeWarning, "GetVlanInfoFailed", "", "")
+
+		portName := ovs.PodNameToPortName(podName, namespaceName, util.OvnProvider)
+		_, err = ipClient.IPInterface.Get(context.Background(), portName, metav1.GetOptions{})
+		framework.ExpectTrue(k8serrors.IsNotFound(err), "IP CR must not be created before VLAN lookup succeeds")
+
+		ginkgo.By("Deleting the failed Pod")
+		podClient.DeleteSync(podName)
+
+		ginkgo.By("Restoring the valid VLAN")
+		restoredSubnet := invalidSubnet.DeepCopy()
+		restoredSubnet.Spec.Vlan = vlanName
+		subnetClient.PatchSync(invalidSubnet, restoredSubnet)
+
+		ginkgo.By("Creating a new Pod with the same fixed IP")
+		// Use a new IPAM owner and let the suite clean up this Pod before the subnet.
+		podName += "-retry"
+		retriedPod := podClient.CreateSync(framework.MakePrivilegedPod(namespaceName, podName, nil, annotations, f.KubeOVNImage, []string{"sleep", "600"}, nil))
+		framework.ExpectHaveKeyWithValue(retriedPod.Annotations, util.AllocatedAnnotation, "true")
+		framework.ExpectEqual(retriedPod.Annotations[util.IPAddressAnnotation], fixedIP)
+
+		retriedIPCR := ipClient.Get(ovs.PodNameToPortName(podName, namespaceName, util.OvnProvider))
+		framework.ExpectEqual(retriedIPCR.Spec.IPAddress, fixedIP)
 	})
 
 	framework.ConformanceIt("should allocate only a MAC address for an underlay subnet without a CIDR", func() {

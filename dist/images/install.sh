@@ -74,6 +74,7 @@ IFACE=${IFACE:-}
 DPDK_TUNNEL_IFACE=${DPDK_TUNNEL_IFACE:-br-phy}
 ENABLE_BIND_LOCAL_IP=${ENABLE_BIND_LOCAL_IP:-true}
 ENABLE_TPROXY=${ENABLE_TPROXY:-false}
+ENABLE_NM_HELPER=${ENABLE_NM_HELPER:-false}
 ENABLE_RECOMPUTE=${ENABLE_RECOMPUTE:-false}
 ENABLE_COMPACT=${ENABLE_COMPACT:-false}
 SECURE_SERVING=${SECURE_SERVING:-false}
@@ -83,9 +84,11 @@ IPSEC_CERT_DURATION=${IPSEC_CERT_DURATION:-63072000} # 2 years in seconds
 CERT_MANAGER_ISSUER_NAME=${CERT_MANAGER_ISSUER_NAME:-kube-ovn}
 ENABLE_ANP=${ENABLE_ANP:-false}
 ENABLE_DNS_NAME_RESOLVER=${ENABLE_DNS_NAME_RESOLVER:-false}
+MAC_LEARNING_FALLBACK=${MAC_LEARNING_FALLBACK:-true}
 SET_GENEVE_TX_OFF=${SET_GENEVE_TX_OFF:-false}
 SET_VXLAN_TX_OFF=${SET_VXLAN_TX_OFF:-false}
 HOST_TUNNEL_SRC=${HOST_TUNNEL_SRC:-false}
+ENABLE_TUNNEL_NOTRACK=${ENABLE_TUNNEL_NOTRACK:-true}
 OVSDB_CON_TIMEOUT=${OVSDB_CON_TIMEOUT:-3}
 OVSDB_INACTIVITY_TIMEOUT=${OVSDB_INACTIVITY_TIMEOUT:-10}
 ENABLE_LIVE_MIGRATION_OPTIMIZE=${ENABLE_LIVE_MIGRATION_OPTIMIZE:-true}
@@ -278,6 +281,8 @@ echo "Enable Networkpolicy: $ENABLE_NP"
 echo "Enable ACL Sampling:  $ENABLE_ACL_SAMPLING"
 echo "Enable EIP and SNAT:  $ENABLE_EIP_SNAT"
 echo "Enable Mirror:        $ENABLE_MIRROR"
+echo "MAC Learning Fallback:$MAC_LEARNING_FALLBACK"
+echo "Enable Tunnel Notrack:$ENABLE_TUNNEL_NOTRACK"
 echo "-------------------------------"
 
 if [[ $ENABLE_SSL = "true" ]];then
@@ -1017,24 +1022,6 @@ spec:
             type: object
           spec:
             properties:
-              attachIps:
-                description: Additional IP addresses from attached subnets
-                items:
-                  type: string
-                type: array
-              attachMacs:
-                description: MAC addresses for attached IPs
-                items:
-                  type: string
-                type: array
-              attachSubnets:
-                description: Additional attached subnets
-                items:
-                  type: string
-                type: array
-              containerID:
-                description: Container ID
-                type: string
               ipAddress:
                 description: IP address (deprecated, use v4IpAddress or v6IpAddress)
                 type: string
@@ -4704,8 +4691,8 @@ spec:
                         type: object
                     type: object
                   serviceMonitor:
-                    description: VpcEgressGatewayServiceMonitor configures metadata
-                      for the per-gateway ServiceMonitor.
+                    description: 'Deprecated: This field is ignored. Configure a PodMonitor
+                      or ServiceMonitor separately.'
                     properties:
                       annotations:
                         additionalProperties:
@@ -7866,18 +7853,6 @@ rules:
       - patch
       - delete
   - apiGroups:
-      - monitoring.coreos.com
-    resources:
-      - servicemonitors
-    verbs:
-      - create
-      - get
-      - list
-      - watch
-      - update
-      - patch
-      - delete
-  - apiGroups:
       - apps
     resources:
       - daemonsets
@@ -8345,6 +8320,163 @@ kubectl apply -f kube-ovn-sa.yaml
 kubectl apply -f kube-ovn-cni-sa.yaml
 kubectl apply -f kube-ovn-app-sa.yaml
 
+ovn_central_component_containers() {
+  local component name probes resources
+  for component in manager nb sb northd; do
+    if [[ "$component" == manager ]]; then
+      name=ovn-central
+      probes=
+      resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+    else
+      name=ovn-$component
+      case "$component" in
+      nb)
+        resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 1
+              memory: 1536Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+        ;;
+      sb)
+        resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 1
+              memory: 1024Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+        ;;
+      northd)
+        resources=$(cat <<'RESOURCES'
+          resources:
+            requests:
+              cpu: 50m
+              memory: 40Mi
+            limits:
+              cpu: 800m
+              memory: 1280Mi
+              ephemeral-storage: 1Gi
+RESOURCES
+)
+        ;;
+      esac
+      probes=$(cat <<'PROBES'
+          startupProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            timeoutSeconds: 45
+            failureThreshold: 40
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            timeoutSeconds: 45
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - /kube-ovn/ovn-healthcheck.sh
+            periodSeconds: 15
+            failureThreshold: 10
+            timeoutSeconds: 45
+PROBES
+)
+    fi
+    cat <<EOF
+        - name: $name
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command:
+            - bash
+            - /kube-ovn/start-ovn-component.sh
+          securityContext:
+            runAsUser: ${RUN_AS_USER}
+            privileged: false
+            capabilities:
+              add:
+                - NET_BIND_SERVICE
+                - SYS_NICE
+          env:
+$(ovn_central_tls_env)
+            - name: OVN_CENTRAL_COMPONENT
+              value: "$component"
+            - name: NODE_IPS
+              value: "$addresses"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IPS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIPs
+            - name: ENABLE_BIND_LOCAL_IP
+              value: "$ENABLE_BIND_LOCAL_IP"
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+            - name: PROBE_INTERVAL
+              value: "180000"
+            - name: OVN_NORTHD_PROBE_INTERVAL
+              value: "5000"
+            - name: OVN_LEADER_PROBE_INTERVAL
+              value: "5"
+            - name: OVN_NORTHD_N_THREADS
+              value: "1"
+            - name: ENABLE_COMPACT
+              value: "$ENABLE_COMPACT"
+$resources
+          volumeMounts:
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
+            - mountPath: /etc/ovn
+              name: host-config-ovn
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
+$probes
+EOF
+  done
+}
+
+OVN_CENTRAL_COMPONENT_CONTAINERS=$(ovn_central_component_containers)
+
 cat <<EOF > ovn.yaml
 ${OVN_CENTRAL_PVC_BLOCK}
 ---
@@ -8471,90 +8603,9 @@ ${OVN_CENTRAL_AFFINITY_BLOCK}
               name: host-config-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
+      shareProcessNamespace: true
       containers:
-        - name: ovn-central
-          image: "$REGISTRY/kube-ovn:$VERSION"
-          imagePullPolicy: $IMAGE_PULL_POLICY
-          command:
-          - bash
-          - /kube-ovn/start-db.sh
-          securityContext:
-            runAsUser: ${RUN_AS_USER}
-            privileged: false
-            capabilities:
-              add:
-                - NET_BIND_SERVICE
-                - SYS_NICE
-          env:
-$(ovn_central_tls_env)
-            - name: NODE_IPS
-              value: "$addresses"
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: POD_IPS
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIPs
-            - name: ENABLE_BIND_LOCAL_IP
-              value: "$ENABLE_BIND_LOCAL_IP"
-            - name: DEBUG_WRAPPER
-              value: "$DEBUG_WRAPPER"
-            - name: PROBE_INTERVAL
-              value: "180000"
-            - name: OVN_NORTHD_PROBE_INTERVAL
-              value: "5000"
-            - name: OVN_LEADER_PROBE_INTERVAL
-              value: "5"
-            - name: OVN_NORTHD_N_THREADS
-              value: "1"
-            - name: ENABLE_COMPACT
-              value: "$ENABLE_COMPACT"
-          resources:
-            requests:
-              cpu: 300m
-              memory: 300Mi
-            limits:
-              cpu: 4
-              memory: 4Gi
-              ephemeral-storage: 1Gi
-          volumeMounts:
-            - mountPath: /var/run/ovn
-              name: host-run-ovn
-            - mountPath: /etc/ovn
-              name: host-config-ovn
-            - mountPath: /var/log/ovn
-              name: host-log-ovn
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
-            - mountPath: /var/run/tls
-              name: kube-ovn-tls
-          readinessProbe:
-            exec:
-              command:
-                - bash
-                - /kube-ovn/ovn-healthcheck.sh
-            periodSeconds: 15
-            timeoutSeconds: 45
-          livenessProbe:
-            exec:
-              command:
-                - bash
-                - /kube-ovn/ovn-healthcheck.sh
-            initialDelaySeconds: 30
-            periodSeconds: 15
-            failureThreshold: 10
-            timeoutSeconds: 45
+${OVN_CENTRAL_COMPONENT_CONTAINERS}
       nodeSelector:
         kubernetes.io/os: "linux"
         kube-ovn/role: "master"
@@ -9201,6 +9252,55 @@ EOF
   )
 fi
 
+NM_HELPER_CONTAINER=""
+NM_HELPER_SOCKET_MOUNT=""
+NM_HELPER_SOCKET_VOLUME=""
+if [[ "$ENABLE_NM_HELPER" == "true" ]]; then
+  NM_HELPER_CONTAINER=$(cat <<EOF
+      - name: nm-helper
+        image: "$REGISTRY/kube-ovn:$VERSION"
+        imagePullPolicy: $IMAGE_PULL_POLICY
+        command:
+          - /kube-ovn/kube-ovn-nm-helper
+        env:
+          - name: DBUS_SYSTEM_BUS_ADDRESS
+            value: "unix:path=/host/var/run/dbus/system_bus_socket"
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 65534
+          privileged: false
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+        volumeMounts:
+          - name: nm-helper-socket
+            mountPath: /run/kube-ovn-nm-helper
+          - name: host-dbus
+            mountPath: /host/var/run/dbus
+            readOnly: true
+            mountPropagation: HostToContainer
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+EOF
+  )
+  NM_HELPER_SOCKET_MOUNT=$(cat <<EOF
+          - name: nm-helper-socket
+            mountPath: /run/kube-ovn-nm-helper
+EOF
+  )
+  NM_HELPER_SOCKET_VOLUME=$(cat <<EOF
+        - name: nm-helper-socket
+          emptyDir: {}
+EOF
+  )
+fi
+
 cat <<EOF > kube-ovn.yaml
 $IPSEC_ISSUER_POLICY
 ---
@@ -9570,14 +9670,17 @@ ${IPSEC_CLEANUP_INIT}
           - --gateway-netfilter-detect-timeout=$GATEWAY_NETFILTER_DETECT_TIMEOUT
           - --kubelet-dir=$KUBELET_DIR
           - --enable-tproxy=$ENABLE_TPROXY
+          - --enable-nm-helper=$ENABLE_NM_HELPER
           - --enable-recompute=$ENABLE_RECOMPUTE
           - --secure-serving=${SECURE_SERVING}
+          - --mac-learning-fallback=$MAC_LEARNING_FALLBACK
           - --set-geneve-tx-off=$SET_GENEVE_TX_OFF
           - --set-vxlan-tx-off=$SET_VXLAN_TX_OFF
           - --host-tunnel-src=$HOST_TUNNEL_SRC
           - --enable-acl-sampling=$ENABLE_ACL_SAMPLING
           - --acl-sampling-set-id=$ACL_SAMPLING_SET_ID
           - --acl-sampling-local-group-id=$ACL_SAMPLING_LOCAL_GROUP_ID
+          - --enable-tunnel-notrack=$ENABLE_TUNNEL_NOTRACK
         securityContext:
           runAsGroup: ${CNI_RUN_AS_USER}
           runAsUser: ${CNI_RUN_AS_USER}
@@ -9617,6 +9720,7 @@ ${CNI_SERVER_CAPABILITIES}
             value: "unix:path=/host/var/run/dbus/system_bus_socket"
         volumeMounts:
 ${TPROXY_SOCKET_MOUNT}
+${NM_HELPER_SOCKET_MOUNT}
           - name: usr-local-sbin
             mountPath: /usr/local/sbin
           - name: host-modules
@@ -9678,6 +9782,7 @@ ${TPROXY_SOCKET_MOUNT}
             memory: 1Gi
             ephemeral-storage: 1Gi
 ${TPROXY_CONTAINER}
+${NM_HELPER_CONTAINER}
 ${IPSEC_CONTAINER}
       nodeSelector:
         kubernetes.io/os: "linux"
@@ -9687,6 +9792,7 @@ ${IPSEC_CONTAINER}
             path: /run/kube-ovn-ipsec-protection
             type: DirectoryOrCreate
 ${TPROXY_SOCKET_VOLUME}
+${NM_HELPER_SOCKET_VOLUME}
         - name: usr-local-sbin
           emptyDir: {}
         - name: host-modules

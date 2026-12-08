@@ -4,4 +4,4 @@ description: Helm chart for Kube-OVN
 type: application
 version: v1.18.0
 appVersion: "1.18.0"
-kubeVersion: ">= 1.29.0-0"
+kubeVersion: ">= 1.34.0-0"

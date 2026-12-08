@@ -1,18 +1,20 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 	"strings"
 
+	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/set"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -102,6 +104,12 @@ func (c *Controller) enqueueDeleteSwitchLBRule(obj any) {
 }
 
 func (c *Controller) handleAddOrUpdateSwitchLBRule(key string) error {
+	c.switchLBRuleKeyMutex.LockKey(key)
+	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(key) }()
+	return c.handleAddOrUpdateSwitchLBRuleLocked(key)
+}
+
+func (c *Controller) handleAddOrUpdateSwitchLBRuleLocked(key string) error {
 	klog.V(3).Infof("handleAddOrUpdateSwitchLBRule %s", key)
 
 	var (
@@ -219,12 +227,26 @@ func (c *Controller) handleAddOrUpdateSwitchLBRule(key string) error {
 }
 
 func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
+	c.switchLBRuleKeyMutex.LockKey(info.Name)
+	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(info.Name) }()
+	return c.handleDelSwitchLBRuleLocked(info)
+}
+
+func (c *Controller) handleDelSwitchLBRuleLocked(info *SwitchLBRuleInfo) error {
 	klog.V(3).Infof("handleDelSwitchLBRule %s", info.Name)
+	current, currentErr := c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(context.Background(), info.Name, metav1.GetOptions{})
+	if currentErr == nil && info.UID != "" && string(current.UID) != info.UID {
+		klog.Infof("skip stale delete for SwitchLBRule %s with uid %s, current uid is %s", info.Name, info.UID, current.UID)
+		return nil
+	}
+	if currentErr != nil && !k8serrors.IsNotFound(currentErr) {
+		return fmt.Errorf("get current SwitchLBRule %s before deletion: %w", info.Name, currentErr)
+	}
 
 	var (
 		name  string
 		lbhcs []ovnnb.LoadBalancerHealthCheck
-		vips  map[string]struct{}
+		vips  set.Set[string]
 		err   error
 	)
 
@@ -237,16 +259,25 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 	// was already removed because the service was deleted before the SLR).
 	subnetForVip := ""
 	vpcForSlr := ""
-	if svc, e := c.servicesLister.Services(info.Namespace).Get(name); e == nil {
-		ownerSvc = svc.DeepCopy()
+	var liveSvc *corev1.Service
+	if liveSvc, err = c.config.KubeClient.CoreV1().Services(info.Namespace).Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+		if owner := metav1.GetControllerOf(liveSvc); owner != nil &&
+			owner.Kind == util.KindSwitchLBRule && owner.Name == info.Name &&
+			info.UID != "" && string(owner.UID) != info.UID {
+			klog.Infof("skip stale delete for SwitchLBRule %s because Service %s/%s belongs to uid %s", info.Name, info.Namespace, name, owner.UID)
+			return nil
+		}
+		ownerSvc = liveSvc.DeepCopy()
 		setServiceScopedLBOwner(ownerSvc, switchLBRuleLBOwnerKind, info.Name, info.UID)
-		subnetForVip = svc.Annotations[util.LogicalSwitchAnnotation]
+		subnetForVip = liveSvc.Annotations[util.LogicalSwitchAnnotation]
 		// Prefer VpcAnnotation (set by the endpoint_slice controller) but fall
 		// back to LogicalRouterAnnotation (set synchronously by the SLR
 		// controller) if the former hasn't been populated yet.
-		if vpcForSlr = svc.Annotations[util.VpcAnnotation]; vpcForSlr == "" {
-			vpcForSlr = svc.Annotations[util.LogicalRouterAnnotation]
+		if vpcForSlr = liveSvc.Annotations[util.VpcAnnotation]; vpcForSlr == "" {
+			vpcForSlr = liveSvc.Annotations[util.LogicalRouterAnnotation]
 		}
+	} else if !k8serrors.IsNotFound(err) {
+		return fmt.Errorf("get Service %s/%s before SwitchLBRule deletion: %w", info.Namespace, name, err)
 	}
 	// Fall back to the SLR's own annotations snapshotted at enqueue time. This keeps
 	// the VIP cleanup path robust when a concurrent service-delete event races ahead
@@ -258,7 +289,14 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 	if vpcForSlr == "" {
 		vpcForSlr = info.VPC
 	}
-	if err = c.config.KubeClient.CoreV1().Services(info.Namespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+	deleteOptions := metav1.DeleteOptions{}
+	if liveSvc != nil {
+		deleteOptions.Preconditions = &metav1.Preconditions{
+			UID:             &liveSvc.UID,
+			ResourceVersion: &liveSvc.ResourceVersion,
+		}
+	}
+	if err = c.config.KubeClient.CoreV1().Services(info.Namespace).Delete(context.Background(), name, deleteOptions); err != nil {
 		if !k8serrors.IsNotFound(err) {
 			klog.Errorf("failed to delete service %s, err: %v", name, err)
 			return err
@@ -279,8 +317,8 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		return err
 	}
 
-	vips = make(map[string]struct{})
-	lbhcUUIDsToDelete := set.New[string]()
+	vips = make(set.Set[string])
+	lbhcUUIDsToDelete := set.Of[string]()
 
 	for _, lbhc := range lbhcs {
 		var lbs []ovnnb.LoadBalancer
@@ -351,7 +389,7 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 	if !atomicLB && lbhcUUIDsToDelete.Len() > 0 {
 		if err = c.deleteLoadBalancerHealthChecks(
 			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhcUUIDsToDelete.Has(lbhc.UUID)
+				return lbhcUUIDsToDelete.Contains(lbhc.UUID)
 			},
 		); err != nil && !k8serrors.IsNotFound(err) {
 			klog.Errorf("delete load balancer health checks matched vip %s, err: %v", info.Vips, err)
@@ -359,7 +397,7 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		}
 	}
 	if atomicLB {
-		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForSlr, info.Vips, lbhcUUIDsToDelete.UnsortedList()); err != nil {
+		if err := c.deleteServiceScopedLoadBalancersWithLegacyVIPs(ownerSvc, vpcForSlr, info.Vips, slices.Collect(lbhcUUIDsToDelete.All())); err != nil {
 			return err
 		}
 	}
@@ -393,15 +431,17 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 }
 
 func (c *Controller) handleUpdateSwitchLBRule(info *SwitchLBRuleInfo) error {
+	c.switchLBRuleKeyMutex.LockKey(info.Name)
+	defer func() { _ = c.switchLBRuleKeyMutex.UnlockKey(info.Name) }()
 	klog.V(3).Infof("handleUpdateSwitchLBRule %s", info.Name)
 	if info.IsRecreate && switchLBRuleNamespaceChanged(c, info) {
-		if err := c.handleDelSwitchLBRule(info); err != nil {
+		if err := c.handleDelSwitchLBRuleLocked(info); err != nil {
 			klog.Errorf("failed to update switchLBRule, %s", err)
 			return err
 		}
 	}
 
-	if err := c.handleAddOrUpdateSwitchLBRule(info.Name); err != nil {
+	if err := c.handleAddOrUpdateSwitchLBRuleLocked(info.Name); err != nil {
 		klog.Errorf("failed to update switchLBRule, %s", err)
 		return err
 	}
@@ -597,7 +637,7 @@ func generateEndpoints(slr *kubeovnv1.SwitchLBRule, oldEps *corev1.Endpoints) *c
 // It also returns the corresponding IPFamilyPolicy to set in the Service
 func getIPFamilies(vip string) (families []corev1.IPFamily, policy corev1.IPFamilyPolicy) {
 	// Check every IP in the VIP, assess if it is an IPv6 or an IPv4
-	ipFamilies := set.New[corev1.IPFamily]()
+	ipFamilies := sorted.NewSet[corev1.IPFamily](cmp.Compare)
 	for ip := range strings.SplitSeq(vip, ",") {
 		switch util.CheckProtocol(ip) {
 		case kubeovnv1.ProtocolIPv6:
@@ -611,5 +651,9 @@ func getIPFamilies(vip string) (families []corev1.IPFamily, policy corev1.IPFami
 	if ipFamilies.Len() > 1 {
 		policy = corev1.IPFamilyPolicyPreferDualStack
 	}
-	return ipFamilies.SortedList(), policy
+	families = slices.Sorted(ipFamilies.All())
+	if families == nil {
+		families = []corev1.IPFamily{}
+	}
+	return families, policy
 }

@@ -6,6 +6,8 @@ import (
 	"math"
 	"sync"
 	"testing"
+
+	"golang.org/x/exp/collection/set"
 )
 
 func validAllowSampleKey() SampleKey {
@@ -175,7 +177,7 @@ func TestAllocatorSupportsConcurrentReservations(t *testing.T) {
 	for err := range errors {
 		t.Errorf("Allocate() error = %v", err)
 	}
-	seen := make(map[uint32]struct{}, count)
+	seen := make(set.Set[uint32], count)
 	for allocation := range results {
 		if _, ok := seen[allocation.Metadata]; ok {
 			t.Errorf("metadata %d allocated more than once", allocation.Metadata)

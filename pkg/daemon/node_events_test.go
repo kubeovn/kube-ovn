@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/scylladb/go-set/strset"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -159,7 +159,7 @@ func TestGatewayIPSetListFailureIsRecordedUntilSuccess(t *testing.T) {
 	failure := errors.New("failed to list ipsets")
 	controller.k8sipsets = &sequenceIPSet{errors: []error{failure, failure, nil, failure}}
 	reconcile := func() error {
-		return controller.removeNatOutGoingPolicyRuleIPset(string(corev1.IPv4Protocol), strset.New())
+		return controller.removeNatOutGoingPolicyRuleIPset(string(corev1.IPv4Protocol), set.Of[string]())
 	}
 
 	require.ErrorIs(t, controller.reconcileNodeNetworkStage(node, "setIPSet", reconcile), failure)

@@ -5,6 +5,58 @@ shopt -s expand_aliases
 alias ovn-ctl='/usr/share/ovn/scripts/ovn-ctl'
 
 ENABLE_SSL=${ENABLE_SSL:-false}
+component=${OVN_CENTRAL_COMPONENT:-all}
+
+check_cluster_status() {
+    local db_name="$1"
+    local ctl_socket="$2"
+    local status role
+    status=$(ovn-appctl -t "$ctl_socket" cluster/status "$db_name" | grep Status)
+    role=$(ovn-appctl -t "$ctl_socket" cluster/status "$db_name" | grep Role)
+    if echo "$status" | grep -q "failed"; then
+        echo "${db_name} health check failed"
+        return 1
+    fi
+    if echo "$status" | grep -q "disconnected" && echo "$role" | grep -q "candidate"; then
+        echo "${db_name} health check failed"
+        return 1
+    fi
+    if echo "$status" | grep -q "joining"; then
+        echo "${db_name} health check failed: stuck in joining state"
+        return 1
+    fi
+}
+
+case "$component" in
+nb|sb)
+    db_name=OVN_Northbound
+    if [[ "$component" == sb ]]; then
+        db_name=OVN_Southbound
+    fi
+    db_file="/etc/ovn/ovn${component}_db.db"
+    ctl_socket="/var/run/ovn/ovn${component}_db.ctl"
+    if ovsdb-tool db-is-standalone "$db_file"; then
+        # shellcheck disable=SC1091
+        source /kube-ovn/ovn-db-runtime.sh
+        check_database_storage "$db_name" "$ctl_socket"
+    else
+        check_cluster_status "$db_name" "$ctl_socket"
+    fi
+    exit 0
+    ;;
+northd)
+    ovn-ctl status_northd
+    ovn-ctl status_ovnnb
+    ovn-ctl status_ovnsb
+    exit
+    ;;
+manager)
+    # The manager is the container's foreground process. Its liveness is
+    # supervised by the container runtime; database readiness is reported by
+    # the NB, SB, and northd probes independently.
+    exit 0
+    ;;
+esac
 
 ovn-ctl status_northd
 ovn-ctl status_ovnnb | grep -q '^running'
@@ -46,29 +98,29 @@ sb_status=$(ovn-appctl -t /var/run/ovn/ovnsb_db.ctl cluster/status OVN_Southboun
 nb_role=$(ovn-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound | grep Role)
 sb_role=$(ovn-appctl -t /var/run/ovn/ovnsb_db.ctl cluster/status OVN_Southbound | grep Role)
 
-if ! echo ${nb_status} | grep -v "failed"; then
+if ! echo "${nb_status}" | grep -v "failed"; then
     echo "nb health check failed"
     exit 1
 fi
-if ! echo ${sb_status} | grep -v "failed"; then
+if ! echo "${sb_status}" | grep -v "failed"; then
     echo "sb health check failed"
     exit 1
 fi
 
-if echo ${nb_status} | grep "disconnected" && echo ${nb_role} | grep "candidate"; then
+if echo "${nb_status}" | grep "disconnected" && echo "${nb_role}" | grep "candidate"; then
     echo "nb health check failed"
     exit 1
 fi
-if echo ${sb_status} | grep "disconnected" && echo ${sb_role} | grep "candidate"; then
+if echo "${sb_status}" | grep "disconnected" && echo "${sb_role}" | grep "candidate"; then
     echo "sb health check failed"
     exit 1
 fi
 
-if echo ${nb_status} | grep -q "joining"; then
+if echo "${nb_status}" | grep -q "joining"; then
     echo "nb health check failed: stuck in joining state"
     exit 1
 fi
-if echo ${sb_status} | grep -q "joining"; then
+if echo "${sb_status}" | grep -q "joining"; then
     echo "sb health check failed: stuck in joining state"
     exit 1
 fi

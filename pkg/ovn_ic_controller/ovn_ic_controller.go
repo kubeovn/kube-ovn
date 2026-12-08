@@ -1,6 +1,7 @@
 package ovn_ic_controller
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,7 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
+	"golang.org/x/exp/collection/sorted"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
@@ -443,7 +445,7 @@ func (c *Controller) acquireLrpAddress(ts string) (string, error) {
 		}
 		random = strings.Join(ips, ",")
 		// find a free address
-		if !existAddress.Has(random) {
+		if !existAddress.Contains(random) {
 			return random, nil
 		}
 		klog.Infof("random ip %s already exists", random)
@@ -602,27 +604,24 @@ func (c *Controller) syncOneRouteToPolicy(key, value string) {
 		}
 		policyMap[match] = lrPolicy.UUID
 	}
-	networks := strset.NewWithSize(len(lrRouteList))
+	networks := make(set.Set[string], len(lrRouteList))
 	for _, lrRoute := range lrRouteList {
-		networks.Add(lrRoute.IPPrefix)
+		networks.Insert(lrRoute.IPPrefix)
 	}
 
-	networks.Each(func(prefix string) bool {
+	for prefix := range networks {
 		if _, ok := policyMap[prefix]; ok {
 			delete(policyMap, prefix)
-			return true
+			continue
 		}
 		match := util.MatchV4Dst + " == " + prefix
 		if util.CheckProtocol(prefix) == kubeovnv1.ProtocolIPv6 {
 			match = util.MatchV6Dst + " == " + prefix
 		}
-
 		if err = c.addICPolicy(lr, &ovnnb.LogicalRouterPolicy{Priority: util.OvnICPolicyPriority, Match: match, Action: ovnnb.LogicalRouterPolicyActionAllow, ExternalIDs: map[string]string{key: value, "vendor": util.CniTypeName}}); err != nil {
 			klog.Errorf("failed to add router policy: %v", err)
 		}
-
-		return true
-	})
+	}
 	for _, uuid := range policyMap {
 		if err := c.deleteICPolicyUUID(lr, uuid); err != nil {
 			klog.Errorf("deleting router policy failed %v", err)
@@ -630,14 +629,14 @@ func (c *Controller) syncOneRouteToPolicy(key, value string) {
 	}
 }
 
-func (c *Controller) listRemoteLogicalSwitchPortAddress() (*strset.Set, error) {
+func (c *Controller) listRemoteLogicalSwitchPortAddress() (set.Set[string], error) {
 	lsps, err := c.listICRemoteLogicalSwitchPortAddresses()
 	if err != nil {
 		klog.Error(err)
 		return nil, fmt.Errorf("list remote logical switch ports: %w", err)
 	}
 
-	existAddress := strset.NewWithSize(len(lsps))
+	existAddress := make(set.Set[string], len(lsps))
 	for _, lsp := range lsps {
 		if len(lsp.Addresses) == 0 {
 			continue
@@ -648,7 +647,7 @@ func (c *Controller) listRemoteLogicalSwitchPortAddress() (*strset.Set, error) {
 			continue
 		}
 
-		existAddress.Add(fields[1])
+		existAddress.Insert(fields[1])
 	}
 
 	return existAddress, nil
@@ -669,9 +668,7 @@ func (c *Controller) conflictCIDRList() []string {
 	if c == nil || c.icConflictCIDRs == nil {
 		return nil
 	}
-	list := c.icConflictCIDRs.List()
-	sort.Strings(list)
-	return list
+	return slices.Sorted(c.icConflictCIDRs.All())
 }
 
 func (c *Controller) refreshConflictCIDRs() error {
@@ -716,17 +713,19 @@ func (c *Controller) refreshConflictCIDRs() error {
 	sticky := append(c.conflictCIDRList(), persisted...)
 	conflicts := mergeConflictCIDRs(localCIDRs, learnedPrefixes, sticky)
 	if c.icConflictCIDRs == nil {
-		c.icConflictCIDRs = strset.New()
+		c.icConflictCIDRs = sorted.NewSet[string](cmp.Compare)
 	}
 	c.icConflictCIDRs.Clear()
 	if len(conflicts) > 0 {
-		c.icConflictCIDRs.Add(conflicts...)
+		for _, cidr := range conflicts {
+			c.icConflictCIDRs.Insert(cidr)
+		}
 		klog.Infof("detected ovn-ic cidr conflicts %v, adding them to ic-route-blacklist", conflicts)
 	}
 
-	conflictSet := strset.New(conflicts...)
+	conflictSet := set.Of[string](conflicts...)
 	for _, route := range learned {
-		if !conflictSet.Has(route.prefix) {
+		if !conflictSet.Contains(route.prefix) {
 			matched := false
 			for _, cidr := range conflicts {
 				if util.CIDROverlap(cidr, route.prefix) {
@@ -762,7 +761,7 @@ func (c *Controller) persistedConflictCIDRs(localCIDRs []string) ([]string, erro
 }
 
 func (c *Controller) syncICGatewayNodeLabels(gwNodes []string) error {
-	desired := strset.New(gwNodes...)
+	desired := set.Of[string](gwNodes...)
 	selector := labels.Set{util.ICGatewayLabel: "true"}.AsSelector()
 	nodes, err := c.nodesLister.List(selector)
 	if err != nil {
@@ -770,7 +769,7 @@ func (c *Controller) syncICGatewayNodeLabels(gwNodes []string) error {
 		return err
 	}
 	for _, node := range nodes {
-		if desired.Has(node.Name) {
+		if desired.Contains(node.Name) {
 			continue
 		}
 		patch := util.KVPatch{util.ICGatewayLabel: "false"}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -83,7 +84,7 @@ func (c *Controller) resyncProviderNetworkStatus() {
 		}
 
 		expectNodes = append(readyNodes, notReadyNodes...)
-		expectNodeSet := make(map[string]struct{}, len(expectNodes))
+		expectNodeSet := make(set.Set[string], len(expectNodes))
 		for _, n := range expectNodes {
 			expectNodeSet[n] = struct{}{}
 		}

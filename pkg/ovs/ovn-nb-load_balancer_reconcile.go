@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"golang.org/x/exp/collection/set"
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -68,6 +70,66 @@ func (c *OVNNbClient) ReconcileLoadBalancers(reconciliation LoadBalancerReconcil
 	}
 	if err := c.Transact("resource-lb-reconcile", ops); err != nil {
 		return fmt.Errorf("reconcile resource load balancers: %w", err)
+	}
+	return nil
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged removes VIPs from an observed load balancer.
+// A stale snapshot returns an error so the caller can recheck VIP ownership.
+func (c *OVNNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
+	desired := cloneLoadBalancer(observed)
+	releasedEndpoints := make(set.Set[netip.AddrPort], len(vips))
+	for _, vip := range vips {
+		delete(desired.Vips, vip)
+		delete(desired.ExternalIDs, localExternalVIPKeyPrefix+vip)
+		if endpoint, err := netip.ParseAddrPort(vip); err == nil {
+			releasedEndpoints.Insert(endpoint)
+		}
+	}
+	if len(desired.Vips) == len(observed.Vips) && len(desired.ExternalIDs) == len(observed.ExternalIDs) {
+		return nil
+	}
+	row := &loadBalancerReconcileRow{original: observed, desired: desired}
+	c.pruneResourceLoadBalancerMappings(row)
+	guards, err := c.loadBalancerSnapshotWait(observed)
+	if err != nil {
+		return logFmt("guard VIP cleanup on load balancer %s: %w", observed.Name, err)
+	}
+
+	// Health checks are strong references and OVN collects an unreferenced row.
+	desired.HealthCheck = nil
+	for _, uuid := range observed.HealthCheck {
+		hc := &ovnnb.LoadBalancerHealthCheck{UUID: uuid}
+		if err := c.getResourceLoadBalancerHealthCheck(hc); err != nil {
+			if errors.Is(err, client.ErrNotFound) {
+				return fmt.Errorf("load balancer %s changed during VIP cleanup: health check %s: %w", observed.Name, uuid, err)
+			}
+			return logFmt("get health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
+		}
+		waitOps, err := c.Where(hc).Wait(ovsdb.WaitConditionEqual, new(0), hc, &hc.Vip)
+		if err != nil {
+			return logFmt("guard health check %s for VIP cleanup on load balancer %s: %w", uuid, observed.Name, err)
+		}
+		guards = append(guards, waitOps...)
+		var released bool
+		if endpoint, err := netip.ParseAddrPort(hc.Vip); err == nil {
+			released = releasedEndpoints.Contains(endpoint)
+		} else {
+			released = slices.Contains(vips, hc.Vip)
+		}
+		if !released {
+			desired.HealthCheck = append(desired.HealthCheck, uuid)
+		}
+	}
+	ops, err := c.Where(observed).Update(desired, &desired.ExternalIDs, &desired.Vips, &desired.IPPortMappings, &desired.HealthCheck)
+	if err != nil {
+		return logFmt("plan VIP cleanup on load balancer %s: %w", observed.Name, err)
+	}
+	if err := c.Transact("legacy-lb-vip-cleanup", append(guards, ops...)); err != nil {
+		if _, stale := errors.AsType[*ovsdb.TimedOut](err); stale {
+			return fmt.Errorf("load balancer %s changed during VIP cleanup: %w", observed.Name, err)
+		}
+		return logFmt("delete VIPs from load balancer %s if unchanged: %w", observed.Name, err)
 	}
 	return nil
 }
@@ -136,7 +198,7 @@ func (c *OVNNbClient) resourceLoadBalancerRows(reconciliation LoadBalancerReconc
 		}
 		rows[lb.Name] = &loadBalancerReconcileRow{original: &lb, deleted: true}
 	}
-	seen := make(map[string]struct{}, len(reconciliation.LoadBalancers))
+	seen := make(set.Set[string], len(reconciliation.LoadBalancers))
 	for _, desired := range reconciliation.LoadBalancers {
 		name := desired.Config.Name
 		if name == "" {
@@ -173,15 +235,11 @@ func (c *OVNNbClient) resourceLoadBalancerRows(reconciliation LoadBalancerReconc
 			// The complete desired VIP map supersedes old representations.
 			continue
 		}
-		row, err := c.resourceLoadBalancerRow(rows, deletion.LoadBalancer)
+		row, err := c.resourceLoadBalancerLegacyRow(rows, deletion.LoadBalancer)
 		if err != nil {
 			return nil, err
 		}
-		if row.original == nil {
-			delete(rows, deletion.LoadBalancer)
-			continue
-		}
-		if row.deleted {
+		if row == nil {
 			continue
 		}
 		delete(row.desired.Vips, deletion.VIP)
@@ -210,7 +268,7 @@ func resourceLoadBalancerOwnedBy(lb *ovnnb.LoadBalancer, owner map[string]string
 	return true
 }
 
-func (c *OVNNbClient) resourceLoadBalancerEmptyRows(rows map[string]*loadBalancerReconcileRow, seen map[string]struct{}, names []string) error {
+func (c *OVNNbClient) resourceLoadBalancerEmptyRows(rows map[string]*loadBalancerReconcileRow, seen set.Set[string], names []string) error {
 	for _, name := range names {
 		if name == "" {
 			continue
@@ -218,17 +276,32 @@ func (c *OVNNbClient) resourceLoadBalancerEmptyRows(rows map[string]*loadBalance
 		if _, ok := seen[name]; ok {
 			continue
 		}
-		row, err := c.resourceLoadBalancerRow(rows, name)
+		row, err := c.resourceLoadBalancerLegacyRow(rows, name)
 		if err != nil {
 			return err
 		}
-		if row.original == nil {
-			delete(rows, name)
-		} else if len(row.desired.Vips) == 0 {
+		if row != nil && len(row.desired.Vips) == 0 {
 			row.deleted = true
 		}
 	}
 	return nil
+}
+
+func (c *OVNNbClient) resourceLoadBalancerLegacyRow(rows map[string]*loadBalancerReconcileRow, name string) (*loadBalancerReconcileRow, error) {
+	if row := rows[name]; row != nil {
+		// Owned rows are already planned. Legacy operations must not alter them.
+		if row.deleted {
+			return nil, nil
+		}
+		return row, nil
+	}
+	lb, err := c.GetLoadBalancer(name, true)
+	if err != nil || lb == nil || !LoadBalancerMayBeLegacy(lb) {
+		return nil, err
+	}
+	row := &loadBalancerReconcileRow{original: lb, desired: cloneLoadBalancer(lb)}
+	rows[name] = row
+	return row, nil
 }
 
 func (c *OVNNbClient) resourceLoadBalancerRow(rows map[string]*loadBalancerReconcileRow, name string) (*loadBalancerReconcileRow, error) {
@@ -379,8 +452,8 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckDeleteOps(rows map[string]*
 	if err != nil {
 		return nil, err
 	}
-	ownedUUIDs := make(map[string]struct{}, len(rows))
-	retainedUUIDs := make(map[string]struct{})
+	ownedUUIDs := make(set.Set[string], len(rows))
+	retainedUUIDs := make(set.Set[string])
 	for _, row := range rows {
 		if row.original != nil {
 			ownedUUIDs[row.original.UUID] = struct{}{}
@@ -392,7 +465,7 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckDeleteOps(rows map[string]*
 		}
 	}
 	var ops []ovsdb.Operation
-	scheduled := make(map[string]struct{})
+	scheduled := make(set.Set[string])
 	deleteHealthCheck := func(hc *ovnnb.LoadBalancerHealthCheck) error {
 		if _, retained := retainedUUIDs[hc.UUID]; retained {
 			return nil
@@ -490,7 +563,7 @@ func (c *OVNNbClient) resourceLoadBalancerRowOps(row *loadBalancerReconcileRow, 
 	if row.deleted && resourceLoadBalancerOwnedBy(old, owner) {
 		return c.resourceLoadBalancerDeleteOps(old, ovnnb.LoadBalancerTable, old.UUID, owner)
 	}
-	fields := []any{&old.Protocol, &old.SelectionFields, &old.Options, &old.ExternalIDs, &old.Vips, &old.IPPortMappings, &old.HealthCheck}
+	fields := []any{&old.Name, &old.Protocol, &old.SelectionFields, &old.Options, &old.ExternalIDs, &old.Vips, &old.IPPortMappings, &old.HealthCheck}
 	guards, err := c.Where(old).Wait(ovsdb.WaitConditionEqual, new(0), old, fields...)
 	if err != nil {
 		return nil, err
@@ -633,7 +706,7 @@ func (c *OVNNbClient) resourceLoadBalancerVariableOps(reconciliation LoadBalance
 }
 
 func (c *OVNNbClient) resourceLoadBalancerAttachmentOps(rows map[string]*loadBalancerReconcileRow, desired []LoadBalancerDesiredState) ([]ovsdb.Operation, error) {
-	managed := make(map[string]struct{})
+	managed := make(set.Set[string])
 	for _, row := range rows {
 		if row.original != nil && (row.deleted || slices.ContainsFunc(desired, func(lb LoadBalancerDesiredState) bool { return lb.Config.Name == row.original.Name })) {
 			managed[row.original.UUID] = struct{}{}
@@ -667,7 +740,7 @@ func (c *OVNNbClient) resourceLoadBalancerAttachmentOps(rows map[string]*loadBal
 	return ops, nil
 }
 
-func resourceLoadBalancerAttachments(name string, current []string, managed map[string]struct{}, rows map[string]*loadBalancerReconcileRow, desired []LoadBalancerDesiredState, router bool) []string {
+func resourceLoadBalancerAttachments(name string, current []string, managed set.Set[string], rows map[string]*loadBalancerReconcileRow, desired []LoadBalancerDesiredState, router bool) []string {
 	uuids := slices.DeleteFunc(slices.Clone(current), func(uuid string) bool { _, ok := managed[uuid]; return ok })
 	for _, lb := range desired {
 		parents := lb.LogicalSwitches

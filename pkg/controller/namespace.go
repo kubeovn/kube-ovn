@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -91,9 +91,9 @@ func (c *Controller) enqueueUpdateNamespace(oldObj, newObj any) {
 			return
 		}
 
-		expectSubnetsSet := strset.New(expectSubnets...)
-		existSubnetsSet := strset.New(strings.Split(newNs.Annotations[util.LogicalSwitchAnnotation], ",")...)
-		if !expectSubnetsSet.IsEqual(existSubnetsSet) {
+		expectSubnetsSet := set.Of[string](expectSubnets...)
+		existSubnetsSet := set.Of[string](strings.Split(newNs.Annotations[util.LogicalSwitchAnnotation], ",")...)
+		if !expectSubnetsSet.Equal(existSubnetsSet) {
 			c.addNamespaceQueue.Add(newNs.Name)
 		}
 	}

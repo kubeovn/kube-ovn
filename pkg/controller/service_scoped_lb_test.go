@@ -2,20 +2,27 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
 	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
@@ -924,7 +931,8 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 	legacy := ctrl.GenVpcLoadBalancer(vpcName)
 	vpc := &kubeovnv1.Vpc{Name: vpcName, Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacy.TCPLoadBalancer, TCPSessionLoadBalancer: legacy.TCPSessLoadBalancer}}
 	for _, trafficClass := range []serviceLBTrafficClass{serviceLBInternalTraffic, serviceLBExternalTraffic} {
-		candidates := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, vpc, trafficClass)
+		candidates, err := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, vpc, trafficClass)
+		require.NoError(t, err)
 		for _, want := range []string{legacy.TCPLoadBalancer, legacy.TCPSessLoadBalancer, serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, trafficClass)} {
 			if !slices.Contains(candidates, want) {
 				t.Fatalf("migration candidates %v do not contain %q", candidates, want)
@@ -941,7 +949,9 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 	nonLegacy := vpc.DeepCopy()
 	nonLegacy.Status.TCPLoadBalancer = "svc-hash-tcp-external"
 	for _, trafficClass := range []serviceLBTrafficClass{serviceLBInternalTraffic, serviceLBExternalTraffic} {
-		if candidates := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, nonLegacy, trafficClass); slices.Contains(candidates, nonLegacy.Status.TCPLoadBalancer) {
+		candidates, err := ctrl.serviceLBMigrationCandidates(svc, corev1.ProtocolTCP, nonLegacy, trafficClass)
+		require.NoError(t, err)
+		if slices.Contains(candidates, nonLegacy.Status.TCPLoadBalancer) {
 			t.Fatalf("resource-scoped load balancer %q must not be treated as a legacy VPC load balancer: %v", nonLegacy.Status.TCPLoadBalancer, candidates)
 		}
 	}
@@ -955,7 +965,8 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 			TrafficDistribution: &trafficDistribution,
 		},
 	}
-	candidates := ctrl.serviceLBMigrationCandidates(templateService, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	candidates, err := ctrl.serviceLBMigrationCandidates(templateService, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	require.NoError(t, err)
 	for _, family := range []string{"ipv4", "ipv6"} {
 		want := serviceScopedLBNameForTrafficClassAndFamily(templateService, corev1.ProtocolTCP, serviceLBInternalTraffic, family)
 		if !slices.Contains(candidates, want) {
@@ -967,7 +978,8 @@ func TestServiceLBMigrationCandidates(t *testing.T) {
 		Namespace: "default", Name: "web", UID: types.UID("uid-dual-migrate"),
 		Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10", ClusterIPs: []string{"10.96.0.10", "fd00::10"}},
 	}
-	candidates = ctrl.serviceLBMigrationCandidates(dual, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	candidates, err = ctrl.serviceLBMigrationCandidates(dual, corev1.ProtocolTCP, vpc, serviceLBInternalTraffic)
+	require.NoError(t, err)
 	wantUnsuffixed := serviceScopedLBNameForTrafficClass(dual, corev1.ProtocolTCP, serviceLBInternalTraffic)
 	if !slices.Contains(candidates, wantUnsuffixed) {
 		t.Fatalf("non-template dual-stack migration candidates %v do not contain %q", candidates, wantUnsuffixed)
@@ -1001,12 +1013,13 @@ func TestDeleteServiceLBMigrationVIPSkipsMissingLoadBalancers(t *testing.T) {
 	current := serviceScopedLBNameForTrafficClassAndFamily(svc, corev1.ProtocolTCP, serviceLBInternalTraffic, "ipv4")
 	base := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBInternalTraffic)
 	ipv6 := serviceScopedLBNameForTrafficClassAndFamily(svc, corev1.ProtocolTCP, serviceLBInternalTraffic, "ipv6")
+	legacyRow := &ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer, ExternalIDs: map[string]string{}, Vips: map[string]string{"10.96.0.10:80": "10.0.0.2:8080"}, IPPortMappings: map[string]string{}}
 	gomock.InOrder(
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(legacy.TCPLoadBalancer).Return(true, nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerDeleteVip(legacy.TCPLoadBalancer, "10.96.0.10:80", true).Return(nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(legacy.TCPSessLoadBalancer).Return(false, nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(base).Return(false, nil),
-		fake.mockOvnClient.EXPECT().LoadBalancerExists(ipv6).Return(false, nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPLoadBalancer, true).Return(legacyRow, nil),
+		fake.mockOvnClient.EXPECT().DeleteLoadBalancerVIPsIfUnchanged(legacyRow, []string{"10.96.0.10:80"}).Return(nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPSessLoadBalancer, true).Return(nil, nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(base, true).Return(nil, nil),
+		fake.mockOvnClient.EXPECT().GetLoadBalancer(ipv6, true).Return(nil, nil),
 	)
 
 	if err := ctrl.deleteServiceLBMigrationVIP(svc, corev1.ProtocolTCP, current, "10.96.0.10:80", vpc, serviceLBInternalTraffic); err != nil {
@@ -1021,24 +1034,29 @@ func TestCleanupLegacyVpcLoadBalancersOnlyDeletesFixedEmptyLBs(t *testing.T) {
 	vpc := &kubeovnv1.Vpc{
 		Name: vpcName,
 		Status: kubeovnv1.VpcStatus{
-			TCPLoadBalancer: legacy.TCPLoadBalancer,
-			UDPLoadBalancer: "svc-hash-tcp-external",
+			TCPLoadBalancer:        legacy.TCPLoadBalancer,
+			UDPLoadBalancer:        "svc-hash-tcp-external",
+			TCPSessionLoadBalancer: legacy.TCPSessLoadBalancer,
+			UDPSessionLoadBalancer: legacy.UDPSessLoadBalancer,
+			SctpLoadBalancer:       legacy.SctpLoadBalancer,
 		},
 	}
 	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPLoadBalancer, true).Return(&ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer}, nil)
-	fake.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) error {
-		if !filter(&ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer}) {
-			t.Fatal("legacy fixed load balancer was not selected for deletion")
-		}
-		if filter(&ovnnb.LoadBalancer{Name: "svc-hash-tcp-external"}) {
-			t.Fatal("resource-scoped load balancer was selected as legacy")
-		}
-		return nil
-	})
+	empty := &ovnnb.LoadBalancer{Name: legacy.TCPLoadBalancer}
+	changed := &ovnnb.LoadBalancer{Name: legacy.SctpLoadBalancer}
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(empty.Name, true).Return(empty, nil)
+	fake.mockOvnClient.EXPECT().DeleteLoadBalancerIfUnchanged(empty).Return(true, nil)
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(changed.Name, true).Return(changed, nil)
+	fake.mockOvnClient.EXPECT().DeleteLoadBalancerIfUnchanged(changed).Return(false, nil)
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPSessLoadBalancer, true).Return(&ovnnb.LoadBalancer{
+		Name: legacy.TCPSessLoadBalancer, ExternalIDs: map[string]string{serviceLBOwnerKindID: "ovndnatrule"},
+	}, nil)
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.UDPSessLoadBalancer, true).Return(&ovnnb.LoadBalancer{
+		Name: legacy.UDPSessLoadBalancer, ExternalIDs: map[string]string{"vendor": "other"},
+	}, nil)
 
 	if err := fake.fakeController.cleanupLegacyVpcLoadBalancers(vpc); err != nil {
 		t.Fatal(err)
@@ -1050,9 +1068,32 @@ func TestCleanupLegacyVpcLoadBalancersOnlyDeletesFixedEmptyLBs(t *testing.T) {
 	if updated.Status.TCPLoadBalancer != "" {
 		t.Fatalf("legacy TCP load balancer status = %q, want empty", updated.Status.TCPLoadBalancer)
 	}
-	if updated.Status.UDPLoadBalancer != "svc-hash-tcp-external" {
-		t.Fatalf("non-legacy status field changed to %q", updated.Status.UDPLoadBalancer)
+	want := vpc.Status
+	want.TCPLoadBalancer = ""
+	if updated.Status.UDPLoadBalancer != want.UDPLoadBalancer ||
+		updated.Status.TCPSessionLoadBalancer != want.TCPSessionLoadBalancer ||
+		updated.Status.UDPSessionLoadBalancer != want.UDPSessionLoadBalancer ||
+		updated.Status.SctpLoadBalancer != want.SctpLoadBalancer {
+		t.Fatalf("cleanup changed a protected VPC status field: %+v", updated.Status)
 	}
+}
+
+func TestCleanupLegacyVpcLoadBalancersChecksVpcVersion(t *testing.T) {
+	const vpcName = "test-vpc"
+	fake := newFakeController(t)
+	ctrl := fake.fakeController
+	legacy := ctrl.GenVpcLoadBalancer(vpcName)
+	vpc := &kubeovnv1.Vpc{Name: vpcName, ResourceVersion: "7", Status: kubeovnv1.VpcStatus{TCPLoadBalancer: legacy.TCPLoadBalancer}}
+	client := kubeovnfake.NewSimpleClientset(vpc)
+	ctrl.config.KubeOvnClient = client
+	fake.mockOvnClient.EXPECT().GetLoadBalancer(legacy.TCPLoadBalancer, true).Return(nil, nil)
+	client.PrependReactor("patch", "vpcs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patch := action.(k8stesting.PatchAction)
+		require.Equal(t, "status", patch.GetSubresource())
+		require.JSONEq(t, `{"metadata":{"resourceVersion":"7"},"status":{"tcpLoadBalancer":""}}`, string(patch.GetPatch()))
+		return true, nil, apierrors.NewConflict(kubeovnv1.Resource("vpcs"), vpcName, errors.New("VPC changed"))
+	})
+	require.True(t, apierrors.IsConflict(ctrl.cleanupLegacyVpcLoadBalancers(vpc)))
 }
 
 func TestDeleteServiceScopedLoadBalancers(t *testing.T) {
@@ -1242,7 +1283,7 @@ func TestFinishServiceEndpointSliceReconcileDeletesFamilyScopedExternalLBsAfterI
 		service:           svc,
 		vpc:               &kubeovnv1.Vpc{},
 		vpcName:           util.DefaultVpc,
-		desiredScopedVIPs: make(map[string]map[string]struct{}),
+		desiredScopedVIPs: make(map[string]set.Set[string]),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1268,7 +1309,7 @@ func TestCleanupServiceScopedLBVIPs(t *testing.T) {
 	}}, nil)
 	fake.mockOvnClient.EXPECT().LoadBalancerDeleteVip(lbName, "10.96.0.10:81", true).Return(nil)
 	fake.mockOvnClient.EXPECT().LoadBalancerDeleteIPPortMapping(lbName, "10.96.0.10:81").Return(nil)
-	desired := map[string]map[string]struct{}{lbName: {"10.96.0.10:80": {}}}
+	desired := map[string]set.Set[string]{lbName: {"10.96.0.10:80": {}}}
 	if err := fake.fakeController.cleanupServiceScopedLBVIPs(svc, desired); err != nil {
 		t.Fatal(err)
 	}
@@ -1620,7 +1661,7 @@ func TestServiceScopedInternalLBFamilies(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("template dual-stack families = %v, want ipv4 and ipv6", got)
 	}
-	want := map[string]struct{}{"ipv4": {}, "ipv6": {}}
+	want := set.Set[string]{"ipv4": {}, "ipv6": {}}
 	for _, family := range got {
 		if _, ok := want[family]; !ok {
 			t.Fatalf("template dual-stack families = %v, unexpected %q", got, family)

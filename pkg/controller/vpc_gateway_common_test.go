@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,7 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
-	"k8s.io/utils/set"
+	"sigs.k8s.io/yaml"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnv1lister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
@@ -118,15 +120,48 @@ func TestOpenBFDDControlHardeningPatch(t *testing.T) {
 	}
 }
 
-func TestBFDDPodMonitorUsesSupervisorMetricsPort(t *testing.T) {
+func TestVpcEgressGatewayPodMonitorsMatchWorkload(t *testing.T) {
 	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("failed to get current filename")
-	}
-	monitorPath := filepath.Join(filepath.Dir(filename), "..", "..", "dist", "monitoring", "bfdd-monitor.yaml")
-	content, err := os.ReadFile(monitorPath)
-	if assert.NoError(t, err) {
-		assert.Contains(t, string(content), "port: "+vegBFDDMetricsPort)
+	require.True(t, ok)
+	monitorDir := filepath.Join(filepath.Dir(filename), "..", "..", "dist", "monitoring")
+
+	gw := observabilityTestGateway()
+	podSpec := &corev1.PodSpec{}
+	addVpcEgressGatewayObserver(podSpec, "kubeovn/kube-ovn:test", gw.Spec.Observability, vpcEgressObserverState{
+		enabled: true, configName: vpcEgressObserverResourceName(gw),
+	})
+	require.Len(t, podSpec.InitContainers, 1)
+	bfdd := genVpcEgressGatewayBFDDContainer("kubeovn/kube-ovn:test", "", 1000, 1000, 3, true)
+
+	for _, tt := range []struct {
+		file      string
+		container corev1.Container
+	}{
+		{file: "bfdd-monitor.yaml", container: bfdd},
+		{file: "vpc-egress-gateway-monitor.yaml", container: podSpec.InitContainers[0]},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			content, err := os.ReadFile(filepath.Join(monitorDir, tt.file))
+			require.NoError(t, err)
+			var monitor struct {
+				Spec struct {
+					Selector  metav1.LabelSelector `json:"selector"`
+					Endpoints []struct {
+						Port string `json:"port"`
+						Path string `json:"path"`
+					} `json:"podMetricsEndpoints"`
+				} `json:"spec"`
+			}
+			require.NoError(t, yaml.Unmarshal(content, &monitor))
+			selector, err := metav1.LabelSelectorAsSelector(&monitor.Spec.Selector)
+			require.NoError(t, err)
+			require.False(t, selector.Empty())
+			require.True(t, selector.Matches(labels.Set(vegWorkloadLabels(gw.Name))))
+			require.Len(t, tt.container.Ports, 1)
+			require.Len(t, monitor.Spec.Endpoints, 1)
+			require.Equal(t, tt.container.Ports[0].Name, monitor.Spec.Endpoints[0].Port)
+			require.Equal(t, "/metrics", monitor.Spec.Endpoints[0].Path)
+		})
 	}
 }
 
@@ -414,7 +449,7 @@ func TestReconcileGatewayBFD(t *testing.T) {
 
 	t.Run("no existing BFD sessions, create new", func(t *testing.T) {
 		m := new(mockOvnNbClient)
-		nextHops := set.New("10.0.1.10", "10.0.1.11")
+		nextHops := set.Of("10.0.1.10", "10.0.1.11")
 
 		m.On("FindBFD", externalIDs).Return([]ovnnb.BFD{}, nil)
 		m.On("CreateBFD", lrpName, "10.0.1.10", int(minTX), int(minRX), int(multiplier), externalIDs).Return(&ovnnb.BFD{UUID: "uuid-1", DstIP: "10.0.1.10"}, nil)
@@ -423,7 +458,7 @@ func TestReconcileGatewayBFD(t *testing.T) {
 		bfdIDs, bfdMap, staleBFDIDs, err := reconcileGatewayBFD(m, bfdIP, lrpName, nextHops, minTX, minRX, multiplier, externalIDs)
 
 		assert.NoError(t, err)
-		assert.True(t, bfdIDs.Equal(set.New("uuid-1", "uuid-2")))
+		assert.True(t, bfdIDs.Equal(set.Of("uuid-1", "uuid-2")))
 		assert.Equal(t, map[string]string{"10.0.1.10": "uuid-1", "10.0.1.11": "uuid-2"}, bfdMap)
 		assert.Equal(t, 0, staleBFDIDs.Len())
 		m.AssertExpectations(t)
@@ -431,7 +466,7 @@ func TestReconcileGatewayBFD(t *testing.T) {
 
 	t.Run("existing valid and stale BFD sessions", func(t *testing.T) {
 		m := new(mockOvnNbClient)
-		nextHops := set.New("10.0.1.10")
+		nextHops := set.Of("10.0.1.10")
 		existingBFDs := []ovnnb.BFD{
 			{UUID: "uuid-valid", DstIP: "10.0.1.10", LogicalPort: lrpName},
 			{UUID: "uuid-stale-ip", DstIP: "10.0.1.11", LogicalPort: lrpName},
@@ -443,15 +478,15 @@ func TestReconcileGatewayBFD(t *testing.T) {
 		bfdIDs, bfdMap, staleBFDIDs, err := reconcileGatewayBFD(m, bfdIP, lrpName, nextHops, minTX, minRX, multiplier, externalIDs)
 
 		assert.NoError(t, err)
-		assert.True(t, bfdIDs.Equal(set.New("uuid-valid")))
+		assert.True(t, bfdIDs.Equal(set.Of("uuid-valid")))
 		assert.Equal(t, map[string]string{"10.0.1.10": "uuid-valid"}, bfdMap)
-		assert.True(t, staleBFDIDs.Equal(set.New("uuid-stale-ip", "uuid-stale-port")))
+		assert.True(t, staleBFDIDs.Equal(set.Of("uuid-stale-ip", "uuid-stale-port")))
 		m.AssertExpectations(t)
 	})
 
 	t.Run("bfdIP is empty, disable BFD", func(t *testing.T) {
 		m := new(mockOvnNbClient)
-		nextHops := set.New("10.0.1.10")
+		nextHops := set.Of("10.0.1.10")
 		existingBFDs := []ovnnb.BFD{
 			{UUID: "uuid-any", DstIP: "10.0.1.10", LogicalPort: lrpName},
 		}
@@ -463,7 +498,7 @@ func TestReconcileGatewayBFD(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 0, bfdIDs.Len())
 		assert.Equal(t, 0, len(bfdMap))
-		assert.True(t, staleBFDIDs.Equal(set.New("uuid-any")))
+		assert.True(t, staleBFDIDs.Equal(set.Of("uuid-any")))
 		m.AssertExpectations(t)
 	})
 
@@ -479,7 +514,7 @@ func TestReconcileGatewayBFD(t *testing.T) {
 func TestCleanupStaleBFD(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		m := new(mockOvnNbClient)
-		staleIDs := set.New("uuid-1", "uuid-2")
+		staleIDs := set.Of("uuid-1", "uuid-2")
 
 		m.On("DeleteBFD", "uuid-1").Return(nil)
 		m.On("DeleteBFD", "uuid-2").Return(nil)
@@ -491,7 +526,7 @@ func TestCleanupStaleBFD(t *testing.T) {
 
 	t.Run("delete error", func(t *testing.T) {
 		m := new(mockOvnNbClient)
-		staleIDs := set.New("uuid-1")
+		staleIDs := set.Of("uuid-1")
 		m.On("DeleteBFD", "uuid-1").Return(errors.New("delete error"))
 
 		err := cleanupStaleBFD(m, staleIDs)
@@ -686,7 +721,7 @@ func TestReconcileNatGatewayPolicies(t *testing.T) {
 	externalIDs := map[string]string{"vendor": "kube-ovn", "af": "4"}
 	internalCIDRs := []string{"10.0.1.0/24"}
 	nextHops := map[string]string{"node1": "10.0.1.10"}
-	bfdIDs := set.New("bfd-uuid-1")
+	bfdIDs := set.Of("bfd-uuid-1")
 
 	t.Run("create new policy", func(t *testing.T) {
 		m.On("ListLogicalRouterPolicies", lrName, util.NatGatewayPolicyPriority, externalIDs, false).Return([]*ovnnb.LogicalRouterPolicy{}, nil).Once()

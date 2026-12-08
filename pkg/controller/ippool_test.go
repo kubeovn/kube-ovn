@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/set"
 
 	"github.com/stretchr/testify/require"
 
@@ -224,12 +224,12 @@ func TestCanonicalizeIPPoolEntries(t *testing.T) {
 func TestNormalizeAddressSetEntries(t *testing.T) {
 	t.Run("Standard OVN format", func(t *testing.T) {
 		result := util.NormalizeAddressSetEntries(`"10.0.0.1/32" "10.0.0.2/32"`)
-		require.Equal(t, set.New("10.0.0.1/32", "10.0.0.2/32"), result)
+		require.Equal(t, set.Of("10.0.0.1/32", "10.0.0.2/32"), result)
 	})
 
 	t.Run("Extra whitespace", func(t *testing.T) {
 		result := util.NormalizeAddressSetEntries(`  "10.0.0.1/32"   "10.0.0.2/32"  `)
-		require.Equal(t, set.New("10.0.0.1/32", "10.0.0.2/32"), result)
+		require.Equal(t, set.Of("10.0.0.1/32", "10.0.0.2/32"), result)
 	})
 
 	t.Run("Empty input", func(t *testing.T) {
@@ -239,12 +239,12 @@ func TestNormalizeAddressSetEntries(t *testing.T) {
 
 	t.Run("No quotes", func(t *testing.T) {
 		result := util.NormalizeAddressSetEntries("10.0.0.1/32 10.0.0.2/32")
-		require.Equal(t, set.New("10.0.0.1/32", "10.0.0.2/32"), result)
+		require.Equal(t, set.Of("10.0.0.1/32", "10.0.0.2/32"), result)
 	})
 
 	t.Run("Mixed formats", func(t *testing.T) {
 		result := util.NormalizeAddressSetEntries(`"192.168.1.0/24" "2001:db8::1/128"`)
-		require.Equal(t, set.New("192.168.1.0/24", "2001:db8::1/128"), result)
+		require.Equal(t, set.Of("192.168.1.0/24", "2001:db8::1/128"), result)
 	})
 }
 

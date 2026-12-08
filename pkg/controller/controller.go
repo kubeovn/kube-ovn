@@ -74,13 +74,13 @@ type Controller struct {
 	// Legacy workers leave it nil and retain their existing ownership path.
 	subnetRuntimeFence func(context.Context) error
 
-	ipam             *ovnipam.IPAM
-	namedPort        *NamedPort
-	anpPrioNameMap   map[int32]string
-	anpNamePrioMap   map[string]int32
-	bnpPrioNameMap   map[int32]string
-	bnpNamePrioMap   map[string]int32
-	priorityMapMutex sync.RWMutex
+	ipam              *ovnipam.IPAM
+	namedPort         *NamedPort
+	anpPrioNameMap    map[int32]string
+	anpNamePrioMap    map[string]int32
+	bnpPrioNameMap    map[int32]string
+	cnpPriorityByName map[string]cnpPriorityEntry
+	priorityMapMutex  sync.RWMutex
 
 	OVNNbClient ovs.NbClient
 	OVNSbClient ovs.SbClient
@@ -177,6 +177,7 @@ type Controller struct {
 	addSwitchLBRuleQueue    workqueue.TypedRateLimitingInterface[string]
 	updateSwitchLBRuleQueue workqueue.TypedRateLimitingInterface[*SwitchLBRuleInfo]
 	delSwitchLBRuleQueue    workqueue.TypedRateLimitingInterface[*SwitchLBRuleInfo]
+	switchLBRuleKeyMutex    keymutex.KeyMutex
 
 	vpcDNSLister           kubeovnlister.VpcDnsLister
 	vpcDNSSynced           cache.InformerSynced
@@ -632,6 +633,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		ippoolKeyMutex:          keymutex.NewHashed(numKeyLocks),
 
 		ipsLister:     ipInformer.Lister(),
+		ipIndexer:     ipInformer.Informer().GetIndexer(),
 		ipSynced:      ipInformer.Informer().HasSynced,
 		addIPQueue:    newTypedRateLimitingQueue[string]("AddIP", nil),
 		updateIPQueue: newTypedRateLimitingQueue[string]("UpdateIP", nil),
@@ -720,6 +722,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue[string]("UpdateEndpointSlice", nil),
 		priorityEndpointSliceQueue:    newTypedRateLimitingQueue[string]("PriorityUpdateEndpointSlice", nil),
 		epKeyMutex:                    keymutex.NewHashed(numKeyLocks),
+		switchLBRuleKeyMutex:          keymutex.NewHashed(numKeyLocks),
 
 		deploymentsLister:  deploymentInformer.Lister(),
 		deploymentsSynced:  deploymentInformer.Informer().HasSynced,
@@ -1251,7 +1254,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		controller.anpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
 		controller.anpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 		controller.bnpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
-		controller.bnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.cnpPriorityByName = make(map[string]cnpPriorityEntry, maxPriorityPerMap)
 	}
 
 	if config.EnableDNSNameResolver {
@@ -1354,6 +1357,10 @@ func (c *Controller) run(ctx context.Context, startRuntime RuntimeStarter) {
 
 	if err := c.syncNodeRoutes(); err != nil {
 		util.LogFatalAndExit(err, "failed to initialize node routes")
+	}
+
+	if err := c.reconcileIPSubnetLabels(context.Background()); err != nil {
+		util.LogFatalAndExit(err, "failed to reconcile IP subnet labels")
 	}
 
 	if !controllerRuntimeSubnetWriterEnabled(c.config) {

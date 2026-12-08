@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/exp/collection/set"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,9 +31,10 @@ type IPSetMetadata struct {
 type ipSet struct {
 	metadata IPSetMetadata
 	members  []string
+	preserve bool
 }
 
-type netlinkIPSets interface {
+type NetlinkIPSets interface {
 	IpsetCreate(string, string, netlink.IpsetCreateOptions) error
 	IpsetList(string) (*netlink.IPSetResult, error)
 	IpsetListAll() ([]netlink.IPSetResult, error)
@@ -49,21 +51,28 @@ type IPSets struct {
 	family    uint8
 	prefix    string
 	desired   map[string]ipSet
-	deletions map[string]struct{}
-	netlink   netlinkIPSets
+	deletions set.Set[string]
+	netlink   NetlinkIPSets
 }
 
 func NewIPSets(family int, prefix string) *IPSets {
+	return NewIPSetsWithNetlink(family, prefix, nil)
+}
+
+func NewIPSetsWithNetlink(family int, prefix string, nl NetlinkIPSets) *IPSets {
 	version := "4"
 	ipFamily := uint8(netlink.FAMILY_V4)
 	if family == netlink.FAMILY_V6 {
 		version = "6"
 		ipFamily = netlink.FAMILY_V6
 	}
+	if nl == nil {
+		nl = &netlink.Handle{}
+	}
 	return &IPSets{
 		family: ipFamily, prefix: prefix + version,
-		desired: make(map[string]ipSet), deletions: make(map[string]struct{}),
-		netlink: &netlink.Handle{},
+		desired: make(map[string]ipSet), deletions: make(set.Set[string]),
+		netlink: nl,
 	}
 }
 
@@ -75,6 +84,12 @@ func (s *IPSets) name(id string) string {
 func (s *IPSets) AddOrReplaceIPSet(metadata IPSetMetadata, members []string) {
 	name := s.name(metadata.SetID)
 	s.desired[name] = ipSet{metadata: metadata, members: slices.Clone(members)}
+	delete(s.deletions, name)
+}
+
+func (s *IPSets) PreserveIPSet(metadata IPSetMetadata) {
+	name := s.name(metadata.SetID)
+	s.desired[name] = ipSet{metadata: metadata, preserve: true}
 	delete(s.deletions, name)
 }
 
@@ -116,6 +131,22 @@ func (s *IPSets) ApplyUpdates() error {
 }
 
 func (s *IPSets) replace(name string, desired ipSet, current *netlink.IPSetResult) error {
+	if desired.preserve {
+		if current == nil {
+			options := netlink.IpsetCreateOptions{
+				Family: s.family, MaxElements: desired.metadata.MaxSize, Replace: true,
+			}
+			if err := s.netlink.IpsetCreate(name, desired.metadata.Type, options); err != nil {
+				return fmt.Errorf("create set: %w", err)
+			}
+			return nil
+		}
+		if current.TypeName != desired.metadata.Type || current.Family != s.family {
+			return fmt.Errorf("incompatible existing set: type %s, family %d", current.TypeName, current.Family)
+		}
+		return nil
+	}
+
 	entries, err := s.entries(desired)
 	if err != nil {
 		return err
@@ -174,7 +205,7 @@ func (s *IPSets) entries(desired ipSet) ([]netlink.IPSetEntry, error) {
 	if desired.metadata.Type != IPSetTypeHashIP && desired.metadata.Type != IPSetTypeHashNet {
 		return nil, fmt.Errorf("unsupported set type %q", desired.metadata.Type)
 	}
-	unique := make(map[netip.Prefix]struct{}, len(desired.members))
+	unique := make(set.Set[netip.Prefix], len(desired.members))
 	for _, member := range desired.members {
 		var prefix netip.Prefix
 		var err error
@@ -225,7 +256,7 @@ func equalEntries(a, b []netlink.IPSetEntry) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	members := make(map[string]struct{}, len(a))
+	members := make(set.Set[string], len(a))
 	for _, entry := range a {
 		members[entryKey(entry)] = struct{}{}
 	}

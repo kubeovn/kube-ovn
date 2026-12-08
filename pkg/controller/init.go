@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -559,7 +559,7 @@ func (c *Controller) InitIPAM() error {
 			continue
 		}
 		portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, provider)
-		if _, _, _, err = c.ipam.GetStaticAddress(vip.Name, portName, vip.Status.V4ip, &vip.Status.Mac, vip.Spec.Subnet, true); err != nil {
+		if _, _, _, err = c.ipam.GetStaticAddress(vip.Name, portName, util.GetStringIP(vip.Status.V4ip, vip.Status.V6ip), &vip.Status.Mac, vip.Spec.Subnet, true); err != nil {
 			klog.Errorf("failed to init ipam from vip cr %s: %v", vip.Name, err)
 		}
 	}
@@ -584,7 +584,7 @@ func (c *Controller) InitIPAM() error {
 		return err
 	}
 	for _, oeip := range oeips {
-		if _, _, _, err = c.ipam.GetStaticAddress(oeip.Name, oeip.Name, oeip.Status.V4Ip, &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
+		if _, _, _, err = c.ipam.GetStaticAddress(oeip.Name, oeip.Name, util.GetStringIP(oeip.Status.V4Ip, oeip.Status.V6Ip), &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
 			klog.Errorf("failed to init ipam from ovn eip cr %s: %v", oeip.Name, err)
 		}
 	}
@@ -752,7 +752,7 @@ func (c *Controller) syncIPCR() error {
 		klog.Errorf("failed to get vm lsps, %v", err)
 		return err
 	}
-	ipMap := strset.New(vmLsps...)
+	ipMap := set.Of[string](vmLsps...)
 	for _, ip := range ips {
 		if !ip.DeletionTimestamp.IsZero() {
 			klog.Infof("enqueue update for removing finalizer to delete ip %s", ip.Name)
@@ -761,7 +761,7 @@ func (c *Controller) syncIPCR() error {
 		}
 		changed := false
 		ip = ip.DeepCopy()
-		if ipMap.Has(ip.Name) && ip.Spec.PodType == "" {
+		if ipMap.Contains(ip.Name) && ip.Spec.PodType == "" {
 			ip.Spec.PodType = util.KindVirtualMachine
 			changed = true
 		}

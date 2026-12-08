@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
@@ -332,7 +333,7 @@ func (r *ProviderNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		pod := &cniPods.Items[i]
 		podsByNode[pod.Spec.NodeName] = pod
 	}
-	activeNodes := make(map[string]struct{}, len(nodes.Items))
+	activeNodes := make(set.Set[string], len(nodes.Items))
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		excluded, err := util.IsNodeExcludedFromProviderNetwork(node, providerNetwork)

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -81,7 +82,7 @@ func NewServiceCIDRStore(flagValue string) *ServiceCIDRStore {
 // usable baseline.
 // Caller must hold s.mu.
 func (s *ServiceCIDRStore) merged() []string {
-	seen := make(map[string]struct{}, len(s.fallback)+len(s.fromAPI)*2)
+	seen := make(set.Set[string], len(s.fallback)+len(s.fromAPI)*2)
 	out := make([]string, 0, len(s.fallback)+len(s.fromAPI)*2)
 	add := func(cidr string) {
 		cidr = strings.TrimSpace(cidr)

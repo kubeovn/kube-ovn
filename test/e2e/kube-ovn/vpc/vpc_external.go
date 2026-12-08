@@ -8,6 +8,7 @@ import (
 
 	"github.com/moby/moby/api/types/network"
 	"github.com/onsi/ginkgo/v2"
+	"golang.org/x/exp/collection/set"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -117,7 +118,7 @@ func countGWNodes(cs clientset.Interface, ignored ...string) int {
 	nodes, err := cs.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
 	framework.ExpectNoError(err)
 
-	skip := make(map[string]struct{}, len(ignored))
+	skip := make(set.Set[string], len(ignored))
 	for _, name := range ignored {
 		skip[name] = struct{}{}
 	}

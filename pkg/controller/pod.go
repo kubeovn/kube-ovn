@@ -15,7 +15,7 @@ import (
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-	"github.com/scylladb/go-set/strset"
+	"golang.org/x/exp/collection/set"
 	multustypes "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
@@ -39,7 +39,7 @@ import (
 type NamedPort struct {
 	mutex sync.RWMutex
 	// namespace -> port name -> protocol and number -> Pods
-	namedPortMap map[string]map[string]map[namedPortKey]*strset.Set
+	namedPortMap map[string]map[string]map[namedPortKey]set.Set[string]
 }
 
 type namedPortKey struct {
@@ -55,7 +55,7 @@ type namedPortRef struct {
 func NewNamedPort() *NamedPort {
 	return &NamedPort{
 		mutex:        sync.RWMutex{},
-		namedPortMap: map[string]map[string]map[namedPortKey]*strset.Set{},
+		namedPortMap: map[string]map[string]map[namedPortKey]set.Set[string]{},
 	}
 }
 
@@ -70,15 +70,15 @@ func (n *NamedPort) addNamedPortByPodLocked(pod *v1.Pod) {
 	podName := pod.Name
 	for ref := range namedPortsForPod(pod) {
 		if n.namedPortMap[ns] == nil {
-			n.namedPortMap[ns] = make(map[string]map[namedPortKey]*strset.Set)
+			n.namedPortMap[ns] = make(map[string]map[namedPortKey]set.Set[string])
 		}
 		if n.namedPortMap[ns][ref.name] == nil {
-			n.namedPortMap[ns][ref.name] = make(map[namedPortKey]*strset.Set)
+			n.namedPortMap[ns][ref.name] = make(map[namedPortKey]set.Set[string])
 		}
 		if n.namedPortMap[ns][ref.name][ref.namedPortKey] == nil {
-			n.namedPortMap[ns][ref.name][ref.namedPortKey] = strset.New()
+			n.namedPortMap[ns][ref.name][ref.namedPortKey] = set.Of[string]()
 		}
-		n.namedPortMap[ns][ref.name][ref.namedPortKey].Add(podName)
+		n.namedPortMap[ns][ref.name][ref.namedPortKey].Insert(podName)
 	}
 }
 
@@ -106,8 +106,8 @@ func (n *NamedPort) deleteNamedPortByPodLocked(namespace, podName string) {
 
 	for portName, variants := range nsPorts {
 		for key, pods := range variants {
-			pods.Remove(podName)
-			if pods.Size() == 0 {
+			pods.Delete(podName)
+			if pods.Len() == 0 {
 				delete(variants, key)
 			}
 		}
@@ -120,8 +120,8 @@ func (n *NamedPort) deleteNamedPortByPodLocked(namespace, podName string) {
 	}
 }
 
-func namedPortsForPod(pod *v1.Pod) map[namedPortRef]struct{} {
-	ports := make(map[namedPortRef]struct{})
+func namedPortsForPod(pod *v1.Pod) set.Set[namedPortRef] {
+	ports := make(set.Set[namedPortRef])
 	restartableInitContainers := make([]v1.Container, 0, len(pod.Spec.InitContainers))
 	for i := range pod.Spec.InitContainers {
 		if pod.Spec.InitContainers[i].RestartPolicy != nil &&
@@ -161,7 +161,7 @@ func (n *NamedPort) GetNamedPortByNs(namespace string) map[string]*util.NamedPor
 				continue
 			}
 			for key, pods := range variants {
-				result[name] = &util.NamedPortInfo{PortID: key.port, Protocol: string(key.protocol), Pods: pods.Copy()}
+				result[name] = &util.NamedPortInfo{PortID: key.port, Protocol: string(key.protocol), Pods: pods.Clone()}
 			}
 		}
 		return result
@@ -172,7 +172,7 @@ func (n *NamedPort) GetNamedPortByNs(namespace string) map[string]*util.NamedPor
 // getNamedPortVariantsByNs returns every protocol/port variant and a copy of
 // the Pods that expose it. Callers use this snapshot to build per-destination
 // NetworkPolicy port groups without holding the index lock during reconciliation.
-func (n *NamedPort) getNamedPortVariantsByNs(namespace string) map[string]map[namedPortKey]*strset.Set {
+func (n *NamedPort) getNamedPortVariantsByNs(namespace string) map[string]map[namedPortKey]set.Set[string] {
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
 
@@ -181,11 +181,11 @@ func (n *NamedPort) getNamedPortVariantsByNs(namespace string) map[string]map[na
 		return nil
 	}
 
-	result := make(map[string]map[namedPortKey]*strset.Set, len(nsPorts))
+	result := make(map[string]map[namedPortKey]set.Set[string], len(nsPorts))
 	for name, variants := range nsPorts {
-		result[name] = make(map[namedPortKey]*strset.Set, len(variants))
+		result[name] = make(map[namedPortKey]set.Set[string], len(variants))
 		for key, pods := range variants {
-			result[name][key] = pods.Copy()
+			result[name][key] = pods.Clone()
 		}
 	}
 	return result
@@ -557,7 +557,7 @@ func labelsForPodEvent(podLabels map[string]string) map[string]string {
 
 func podNetworkIPChanged(oldPod, newPod *v1.Pod) bool {
 	const ipAddressSuffix = ".kubernetes.io/ip_address"
-	providers := make(map[string]struct{})
+	providers := make(set.Set[string])
 	for _, pod := range []*v1.Pod{oldPod, newPod} {
 		for annotation := range pod.Annotations {
 			if provider, ok := strings.CutSuffix(annotation, ipAddressSuffix); ok {
@@ -817,7 +817,7 @@ func (c *Controller) reconcilePodDHCPOptions(pod *v1.Pod, podNets []*kubeovnNet)
 
 func (c *Controller) reconcilePodLayer2Forward(pod *v1.Pod, podNets, skipPodNets []*kubeovnNet) error {
 	podName := c.getNameByPod(pod)
-	skipProviders := make(map[string]struct{}, len(skipPodNets))
+	skipProviders := make(set.Set[string], len(skipPodNets))
 	for _, podNet := range skipPodNets {
 		skipProviders[podNet.ProviderName] = struct{}{}
 	}
@@ -1660,11 +1660,28 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				klog.Infof("skip clean ip CR %s", portName)
 				continue
 			}
+			stage = "getIPCR"
 			ipCR, err := c.ipsLister.Get(portName)
-			if err != nil {
-				if k8serrors.IsNotFound(err) {
+			if k8serrors.IsNotFound(err) {
+				if isStsPod || isVMPod {
 					continue
 				}
+				// Confirm the IP CR is absent before releasing the IPAM allocation.
+				ipCR, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(context.Background(), portName, metav1.GetOptions{})
+				if k8serrors.IsNotFound(err) {
+					// FIXME: Pod cleanup can free a same-name VIP's allocation through a shared
+					// NIC key, or a static reserved IP through shared owner and NIC keys.
+					// The existing IP CR cleanup path can also release VIP allocations and
+					// reserved IPs whose IP CRs have not yet been marked as reserved.
+					for _, subnetName := range c.ipam.ReleasePodAddressByNicIfOwned(podKey, portName) {
+						changed = true
+						released = append(released, fmt.Sprintf("ipam=%s subnet=%s", portName, subnetName))
+						c.enqueueSubnetStatus(subnetName, "Pod")
+					}
+					continue
+				}
+			}
+			if err != nil {
 				klog.Errorf("failed to get ip %s, %v", portName, err)
 				return err
 			}
@@ -1828,10 +1845,10 @@ type stalePodNetworkState struct {
 	details             []string
 }
 
-func collectStalePodNetworkState(pod *v1.Pod, podName string, targetPorts *strset.Set, ports []ovnnb.LogicalSwitchPort) stalePodNetworkState {
+func collectStalePodNetworkState(pod *v1.Pod, podName string, targetPorts set.Set[string], ports []ovnnb.LogicalSwitchPort) stalePodNetworkState {
 	state := stalePodNetworkState{subnetsByPort: make(map[string]string)}
 	for _, port := range ports {
-		if targetPorts.Has(port.Name) {
+		if targetPorts.Contains(port.Name) {
 			continue
 		}
 		state.ports = append(state.ports, port.Name)
@@ -1853,13 +1870,13 @@ func collectStalePodNetworkState(pod *v1.Pod, podName string, targetPorts *strse
 func (c *Controller) syncKubeOvnNet(pod *v1.Pod, podNets []*kubeovnNet) (*v1.Pod, string, error) {
 	podName := c.getNameByPod(pod)
 	key := cache.NewObjectName(pod.Namespace, podName).String()
-	targetPortNameList := strset.NewWithSize(len(podNets))
+	targetPortNameList := make(set.Set[string], len(podNets))
 	annotationsNeedToAdd := make(map[string]string)
 	changedPodNets := []*kubeovnNet{}
 
 	for _, podNet := range podNets {
 		portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
-		targetPortNameList.Add(portName)
+		targetPortNameList.Insert(portName)
 		changed := false
 		if podNet.IPRequest != "" && pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] != podNet.IPRequest {
 			klog.Infof("pod %s/%s use custom IP %s for provider %s", pod.Namespace, pod.Name, podNet.IPRequest, podNet.ProviderName)
