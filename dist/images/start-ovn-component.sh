@@ -13,6 +13,8 @@ esac
 
 # shellcheck disable=SC1091
 source /kube-ovn/start-db.sh
+# shellcheck disable=SC1091
+source /kube-ovn/ovn-db-runtime.sh
 
 ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
 nb_unix_db=unix:/var/run/ovn/ovnnb_db.sock
@@ -97,13 +99,6 @@ function start_database {
         initialize_globals=true
     fi
 
-    # A component container can be restarted while the shared process
-    # namespace still contains the previous ovsdb-server. Stop that instance
-    # before creating a new listener, otherwise a stale plaintext listener can
-    # occupy the client port and make the configured TLS listener fail.
-    local stop_command="stop_${db_type}_ovsdb"
-    "$ovn_ctl" "$stop_command" >/dev/null 2>&1 || true
-
     echo "starting ${db_name} with component-local lifecycle"
     # shellcheck disable=SC2086
     "$ovn_ctl" $args "start_${db_type}_ovsdb" -- \
@@ -137,26 +132,6 @@ function start_database {
     fi
 }
 
-function wait_for_local_process {
-    local status_command="$1"
-    echo "waiting for ${component} process"
-    for _ in {1..60}; do
-        if "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
-            break
-        fi
-        sleep 1
-    done
-    if ! "$ovn_ctl" "$status_command" >/dev/null 2>&1; then
-        echo "${component} process did not become ready" >&2
-        exit 1
-    fi
-    while "$ovn_ctl" "$status_command" >/dev/null 2>&1; do
-        sleep 5
-    done
-    echo "${component} process exited" >&2
-    exit 1
-}
-
 function wait_for_databases {
     # The databases share the runtime directory with northd. Use their local
     # sockets so startup does not depend on client listeners or DNS search paths.
@@ -168,19 +143,15 @@ function wait_for_databases {
 }
 
 case "$component" in
-nb)
-    ovn_db_pre_start nb
-    start_database nb
+nb|sb)
+    db_socket="/var/run/ovn/ovn${component}_db.ctl"
+    db_pidfile="/var/run/ovn/ovn${component}_db.pid"
+    prepare_database_runtime "$db_socket" "$db_pidfile"
+    ovn_db_pre_start "$component"
+    start_database "$component"
     chmod 600 /etc/ovn/* 2>/dev/null || true
-    ovn-appctl -t /var/run/ovn/ovnnb_db.ctl ovsdb-server/memory-trim-on-compaction on || true
-    wait_for_local_process status_ovnnb
-    ;;
-sb)
-    ovn_db_pre_start sb
-    start_database sb
-    chmod 600 /etc/ovn/* 2>/dev/null || true
-    ovn-appctl -t /var/run/ovn/ovnsb_db.ctl ovsdb-server/memory-trim-on-compaction on || true
-    wait_for_local_process status_ovnsb
+    ovn-appctl -t "$db_socket" ovsdb-server/memory-trim-on-compaction on || true
+    wait_for_local_process "$component" database_pidfile "$db_pidfile" running
     ;;
 northd)
     wait_for_databases
@@ -195,7 +166,7 @@ northd)
     fi
     # shellcheck disable=SC2086
     "$ovn_ctl" $northd_args start_northd
-    wait_for_local_process status_northd
+    wait_for_local_process northd "$ovn_ctl" status_northd
     ;;
 manager)
     chmod 600 /etc/ovn/* 2>/dev/null || true
