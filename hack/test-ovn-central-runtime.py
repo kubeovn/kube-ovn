@@ -16,9 +16,10 @@ IMAGES = Path(__file__).resolve().parents[1] / "dist/images"
 class CentralRuntimeTest(unittest.TestCase):
     def test_standalone_startup_preserves_node_runtime(self):
         for ssl in ("false", "true"):
+            # Keep the paths short for Unix sockets and safe for the shell fixtures.
             with (
                 self.subTest(ssl=ssl),
-                tempfile.TemporaryDirectory(prefix="ovn-central-") as tmp,
+                tempfile.TemporaryDirectory(prefix="ovn-central-", dir="/tmp") as tmp,
                 ExitStack() as sockets,
             ):
                 db, runtime, binaries = (Path(tmp) / name for name in ("db", "run", "bin"))
