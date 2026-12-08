@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -127,6 +129,7 @@ func TestHandleAddSuccessEvent(t *testing.T) {
 	pod := &v1.Pod{
 		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
 		Annotations: map[string]string{
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
 			fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     ip,
 			fmt.Sprintf(util.CidrAnnotationTemplate, provider):          "10.0.0.0/24",
 			fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    mac,
@@ -153,6 +156,66 @@ func TestHandleAddSuccessEvent(t *testing.T) {
 	require.Same(t, pod, event.object)
 	for _, part := range []string{"subnet=" + subnet, "ip=" + ip, "mac=" + mac, "provider=" + provider, "interface=net1", "node=node-a"} {
 		require.Contains(t, event.message, part)
+	}
+}
+
+func TestHandleAddWaitsForNetworkAllocation(t *testing.T) {
+	const (
+		attachment = "attachnet.default.ovn"
+		ip         = "2001:db8::2"
+		cidr       = "2001:db8::/64"
+	)
+	for _, tc := range []struct {
+		name, provider, ifName, annotationProvider, wantError string
+		annotations                                           map[string]string
+	}{
+		{
+			name: "static IP without controller data", provider: util.OvnProvider, ifName: "eth0", annotationProvider: util.OvnProvider,
+			wantError: "no address allocated",
+		},
+		{
+			name: "interface requires its own allocation", provider: attachment, ifName: "net1", annotationProvider: attachment + ".net1",
+			annotations: map[string]string{
+				fmt.Sprintf(util.AllocatedAnnotationTemplate, attachment):    "true",
+				fmt.Sprintf(util.CidrAnnotationTemplate, attachment+".net1"): cidr,
+			},
+			wantError: "no address allocated",
+		},
+		{
+			name: "invalid allocated network", provider: util.OvnProvider, ifName: "eth0", annotationProvider: util.OvnProvider,
+			annotations: map[string]string{
+				fmt.Sprintf(util.AllocatedAnnotationTemplate, util.OvnProvider): "true",
+				util.CidrAnnotation:       cidr,
+				util.MacAddressAnnotation: "invalid",
+			},
+			wantError: "invalid network annotations",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: tc.annotations}
+				if pod.Annotations == nil {
+					pod.Annotations = map[string]string{}
+				}
+				pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, tc.annotationProvider)] = ip
+				subnet := &kubeovnv1.Subnet{Name: "subnet", Spec: kubeovnv1.SubnetSpec{Provider: tc.provider, CIDRBlock: cidr}}
+				recorder := &cniEventRecorder{}
+				handler := cniEventTestHandler(t, pod, subnet, recorder)
+				client := kubeovnfake.NewSimpleClientset()
+				handler.KubeOvnClient = client
+
+				start := time.Now()
+				response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+					CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+					Provider: tc.provider, IfName: tc.ifName,
+				})
+				require.GreaterOrEqual(t, time.Since(start), time.Second)
+				require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+				require.Contains(t, response.Body.String(), tc.wantError)
+				require.Contains(t, requireSingleCNIEvent(t, recorder).message, "stage=wait-address")
+				require.Empty(t, client.Actions())
+			})
+		})
 	}
 }
 

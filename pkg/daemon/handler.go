@@ -146,6 +146,21 @@ func logicalSwitchAnnotation(annotations map[string]string, provider, ifName str
 	return annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)]
 }
 
+func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfName bool) (string, error) {
+	ip := util.GetAnnotationWithIfNameOverride(pod.Annotations, provider, ifName, util.IPAddressAnnotationTemplate, appendIfName)
+	allocated := util.GetAnnotationWithIfNameOverride(pod.Annotations, provider, ifName, util.AllocatedAnnotationTemplate, appendIfName)
+	// A static IP can appear before the controller publishes the allocation.
+	if allocated != "true" || ip == "" {
+		klog.Infof("wait address for pod %s/%s provider %s", pod.Namespace, pod.Name, provider)
+		return "", fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, provider)
+	}
+	if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
+		klog.Errorf("validate pod %s/%s failed, %v", pod.Namespace, pod.Name, err)
+		return "", fmt.Errorf("invalid network annotations for pod %s/%s provider %s: %w", pod.Namespace, pod.Name, provider, err)
+	}
+	return ip, nil
+}
+
 func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Response) {
 	podRequest := request.CniRequest{}
 	if err := req.ReadEntity(&podRequest); err != nil {
@@ -178,7 +193,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 	var routes []request.Route
 	var isDefaultRoute, noIPAM bool
 	var pod *v1.Pod
-	var err error
+	var err, allocationErr error
 
 	providerWithIfName := fmt.Sprintf("%s.%s", podRequest.Provider, podRequest.IfName)
 	var appendIfName bool
@@ -212,20 +227,10 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			appendIfName = true
 		}
 
-		ip = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName)
-		if ip == "" {
-			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
-			// wait controller assign an address
+		ip, allocationErr = podNetworkAllocationForCNI(pod, podRequest.Provider, podRequest.IfName, appendIfName)
+		if allocationErr != nil {
 			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
-			time.Sleep(1 * time.Second)
-			continue
-		}
-
-		if err := util.ValidatePodNetwork(pod.Annotations); err != nil {
-			klog.Errorf("validate pod %s/%s failed, %v", podRequest.PodNamespace, podRequest.PodName, err)
-			// wait controller assign an address
-			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
-			time.Sleep(1 * time.Second)
+			time.Sleep(time.Second)
 			continue
 		}
 
@@ -312,11 +317,10 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		break
 	}
 
-	if util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName) == "" {
-		err := fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, podRequest.Provider)
-		klog.Error(err)
-		recordFailure("wait-address", err)
-		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()}); err != nil {
+	if allocationErr != nil {
+		klog.Error(allocationErr)
+		recordFailure("wait-address", allocationErr)
+		if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: allocationErr.Error()}); err != nil {
 			klog.Errorf("failed to write response, %v", err)
 		}
 		return
