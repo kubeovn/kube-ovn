@@ -417,6 +417,14 @@ func GetIPAddrWithHostMask(ip, cidr string) (string, error) {
 	return getIPAddrWithMask(ip, cidr, true)
 }
 
+func getCIDRMask(cidr string) (string, error) {
+	_, mask, ok := strings.Cut(cidr, "/")
+	if !ok || mask == "" || strings.Contains(mask, "/") {
+		return "", fmt.Errorf("invalid CIDR %q", cidr)
+	}
+	return mask, nil
+}
+
 func getIPAddrWithMask(ip, cidr string, hostMask bool) (string, error) {
 	var ipAddr string
 	ips := strings.Split(ip, ",")
@@ -424,7 +432,14 @@ func getIPAddrWithMask(ip, cidr string, hostMask bool) (string, error) {
 		cidrBlocks := strings.Split(cidr, ",")
 		if len(cidrBlocks) == 2 {
 			if len(ips) == 2 {
-				v4Mask, v6Mask := strings.Split(cidrBlocks[0], "/")[1], strings.Split(cidrBlocks[1], "/")[1]
+				v4Mask, err := getCIDRMask(cidrBlocks[0])
+				if err != nil {
+					return "", err
+				}
+				v6Mask, err := getCIDRMask(cidrBlocks[1])
+				if err != nil {
+					return "", err
+				}
 				if hostMask {
 					v4Mask, v6Mask = "32", "128"
 				}
@@ -439,7 +454,10 @@ func getIPAddrWithMask(ip, cidr string, hostMask bool) (string, error) {
 		}
 	} else {
 		if len(ips) == 1 {
-			mask := strings.Split(cidr, "/")[1]
+			mask, err := getCIDRMask(cidr)
+			if err != nil {
+				return "", err
+			}
 			if hostMask {
 				if CheckProtocol(ip) == kubeovnv1.ProtocolIPv6 {
 					mask = "128"
@@ -492,9 +510,9 @@ func GetIPAddrWithMaskForCNIHostMask(ip, cidr string, hostMask bool) (string, bo
 			default:
 				return "", false, fmt.Errorf("invalid ip %s", ip)
 			}
-			_, mask, ok := strings.Cut(cidrBlock, "/")
-			if !ok || mask == "" {
-				return "", false, fmt.Errorf("invalid cidr %s", cidrBlock)
+			mask, err := getCIDRMask(cidrBlock)
+			if err != nil {
+				return "", false, err
 			}
 			if hostMask {
 				if CheckProtocol(ip) == kubeovnv1.ProtocolIPv6 {
