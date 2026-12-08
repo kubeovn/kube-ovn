@@ -41,10 +41,13 @@ class CentralRuntimeTest(unittest.TestCase):
                         shutil.copyfile(IMAGES / name, binaries / name)
                 for name in ("ovn-nbctl", "ovn-sbctl", "ovn-appctl", "kube-ovn-leader-checker"):
                     (binaries / name).symlink_to(shutil.which("true"))
+                (binaries / "kube-ovn-tls-reload.sh").write_text("exit 0\n")
                 (binaries / "ovs-lib").touch()
+                runtime_at_restart = Path(tmp) / "runtime-at-restart"
                 ovn_ctl = binaries / "ovn-ctl"
                 ovn_ctl.write_text('''#!/usr/bin/env bash
 if [[ "${*: -1}" == restart_northd ]]; then
+    printf '%s\\n' "$TEST_RUN_DIR"/* > "$TEST_RUNTIME_AT_RESTART"
     touch "$TEST_DB_DIR/ovnnb_db.db" "$TEST_DB_DIR/ovnsb_db.db"
     echo restart_northd
 fi
@@ -61,15 +64,19 @@ fi
                 }.items():
                     script = script.replace(original, replacement)
                 env = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}", TEST_DB_DIR=str(db),
+                           TEST_RUN_DIR=str(runtime), TEST_RUNTIME_AT_RESTART=str(runtime_at_restart),
                            NODE_IPS="", POD_IP="192.0.2.1", ENABLE_SSL=ssl, OVN_CENTRAL_COMPONENT="all")
                 result = subprocess.run(["bash", "-s"], input=script, env=env,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, "")
                 self.assertIn("restart_northd", result.stdout)
                 self.assertTrue(node_pid.exists(), "Central removed the node controller PID file")
                 self.assertEqual(node_pid.read_text(), "202\n")
                 self.assertTrue(node_socket.is_socket(), "Central removed the node controller socket")
                 self.assertEqual({path.name for path in runtime.iterdir()}, {node_pid.name, node_socket.name})
+                self.assertCountEqual(runtime_at_restart.read_text().splitlines(), [str(node_pid), str(node_socket)],
+                                      "Only node runtime files should remain when northd restarts")
 
 
 if __name__ == "__main__":
