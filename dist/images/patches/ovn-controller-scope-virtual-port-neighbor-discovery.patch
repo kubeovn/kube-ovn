@@ -6,11 +6,43 @@ Subject: [PATCH] ovn-controller: scope virtual port neighbor discovery
 Use the localnet copy for remote parents when the source chassis
 has a localnet patch port. Keep tunnel delivery on chassis without
 a mapping, and never redirect the copy for an unmapped localnet to
-a different mapped network.
+a different mapped network. Advertise support to northd.
 
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
 
+diff --git a/controller/chassis.c b/controller/chassis.c
+index 426b99b..8dd37f1 100644
+--- a/controller/chassis.c
++++ b/controller/chassis.c
+@@ -428,6 +428,7 @@ chassis_build_other_config(const struct ovs_chassis_cfg *ovs_cfg,
+     smap_replace(config, OVN_FEATURE_CT_LABEL_FLUSH,
+                  ovs_cfg->ct_label_flush ? "true" :"false");
+     smap_replace(config, OVN_FEATURE_CT_STATE_SAVE, "true");
++    smap_replace(config, OVN_FEATURE_VIP_REQUEST_LOCALNET, "true");
+ }
+
+ /*
+@@ -613,6 +614,11 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
+         return true;
+     }
+
++    if (!smap_get_bool(&chassis_rec->other_config, OVN_FEATURE_VIP_REQUEST_LOCALNET,
++                       false)) {
++        return true;
++    }
++
+     if (!smap_get_bool(&chassis_rec->other_config, OVN_FEATURE_CT_STATE_SAVE,
+                        false)) {
+         return true;
+@@ -803,6 +809,7 @@ update_supported_sset(struct sset *supported)
+     sset_add(supported, OVN_FEATURE_CT_NEXT_ZONE);
+     sset_add(supported, OVN_FEATURE_CT_LABEL_FLUSH);
+     sset_add(supported, OVN_FEATURE_CT_STATE_SAVE);
++    sset_add(supported, OVN_FEATURE_VIP_REQUEST_LOCALNET);
+ }
+
+ static void
 diff --git a/controller/physical.c b/controller/physical.c
 index 7975515..a4a3f70 100644
 --- a/controller/physical.c
@@ -57,6 +89,18 @@ index 7975515..a4a3f70 100644
          enforce_tunneling_for_multichassis_ports(ld, binding, type,
                                                   ctx, flow_table);
 
+diff --git a/include/ovn/features.h b/include/ovn/features.h
+index 3caeaea..c7a4c10 100644
+--- a/include/ovn/features.h
++++ b/include/ovn/features.h
+@@ -30,6 +30,7 @@
+ #define OVN_FEATURE_CT_NEXT_ZONE "ct-next-zone"
+ #define OVN_FEATURE_CT_LABEL_FLUSH "ct-label-flush"
+ #define OVN_FEATURE_CT_STATE_SAVE "ct-state-save"
++#define OVN_FEATURE_VIP_REQUEST_LOCALNET "vip-request-localnet"
+
+ /* DEPRACATED: The following features can be removed
+  * after the next LTS version release. */
 diff --git a/include/ovn/logical-fields.h b/include/ovn/logical-fields.h
 index 3c0fb22..17c19b0 100644
 --- a/include/ovn/logical-fields.h

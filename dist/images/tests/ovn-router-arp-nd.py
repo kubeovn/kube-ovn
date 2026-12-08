@@ -33,7 +33,8 @@ def neighborSolicitation(target, source="2001:db8:1::1", port="localnet.ext",
 
 
 def createTopology(nb, sb):
-    sb("chassis-add", "gw", "geneve", "192.0.2.10")
+    sb("chassis-add", "gw", "geneve", "192.0.2.10", "--",
+       "set", "Chassis", "gw", "other_config:vip-request-localnet=true")
     nb("ls-add", "ext", "--", "lsp-add", "ext", "localnet.ext", "--",
        "lsp-set-type", "localnet.ext", "localnet", "--",
        "lsp-set-addresses", "localnet.ext", "unknown", "--",
@@ -209,6 +210,28 @@ def checkVirtualRouterPrecedence(nb, sb):
     print("PASS: router-owned addresses retain higher priority than a virtual VIP", flush=True)
 
 
+def checkVirtualChassisCompatibility(nb, sb, trace):
+    address = "192.0.2.210"
+    packet = arp(address, "192.0.2.40", "requester", "00:00:00:00:04:04")
+    addVirtualPort(nb, "compat", address, "parent")
+
+    for supported in (True, False, True):
+        if supported:
+            sb("set", "Chassis", "gw", "other_config:vip-request-localnet=true")
+        else:
+            sb("remove", "Chassis", "gw", "other_config", "vip-request-localnet")
+        nb("--wait=sb", "sync")
+        output = trace(packet)
+        usesUnknownGroup = 'outport = "_MC_unknown";' in output
+        if usesUnknownGroup == supported:
+            raise AssertionError(f"Unexpected VIP delivery with chassis support={supported}:\n{output}")
+        actual = re.findall(r'/\* output to "([^"]+)"', output)
+        if sorted(actual) != ["localnet.ext", "parent"]:
+            raise AssertionError(f"Unexpected VIP recipients with chassis support={supported}: {actual}")
+    nb("--wait=sb", "lsp-del", "compat")
+    print("PASS: VIP delivery transitions between legacy and localnet-aware chassis", flush=True)
+
+
 def runTest(directory):
     directory = Path(directory)
     env = dict(os.environ, OVN_RUNDIR=str(directory), OVS_RUNDIR=str(directory))
@@ -255,6 +278,7 @@ def runTest(directory):
         createTopology(nb, sb)
         checkVirtualPorts(nb, trace)
         checkVirtualRouterPrecedence(nb, sb)
+        checkVirtualChassisCompatibility(nb, sb, trace)
         checkFlooding(nb, trace)
     except Exception as error:
         if isinstance(error, subprocess.CalledProcessError):
