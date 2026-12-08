@@ -171,7 +171,7 @@ var _ = framework.SerialDescribe("[group:pod]", func() {
 	})
 
 	framework.ConformanceIt("should install custom routes via an on-link next hop", func() {
-		f.SkipVersionPriorTo(1, 18, "On-link custom route dependencies are supported since v1.18")
+		f.SkipVersionPriorTo(1, 17, "This test requires Kube-OVN v1.17 or later")
 		if !f.HasIPv4() {
 			ginkgo.Skip("This test requires IPv4")
 		}

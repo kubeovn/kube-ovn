@@ -601,7 +601,7 @@ var _ = framework.SerialDescribe("[group:multus]", func() {
 			routes = append(routes, request.Route{Destination: ipv6RouteDst, Gateway: ipv6RouteGw})
 		}
 		var dependentRoutes []request.Route
-		if !f.VersionPriorTo(1, 18) {
+		if !f.VersionPriorTo(1, 17) {
 			if f.HasIPv4() {
 				dependentRoutes = append(dependentRoutes,
 					request.Route{Destination: "198.18.0.0/24"},
