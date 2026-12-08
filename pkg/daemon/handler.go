@@ -187,17 +187,6 @@ func appendIfNameForAnnotations(annotations map[string]string, provider, ifName 
 	return false
 }
 
-// isMacOnlyAllocation reports whether the controller allocated only a MAC address
-// for the given provider/interface (BYO-DHCP / external DHCP on an underlay subnet
-// without a CIDR): the pod is marked allocated and has a MAC, but no IP or CIDR.
-// Such NICs must not block on the address/route wait loops in handleAdd.
-func isMacOnlyAllocation(annotations map[string]string, provider, ifName string, appendIfName bool) bool {
-	return util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.IPAddressAnnotationTemplate, appendIfName) == "" &&
-		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.AllocatedAnnotationTemplate, appendIfName) == "true" &&
-		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.MacAddressAnnotationTemplate, appendIfName) != "" &&
-		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.CidrAnnotationTemplate, appendIfName) == ""
-}
-
 func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Response) {
 	podRequest := request.CniRequest{}
 	if err := req.ReadEntity(&podRequest); err != nil {
@@ -232,7 +221,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 	var gatewayCheckMode int
 	var macAddr, ip, ipAddr, cidr, gw, subnet, ingress, egress, ingressBurst, egressBurst, providerNetwork, ifName, nicType, podNicName, vmName, latency, limit, loss, jitter, u2oInterconnectionIP, oldPodName string
 	var routes []request.Route
-	var isDefaultRoute, noIPAM, macOnly, routedSubnet bool
+	var addressReady, isDefaultRoute, noIPAM, macOnly, routedSubnet bool
 	var pod *v1.Pod
 	var err error
 
@@ -274,12 +263,14 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		}
 
 		ip = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName)
-		// MAC-only mode (BYO-DHCP / external DHCP): for an underlay subnet without a CIDR,
-		// the controller allocates only a MAC address, leaving the IP and CIDR annotations
-		// empty while still marking the pod as allocated. Such pods must not block on the
-		// address/route wait loops below.
-		macOnly = isMacOnlyAllocation(pod.Annotations, podRequest.Provider, podRequest.IfName, appendIfName)
-		if ip == "" && !macOnly {
+		cidr = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.CidrAnnotationTemplate, appendIfName)
+		allocated := util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.AllocatedAnnotationTemplate, appendIfName) == "true"
+		// A static IP annotation can be present before the controller publishes the allocation.
+		// For external DHCP, a completed allocation can contain only a MAC address.
+		macOnly = allocated && ip == "" && cidr == "" &&
+			util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.MacAddressAnnotationTemplate, appendIfName) != ""
+		addressReady = allocated && (ip != "" || macOnly)
+		if !addressReady {
 			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
 			// wait controller assign an address
 			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
@@ -295,7 +286,6 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			continue
 		}
 
-		cidr = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.CidrAnnotationTemplate, appendIfName)
 		gw = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.GatewayAnnotationTemplate, appendIfName)
 		subnet = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.LogicalSwitchAnnotationTemplate, appendIfName)
 		ingress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IngressRateAnnotationTemplate, appendIfName)
@@ -387,7 +377,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		break
 	}
 
-	if !macOnly && util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName) == "" {
+	if !addressReady {
 		err := fmt.Errorf("no address allocated to pod %s/%s provider %s, please see kube-ovn-controller logs to find errors", pod.Namespace, pod.Name, podRequest.Provider)
 		klog.Error(err)
 		recordFailure("wait-address", err)

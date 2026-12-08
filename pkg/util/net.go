@@ -424,7 +424,11 @@ func getIPAddrWithMask(ip, cidr string, hostMask bool) (string, error) {
 		cidrBlocks := strings.Split(cidr, ",")
 		if len(cidrBlocks) == 2 {
 			if len(ips) == 2 {
-				v4Mask, v6Mask := strings.Split(cidrBlocks[0], "/")[1], strings.Split(cidrBlocks[1], "/")[1]
+				_, v4Mask, v4OK := strings.Cut(cidrBlocks[0], "/")
+				_, v6Mask, v6OK := strings.Cut(cidrBlocks[1], "/")
+				if !v4OK || !v6OK || v4Mask == "" || v6Mask == "" {
+					return "", fmt.Errorf("invalid dual-stack CIDR %q", cidr)
+				}
 				if hostMask {
 					v4Mask, v6Mask = "32", "128"
 				}
@@ -439,7 +443,10 @@ func getIPAddrWithMask(ip, cidr string, hostMask bool) (string, error) {
 		}
 	} else {
 		if len(ips) == 1 {
-			mask := strings.Split(cidr, "/")[1]
+			_, mask, ok := strings.Cut(cidr, "/")
+			if !ok || mask == "" {
+				return "", fmt.Errorf("invalid CIDR %q", cidr)
+			}
 			if hostMask {
 				if CheckProtocol(ip) == kubeovnv1.ProtocolIPv6 {
 					mask = "128"

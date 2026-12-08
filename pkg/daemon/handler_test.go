@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/stretchr/testify/require"
@@ -127,6 +129,7 @@ func TestHandleAddPrepareOnlyReturnsPlanWithoutExecutingHostNetworking(t *testin
 	pod := &v1.Pod{
 		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
 		Annotations: map[string]string{
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
 			fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     "10.0.0.2",
 			fmt.Sprintf(util.CidrAnnotationTemplate, provider):          "10.0.0.0/24",
 			fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    "00:00:00:00:00:02",
@@ -163,6 +166,95 @@ func TestHandleAddPrepareOnlyReturnsPlanWithoutExecutingHostNetworking(t *testin
 	require.Contains(t, response.Body.String(), "terminating")
 }
 
+func TestHandleAddWaitsForStaticIPAllocation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allocated bool
+	}{
+		{name: "allocation arrives", allocated: true},
+		{name: "allocation times out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					provider   = "macvlan.default"
+					ifName     = "net1"
+					attachment = provider + "." + ifName
+					ip         = "2001:db8::2"
+				)
+				pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: map[string]string{
+					fmt.Sprintf(util.IPAddressAnnotationTemplate, attachment): ip,
+					fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):   "true",
+				}}
+				subnet := &kubeovnv1.Subnet{Name: "underlay", Spec: kubeovnv1.SubnetSpec{Provider: provider}}
+				recorder := &cniEventRecorder{}
+				handler := cniEventTestHandler(t, nil, subnet, recorder)
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				require.NoError(t, indexer.Add(pod))
+				handler.Controller.podsLister = listerv1.NewPodLister(indexer)
+				client := kubeovnfake.NewSimpleClientset(&kubeovnv1.IP{
+					Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, attachment),
+					Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+				})
+				handler.KubeOvnClient = client
+
+				var updateErr error
+				if tc.allocated {
+					allocatedPod := pod.DeepCopy()
+					allocatedPod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, attachment)] = "true"
+					allocatedPod.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, attachment)] = "2001:db8::/64"
+					time.AfterFunc(time.Millisecond, func() { updateErr = indexer.Update(allocatedPod) })
+				}
+				response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+					CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+					Provider: provider, IfName: ifName, PrepareOnly: true,
+				})
+				if !tc.allocated {
+					require.Equal(t, http.StatusInternalServerError, response.Code)
+					require.Contains(t, response.Body.String(), "no address allocated")
+					require.Contains(t, requireSingleCNIEvent(t, recorder).message, "stage=wait-address")
+					require.Empty(t, client.Actions())
+					return
+				}
+				synctest.Wait()
+				require.NoError(t, updateErr)
+				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+				var cniResponse request.CniResponse
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
+				require.NotNil(t, cniResponse.Plan)
+				require.Equal(t, ip, cniResponse.Plan.IP)
+			})
+		})
+	}
+}
+
+func TestHandleAddAllowsMACOnlyAllocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const mac = "00:00:00:00:00:02"
+		subnet := &kubeovnv1.Subnet{Name: "external-dhcp", Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider}}
+		pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: map[string]string{
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, util.OvnProvider): "true",
+			util.LogicalSwitchAnnotation:                                    subnet.Name,
+			util.MacAddressAnnotation:                                       mac,
+		}}
+		handler := cniEventTestHandler(t, pod, subnet, &cniEventRecorder{})
+		client := kubeovnfake.NewSimpleClientset()
+		handler.KubeOvnClient = client
+
+		response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+			CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+			Provider: util.OvnProvider, IfName: "eth0", PrepareOnly: true,
+		})
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var cniResponse request.CniResponse
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &cniResponse))
+		require.NotNil(t, cniResponse.Plan)
+		require.Equal(t, mac, cniResponse.Plan.MacAddress)
+		require.Empty(t, cniResponse.Plan.IP)
+		require.Empty(t, client.Actions())
+	})
+}
+
 func TestHandleAddAllowsLegacyOvnProviderWithLogicalSwitch(t *testing.T) {
 	const (
 		provider = "attachnet.default.ovn"
@@ -171,6 +263,7 @@ func TestHandleAddAllowsLegacyOvnProviderWithLogicalSwitch(t *testing.T) {
 	pod := &v1.Pod{
 		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
 		Annotations: map[string]string{
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
 			fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     "10.0.0.2",
 			fmt.Sprintf(util.CidrAnnotationTemplate, provider):          "10.0.0.0/24",
 			fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    "00:00:00:00:00:02",
