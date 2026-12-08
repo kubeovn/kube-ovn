@@ -44,7 +44,9 @@ function prepare_database_runtime {
     # Only the database behind this role's control socket may be stopped.
     # A numeric PID in a hostPath file can refer to a different pod process.
     if [[ -S "$socket" ]] && ovn-appctl -T 5 -t "$socket" version >/dev/null 2>&1; then
-        ovn-appctl -T 5 -t "$socket" exit || return 1
+        # The server can exit after the version probe or close the connection
+        # before replying. Its pidfile lock still gates recovery and startup.
+        ovn-appctl -T 5 -t "$socket" exit || echo "Could not confirm shutdown through $socket; checking $pidfile" >&2
     fi
 
     # Remove only an unlocked pidfile so ovn-ctl cannot skip startup when its

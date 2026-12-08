@@ -117,7 +117,7 @@ esac
             return result, log.read_text()
 
     def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
-                  previous_socket_ready=None, ic=False, pod_ip=None):
+                  previous_socket_ready=None, ic=False, pod_ip=None, previous_exit_fails=False):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -167,6 +167,9 @@ case "$name" in
     ovn-appctl)
         if [[ "${*: -1}" == version ]]; then
             [[ "$PREVIOUS_SOCKET_READY" == true ]]
+        elif [[ "${*: -1}" == exit && "$PREVIOUS_EXIT_FAILS" == true ]]; then
+            echo "previous database already closed its control socket" >&2
+            exit 1
         fi ;;
     ovn-nbctl|ovn-sbctl)
         if [[ "${*: -1}" == show ]]; then
@@ -207,6 +210,8 @@ esac
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        ENABLE_OVN_LEADER_CHECK="false" if ic and component == "manager" else "true",
                        DEBUG_WRAPPER="valgrind", PREVIOUS_SOCKET_READY=str(previous_socket_ready).lower(),
+                       PREVIOUS_EXIT_FAILS=str(previous_exit_fails).lower(), ENABLE_BIND_LOCAL_IP="true",
+                       TS_NAME="ts", PROTOCOL="ipv4", TS_CIDR="",
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
             with socket.socket(socket.AF_UNIX) as control:
                 if previous_socket_ready is not None and component in ("nb", "sb"):
@@ -325,6 +330,14 @@ esac
                         self.assertIn(f"start_{command_prefix}{component}_ovsdb", commands)
                         self.assertIn("sleep 1\n", commands)
                         self.assertNotIn("sleep 5\n", commands)
+
+    def test_split_database_starts_if_previous_instance_exits_early(self):
+        for ic, command_prefix in ((False, ""), (True, "ic_")):
+            with self.subTest(ic=ic):
+                result, commands, _ = self.run_start("192.0.2.1,192.0.2.2", component="sb", ic=ic,
+                                                     previous_socket_ready=True, previous_exit_fails=True)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertIn(f"start_{command_prefix}sb_ovsdb", commands)
 
     def test_database_supervision_detects_pidfile_lock_release(self):
         script = ROOT / "dist/images/ovn-db-runtime.sh"
