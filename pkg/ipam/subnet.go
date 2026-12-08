@@ -247,18 +247,22 @@ func (s *Subnet) GetRandomAddress(poolName, podName, nicName string, mac *string
 
 func (s *Subnet) GetRandomAddressWithFamily(poolName, podName, nicName string, mac *string, ipFamily string, skippedAddrs []string, checkConflict bool) (IP, IP, string, error) {
 	s.Mutex.Lock()
-	defer func() {
-		s.pushPodNic(podName, nicName)
-		s.Mutex.Unlock()
-	}()
+	defer s.Mutex.Unlock()
 
-	if ipFamily != "" && s.Protocol != kubeovnv1.ProtocolDual && s.Protocol != kubeovnv1.ProtocolMac && ipFamily != s.Protocol {
+	if s.Protocol == kubeovnv1.ProtocolMac {
+		v4, v6, macStr, err := s.getMacOnlyAddress(podName, nicName, mac, checkConflict)
+		if err == nil {
+			s.pushPodNic(podName, nicName)
+		}
+		return v4, v6, macStr, err
+	}
+	defer s.pushPodNic(podName, nicName)
+
+	if ipFamily != "" && s.Protocol != kubeovnv1.ProtocolDual && ipFamily != s.Protocol {
 		return nil, nil, "", ErrInvalidIPFamily
 	}
 
 	switch s.Protocol {
-	case kubeovnv1.ProtocolMac:
-		return s.getMacOnlyAddress(podName, nicName, mac, checkConflict)
 	case kubeovnv1.ProtocolDual:
 		switch ipFamily {
 		case kubeovnv1.ProtocolIPv4:
@@ -774,7 +778,8 @@ func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4,
 		(expectedMAC != "" && !strings.EqualFold(expectedMAC, mac)) {
 		return false
 	}
-	if !ownsV4 && !ownsV6 && (macOwner != podName || s.V4NicToIP[nicName] != nil || s.V6NicToIP[nicName] != nil) {
+	macOnly := s.Protocol == kubeovnv1.ProtocolMac && mac != ""
+	if !ownsV4 && !ownsV6 && (((!macOnly || !sharedMAC) && macOwner != podName) || s.V4NicToIP[nicName] != nil || s.V6NicToIP[nicName] != nil) {
 		return false
 	}
 
@@ -792,7 +797,8 @@ func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4,
 			delete(s.V6NicToIP, nicName)
 		}
 	}
-	if s.V4NicToIP[nicName] == nil && s.V6NicToIP[nicName] == nil {
+	keepMACOnlyNIC := macOnly && sharedMAC && s.hasOtherMACOnlyNICOwner(podName, nicName)
+	if s.V4NicToIP[nicName] == nil && s.V6NicToIP[nicName] == nil && !keepMACOnlyNIC {
 		delete(s.NicToMac, nicName)
 	}
 	if mac != "" {
@@ -817,14 +823,23 @@ func (s *Subnet) releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4,
 	return true
 }
 
+func (s *Subnet) hasOtherMACOnlyNICOwner(podName, nicName string) bool {
+	for owner, nics := range s.PodToNicList {
+		if owner != podName && slices.Contains(nics, nicName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Subnet) hasMACOnOtherNIC(podName, nicName, mac string) bool {
 	return slices.ContainsFunc(s.PodToNicList[podName], func(other string) bool {
 		return other != nicName && s.NicToMac[other] == mac
 	})
 }
 
-// findOtherMACOwner requires the subnet lock. Only consider active IP owners,
-// because a failed static allocation can leave a stale pod-to-NIC reference.
+// findOtherMACOwner requires the subnet lock. For IP subnets, only consider active
+// IP owners because a failed allocation can leave a stale pod-to-NIC reference.
 func (s *Subnet) findOtherMACOwner(podName, mac string) string {
 	for owner, nics := range s.PodToNicList {
 		if owner == podName {
@@ -835,7 +850,7 @@ func (s *Subnet) findOtherMACOwner(podName, mac string) string {
 				continue
 			}
 			v4, v6 := s.V4NicToIP[nic], s.V6NicToIP[nic]
-			if (v4 != nil && slices.Contains(strings.Split(s.V4IPToPod[v4.String()], ","), owner)) ||
+			if s.Protocol == kubeovnv1.ProtocolMac || (v4 != nil && slices.Contains(strings.Split(s.V4IPToPod[v4.String()], ","), owner)) ||
 				(v6 != nil && slices.Contains(strings.Split(s.V6IPToPod[v6.String()], ","), owner)) {
 				return owner
 			}
