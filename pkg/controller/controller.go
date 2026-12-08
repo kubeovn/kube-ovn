@@ -71,13 +71,13 @@ const (
 type Controller struct {
 	config *Configuration
 
-	ipam             *ovnipam.IPAM
-	namedPort        *NamedPort
-	anpPrioNameMap   map[int32]string
-	anpNamePrioMap   map[string]int32
-	bnpPrioNameMap   map[int32]string
-	bnpNamePrioMap   map[string]int32
-	priorityMapMutex sync.RWMutex
+	ipam              *ovnipam.IPAM
+	namedPort         *NamedPort
+	anpPrioNameMap    map[int32]string
+	anpNamePrioMap    map[string]int32
+	bnpPrioNameMap    map[int32]string
+	cnpPriorityByName map[string]cnpPriorityEntry
+	priorityMapMutex  sync.RWMutex
 
 	OVNNbClient ovs.NbClient
 	OVNSbClient ovs.SbClient
@@ -1081,7 +1081,7 @@ func Run(ctx context.Context, config *Configuration) {
 		controller.anpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
 		controller.anpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 		controller.bnpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
-		controller.bnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.cnpPriorityByName = make(map[string]cnpPriorityEntry, maxPriorityPerMap)
 	}
 
 	if config.EnableDNSNameResolver {

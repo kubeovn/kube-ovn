@@ -14,6 +14,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -50,6 +51,13 @@ func (c *Controller) enqueueUpdateCnp(oldObj, newObj any) {
 	oldCnp := oldObj.(*v1alpha2.ClusterNetworkPolicy)
 	newCnp := newObj.(*v1alpha2.ClusterNetworkPolicy)
 	c.indexClusterNetworkPolicy(newCnp)
+
+	// A relist can report deletion and creation under the same name as one update.
+	if oldCnp.UID != newCnp.UID {
+		c.deleteCnpQueue.Add(oldCnp)
+		c.addCnpQueue.Add(newCnp.Name)
+		return
+	}
 
 	// If the CNP was modified in a way that needs the ACLs to be re-created, we enqueue the CNP to be re-created
 	// from scratch and skip the update logic entirely.
@@ -225,11 +233,13 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 		return err
 	}
 
-	// Reconcile DNSNameResolvers for all collected domain names
+	var domains []string
 	if c.config.EnableDNSNameResolver {
-		if err := c.reconcileDNSNameResolversForANP(cnpName, getCnpDomainsNames(cnp)); err != nil {
-			klog.Errorf("failed to reconcile DNSNameResolvers for CNP %s: %v", cnp.Name, err)
-			return err
+		domains = getCnpDomainsNames(cnp)
+		if len(domains) != 0 {
+			if err := c.reconcileDNSNameResolversForCNP(cnpName, domains); err != nil {
+				return fmt.Errorf("failed to reconcile DNSNameResolvers for CNP %s: %w", cnpName, err)
+			}
 		}
 	}
 
@@ -282,6 +292,18 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 		return fmt.Errorf("failed to delete unused egress address set for cnp %s: %w", key, err)
 	}
 
+	c.priorityMapMutex.Lock()
+	entry := c.cnpPriorityByName[cnp.Name]
+	entry.applied = true
+	c.cnpPriorityByName[cnp.Name] = entry
+	c.priorityMapMutex.Unlock()
+
+	// Rules without domains can be applied before cleaning up obsolete resolvers.
+	if c.config.EnableDNSNameResolver && len(domains) == 0 {
+		if err := c.reconcileDNSNameResolversForCNP(cnpName, nil); err != nil {
+			return fmt.Errorf("failed to clean up DNSNameResolvers for CNP %s: %w", cnpName, err)
+		}
+	}
 	return nil
 }
 
@@ -395,13 +417,21 @@ func (c *Controller) handleDeleteCnp(cnp *v1alpha2.ClusterNetworkPolicy) error {
 
 	klog.Infof("handle delete cluster network policy %s", cnp.Name)
 
-	// Delete the CNP from the priority mapping
 	c.priorityMapMutex.Lock()
-	err := c.deleteCnpPriorityMapEntries(cnp)
-	c.priorityMapMutex.Unlock()
-	if err != nil {
-		// Do not exit on errors, try to go as far as possible in the deletion
-		klog.Errorf("failed to delete priorityMapEntries: %v", err)
+	entry, registered := c.cnpPriorityByName[cnp.Name]
+	if registered && entry.uid != cnp.UID {
+		c.priorityMapMutex.Unlock()
+		// The replacement retains its priority reservation. Its full reconcile
+		// must succeed before stale deletes can leave the OVN resources in place.
+		if entry.applied {
+			return nil
+		}
+	} else {
+		err := c.removeCnpPriorityMapEntry(cnp.Name)
+		c.priorityMapMutex.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 
 	cnpName := getCnpName(cnp.Name)
@@ -999,78 +1029,72 @@ func shouldRecreateCnpACLs(oldCnp, newCnp *v1alpha2.ClusterNetworkPolicy) bool {
 	return false
 }
 
-// getCnpPriorityMaps returns the maps linking CNPs in a specific tier with their priority
-func (c *Controller) getCnpPriorityMaps(tier v1alpha2.Tier) (map[int32]string, map[string]int32, error) {
+// cnpPriorityEntry records the CNP identity and priority accepted by the controller.
+type cnpPriorityEntry struct {
+	uid      types.UID
+	tier     v1alpha2.Tier
+	priority int32
+	applied  bool // this UID has completed an OVN reconcile
+}
+
+func (c *Controller) getCnpPriorityMap(tier v1alpha2.Tier) (map[int32]string, error) {
 	switch tier {
 	case v1alpha2.AdminTier:
-		return c.anpPrioNameMap, c.anpNamePrioMap, nil
+		return c.anpPrioNameMap, nil
 	case v1alpha2.BaselineTier:
-		return c.bnpPrioNameMap, c.bnpNamePrioMap, nil
+		return c.bnpPrioNameMap, nil
 	default:
-		return nil, nil, fmt.Errorf("unknown cnp tier %s", tier)
+		return nil, fmt.Errorf("unknown cnp tier %s", tier)
 	}
 }
 
-// updateCnpPriorityMapEntries updates the entries of a ClusterNetworkPolicy in the priority maps of all tiers
 func (c *Controller) updateCnpPriorityMapEntries(cnp *v1alpha2.ClusterNetworkPolicy) error {
-	// Wipe the CNP from all the priority maps (this handles both tier change and priority change)
-	if err := c.wipeCnpPriorityMapEntries(cnp); err != nil {
-		return fmt.Errorf("failed to handle tier change for cnp %s: %w", cnp.Name, err)
-	}
-
-	// Handle priority changes within the (possibly changed) CNP tier
-	priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
+	tier, priority := cnp.Spec.Tier, cnp.Spec.Priority
+	priorityNameMap, err := c.getCnpPriorityMap(tier)
 	if err != nil {
-		return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
+		return err
+	}
+	// Preserve OVN ownership across retries for the same UID only.
+	old := c.cnpPriorityByName[cnp.Name]
+	if err := c.removeCnpPriorityMapEntry(cnp.Name); err != nil {
+		return err
 	}
 
-	// Update map entries for the CNP
-	priorityNameMap[cnp.Spec.Priority] = cnp.Name
-	namePriorityMap[cnp.Name] = cnp.Spec.Priority
-
+	priorityNameMap[priority] = cnp.Name
+	c.cnpPriorityByName[cnp.Name] = cnpPriorityEntry{
+		uid: cnp.UID, tier: tier, priority: priority, applied: old.uid == cnp.UID && old.applied,
+	}
 	return nil
 }
 
-// deleteCnpPriorityMapEntries deletes entries of a ClusterNetworkPolicy in the priority maps
-func (c *Controller) deleteCnpPriorityMapEntries(cnp *v1alpha2.ClusterNetworkPolicy) error {
-	priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
+func (c *Controller) removeCnpPriorityMapEntry(name string) error {
+	entry, exists := c.cnpPriorityByName[name]
+	if !exists {
+		return nil
+	}
+	// The delete event may carry a tier or priority that never reached reconciliation.
+	priorityNameMap, err := c.getCnpPriorityMap(entry.tier)
 	if err != nil {
-		return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
+		return fmt.Errorf("failed to get the recorded priority map for cnp %s: %w", name, err)
+	}
+	delete(c.cnpPriorityByName, name)
+	if priorityNameMap[entry.priority] != name || c.hasAnpPriorityEntry(name, entry.tier, entry.priority) {
+		return nil
 	}
 
-	delete(priorityNameMap, cnp.Spec.Priority)
-	delete(namePriorityMap, cnp.Name)
-
+	delete(priorityNameMap, entry.priority)
 	return nil
 }
 
-// wipeCnpPriorityMapEntries removes a ClusterNetworkPolicy from every priority map in all tiers
-func (c *Controller) wipeCnpPriorityMapEntries(cnp *v1alpha2.ClusterNetworkPolicy) error {
-	tiers := []v1alpha2.Tier{v1alpha2.AdminTier, v1alpha2.BaselineTier}
-
-	// For each exiting CNP tier, we wipe the CNP from the associated priority maps
-	for _, tier := range tiers {
-		priorityNameMap, namePriorityMap, err := c.getCnpPriorityMaps(tier)
-		if err != nil {
-			return fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
-		}
-
-		// Only delete by priority when the CNP actually has an entry in this tier;
-		// otherwise the zero value 0 would wipe the entry of the CNP legitimately
-		// registered at priority 0 in this tier.
-		if priority, ok := namePriorityMap[cnp.Name]; ok {
-			delete(priorityNameMap, priority)
-			delete(namePriorityMap, cnp.Name)
-		}
-	}
-
-	return nil
+func (c *Controller) hasAnpPriorityEntry(name string, tier v1alpha2.Tier, priority int32) bool {
+	legacyPriority, exists := c.anpNamePrioMap[name]
+	return tier == v1alpha2.AdminTier && exists && legacyPriority == priority
 }
 
 // validateCnpConfig verifies a CNP is correctly written and doesn't conflict with any other
 func (c *Controller) validateCnpConfig(cnp *v1alpha2.ClusterNetworkPolicy) error {
 	// Get the priority map of the CNP
-	priorityNameMap, _, err := c.getCnpPriorityMaps(cnp.Spec.Tier)
+	priorityNameMap, err := c.getCnpPriorityMap(cnp.Spec.Tier)
 	if err != nil {
 		err := fmt.Errorf("failed to get priority maps for cnp %s: %w", cnp.Name, err)
 		klog.Error(err)
