@@ -126,9 +126,9 @@ def checkFlooding(nb, trace):
     print("PASS: switch without unknown ports retains native ARP handling", flush=True)
 
 
-def addVif(nb, name, mac, addresses):
-    security = f"{mac} {addresses}"
-    nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-addresses", name, security,
+def addVif(nb, name, mac, addresses, vipAddresses=""):
+    security = f"{mac} {addresses} {vipAddresses}".rstrip()
+    nb("--wait=sb", "lsp-add", "ext", name, "--", "lsp-set-addresses", name, f"{mac} {addresses}",
        "--", "lsp-set-port-security", name, security, "--", "set",
        "Logical_Switch_Port", name, "up=true")
 
@@ -145,9 +145,9 @@ def checkVirtualPorts(nb, trace):
     address4 = "192.0.2.210"
     address6 = "2001:db8:1::210"
     localnet = "localnet.ext"
+    vipAddresses = f"{address4} {address6}"
     addVif(nb, "requester", requesterMac, "192.0.2.40 2001:db8:1::40")
-    addVif(nb, "parent", parentMac, "192.0.2.50 2001:db8:1::50")
-    nb("lsp-set-port-security", "parent", f"{parentMac} 192.0.2.50 2001:db8:1::50 {address4} {address6}")
+    addVif(nb, "parent", parentMac, "192.0.2.50 2001:db8:1::50", vipAddresses)
     nb("remove", "NB_Global", ".", "options", "bcast_arp_nd_req_flood")
 
     targets = (
@@ -171,7 +171,7 @@ def checkVirtualPorts(nb, trace):
             expectOutputs(guestPacket, "parent", localnet)
             addVirtualPort(nb, "duplicate", equivalent, "backup")
             expectOutputs(guestPacket, "parent", localnet)
-            addVif(nb, "backup", backupMac, "192.0.2.60 2001:db8:1::60")
+            addVif(nb, "backup", backupMac, "192.0.2.60 2001:db8:1::60", vipAddresses)
             expectOutputs(guestPacket, "parent", "backup", localnet)
             expectOutputs(localnetPacket, "parent", "backup")
             nb("--wait=sb", "lsp-set-enabled", "backup", "disabled")
@@ -183,7 +183,7 @@ def checkVirtualPorts(nb, trace):
             expectOutputs(guestPacket, "parent", "backup", localnet)
             nb("--wait=sb", "lsp-del", "backup")
             expectOutputs(guestPacket, "parent", localnet)
-            addVif(nb, "backup", backupMac, "192.0.2.60 2001:db8:1::60")
+            addVif(nb, "backup", backupMac, "192.0.2.60 2001:db8:1::60", vipAddresses)
             nb("--wait=sb", "lsp-set-options", "duplicate", "virtual-ip=" + equivalent,
                "virtual-parents=backup")
             nb("--wait=sb", "lsp-del", "vip")

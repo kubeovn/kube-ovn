@@ -6,7 +6,8 @@ Subject: [PATCH] ovn-controller: scope virtual port neighbor discovery
 Use the localnet copy for remote parents when the source chassis
 has a localnet patch port. Keep tunnel delivery on chassis without
 a mapping, and never redirect the copy for an unmapped localnet to
-a different mapped network. Advertise support to northd.
+a different mapped network. Honor always_tunnel and advertise
+support to northd.
 
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
@@ -44,22 +45,36 @@ index 426b99b..8dd37f1 100644
 
  static void
 diff --git a/controller/physical.c b/controller/physical.c
-index 7975515..a4a3f70 100644
+index 7975515..76ae6a3 100644
 --- a/controller/physical.c
 +++ b/controller/physical.c
-@@ -2566,6 +2566,21 @@ consider_port_binding(const struct physical_ctx *ctx,
+@@ -2566,6 +2566,35 @@ consider_port_binding(const struct physical_ctx *ctx,
          if (type == LP_LOCALNET) {
              put_replace_router_port_mac_flows(ctx, binding, ofpacts_p,
                                                ofport, flow_table);
 +
-+            /* Skip remote parent copies when this chassis can send the
-+             * explicit localnet copy.  A chassis without a localnet mapping
-+             * has no such flow and uses the regular tunnel path. */
++            /* Use the explicit localnet copy to reach remote parents
++             * unless always_tunnel is set.  A physical ingress copy has
++             * already been flooded on the wire, so keep it local. */
++            uint32_t flags = MLF_LOCAL_ONLY_IF_LOCALNET;
++            if (ctx->always_tunnel) {
++                flags |= MLF_LOCALNET;
++
++                /* The parent copies use tunnels instead of this uplink. */
++                match_outport_dp_and_port_keys(&match, dp_key, port_key);
++                match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
++                                     MLF_REQUIRE_LOCALNET,
++                                     MLF_REQUIRE_LOCALNET);
++                ofpbuf_clear(ofpacts_p);
++                put_drop(&ctx->debug, OFTABLE_REMOTE_OUTPUT, ofpacts_p);
++                ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 151,
++                                binding->header_.uuid.parts[0],
++                                &match, ofpacts_p, &binding->header_.uuid);
++            }
 +            match_init_catchall(&match);
 +            match_set_metadata(&match, htonll(dp_key));
-+            match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
-+                                 MLF_LOCAL_ONLY_IF_LOCALNET,
-+                                 MLF_LOCAL_ONLY_IF_LOCALNET);
++            match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0, flags,
++                                 flags);
 +            ofpbuf_clear(ofpacts_p);
 +            put_load(1, MFF_LOG_FLAGS, MLF_LOCAL_ONLY_BIT, 1, ofpacts_p);
 +            put_resubmit(OFTABLE_LOCAL_OUTPUT, ofpacts_p);
@@ -69,7 +84,7 @@ index 7975515..a4a3f70 100644
          }
 
          /* Table 46, priority 160.
-@@ -2699,6 +2714,19 @@ consider_port_binding(const struct physical_ctx *ctx,
+@@ -2699,6 +2728,19 @@ consider_port_binding(const struct physical_ctx *ctx,
                          binding->header_.uuid.parts[0],
                          &match, ofpacts_p, &binding->header_.uuid);
 
