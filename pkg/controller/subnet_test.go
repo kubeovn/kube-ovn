@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -20,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
@@ -1568,6 +1570,97 @@ func TestSyncDistributedSubnetPortGroupMembersRereadsPod(t *testing.T) {
 	require.NoError(t, fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet))
 	require.Equal(t, newGroup, members[moved])
 	require.Len(t, members, 2)
+}
+
+// The sync must wait for the pod lock and read the pod only after it gets the
+// lock, so a pod worker that holds the lock while the pod is rescheduled is
+// never overwritten with the old node.
+func TestSyncDistributedSubnetPortGroupMembersWaitsForPodLock(t *testing.T) {
+	const subnet, key = "test-subnet", "default/sts-0"
+	newPod := func(node string) *corev1.Pod {
+		return &corev1.Pod{
+			Name: "sts-0", Namespace: "default",
+			Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet, util.IPAddressAnnotation: "10.0.0.2"},
+			Spec:        corev1.PodSpec{NodeName: node},
+		}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    []*corev1.Pod{newPod("node-a")},
+	})
+	require.NoError(t, err)
+
+	oldGroup := getOverlaySubnetsPortGroupName(subnet, "node-a")
+	newGroup := getOverlaySubnetsPortGroupName(subnet, "node-b")
+	port := ovs.PodNameToPortName("sts-0", "default", util.OvnProvider)
+	listed := make(chan struct{})
+	var released atomic.Bool
+	nb := fc.mockOvnClient.EXPECT()
+	nb.ListPortGroups(gomock.Any()).DoAndReturn(func(map[string]string) ([]ovnnb.PortGroup, error) {
+		close(listed)
+		return []ovnnb.PortGroup{{Name: oldGroup, Ports: []string{port + "-uuid"}}, {Name: newGroup}}, nil
+	})
+	nb.GetLogicalSwitchPort(port, true).DoAndReturn(func(string, bool) (*ovnnb.LogicalSwitchPort, error) {
+		assert.True(t, released.Load(), "pod synced while the pod lock was held")
+		return &ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil
+	})
+	nb.PortGroupRemovePorts(oldGroup, port).Return(nil)
+	nb.PortGroupAddPorts(newGroup, port).Return(nil)
+
+	fc.fakeController.podKeyMutex.LockKey(key)
+	done := make(chan error, 1)
+	go func() {
+		// gomock ends this goroutine on an unexpected call; do not leave the test waiting
+		defer close(done)
+		done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet)
+	}()
+	<-listed
+	select {
+	case err := <-done:
+		t.Fatalf("sync finished while the pod lock was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, fc.fakeInformers.podInformer.Informer().GetIndexer().Update(newPod("node-b")))
+	released.Store(true)
+	require.NoError(t, fc.fakeController.podKeyMutex.UnlockKey(key))
+	require.NoError(t, <-done)
+}
+
+// Pods the listed snapshot rules out are skipped without taking their lock, so
+// the sync does not queue behind pod workers of unrelated pods.
+func TestSyncDistributedSubnetPortGroupMembersSkipsUnrelatedPodsWithoutLock(t *testing.T) {
+	const subnet = "test-subnet"
+	pods := []*corev1.Pod{
+		{Name: "other-subnet", Annotations: map[string]string{util.LogicalSwitchAnnotation: "other"}, Spec: corev1.PodSpec{NodeName: "node-a"}},
+		{Name: "unscheduled", Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet}},
+		{
+			Name: "finished", Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet},
+			Spec:   corev1.PodSpec{NodeName: "node-a", RestartPolicy: corev1.RestartPolicyNever},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+	}
+	for _, pod := range pods {
+		pod.Namespace = "default"
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    pods,
+	})
+	require.NoError(t, err)
+	fc.mockOvnClient.EXPECT().ListPortGroups(gomock.Any()).Return(nil, nil)
+
+	// one bucket: every pod key shares the lock held here
+	fc.fakeController.podKeyMutex = keymutex.NewHashed(1)
+	fc.fakeController.podKeyMutex.LockKey("held")
+	defer func() { _ = fc.fakeController.podKeyMutex.UnlockKey("held") }()
+	done := make(chan error, 1)
+	go func() { done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync took the pod lock of a pod it should skip")
+	}
 }
 
 func Test_isOvnSubnet(t *testing.T) {

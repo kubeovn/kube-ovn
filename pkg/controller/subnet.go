@@ -1687,11 +1687,27 @@ func (c *Controller) syncDistributedSubnetPortGroupMembers(subnet string) error 
 		return fmt.Errorf("list pods for subnet %s: %w", subnet, err)
 	}
 	for _, pod := range pods {
+		// Skip without locking. If such a pod has since been scheduled, recreated or
+		// moved into the subnet, the pod worker adds its port when it routes the pod.
+		if !isPodAlive(pod) || pod.Spec.NodeName == "" || !podHasLogicalSwitch(pod, subnet) {
+			continue
+		}
 		if err := c.syncPodPortGroupMembers(subnet, pod.Namespace, pod.Name, groupsByPort); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// podHasLogicalSwitch reports whether any provider of the pod is annotated with the subnet.
+func podHasLogicalSwitch(pod *v1.Pod, subnet string) bool {
+	suffix := fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, "")
+	for key, value := range pod.Annotations {
+		if value == subnet && strings.HasSuffix(key, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) syncPodPortGroupMembers(subnet, namespace, name string, groupsByPort map[string]set.Set[string]) error {
