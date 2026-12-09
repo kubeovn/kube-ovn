@@ -18,14 +18,7 @@ The CNI server runs with the chart's unprivileged service user (root is retained
 
 ## Upgrade and rollback
 
-The installer publishes `kube-ovn` as an atomic symlink to an immutable execution
-bundle under the CNI bin directory. The statically linked CNI uses libovsdb to
-access `/run/openvswitch/db.sock` and ethtool generic netlink in the current network
-namespace. It does not execute external binaries or scripts, and needs no host
-shell, tool packages, ELF loader, or shared libraries. Installation checks the
-CNI VERSION command before publishing the bundle. Previous bundles are retained
-for running invocations and rollback; operators may retire them after those
-invocations have exited and the rollback window has closed.
+The installer publishes `kube-ovn` as an atomic symlink to an immutable execution bundle under the CNI bin directory. The statically linked CNI uses libovsdb to access `/run/openvswitch/db.sock` and ethtool generic netlink in the current network namespace. It does not execute external binaries or scripts, and needs no host shell, tool packages, ELF loader, or shared libraries. Installation checks the CNI VERSION command before publishing the bundle. The installer keeps the bundle the link pointed to before, for invocations that resolved it before the swap, and removes older bundles: it runs on every kube-ovn-cni start, so otherwise each start would leave another copy of the binary on the node.
 
 1. Install the new image and CNI binary on a node.
 2. Verify the CNI binary can reach the daemon socket and that a test ADD receives a plan.
