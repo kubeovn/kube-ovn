@@ -1,0 +1,26 @@
+suite: tunnel encapsulation checksum (v2)
+templates:
+  - agent/agent-daemonset.yaml
+tests:
+  - it: enables encapsulation checksums by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=true
+
+  - it: allows encapsulation checksums to be disabled
+    set:
+      features.enableEncapChecksum: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=false
+
+  - it: keeps encapsulation checksums enabled when older values omit the key
+    set:
+      # Helm removes null overrides when coalescing chart values.
+      features.enableEncapChecksum: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --encap-checksum=true
