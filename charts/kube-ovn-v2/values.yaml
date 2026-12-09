@@ -1165,14 +1165,12 @@ central:
     # --     - antarctica-east1
     # --     - antarctica-west1
     preferredDuringSchedulingIgnoredDuringExecution: []
-    # -- User-required node affinity matchExpressions. Each entry should be a series of match expressions to be AND'd together, and all entries will be OR'd together
-    # -- Each entry should look like the following:
-    # -- matchExpressions:
-    # --   - key: topology.kubernetes.io/zone
-    # --     operator: In
-    # --     values:
-    # --     - antarctica-east1
-    # --     - antarctica-west1
+    # -- Required node affinity terms for HCP or when `masterNodesLabels` is empty.
+    # Non-HCP deployments with automatic discovery match any configured master label.
+    # With explicit `masterNodes`, `ovn-central` matches every configured master label by exact value.
+    # To use custom required affinity with explicit IPs, set `masterNodesLabels` to `null`
+    # in the Helm values and configure affinity for the nodes with those IPs.
+    # Match expressions within a term are ANDed, and the terms are ORed.
     requiredDuringSchedulingIgnoredDuringExecution: []
 
   # -- ""
