@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -295,29 +296,10 @@ func (c *Controller) handleUpdateIP(key string) (err error) {
 			}
 		}
 		portName := cachedIP.Name
+		matchAllocation := cachedIP.Spec.Namespace != "" && cachedIP.Labels[util.IPReservedLabel] != "true"
 		if isOvnSubnet(subnet) {
-			port, err := c.getLogicalSwitchPort(portName, true)
-			if err != nil {
-				klog.Errorf("failed to get logical switch port %s: %v", portName, err)
+			if err := c.deleteIPCRLogicalSwitchPort(cachedIP, matchAllocation); err != nil {
 				return err
-			}
-			if port != nil {
-				klog.Infof("delete ip cr lsp %s from switch %s", portName, subnet.Name)
-				if err := c.deleteLogicalSwitchPort(portName); err != nil {
-					klog.Errorf("failed to delete ip cr lsp %s from switch %s: %v", portName, subnet.Name, err)
-					return err
-				}
-				klog.V(3).Infof("sync sg for deleted port %s", portName)
-				sgList, err := c.getPortSg(port)
-				if err != nil {
-					klog.Errorf("get port sg failed, %v", err)
-					return err
-				}
-				for _, sgName := range sgList {
-					if sgName != "" {
-						c.syncSgPortsQueue.Add(sgName)
-					}
-				}
 			}
 		}
 		podKey := fmt.Sprintf("%s/%s", cachedIP.Spec.Namespace, cachedIP.Spec.PodName)
@@ -325,9 +307,17 @@ func (c *Controller) handleUpdateIP(key string) (err error) {
 			// a node address is allocated under its port name, not a pod key: releasing it under
 			// another key frees the address but leaves the node's entry behind with a nil address
 			podKey = portName
+		} else if portName == cachedIP.Spec.PodName && portName == fmt.Sprintf(util.McastQuerierName, cachedIP.Spec.Subnet) {
+			// The multicast querier uses its port name as the IPAM owner, even
+			// though its IP CR records the default namespace.
+			podKey = portName
 		}
 		klog.Infof("ip cr %s release ipam pod key %s from subnet %s", cachedIP.Name, podKey, cachedIP.Spec.Subnet)
-		c.ipam.ReleaseAddressByNic(podKey, portName, cachedIP.Spec.Subnet)
+		if matchAllocation {
+			c.releaseIPCRAllocation(podKey, cachedIP)
+		} else {
+			c.ipam.ReleaseAddressByNic(podKey, portName, cachedIP.Spec.Subnet)
+		}
 		if err = c.handleDelIPFinalizer(cachedIP); err != nil {
 			klog.Errorf("failed to handle del ip finalizer %v", err)
 			return err
@@ -335,6 +325,55 @@ func (c *Controller) handleUpdateIP(key string) (err error) {
 		c.enqueueSubnetStatus(cachedIP.Spec.Subnet, "IP")
 	}
 	return nil
+}
+
+func (c *Controller) deleteIPCRLogicalSwitchPort(ip *kubeovnv1.IP, matchAllocation bool) error {
+	port, err := c.getLogicalSwitchPort(ip.Name, true)
+	if err != nil {
+		klog.Errorf("failed to get logical switch port %s: %v", ip.Name, err)
+		return err
+	}
+	if port == nil {
+		return nil
+	}
+	if matchAllocation {
+		if !ipCRMatchesLSP(ip, *port) {
+			return nil
+		}
+		deleted, err := c.OVNNbClient.DeleteLogicalSwitchPortIfUnchanged(port)
+		if err != nil {
+			return fmt.Errorf("delete logical switch port %s: %w", ip.Name, err)
+		}
+		if !deleted {
+			return fmt.Errorf("logical switch port %s changed during IP CR finalization", ip.Name)
+		}
+	} else if err := c.deleteLogicalSwitchPort(ip.Name); err != nil {
+		return fmt.Errorf("delete logical switch port %s: %w", ip.Name, err)
+	}
+
+	klog.V(3).Infof("sync sg for deleted port %s", ip.Name)
+	sgList, err := c.getPortSg(port)
+	if err != nil {
+		return fmt.Errorf("get logical switch port %s security groups: %w", ip.Name, err)
+	}
+	for _, sgName := range sgList {
+		if sgName != "" {
+			c.syncSgPortsQueue.Add(sgName)
+		}
+	}
+	return nil
+}
+
+func ipCRAddresses(ip *kubeovnv1.IP) (string, string) {
+	legacyV4, legacyV6 := util.SplitStringIP(ip.Spec.IPAddress)
+	return cmp.Or(ip.Spec.V4IPAddress, legacyV4), cmp.Or(ip.Spec.V6IPAddress, legacyV6)
+}
+
+func (c *Controller) releaseIPCRAllocation(podKey string, ip *kubeovnv1.IP) {
+	v4, v6 := ipCRAddresses(ip)
+	if !c.ipam.ReleaseOwnedAddressByNicIfMatches(podKey, ip.Name, ip.Spec.Subnet, v4, v6, ip.Spec.MacAddress) {
+		klog.V(4).Infof("no matching IPAM allocation for IP %s owned by %s", ip.Name, podKey)
+	}
 }
 
 func (c *Controller) handleDelIP(ip *kubeovnv1.IP) error {

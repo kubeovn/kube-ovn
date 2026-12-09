@@ -152,6 +152,8 @@ type Controller struct {
 	// GCInterval==0 (same contract as gc()), so all three no-op when GC is
 	// disabled.
 	gcChassisMu sync.Mutex
+	// Only the periodic LSP GC worker accesses pending orphan IP cleanup.
+	pendingOrphanIPs map[string]orphanIPCleanup
 	// nodeChassisInitialized guards gcChassis against running before
 	// initNodeChassis has had a chance to tag every live node's chassis. The
 	// periodic GC ticker starts (and fires once immediately) inside

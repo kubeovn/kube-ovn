@@ -938,6 +938,42 @@ func (c *OVNNbClient) DeleteLogicalSwitchPort(lspName string) error {
 	return c.DeleteLogicalSwitchPortByUUID(lsp.ExternalIDs[LogicalSwitchKey], lsp.UUID)
 }
 
+// DeleteLogicalSwitchPortIfUnchanged removes the observed port and its per-port
+// DHCP options in the same transaction, guarded by the allocated port fields.
+func (c *OVNNbClient) DeleteLogicalSwitchPortIfUnchanged(observed *ovnnb.LogicalSwitchPort) (bool, error) {
+	row := c.Where(&ovnnb.LogicalSwitchPort{UUID: observed.UUID})
+	guards, err := row.Wait(ovsdb.WaitConditionEqual, new(0), observed,
+		&observed.Name, &observed.Addresses, &observed.ExternalIDs, &observed.Dhcpv4Options, &observed.Dhcpv6Options)
+	if err != nil {
+		return false, err
+	}
+	filter := dhcpOptionsFilter(true, map[string]string{PortKey: observed.Name})
+	dhcpOps, err := c.WhereCache(filter).Delete()
+	if err != nil {
+		return false, err
+	}
+	portOps, err := c.DeleteLogicalSwitchPortOp(observed.ExternalIDs[LogicalSwitchKey], observed.UUID)
+	if err != nil {
+		return false, err
+	}
+	// A port moved to another switch still has a strong reference. The
+	// explicit delete makes OVN reject the transaction in that case.
+	deleteOps, err := row.Delete()
+	if err != nil {
+		return false, err
+	}
+	ops := append(append(append(guards, dhcpOps...), portOps...), deleteOps...)
+	deleted, err := c.TransactConditional("lsp-del", ops)
+	if err != nil {
+		_, reparented := errors.AsType[*ovsdb.ReferentialIntegrityViolation](err)
+		if reparented {
+			return false, nil
+		}
+		return false, err
+	}
+	return deleted, nil
+}
+
 func (c *OVNNbClient) DeleteLogicalSwitchPortByUUID(lsName, lspUUID string) error {
 	ops, err := c.DeleteLogicalSwitchPortOp(lsName, lspUUID)
 	return c.transactGenerated("lsp-del", ops, err, nil,

@@ -1762,6 +1762,74 @@ func (suite *OvnClientTestSuite) testDeleteLogicalSwitchPort() {
 	})
 }
 
+func (suite *OvnClientTestSuite) testDeleteLogicalSwitchPortIfUnchanged() {
+	t := suite.T()
+	t.Parallel()
+
+	c := suite.ovnNBClient
+	const lsName, lspName = "gc-test-ls", "gc-test-port"
+	require.NoError(t, c.CreateBareLogicalSwitch(lsName))
+	require.NoError(t, c.CreateBareLogicalSwitchPort(lsName, lspName, "unknown", ""))
+	observed, err := c.GetLogicalSwitchPort(lspName, false)
+	require.NoError(t, err)
+	require.NoError(t, c.DeleteLogicalSwitchPort(lspName))
+	require.NoError(t, c.CreateBareLogicalSwitchPort(lsName, lspName, "unknown", ""))
+	_, err = c.UpdateDHCPOptionsForPort(lsName, lspName, "10.99.0.0/24", "10.99.0.1", "lease_time=3600", "", 1500)
+	require.NoError(t, err)
+
+	deleted, err := c.DeleteLogicalSwitchPortIfUnchanged(observed)
+	require.NoError(t, err)
+	require.False(t, deleted)
+	replacement, err := c.GetLogicalSwitchPort(lspName, false)
+	require.NoError(t, err)
+	require.NotEqual(t, observed.UUID, replacement.UUID)
+	options, err := c.ListDHCPOptions(true, map[string]string{PortKey: lspName})
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+
+	deleted, err = c.DeleteLogicalSwitchPortIfUnchanged(replacement)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	gone, err := c.GetLogicalSwitchPort(lspName, true)
+	require.NoError(t, err)
+	require.Nil(t, gone)
+	options, err = c.ListDHCPOptions(true, map[string]string{PortKey: lspName})
+	require.NoError(t, err)
+	require.Empty(t, options)
+}
+
+func (suite *OvnClientTestSuite) testDeleteLogicalSwitchPortAfterParentChanges() {
+	t := suite.T()
+	t.Parallel()
+
+	c := suite.ovnNBClient
+	const oldSwitch, newSwitch, portName = "old-gc-switch", "new-gc-switch", "moving-gc-port"
+	require.NoError(t, c.CreateBareLogicalSwitch(oldSwitch))
+	require.NoError(t, c.CreateBareLogicalSwitch(newSwitch))
+	require.NoError(t, c.CreateBareLogicalSwitchPort(oldSwitch, portName, "unknown", ""))
+	observed, err := c.GetLogicalSwitchPort(portName, false)
+	require.NoError(t, err)
+	require.Equal(t, oldSwitch, observed.ExternalIDs[LogicalSwitchKey])
+	_, err = c.UpdateDHCPOptionsForPort(oldSwitch, portName, "10.99.0.0/24", "10.99.0.1", "lease_time=3600", "", 1500)
+	require.NoError(t, err)
+
+	detachOps, err := c.LogicalSwitchUpdatePortOp(oldSwitch, observed.UUID, ovsdb.MutateOperationDelete)
+	require.NoError(t, err)
+	attachOps, err := c.LogicalSwitchUpdatePortOp(newSwitch, observed.UUID, ovsdb.MutateOperationInsert)
+	require.NoError(t, err)
+	require.NoError(t, c.Transact("test-move-gc-port", append(detachOps, attachOps...)))
+
+	deleted, err := c.DeleteLogicalSwitchPortIfUnchanged(observed)
+	require.NoError(t, err)
+	require.False(t, deleted)
+	moved, err := c.GetLogicalSwitchPort(portName, false)
+	require.NoError(t, err)
+	require.Equal(t, observed.UUID, moved.UUID)
+	options, err := c.ListDHCPOptions(true, map[string]string{PortKey: portName})
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+}
+
 func (suite *OvnClientTestSuite) testDeleteLogicalSwitchPorts() {
 	t := suite.T()
 	t.Parallel()
