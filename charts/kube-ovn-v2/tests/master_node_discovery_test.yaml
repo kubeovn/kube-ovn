@@ -1,0 +1,98 @@
+suite: Master node discovery (v2)
+templates:
+  - central/central-deployment.yaml
+  - controller/controller-deployment.yaml
+tests:
+  - it: discovers and schedules on the same master nodes during an upgrade
+    release:
+      upgrade: true
+    set:
+      masterNodesLabels:
+        node-role.kubernetes.io/control-plane: "true"
+      central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution:
+        - matchExpressions:
+            - key: topology.kubernetes.io/zone
+              operator: In
+              values:
+                - worker-zone
+    kubernetesProvider:
+      scheme:
+        "v1/Node":
+          gvr:
+            version: v1
+            resource: nodes
+          namespaced: false
+      objects:
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: node-100
+            labels:
+              node-role.kubernetes.io/control-plane: "true"
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.100
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: node-101
+            labels:
+              kube-ovn/role: master
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.101
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: node-102
+            labels:
+              kube-ovn/role: master
+              node-role.kubernetes.io/control-plane: "true"
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.102
+        - apiVersion: v1
+          kind: Node
+          metadata:
+            name: worker
+            labels:
+              node-role.kubernetes.io/control-plane: "false"
+              topology.kubernetes.io/zone: worker-zone
+          status:
+            addresses:
+              - type: InternalIP
+                address: 192.168.16.103
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 3
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            kubernetes.io/os: "linux"
+        template: central/central-deployment.yaml
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: kube-ovn/role
+                  operator: In
+                  values:
+                    - master
+            - matchExpressions:
+                - key: node-role.kubernetes.io/control-plane
+                  operator: In
+                  values:
+                    - "true"
+        template: central/central-deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "ovn-central")].env[?(@.name == "NODE_IPS")].value
+          value: 192.168.16.100,192.168.16.101,192.168.16.102
+        template: central/central-deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "kube-ovn-controller")].env[?(@.name == "OVN_DB_IPS")].value
+          value: 192.168.16.100,192.168.16.101,192.168.16.102
+        template: controller/controller-deployment.yaml
