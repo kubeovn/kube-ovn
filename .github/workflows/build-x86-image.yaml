@@ -31,7 +31,7 @@ env:
   # renovate: datasource=github-releases depName=helm packageName=helm/helm
   HELM_VERSION: v4.3.3
   # renovate: datasource=github-releases depName=talos packageName=siderolabs/talos
-  TALOS_VERSION: v1.14.7
+  TALOS_VERSION: v1.14.8
 
 jobs:
   network-e2e-diagnostics-validation:
