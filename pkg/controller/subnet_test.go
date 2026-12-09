@@ -1626,12 +1626,57 @@ func TestSyncDistributedSubnetPortGroupMembersWaitsForPodLock(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
+// A scheduled pod without a logical switch annotation may be in the middle of
+// allocation by a pod worker that read the subnet before it became distributed.
+// The sync must wait for that worker and add the port the worker left out.
+func TestSyncDistributedSubnetPortGroupMembersWaitsForAllocatingPod(t *testing.T) {
+	const subnet, key = "test-subnet", "default/pod-0"
+	pod := &corev1.Pod{Spec: corev1.PodSpec{NodeName: "node-a"}}
+	pod.Name, pod.Namespace = "pod-0", "default"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    []*corev1.Pod{pod},
+	})
+	require.NoError(t, err)
+
+	group := getOverlaySubnetsPortGroupName(subnet, "node-a")
+	port := ovs.PodNameToPortName("pod-0", "default", util.OvnProvider)
+	listed := make(chan struct{})
+	nb := fc.mockOvnClient.EXPECT()
+	nb.ListPortGroups(gomock.Any()).DoAndReturn(func(map[string]string) ([]ovnnb.PortGroup, error) {
+		close(listed)
+		return []ovnnb.PortGroup{{Name: group}}, nil
+	})
+	nb.GetLogicalSwitchPort(port, true).Return(&ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil)
+	nb.PortGroupAddPorts(group, port).Return(nil)
+
+	fc.fakeController.podKeyMutex.LockKey(key)
+	done := make(chan error, 1)
+	go func() {
+		// gomock ends this goroutine on an unexpected call; do not leave the test waiting
+		defer close(done)
+		done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet)
+	}()
+	<-listed
+	select {
+	case err := <-done:
+		t.Fatalf("sync finished while the pod lock was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	allocated := pod.DeepCopy()
+	allocated.Annotations = map[string]string{util.LogicalSwitchAnnotation: subnet, util.IPAddressAnnotation: "10.0.0.2"}
+	require.NoError(t, fc.fakeInformers.podInformer.Informer().GetIndexer().Update(allocated))
+	require.NoError(t, fc.fakeController.podKeyMutex.UnlockKey(key))
+	require.NoError(t, <-done)
+}
+
 // Pods the listed snapshot rules out are skipped without taking their lock, so
 // the sync does not queue behind pod workers of unrelated pods.
 func TestSyncDistributedSubnetPortGroupMembersSkipsUnrelatedPodsWithoutLock(t *testing.T) {
 	const subnet = "test-subnet"
 	pods := []*corev1.Pod{
 		{Name: "other-subnet", Annotations: map[string]string{util.LogicalSwitchAnnotation: "other"}, Spec: corev1.PodSpec{NodeName: "node-a"}},
+		{Name: "host-network", Spec: corev1.PodSpec{NodeName: "node-a", HostNetwork: true}},
 		{Name: "unscheduled", Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet}},
 		{
 			Name: "finished", Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet},
