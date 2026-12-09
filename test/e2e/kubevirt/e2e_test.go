@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,17 +44,21 @@ func smallMigrationSubnetCIDR() string {
 
 func getVMPod(podClient *framework.PodClient, vmName string) *corev1.Pod {
 	ginkgo.GinkgoHelper()
-	labelSelector := fmt.Sprintf("%s=%s", v1.VirtualMachineInstanceIDLabel, vmName)
+	apiVersion, kind := v1.VirtualMachineInstanceGroupVersionKind.ToAPIVersionAndKind()
 	var result *corev1.Pod
 	gomega.Eventually(func(g gomega.Gomega) {
 		podList, err := podClient.List(context.TODO(), metav1.ListOptions{
-			LabelSelector: labelSelector,
+			LabelSelector: v1.AppLabel + "=virt-launcher",
 			FieldSelector: "status.phase=Running",
 		})
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		g.Expect(podList.Items).To(gomega.HaveLen(1),
-			"expected exactly 1 running pod for vm %s, got %d", vmName, len(podList.Items))
-		result = &podList.Items[0]
+		pods := slices.DeleteFunc(podList.Items, func(pod corev1.Pod) bool {
+			owner := metav1.GetControllerOfNoCopy(&pod)
+			return owner == nil || owner.APIVersion != apiVersion || owner.Kind != kind || owner.Name != vmName
+		})
+		g.Expect(pods).To(gomega.HaveLen(1),
+			"expected exactly 1 running launcher pod for vm %s, got %d", vmName, len(pods))
+		result = &pods[0]
 	}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(gomega.Succeed())
 	return result
 }
