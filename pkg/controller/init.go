@@ -406,6 +406,34 @@ func (c *Controller) initClusterRouter() error {
 	return nil
 }
 
+// ownedSubnetAuxiliaryIP finds a published address even when the Subnet
+// status has not caught up with the IP CR.
+func (c *Controller) ownedSubnetAuxiliaryIP(subnet *kubeovnv1.Subnet, name string) (*kubeovnv1.IP, error) {
+	ip, err := c.ipsLister.Get(name)
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read Subnet %s auxiliary IP %s: %w", subnet.Name, name, err)
+	}
+	if !subnetOwnsAuxiliaryIP(subnet, ip) {
+		return nil, nil
+	}
+	return ip, nil
+}
+
+func (c *Controller) restoreSubnetQuerierIP(subnet *kubeovnv1.Subnet) error {
+	name := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+	ip, err := c.ownedSubnetAuxiliaryIP(subnet, name)
+	if err != nil || ip == nil {
+		return err
+	}
+	if _, _, _, err := c.ipam.GetStaticAddress(name, name, ip.Spec.IPAddress, &ip.Spec.MacAddress, subnet.Name, true); err != nil {
+		return fmt.Errorf("restore Subnet %s querier IP %s: %w", subnet.Name, ip.Name, err)
+	}
+	return nil
+}
+
 func (c *Controller) InitIPAM() error {
 	start := time.Now()
 	subnets, err := c.subnetsLister.List(labels.Everything())
@@ -414,21 +442,53 @@ func (c *Controller) InitIPAM() error {
 		return err
 	}
 	subnetProviderMaps := make(map[string]string, len(subnets))
+	strictSubnetWriterRecovery := controllerRuntimeSubnetWriterEnabled(c.config)
 	for _, subnet := range subnets {
 		klog.Infof("Init subnet %s", subnet.Name)
 		subnetProviderMaps[subnet.Name] = subnet.Spec.Provider
-		if err := c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps); err != nil {
-			klog.Errorf("failed to init subnet %s: %v", subnet.Name, err)
-		}
-
 		u2oInterconnName := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
 		u2oInterconnLrpName := fmt.Sprintf("%s-%s", subnet.Spec.Vpc, subnet.Name)
-		if subnet.Status.U2OInterconnectionIP != "" {
-			var mac *string
+		u2oAddress := subnet.Status.U2OInterconnectionIP
+		var mac *string
+		if subnet.Status.U2OInterconnectionMAC != "" {
+			mac = new(subnet.Status.U2OInterconnectionMAC)
+		}
+		if strictSubnetWriterRecovery {
+			publishedU2O, err := c.ownedSubnetAuxiliaryIP(subnet, u2oInterconnName)
+			if err != nil {
+				return err
+			}
+			if publishedU2O != nil {
+				u2oAddress = publishedU2O.Spec.IPAddress
+				mac = new(publishedU2O.Spec.MacAddress)
+			}
+		}
+		if strictSubnetWriterRecovery && u2oAddress != "" && mac == nil {
+			lrp, err := c.OVNNbClient.GetLogicalRouterPort(u2oInterconnLrpName, true)
+			if err != nil {
+				klog.Errorf("failed to get logical router port %s: %v", u2oInterconnLrpName, err)
+				return err
+			}
+			if lrp == nil || lrp.MAC == "" {
+				return fmt.Errorf("failed to get logical router port %s: MAC is unavailable", u2oInterconnLrpName)
+			}
+			mac = new(lrp.MAC)
+		}
+		initErr := c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps)
+		if initErr != nil {
+			klog.Errorf("failed to init subnet %s: %v", subnet.Name, initErr)
+			if strictSubnetWriterRecovery {
+				return fmt.Errorf("failed to init subnet %s: %w", subnet.Name, initErr)
+			}
+		} else if subnet.UID != "" {
+			if err := c.ipam.BindSubnetUID(subnet.Name, string(subnet.UID)); err != nil {
+				return fmt.Errorf("failed to bind subnet %s IPAM identity: %w", subnet.Name, err)
+			}
+		}
+
+		if u2oAddress != "" {
 			klog.Infof("Init U2O for subnet %s", subnet.Name)
-			if subnet.Status.U2OInterconnectionMAC != "" {
-				mac = new(subnet.Status.U2OInterconnectionMAC)
-			} else {
+			if mac == nil {
 				lrp, err := c.OVNNbClient.GetLogicalRouterPort(u2oInterconnLrpName, true)
 				if err != nil {
 					klog.Errorf("failed to get logical router port %s: %v", u2oInterconnLrpName, err)
@@ -438,8 +498,14 @@ func (c *Controller) InitIPAM() error {
 					mac = new(lrp.MAC)
 				}
 			}
-			if _, _, _, err = c.ipam.GetStaticAddress(u2oInterconnName, u2oInterconnLrpName, subnet.Status.U2OInterconnectionIP, mac, subnet.Name, true); err != nil {
+			if _, _, _, err = c.ipam.GetStaticAddress(u2oInterconnName, u2oInterconnLrpName, u2oAddress, mac, subnet.Name, true); err != nil {
 				klog.Errorf("failed to init subnet %q u2o interconnection ip to ipam %v", subnet.Name, err)
+			}
+		}
+		if strictSubnetWriterRecovery {
+			if err := c.restoreSubnetQuerierIP(subnet); err != nil {
+				// The per-Subnet recovery checks its durable receipt before mutation.
+				klog.Error(err)
 			}
 		}
 	}
@@ -468,16 +534,14 @@ func (c *Controller) InitIPAM() error {
 		klog.Errorf("failed to list IPs: %v", err)
 		return err
 	}
-
 	for _, ip := range ips {
 		if !ip.DeletionTimestamp.IsZero() {
 			klog.Infof("enqueue update for removing finalizer to delete ip %s", ip.Name)
 			c.updateIPQueue.Add(ip.Name)
 			continue
 		}
-		// recover sts and kubevirt vm ip, other ip recover in later pod loop
-		if ip.Spec.PodType != util.KindStatefulSet &&
-			ip.Spec.PodType != util.KindVirtualMachine {
+		// Recover StatefulSet and VM IPs. Other Pod IPs use the Pod loop below.
+		if ip.Spec.PodType != util.KindStatefulSet && ip.Spec.PodType != util.KindVirtualMachine {
 			continue
 		}
 

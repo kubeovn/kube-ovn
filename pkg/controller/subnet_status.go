@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -73,6 +74,16 @@ func (c *Controller) patchSubnetStatusWithContext(ctx context.Context, subnet *k
 		klog.Error(err)
 		return err
 	}
+	if c.subnetRuntimeStatusWriter != nil {
+		if err := c.subnetRuntimeStatusWriter(ctx, subnet); err != nil {
+			klog.Errorf("failed to patch status for subnet %s through runtime writer: %v", subnet.Name, err)
+			return err
+		}
+		if errStr == "" {
+			c.recordResourceEvent(subnet, v1.EventTypeNormal, reason, fmt.Sprintf("Subnet %s status updated successfully", subnet.Name))
+		}
+		return nil
+	}
 	if _, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Patch(ctx, subnet.Name, types.MergePatchType, bytes, metav1.PatchOptions{}, "status"); err != nil {
 		klog.Errorf("failed to patch status for subnet %s, %v", subnet.Name, err)
 		return err
@@ -83,17 +94,23 @@ func (c *Controller) patchSubnetStatusWithContext(ctx context.Context, subnet *k
 	return nil
 }
 
-func (c *Controller) patchSubnetGatewayMACWithContext(ctx context.Context, subnetName, gatewayMAC string) error {
+func (c *Controller) patchSubnetGatewayMACWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, gatewayMAC string) error {
+	if subnet == nil {
+		return errors.New("subnet gateway MAC status requires a Subnet")
+	}
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
+	}
+	if c.subnetRuntimeGatewayMACWriter != nil {
+		return c.subnetRuntimeGatewayMACWriter(ctx, subnet, gatewayMAC)
 	}
 	patch, err := json.Marshal(map[string]any{"status": map[string]any{"gatewayMAC": gatewayMAC}})
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	if _, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Patch(ctx, subnetName, types.MergePatchType, patch, metav1.PatchOptions{}, "status"); err != nil {
-		klog.Errorf("failed to patch gateway mac status for subnet %s, %v", subnetName, err)
+	if _, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Patch(ctx, subnet.Name, types.MergePatchType, patch, metav1.PatchOptions{}, "status"); err != nil {
+		klog.Errorf("failed to patch gateway mac status for subnet %s, %v", subnet.Name, err)
 		return err
 	}
 	return nil
@@ -121,11 +138,25 @@ func (c *Controller) recordSubnetGatewayMACWithContext(ctx context.Context, subn
 	if subnet.Status.GatewayMAC == lrp.MAC {
 		return nil
 	}
-	if err := c.patchSubnetGatewayMACWithContext(ctx, subnet.Name, lrp.MAC); err != nil {
+	if err := c.patchSubnetGatewayMACWithContext(ctx, subnet, lrp.MAC); err != nil {
 		klog.Errorf("failed to patch gateway MAC %s for subnet %s: %v", lrp.MAC, subnet.Name, err)
 		return err
 	}
 	subnet.Status.GatewayMAC = lrp.MAC
+	return nil
+}
+
+// EnqueueSubnetIPPoolStatus refreshes usage for pools that belong to the Subnet.
+func (c *Controller) EnqueueSubnetIPPoolStatus(subnetName string) error {
+	pools, err := c.ippoolLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("list IPPools for Subnet %s: %w", subnetName, err)
+	}
+	for _, pool := range pools {
+		if pool.Spec.Subnet == subnetName {
+			c.updateIPPoolStatusQueue.Add(pool.Name)
+		}
+	}
 	return nil
 }
 
@@ -143,15 +174,9 @@ func (c *Controller) handleUpdateSubnetStatus(key string) error {
 	}
 	subnet := cachedSubnet.DeepCopy()
 
-	ippools, err := c.ippoolLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list ippool: %v", err)
+	if err := c.EnqueueSubnetIPPoolStatus(subnet.Name); err != nil {
+		klog.Error(err)
 		return c.recordResourceError(subnet, "ListIPPoolsFailed", err)
-	}
-	for _, p := range ippools {
-		if p.Spec.Subnet == subnet.Name {
-			c.updateIPPoolStatusQueue.Add(p.Name)
-		}
 	}
 
 	if subnet.Spec.CIDRBlock != "" {
@@ -222,6 +247,10 @@ func (c *Controller) calculateUsingIPs(subnet *kubeovnv1.Subnet, podUsedIPs []*k
 }
 
 func (c *Controller) projectSubnetStatusIP(subnet *kubeovnv1.Subnet) (*kubeovnv1.Subnet, error) {
+	return c.projectSubnetStatusIPWithIgnoredOwnedIP(subnet, "")
+}
+
+func (c *Controller) projectSubnetStatusIPWithIgnoredOwnedIP(subnet *kubeovnv1.Subnet, ignoredIP string) (*kubeovnv1.Subnet, error) {
 	if err := util.CheckCidrs(subnet.Spec.CIDRBlock); err != nil {
 		return nil, err
 	}
@@ -235,7 +264,7 @@ func (c *Controller) projectSubnetStatusIP(subnet *kubeovnv1.Subnet) (*kubeovnv1
 	}
 	podUsedIPs := make([]*kubeovnv1.IP, 0, len(ipObjs))
 	for _, obj := range ipObjs {
-		if ip, ok := obj.(*kubeovnv1.IP); ok {
+		if ip, ok := obj.(*kubeovnv1.IP); ok && (ip.Name != ignoredIP || !subnetOwnsAuxiliaryIP(subnet, ip)) {
 			podUsedIPs = append(podUsedIPs, ip)
 		}
 	}
@@ -318,6 +347,14 @@ func (c *Controller) calcSubnetStatusIPWithContext(ctx context.Context, subnet *
 	}
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return nil, err
+	}
+	if c.subnetRuntimeIPStatusWriter != nil {
+		if err := c.subnetRuntimeIPStatusWriter(ctx, projected); err != nil {
+			return nil, err
+		}
+		subnet.ObjectMeta = *projected.ObjectMeta.DeepCopy()
+		subnet.Status = *projected.Status.DeepCopy()
+		return subnet, nil
 	}
 	return c.config.KubeOvnClient.KubeovnV1().Subnets().Patch(ctx, subnet.Name, types.MergePatchType, bytes, metav1.PatchOptions{}, "status")
 }

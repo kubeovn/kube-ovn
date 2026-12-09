@@ -20,13 +20,18 @@ import (
 type SubnetWriteOperation string
 
 const (
-	SubnetStatusWriteOperation     SubnetWriteOperation = "status"
-	SubnetFinalizerAddOperation    SubnetWriteOperation = "finalizer-add"
-	SubnetFinalizerRemoveOperation SubnetWriteOperation = "finalizer-remove"
-	SubnetOVNAllocateOperation     SubnetWriteOperation = "ovn-allocate"
-	SubnetOVNCleanupOperation      SubnetWriteOperation = "ovn-cleanup"
-	SubnetIPAMAllocateOperation    SubnetWriteOperation = "ipam-allocate"
-	SubnetIPAMReleaseOperation     SubnetWriteOperation = "ipam-release"
+	SubnetStatusWriteOperation         SubnetWriteOperation = "status"
+	SubnetFinalizerAddOperation        SubnetWriteOperation = "finalizer-add"
+	SubnetFinalizerRemoveOperation     SubnetWriteOperation = "finalizer-remove"
+	SubnetOVNAllocateOperation         SubnetWriteOperation = "ovn-allocate"
+	SubnetOVNVirtualPortOperation      SubnetWriteOperation = "ovn-virtual-port"
+	SubnetOVNCleanupOperation          SubnetWriteOperation = "ovn-cleanup"
+	SubnetIPAMAllocateOperation        SubnetWriteOperation = "ipam-allocate"
+	SubnetIPAMReleaseOperation         SubnetWriteOperation = "ipam-release"
+	SubnetIPAMRegisterOperation        SubnetWriteOperation = "ipam-register"
+	SubnetIPAMDeleteOperation          SubnetWriteOperation = "ipam-delete"
+	SubnetIPAMAddressAllocateOperation SubnetWriteOperation = "ipam-address-allocate"
+	SubnetIPAMAddressReleaseOperation  SubnetWriteOperation = "ipam-address-release"
 )
 
 // SubnetWriteSnapshot is the immutable API state a writer must carry across
@@ -42,6 +47,8 @@ type SubnetWriteSnapshot struct {
 	Finalizers        []string
 	Deleting          bool
 	AllocationAllowed bool
+	// Set by the writer after its uncached API read confirms deletion or termination.
+	deletionConfirmed bool
 }
 
 // NewSubnetWriteSnapshot captures the API identity and spec together with the
@@ -61,6 +68,18 @@ func NewSubnetWriteSnapshot(subnet *kubeovnv1.Subnet, allocationAllowed bool) (S
 		Deleting:          !subnet.DeletionTimestamp.IsZero(),
 		AllocationAllowed: allocationAllowed,
 	}, nil
+}
+
+// NewSubnetDeleteSnapshot captures a delete event even when the informer
+// delivers a tombstone without a DeletionTimestamp. Delete delivery itself is
+// the lifecycle signal for cleanup, so the snapshot must carry that intent.
+func NewSubnetDeleteSnapshot(subnet *kubeovnv1.Subnet) (SubnetWriteSnapshot, error) {
+	snapshot, err := NewSubnetWriteSnapshot(subnet, false)
+	if err != nil {
+		return SubnetWriteSnapshot{}, err
+	}
+	snapshot.Deleting = true
+	return snapshot, nil
 }
 
 // Validate checks the live object immediately before a side effect. A
@@ -88,7 +107,7 @@ func (s SubnetWriteSnapshot) validateCurrent(current *kubeovnv1.Subnet) error {
 
 func (s SubnetWriteSnapshot) validateOperation(operation SubnetWriteOperation) error {
 	switch operation {
-	case SubnetStatusWriteOperation, SubnetFinalizerAddOperation:
+	case SubnetStatusWriteOperation, SubnetFinalizerAddOperation, SubnetOVNVirtualPortOperation:
 		if s.Deleting {
 			return fmt.Errorf("subnet %s is terminating; %s is not allowed", s.Name, operation)
 		}
@@ -96,14 +115,15 @@ func (s SubnetWriteSnapshot) validateOperation(operation SubnetWriteOperation) e
 		if !s.Deleting {
 			return fmt.Errorf("subnet %s is not terminating; finalizer removal is not allowed", s.Name)
 		}
-	case SubnetOVNAllocateOperation, SubnetIPAMAllocateOperation:
+	case SubnetOVNAllocateOperation, SubnetIPAMAllocateOperation, SubnetIPAMRegisterOperation, SubnetIPAMAddressAllocateOperation:
 		if s.Deleting || !s.AllocationAllowed {
 			return fmt.Errorf("subnet %s is not allocation-ready for %s", s.Name, operation)
 		}
-	case SubnetOVNCleanupOperation, SubnetIPAMReleaseOperation:
+	case SubnetOVNCleanupOperation, SubnetIPAMReleaseOperation, SubnetIPAMDeleteOperation:
 		if !s.Deleting {
 			return fmt.Errorf("subnet %s is not terminating; cleanup is not allowed", s.Name)
 		}
+	case SubnetIPAMAddressReleaseOperation:
 	default:
 		return fmt.Errorf("unknown Subnet write operation %q", operation)
 	}

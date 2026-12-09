@@ -17,9 +17,9 @@ import (
 const subnetStatusWriteTimeout = 5 * time.Second
 
 // subnetStatusWriter persists only status and uses uncached reads immediately
-// before every write. It remains an isolated API seam; subnet-writer mode
-// delegates the complete domain sequence to the Controller facade so status,
-// finalizer, IPAM, and OVN mutations share one owner.
+// before every write. Subnet-writer mode installs it into the legacy domain
+// sequence so status patches share the runtime fence and optimistic identity
+// checks with finalizer and data-plane work.
 type subnetStatusWriter struct {
 	ctx    context.Context
 	client client.Client
@@ -167,4 +167,15 @@ func ownedSubnetConditions(conditions []kubeovnv1.Condition) []kubeovnv1.Conditi
 		}
 	}
 	return owned
+}
+
+func copySubnetIPStatus(desired, source *kubeovnv1.SubnetStatus) {
+	desired.V4AvailableIPs = source.V4AvailableIPs.Clone()
+	desired.V4AvailableIPRange = source.V4AvailableIPRange
+	desired.V4UsingIPs = source.V4UsingIPs.Clone()
+	desired.V4UsingIPRange = source.V4UsingIPRange
+	desired.V6AvailableIPs = source.V6AvailableIPs.Clone()
+	desired.V6AvailableIPRange = source.V6AvailableIPRange
+	desired.V6UsingIPs = source.V6UsingIPs.Clone()
+	desired.V6UsingIPRange = source.V6UsingIPRange
 }

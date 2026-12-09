@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -43,6 +45,9 @@ func (c *Controller) enqueueAddIP(obj any) {
 	ipObj := obj.(*kubeovnv1.IP)
 	if strings.HasPrefix(ipObj.Name, util.U2OInterconnName[0:20]) ||
 		strings.HasPrefix(ipObj.Name, util.McastQuerierName[0:14]) {
+		if controllerRuntimeSubnetWriterEnabled(c.config) {
+			c.enqueueSubnetStatus(ipObj.Spec.Subnet, "IP")
+		}
 		return
 	}
 	klog.V(3).Infof("enqueue update status subnet %s", ipObj.Spec.Subnet)
@@ -65,6 +70,10 @@ func (c *Controller) enqueueUpdateIP(oldObj, newObj any) {
 		c.enqueueSubnetStatus(oldIP.Spec.Subnet, "IP")
 		c.enqueueSubnetStatus(newIP.Spec.Subnet, "IP")
 		return
+	}
+	if controllerRuntimeSubnetWriterEnabled(c.config) && newIP.Spec.IPAddress != oldIP.Spec.IPAddress &&
+		(strings.HasPrefix(newIP.Name, util.U2OInterconnName[:20]) || strings.HasPrefix(newIP.Name, util.McastQuerierName[:14])) {
+		c.enqueueSubnetStatus(newIP.Spec.Subnet, "IP")
 	}
 	if oldIP.Spec.Namespace != "" && newIP.Spec.Namespace != oldIP.Spec.Namespace {
 		err := fmt.Errorf("ip %s namespace changed from %s to %s", newIP.Name, oldIP.Spec.Namespace, newIP.Spec.Namespace)
@@ -139,12 +148,18 @@ func (c *Controller) enqueueDelIP(obj any) {
 	}
 
 	if strings.HasPrefix(ipObj.Name, util.McastQuerierName[0:14]) {
-		// Recheck deletion only after the informer has removed the querier IP
-		// from its cache, so stale usage cannot keep the subnet finalizer.
-		c.enqueueSubnetReconcile(ipObj.Spec.Subnet)
+		// Recheck usage only after the informer has removed the querier IP.
+		if controllerRuntimeSubnetWriterEnabled(c.config) {
+			c.enqueueSubnetStatus(ipObj.Spec.Subnet, "IP")
+		} else {
+			c.enqueueSubnetReconcile(ipObj.Spec.Subnet)
+		}
 		return
 	}
 	if strings.HasPrefix(ipObj.Name, util.U2OInterconnName[0:20]) {
+		if controllerRuntimeSubnetWriterEnabled(c.config) {
+			c.enqueueSubnetStatus(ipObj.Spec.Subnet, "IP")
+		}
 		return
 	}
 
@@ -378,16 +393,54 @@ func (c *Controller) handleDelIPFinalizer(cachedIP *kubeovnv1.IP) error {
 }
 
 func (c *Controller) acquireIPAddress(subnetName, name, nicName string) (string, string, string, error) {
+	return c.acquireIPAddressWithContext(context.Background(), nil, subnetName, name, nicName)
+}
+
+func (c *Controller) acquireIPAddressWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, subnetName, name, nicName string) (string, string, string, error) {
 	var skippedAddrs []string
-	var v4ip, v6ip, mac string
+	if subnet != nil && c.subnetRuntimeIPAMAddressWriter != nil {
+		// Screen node addresses before publishing a durable allocation owner.
+		nodes, err := c.subnetIPConflictNodes(subnet)
+		if err != nil {
+			return "", "", "", err
+		}
+		for _, node := range nodes {
+			ipv4, ipv6 := util.GetNodeInternalIP(*node)
+			if ipv4 != "" {
+				skippedAddrs = append(skippedAddrs, ipv4)
+			}
+			if ipv6 != "" {
+				skippedAddrs = append(skippedAddrs, ipv6)
+			}
+		}
+	}
 	checkConflict := true
-	var err error
 	for {
-		v4ip, v6ip, mac, err = c.ipam.GetRandomAddress(name, nicName, nil, subnetName, "", skippedAddrs, checkConflict)
+		result, err := c.runSubnetRuntimeIPAMAddressMutation(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
+			Operation:     SubnetRuntimeIPAMAllocateAddressOperation,
+			SubnetName:    subnetName,
+			PodName:       name,
+			NICName:       nicName,
+			SkippedAddrs:  skippedAddrs,
+			CheckConflict: checkConflict,
+		}, func(_ context.Context) (SubnetRuntimeIPAMAddressResult, error) {
+			v4, v6, mac, err := c.ipam.GetRandomAddress(name, nicName, nil, subnetName, "", skippedAddrs, checkConflict)
+			return SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}, err
+		})
+		if errors.Is(err, ipam.ErrConflict) && subnet != nil && c.subnetRuntimeIPAMAddressWriter != nil {
+			released, releaseErr := c.releaseUnpublishedSubnetIP(ctx, subnet, name, nicName, skippedAddrs)
+			if releaseErr != nil {
+				return "", "", "", errors.Join(err, releaseErr)
+			}
+			if released {
+				continue
+			}
+		}
 		if err != nil {
 			klog.Error(err)
 			return "", "", "", err
 		}
+		v4ip, v6ip, mac := result.V4, result.V6, result.MAC
 
 		ipv4OK, ipv6OK, err := c.validatePodIP(name, subnetName, v4ip, v6ip)
 		if err != nil {
@@ -408,91 +461,80 @@ func (c *Controller) acquireIPAddress(subnetName, name, nicName string) (string,
 	}
 }
 
+// releaseUnpublishedSubnetIP retires a rejected candidate only if it never
+// reached the IP API. Published allocations retain their existing owner.
+func (c *Controller) releaseUnpublishedSubnetIP(ctx context.Context, subnet *kubeovnv1.Subnet, name, nicName string, skippedAddrs []string) (bool, error) {
+	if len(skippedAddrs) == 0 {
+		return false, nil
+	}
+	ipv4, ipv6, mac, found := c.ipam.GetPodAddressByNic(name, nicName, subnet.Name)
+	if !found || !slices.Contains(skippedAddrs, ipv4) && !slices.Contains(skippedAddrs, ipv6) {
+		return false, nil
+	}
+	if _, err := c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, name, metav1.GetOptions{}); !k8serrors.IsNotFound(err) {
+		return false, err
+	}
+	_, err := c.subnetRuntimeIPAMAddressWriter(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
+		Operation: SubnetRuntimeIPAMReleaseAddressOperation, SubnetName: subnet.Name,
+		PodName: name, NICName: nicName, ExpectedV4: ipv4, ExpectedV6: ipv6, ExpectedMAC: mac,
+	})
+	return err == nil, err
+}
+
 func (c *Controller) acquireStaticIPAddress(subnetName, name, nicName, ip string, macPointer *string) (string, string, string, error) {
+	return c.acquireStaticIPAddressWithContext(context.Background(), nil, subnetName, name, nicName, ip, macPointer)
+}
+
+func (c *Controller) acquireStaticIPAddressWithContext(ctx context.Context, subnet *kubeovnv1.Subnet, subnetName, name, nicName, ip string, macPointer *string) (string, string, string, error) {
 	checkConflict := true
-	var v4ip, v6ip, mac string
-	var err error
 	for ipStr := range strings.SplitSeq(ip, ",") {
 		if net.ParseIP(ipStr) == nil {
 			return "", "", "", fmt.Errorf("failed to parse vip ip %s", ipStr)
 		}
 	}
 
-	if v4ip, v6ip, mac, err = c.ipam.GetStaticAddress(name, nicName, ip, macPointer, subnetName, checkConflict); err != nil {
-		klog.Errorf("failed to get static virtual ip '%s', mac '%s', subnet '%s', %v", ip, mac, subnetName, err)
+	result, err := c.runSubnetRuntimeIPAMAddressMutation(ctx, subnet, SubnetRuntimeIPAMAddressRequest{
+		Operation:     SubnetRuntimeIPAMAllocateAddressOperation,
+		SubnetName:    subnetName,
+		PodName:       name,
+		NICName:       nicName,
+		RequestedIP:   ip,
+		MAC:           macPointer,
+		CheckConflict: checkConflict,
+	}, func(_ context.Context) (SubnetRuntimeIPAMAddressResult, error) {
+		v4, v6, mac, err := c.ipam.GetStaticAddress(name, nicName, ip, macPointer, subnetName, checkConflict)
+		return SubnetRuntimeIPAMAddressResult{V4: v4, V6: v6, MAC: mac}, err
+	})
+	if err != nil {
+		klog.Errorf("failed to get static virtual ip '%s', subnet '%s', %v", ip, subnetName, err)
 		return "", "", "", err
 	}
-	return v4ip, v6ip, mac, nil
+	return result.V4, result.V6, result.MAC, nil
 }
 
 func (c *Controller) createOrUpdateIPCR(ipCRName, podName, ip, mac, subnetName, ns, nodeName, podType string) error {
-	return c.createOrUpdateIPCRWithContext(context.Background(), ipCRName, podName, ip, mac, subnetName, ns, nodeName, podType)
+	return c.createOrUpdateIPCRWithContext(context.Background(), ipCRName, podName, ip, mac, subnetName, ns, nodeName, podType, nil)
 }
 
-func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName, podName, ip, mac, subnetName, ns, nodeName, podType string) error {
+func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName, podName, ip, mac, subnetName, ns, nodeName, podType string, expectedSubnet *kubeovnv1.Subnet) error {
 	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
 		return err
 	}
-	// `ipCRName`: pod or vm IP name must set ip CR name when creating ip CR
-	var key, ipName string
-	var owner *metav1.OwnerReference
-	if ipCRName != "" {
-		// pod IP
-		key = podName
-		ipName = ipCRName
-	} else {
-		// node IP, u2o IP or mcast querier IP
-		switch {
-		case subnetName == c.config.NodeSwitch:
-			node, err := c.nodesLister.Get(nodeName)
-			if err != nil {
-				err = fmt.Errorf("failed to get node %s: %w", nodeName, err)
-				klog.Error(err)
-				return err
-			}
-			key = nodeName
-			ipName = util.NodeLspName(nodeName)
-			owner = &metav1.OwnerReference{
-				APIVersion: corev1.SchemeGroupVersion.String(),
-				Kind:       util.KindNode,
-				Name:       nodeName,
-				UID:        node.UID,
-			}
-		case strings.HasPrefix(podName, util.U2OInterconnName[0:20]) || strings.HasPrefix(podName, util.McastQuerierName[0:14]):
-			// u2o IP or mcast querier IP
-			subnet, err := c.subnetsLister.Get(subnetName)
-			if err != nil {
-				err = fmt.Errorf("failed to get subnet %s: %w", subnetName, err)
-				klog.Error(err)
-				return err
-			}
-			key = podName
-			ipName = podName
-			owner = &metav1.OwnerReference{
-				APIVersion: kubeovnv1.SchemeGroupVersion.String(),
-				Kind:       util.KindSubnet,
-				Name:       subnetName,
-				UID:        subnet.UID,
-			}
-		}
-	}
-
-	var err error
-	var ipCR *kubeovnv1.IP
-	ipCR, err = c.ipsLister.Get(ipName)
+	key, ipName, owner, err := c.ipCROwner(ipCRName, podName, subnetName, nodeName, expectedSubnet)
 	if err != nil {
-		if !k8serrors.IsNotFound(err) {
-			err := fmt.Errorf("failed to get ip CR %s: %w", ipName, err)
-			klog.Error(err)
-			return err
-		}
-		// the returned pointer is not nil if the CR does not exist
-		ipCR = nil
+		return err
+	}
+	ipCR, err := c.getIPCRForPublish(ctx, ipName, expectedSubnet)
+	if err != nil {
+		return err
 	}
 	if ipCR != nil && !ipCR.DeletionTimestamp.IsZero() {
 		// this ip is being deleted, no need to update
 		klog.Infof("enqueue update for removing finalizer to delete ip %s", ipCR.Name)
 		c.updateIPQueue.Add(ipCR.Name)
+		if expectedSubnet != nil {
+			return k8serrors.NewConflict(kubeovnv1.Resource("ips"), ipName, errors.New("auxiliary IP is terminating"))
+		}
 		return nil
 	}
 	v4IP, v6IP := util.SplitStringIP(ip)
@@ -530,47 +572,11 @@ func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName
 			return errMsg
 		}
 	} else {
-		newIPCR := ipCR.DeepCopy()
-		if newIPCR.Labels != nil {
-			// Remove old subnet dynamic label if subnet changed
-			oldSubnet := ipCR.Spec.Subnet
-			if oldSubnet != "" && oldSubnet != subnetName {
-				delete(newIPCR.Labels, oldSubnet)
-			}
-			newIPCR.Labels[util.NodeNameLabel] = nodeName
-			setCurrentIPSubnetLabels(newIPCR.Labels, subnetName)
-		} else {
-			newIPCR.Labels = map[string]string{
-				util.NodeNameLabel: nodeName,
-			}
-			setCurrentIPSubnetLabels(newIPCR.Labels, subnetName)
-		}
-		if owner != nil {
-			// currently we only set owner for node IP, u2o IP and mcast querier ip,
-			// so it's ok to overwrite it here
-			newIPCR.OwnerReferences = []metav1.OwnerReference{*owner}
-		}
-		newIPCR.Spec.PodName = key
-		newIPCR.Spec.Namespace = ns
-		newIPCR.Spec.Subnet = subnetName
-		newIPCR.Spec.NodeName = nodeName
-		newIPCR.Spec.IPAddress = ip
-		newIPCR.Spec.V4IPAddress = v4IP
-		newIPCR.Spec.V6IPAddress = v6IP
-		newIPCR.Spec.MacAddress = mac
-		newIPCR.Spec.PodType = podType
-		if !maps.Equal(newIPCR.Labels, ipCR.Labels) || !reflect.DeepEqual(newIPCR.Spec, ipCR.Spec) ||
-			!reflect.DeepEqual(newIPCR.OwnerReferences, ipCR.OwnerReferences) {
-			controllerutil.AddFinalizer(newIPCR, util.KubeOVNControllerFinalizer)
-
-			if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-				return err
-			}
-			if _, err = c.config.KubeOvnClient.KubeovnV1().IPs().Update(ctx, newIPCR, metav1.UpdateOptions{}); err != nil {
-				err := fmt.Errorf("failed to update ip CR %s: %w", ipName, err)
-				klog.Error(err)
-				return err
-			}
+		if err := c.updatePublishedIPCR(ctx, ipCR, owner, kubeovnv1.IPSpec{
+			PodName: key, Namespace: ns, Subnet: subnetName, NodeName: nodeName, IPAddress: ip,
+			V4IPAddress: v4IP, V6IPAddress: v6IP, MacAddress: mac, PodType: podType,
+		}); err != nil {
+			return err
 		}
 	}
 	// The subnet/ippool statistics are refreshed from IP CR watch events, which are not
@@ -579,6 +585,87 @@ func (c *Controller) createOrUpdateIPCRWithContext(ctx context.Context, ipCRName
 	// Trigger the refresh here so the statistics converge with what IPAM just committed.
 	c.enqueueSubnetStatus(subnetName, "IP")
 	return nil
+}
+
+func (c *Controller) updatePublishedIPCR(ctx context.Context, ipCR *kubeovnv1.IP, owner *metav1.OwnerReference, spec kubeovnv1.IPSpec) error {
+	newIPCR := ipCR.DeepCopy()
+	if newIPCR.Labels == nil {
+		newIPCR.Labels = map[string]string{}
+	}
+	if oldSubnet := ipCR.Spec.Subnet; oldSubnet != "" && oldSubnet != spec.Subnet {
+		delete(newIPCR.Labels, oldSubnet)
+	}
+	newIPCR.Labels[util.NodeNameLabel] = spec.NodeName
+	setCurrentIPSubnetLabels(newIPCR.Labels, spec.Subnet)
+	if owner != nil {
+		newIPCR.OwnerReferences = []metav1.OwnerReference{*owner}
+	}
+	newIPCR.Spec.PodName = spec.PodName
+	newIPCR.Spec.Namespace = spec.Namespace
+	newIPCR.Spec.Subnet = spec.Subnet
+	newIPCR.Spec.NodeName = spec.NodeName
+	newIPCR.Spec.IPAddress = spec.IPAddress
+	newIPCR.Spec.V4IPAddress = spec.V4IPAddress
+	newIPCR.Spec.V6IPAddress = spec.V6IPAddress
+	newIPCR.Spec.MacAddress = spec.MacAddress
+	newIPCR.Spec.PodType = spec.PodType
+	if maps.Equal(newIPCR.Labels, ipCR.Labels) && reflect.DeepEqual(newIPCR.Spec, ipCR.Spec) &&
+		reflect.DeepEqual(newIPCR.OwnerReferences, ipCR.OwnerReferences) {
+		return nil
+	}
+	controllerutil.AddFinalizer(newIPCR, util.KubeOVNControllerFinalizer)
+	if err := c.checkSubnetRuntimeFence(ctx); err != nil {
+		return err
+	}
+	if _, err := c.config.KubeOvnClient.KubeovnV1().IPs().Update(ctx, newIPCR, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("failed to update ip CR %s: %w", ipCR.Name, err)
+	}
+	return nil
+}
+
+func (c *Controller) ipCROwner(ipCRName, podName, subnetName, nodeName string, expectedSubnet *kubeovnv1.Subnet) (key, name string, owner *metav1.OwnerReference, err error) {
+	switch {
+	case ipCRName != "":
+		return podName, ipCRName, nil, nil
+	case expectedSubnet != nil:
+		return podName, podName, subnetOwnerReference(expectedSubnet), nil
+	case subnetName == c.config.NodeSwitch:
+		node, err := c.nodesLister.Get(nodeName)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("failed to get node %s: %w", nodeName, err)
+		}
+		return nodeName, util.NodeLspName(nodeName), &metav1.OwnerReference{
+			APIVersion: corev1.SchemeGroupVersion.String(), Kind: util.KindNode, Name: nodeName, UID: node.UID,
+		}, nil
+	case strings.HasPrefix(podName, util.U2OInterconnName[:20]) || strings.HasPrefix(podName, util.McastQuerierName[:14]):
+		subnet, err := c.subnetsLister.Get(subnetName)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("failed to get subnet %s: %w", subnetName, err)
+		}
+		return podName, podName, subnetOwnerReference(subnet), nil
+	default:
+		return "", "", nil, nil
+	}
+}
+
+func (c *Controller) getIPCRForPublish(ctx context.Context, ipName string, expectedSubnet *kubeovnv1.Subnet) (*kubeovnv1.IP, error) {
+	var ipCR *kubeovnv1.IP
+	var err error
+	if expectedSubnet != nil {
+		ipCR, err = c.config.KubeOvnClient.KubeovnV1().IPs().Get(ctx, ipName, metav1.GetOptions{})
+	} else {
+		ipCR, err = c.ipsLister.Get(ipName)
+	}
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get ip CR %s: %w", ipName, err)
+	}
+	if expectedSubnet != nil && !subnetOwnsAuxiliaryIP(expectedSubnet, ipCR) {
+		return nil, k8serrors.NewConflict(kubeovnv1.Resource("ips"), ipName, errors.New("auxiliary IP belongs to a different object"))
+	}
+	return ipCR, nil
 }
 
 func (c *Controller) ipAcquireAddress(ip *kubeovnv1.IP, subnet *kubeovnv1.Subnet) (string, string, string, error) {

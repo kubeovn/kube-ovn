@@ -2696,27 +2696,35 @@ func (c *Controller) validatePodIP(podName, subnetName, ipv4, ipv6 string) (bool
 		return false, false, err
 	}
 
-	if subnet.Spec.Vlan == "" && subnet.Spec.Vpc == c.config.ClusterRouter {
-		nodes, err := c.nodesLister.List(labels.Everything())
-		if err != nil {
-			klog.Errorf("failed to list nodes: %v", err)
-			return false, false, err
+	nodes, err := c.subnetIPConflictNodes(subnet)
+	if err != nil {
+		klog.Error(err)
+		return false, false, err
+	}
+	for _, node := range nodes {
+		nodeIPv4, nodeIPv6 := util.GetNodeInternalIP(*node)
+		if ipv4 != "" && ipv4 == nodeIPv4 {
+			klog.Errorf("IP address (%s) assigned to pod %s is the same with internal IP address of node %s, reallocating...", ipv4, podName, node.Name)
+			return false, true, nil
 		}
-
-		for _, node := range nodes {
-			nodeIPv4, nodeIPv6 := util.GetNodeInternalIP(*node)
-			if ipv4 != "" && ipv4 == nodeIPv4 {
-				klog.Errorf("IP address (%s) assigned to pod %s is the same with internal IP address of node %s, reallocating...", ipv4, podName, node.Name)
-				return false, true, nil
-			}
-			if ipv6 != "" && ipv6 == nodeIPv6 {
-				klog.Errorf("IP address (%s) assigned to pod %s is the same with internal IP address of node %s, reallocating...", ipv6, podName, node.Name)
-				return true, false, nil
-			}
+		if ipv6 != "" && ipv6 == nodeIPv6 {
+			klog.Errorf("IP address (%s) assigned to pod %s is the same with internal IP address of node %s, reallocating...", ipv6, podName, node.Name)
+			return true, false, nil
 		}
 	}
 
 	return true, true, nil
+}
+
+func (c *Controller) subnetIPConflictNodes(subnet *kubeovnv1.Subnet) ([]*v1.Node, error) {
+	if subnet.Spec.Vlan != "" || subnet.Spec.Vpc != c.config.ClusterRouter {
+		return nil, nil
+	}
+	nodes, err := c.nodesLister.List(labels.Everything())
+	if err != nil {
+		return nil, fmt.Errorf("list nodes to check IP conflicts for subnet %s: %w", subnet.Name, err)
+	}
+	return nodes, nil
 }
 
 // acquireMacOnlyAddress allocates only a MAC address (no IP) for a pod NIC on an
