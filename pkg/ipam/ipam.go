@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,6 +234,16 @@ func (ipam *IPAM) ReleaseAddressByNic(podName, nicName, subnetName string) {
 	}
 }
 
+// ReleaseOwnedAddressByNicIfMatches releases one owner's NIC allocation on a
+// subnet when its addresses and any recorded MAC still match.
+func (ipam *IPAM) ReleaseOwnedAddressByNicIfMatches(podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC string) bool {
+	ipam.mutex.Lock()
+	defer ipam.mutex.Unlock()
+
+	subnet, ok := ipam.Subnets[subnetName]
+	return ok && subnet.releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4, expectedV6, expectedMAC)
+}
+
 // ReleasePodAddressByNicIfOwned releases the pod's exclusive NIC allocation and
 // returns the affected subnets. Allocation may have fallen back to another subnet.
 func (ipam *IPAM) ReleasePodAddressByNicIfOwned(podName, nicName string) []string {
@@ -427,7 +438,7 @@ func (ipam *IPAM) AddOrUpdateSubnet(name, cidrStr, gw string, excludeIps []strin
 		for nicName, mac := range subnet.NicToMac {
 			if subnet.V4NicToIP[nicName] == nil && subnet.V6NicToIP[nicName] == nil {
 				delete(subnet.NicToMac, nicName)
-				delete(subnet.MacToPod, mac)
+				subnet.deleteMACOwner(mac)
 			}
 		}
 		return nil
@@ -473,6 +484,48 @@ func (ipam *IPAM) GetPodAddress(podName string) []*SubnetAddress {
 		subnet.Mutex.RUnlock()
 	}
 	return addresses
+}
+
+// GetPodAddressByNic returns the addresses owned by one pod/NIC pair on one
+// subnet. The NIC must be listed for the pod; looking up the NIC maps alone
+// could return an address that has since been rebound to another pod.
+func (ipam *IPAM) GetPodAddressByNic(podName, nicName, subnetName string) (string, string, string, bool) {
+	ipam.mutex.RLock()
+	defer ipam.mutex.RUnlock()
+
+	subnet, ok := ipam.Subnets[subnetName]
+	if !ok {
+		return "", "", "", false
+	}
+	subnet.Mutex.RLock()
+	defer subnet.Mutex.RUnlock()
+	return subnet.getPodAddressByNic(podName, nicName)
+}
+
+func (s *Subnet) getPodAddressByNic(podName, nicName string) (string, string, string, bool) {
+	if !slices.Contains(s.PodToNicList[podName], nicName) {
+		return "", "", "", false
+	}
+	v4IP, v6IP, mac, protocol := s.GetPodAddress(nicName)
+	var v4, v6 string
+	switch protocol {
+	case kubeovnv1.ProtocolIPv4:
+		if v4IP != nil {
+			v4 = v4IP.String()
+		}
+	case kubeovnv1.ProtocolIPv6:
+		if v6IP != nil {
+			v6 = v6IP.String()
+		}
+	case kubeovnv1.ProtocolDual:
+		if v4IP != nil {
+			v4 = v4IP.String()
+		}
+		if v6IP != nil {
+			v6 = v6IP.String()
+		}
+	}
+	return v4, v6, mac, v4 != "" || v6 != "" || mac != ""
 }
 
 func (ipam *IPAM) ContainAddress(address string) bool {
@@ -663,7 +716,7 @@ func (ipam *IPAM) RenewNicMac(subnetName, podName, nicName string) (string, erro
 	}
 
 	if oldMac, ok := subnet.NicToMac[nicName]; ok {
-		delete(subnet.MacToPod, oldMac)
+		subnet.deleteMACOwner(oldMac)
 		delete(subnet.NicToMac, nicName)
 	}
 	return subnet.GetRandomMac(podName, nicName), nil
