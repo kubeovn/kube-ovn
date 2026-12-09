@@ -8,21 +8,44 @@ rule at priority 95 and their GARP exceptions at priority 105. This preserves
 NAT and LB address resolution without allowing unknown IPv6 NS to hit the
 multicast snooping flood rules.
 
-Forward requests for virtual port IPs to their candidate parent ports at
-priority 95. On bridged switches, keep one copy per localnet for parents
-on other chassis.
+Forward virtual port discovery to the union of candidate parents at
+priority 91. Send one copy per localnet and keep the normal tunnel path
+on chassis without a bridge mapping. Use the original unknown
+multicast group while any chassis lacks the new output handling.
+Flood request-type GARPs from candidate parents or a localnet ingress
+so peers can learn the new MAC on IPv4 VIP failover.
 
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
 
 diff --git a/northd/en-global-config.c b/northd/en-global-config.c
-index 9463caf..1a719f0 100644
+index 9463caf..33f7e2e 100644
 --- a/northd/en-global-config.c
 +++ b/northd/en-global-config.c
-@@ -624,6 +624,11 @@ check_nb_options_out_of_sync(
+@@ -443,6 +443,7 @@ northd_enable_all_features(struct ed_type_global_config *data)
+         .ct_next_zone = true,
+         .ct_label_flush = true,
+         .ct_state_save = true,
++        .vip_request_localnet = true,
+     };
+ }
+
+@@ -540,6 +541,11 @@ build_chassis_features(const struct sbrec_chassis_table *sbrec_chassis_table,
+             chassis_features->ct_state_save) {
+             chassis_features->ct_state_save = false;
+         }
++
++        if (!smap_get_bool(&chassis->other_config,
++                           OVN_FEATURE_VIP_REQUEST_LOCALNET, false)) {
++            chassis_features->vip_request_localnet = false;
++        }
+     }
+ }
+
+@@ -624,6 +630,11 @@ check_nb_options_out_of_sync(
          return true;
      }
- 
+
 +    if (config_out_of_sync(&nb->options, &config_data->nb_options,
 +                           "bcast_arp_nd_req_flood", false)) {
 +        return true;
@@ -31,23 +54,58 @@ index 9463caf..1a719f0 100644
      if (config_out_of_sync(&nb->options, &config_data->nb_options,
                             "install_ls_lb_from_router", false)) {
          return true;
+@@ -738,6 +749,10 @@ chassis_features_changed(const struct chassis_features *present,
+         return true;
+     }
+
++    if (present->vip_request_localnet != updated->vip_request_localnet) {
++        return true;
++    }
++
+     if (present->ct_state_save != updated->ct_state_save) {
+         return true;
+     }
+diff --git a/northd/en-global-config.h b/northd/en-global-config.h
+index 1ec02ca..fbd924f 100644
+--- a/northd/en-global-config.h
++++ b/northd/en-global-config.h
+@@ -23,6 +23,9 @@ struct chassis_features {
+     bool ct_next_zone;
+     bool ct_label_flush;
+     bool ct_state_save;
++
++    /* All local chassis support mapped-localnet VIP request output. */
++    bool vip_request_localnet;
+ };
+
+ struct global_config_tracked_data {
 diff --git a/northd/northd.c b/northd/northd.c
-index f6b7782..478a131 100644
+index f6b7782..6f62e03 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
 @@ -115,6 +115,8 @@ static bool ls_ct_skip_dst_lport_ips = false;
- 
+
  static bool ls_dnat_mod_dl_dst = false;
- 
+
 +static bool bcast_arp_nd_req_flood = false;
 +
  #define MAX_OVN_TAGS 4096
  
- 
-@@ -9400,6 +9402,14 @@ build_lswitch_rport_arp_req_flow(
+
+@@ -537,6 +539,9 @@ ovn_datapath_destroy(struct hmap *datapaths, struct ovn_datapath *od)
+         free(od->l3dgw_ports);
+         destroy_mcast_info_for_datapath(od);
+         destroy_ports_for_datapath(od);
++        if (od->vip_request_lflows) {
++            lflow_ref_destroy(od->vip_request_lflows);
++        }
+         sset_destroy(&od->router_ips);
+         free(od);
+     }
+@@ -9400,6 +9405,14 @@ build_lswitch_rport_arp_req_flow(
      struct ds m_garp  = DS_EMPTY_INITIALIZER;
      struct ds actions = DS_EMPTY_INITIALIZER;
- 
+
 +    /* Keep router-owned ARP/ND above the priority-90 flood suppression
 +     * rule. Lowering that rule would expose IPv6 NS to multicast snooping
 +     * floods at priority 85. The GARP exception below uses priority + 10.
@@ -58,8 +116,172 @@ index f6b7782..478a131 100644
 +
      arp_nd_ns_match(ips, addr_family, &m);
      ds_clone(&match, &m);
- 
-@@ -10019,6 +10029,12 @@ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
+
+@@ -10008,6 +10021,163 @@ is_vlan_transparent(const struct ovn_datapath *od)
+     return smap_get_bool(&od->nbs->other_config, "vlan-passthru", false);
+ }
+
++/* Several virtual ports can declare the same VIP.  Group by the normalized
++ * address so an ARP or ND request matches one flow with all valid parents. */
++static void
++collect_virtual_port_parents(const struct ovn_port *op,
++                             const struct hmap *ls_ports,
++                             struct shash *vips)
++{
++    const char *address = smap_get(&op->nbsp->options, "virtual-ip");
++    const char *parent_list = smap_get(&op->nbsp->options, "virtual-parents");
++    struct in6_addr ip;
++    if (!address || !parent_list || !ip46_parse(address, &ip)) {
++        return;
++    }
++
++    char vip[INET6_ADDRSTRLEN + 1];
++    ipv6_string_mapped(vip, &ip);
++    struct shash *parents = shash_find_data(vips, vip);
++    if (!parents) {
++        parents = xmalloc(sizeof *parents);
++        shash_init(parents);
++        shash_add(vips, vip, parents);
++    }
++
++    char *tokens = xstrdup(parent_list);
++    char *save_ptr = NULL;
++    for (char *name = strtok_r(tokens, ",", &save_ptr); name;
++         name = strtok_r(NULL, ",", &save_ptr)) {
++        const struct ovn_port *parent = ovn_port_find(ls_ports, name);
++        if (parent && parent->od == op->od && !parent->nbsp->type[0]) {
++            shash_add_once(parents, parent->key, parent);
++        }
++    }
++    free(tokens);
++}
++
++/* An active parent announces the new MAC using a request-type GARP.
++ * Forward it to all L2 peers so they can replace a stale neighbor entry.
++ * A copy received on localnet must also reach the VIFs on that chassis.
++ * Use 'match' as scratch space and attach the flow to 'od->vip_request_lflows'.
++ */
++static void
++build_virtual_port_garp_flow(struct ovn_datapath *od, const char *vip,
++                             struct shash *parents, struct ds *match,
++                             struct lflow_table *lflows)
++{
++    ds_clear(match);
++    ds_put_format(match, "eth.bcast && arp.op == 1 && arp.spa == %s "
++                  "&& arp.tpa == %s && (inport == {", vip, vip);
++
++    const char *separator = "";
++    struct shash_node *node;
++    SHASH_FOR_EACH (node, parents) {
++        const struct ovn_port *parent = node->data;
++        ds_put_format(match, "%s%s", separator, parent->json_key);
++        separator = ", ";
++    }
++    ds_put_cstr(match, "}");
++    if (od->n_localnet_ports) {
++        ds_put_cstr(match, " || flags.localnet == 1");
++    }
++    ds_put_cstr(match, ")");
++
++    /* Keep the existing router-owned GARP exception at priority 105. */
++    ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, 104, ds_cstr(match),
++                  "outport = \""MC_FLOOD_L2"\"; output;",
++                  od->vip_request_lflows);
++}
++
++/* Build one discovery flow per virtual IP on this switch.  Parent copies
++ * follow ordinary egress policy, and localnet carries cross-chassis copies
++ * when the receiving controller has a bridge mapping. */
++static void
++build_virtual_port_request_flows(struct ovn_datapath *od,
++                                 const struct hmap *ls_ports,
++                                 const struct chassis_features *features,
++                                 struct lflow_table *lflows)
++{
++    if (bcast_arp_nd_req_flood || !od->has_unknown) {
++        return;
++    }
++
++    bool has_localnet = od->n_localnet_ports;
++    bool use_unknown_group = has_localnet && !features->vip_request_localnet;
++    struct shash vips = SHASH_INITIALIZER(&vips);
++    struct ovn_port *op;
++    HMAP_FOR_EACH (op, dp_node, &od->ports) {
++        if (!strcmp(op->nbsp->type, "virtual") && lsp_is_enabled(op->nbsp)) {
++            collect_virtual_port_parents(op, ls_ports, &vips);
++        }
++    }
++    if (shash_is_empty(&vips)) {
++        return;
++    }
++    if (!od->vip_request_lflows) {
++        od->vip_request_lflows = lflow_ref_create();
++    }
++
++    struct ds match = DS_EMPTY_INITIALIZER;
++    struct ds actions = DS_EMPTY_INITIALIZER;
++    struct shash_node *vip;
++    SHASH_FOR_EACH (vip, &vips) {
++        struct shash *parents = vip->data;
++        bool is_ipv6 = addr_is_ipv6(vip->name);
++        if (!is_ipv6 && !shash_is_empty(parents)) {
++            build_virtual_port_garp_flow(od, vip->name, parents, &match,
++                                         lflows);
++        }
++
++        ds_clear(&actions);
++        struct shash_node *node;
++        SHASH_FOR_EACH (node, parents) {
++            const struct ovn_port *parent = node->data;
++            if (use_unknown_group && parent->has_unknown) {
++                continue;
++            }
++            ds_put_cstr(&actions, "clone { ");
++            if (has_localnet) {
++                ds_put_format(&actions, "flags[%d] = 1; ",
++                              use_unknown_group
++                              ? MLF_LOCAL_ONLY_BIT
++                              : MLF_LOCAL_ONLY_IF_LOCALNET_BIT);
++            }
++            ds_put_format(&actions, "outport = %s; next; }; ",
++                          parent->json_key);
++        }
++        shash_destroy(parents);
++        if (!actions.length) {
++            continue;
++        }
++
++        if (use_unknown_group) {
++            /* Old controllers can send the native unknown group only to
++             * mapped localnets.  Let the next stage select that group. */
++            ds_put_cstr(&actions, "next;");
++        } else {
++            for (size_t i = 0; i < od->n_localnet_ports; i++) {
++                const struct ovn_port *localnet = od->localnet_ports[i];
++                ds_put_format(&actions, "clone { flags[%d] = 1; "
++                              "outport = %s; next; }; ",
++                              MLF_REQUIRE_LOCALNET_BIT, localnet->json_key);
++            }
++        }
++
++        /* Above suppression (90) and below router-owned addresses (95). */
++        ds_clear(&match);
++        ds_put_format(&match, "%s %s", is_ipv6
++                      ? "nd_ns_mcast && nd.target =="
++                      : "eth.bcast && arp.op == 1 && arp.tpa ==", vip->name);
++        ovn_lflow_add(lflows, od, S_SWITCH_IN_L2_LKUP, 91,
++                      ds_cstr(&match), ds_cstr(&actions),
++                      od->vip_request_lflows);
++    }
++    ds_destroy(&actions);
++    ds_destroy(&match);
++    shash_destroy_free_data(&vips);
++}
++
+ static void
+ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
+                                 struct lflow_table *lflows,
+@@ -10019,6 +10189,12 @@ build_lswitch_lflows_l2_unknown(struct ovn_datapath *od,
                        "outport == \"none\"",
                        "outport = \""MC_UNKNOWN "\"; output;",
                        lflow_ref);
@@ -72,71 +294,108 @@ index f6b7782..478a131 100644
      } else {
          ovn_lflow_add_drop_with_desc(
              lflows, od, S_SWITCH_IN_L2_UNKNOWN, 50, "outport == \"none\"",
-@@ -9592,6 +9592,11 @@
-             return;
-         }
+@@ -18774,6 +18950,8 @@ build_lswitch_and_lrouter_iterate_by_ls(struct ovn_datapath *od,
+     build_lswitch_output_port_sec_od(od, lsi->lflows, NULL);
+     build_lswitch_lb_affinity_default_flows(od, lsi->lflows, NULL);
+     build_lswitch_lflows_l2_unknown(od, lsi->lflows, NULL);
++    build_virtual_port_request_flows(od, lsi->ls_ports, lsi->features,
++                                     lsi->lflows);
+     build_mcast_flood_lswitch(od, lsi->lflows, &lsi->actions, NULL);
+ }
 
-+        bool is_ipv6 = addr_is_ipv6(virtual_ip);
-+        bool forward_vip = !bcast_arp_nd_req_flood && op->od->has_unknown;
-+        bool has_localnet = op->od->n_localnet_ports > 0;
-+        struct ds vip_actions = DS_EMPTY_INITIALIZER;
-+        struct sset parents = SSET_INITIALIZER(&parents);
-         char *tokstr = xstrdup(virtual_parents);
-         char *save_ptr = NULL;
-         char *vparent;
-@@ -9604,7 +9609,17 @@
-                 continue;
-             }
-
--            if (!addr_is_ipv6(virtual_ip)) {
-+            if (forward_vip && !vp->nbsp->type[0] && sset_add(&parents, vp->key)) {
-+                ds_put_cstr(&vip_actions, "clone { ");
-+                if (has_localnet) {
-+                    ds_put_format(&vip_actions, "flags[%d] = 1; ",
-+                                  MLF_LOCAL_ONLY_BIT);
-+                }
-+                ds_put_format(&vip_actions, "outport = %s; next; }; ",
-+                              vp->json_key);
-+            }
+@@ -19394,6 +19572,13 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+     struct ls_stateful_record *ls_stateful_rec;
+     struct ovn_lb_datapaths *lb_dps;
+     struct ovn_port *op;
++    struct ovn_datapath *od;
 +
-+            if (!is_ipv6) {
-                 ds_clear(match);
-                 ds_put_format(match, "inport == \"%s\" && "
-                         "((arp.op == 1 && arp.spa == %s && "
-@@ -9645,6 +9660,27 @@
-         }
-
-         free(tokstr);
-+
-+        /* On bridged switches, send one copy per localnet port to reach
-+         * parents on other chassis. The local-only flag on the parent
-+         * copies prevents remote output from repeating that VLAN flood. */
-+        if (vip_actions.length) {
-+            for (size_t i = 0; i < op->od->n_localnet_ports; i++) {
-+                struct ovn_port *localnet = op->od->localnet_ports[i];
-+                ds_put_format(&vip_actions, "clone { outport = %s; next; }; ",
-+                              localnet->json_key);
-+            }
-+            const char *request =
-+                is_ipv6 ? "nd_ns_mcast && nd.target =="
-+                        : "eth.bcast && arp.op == 1 && arp.tpa ==";
-+            ds_clear(match);
-+            ds_put_format(match, "%s %s", request, virtual_ip);
-+            ovn_lflow_add_with_hint(lflows, op->od, S_SWITCH_IN_L2_LKUP, 95,
-+                                    ds_cstr(match), ds_cstr(&vip_actions),
-+                                    &op->nbsp->header_, op->lflow_ref);
++    HMAP_FOR_EACH (od, key_node, &lflow_input->ls_datapaths->datapaths) {
++        if (od->vip_request_lflows) {
++            lflow_ref_clear(od->vip_request_lflows);
 +        }
-+        sset_destroy(&parents);
-+        ds_destroy(&vip_actions);
-     } else {
-         /*
-          * Add ARP/ND reply flows if either the
-@@ -20259,6 +20275,8 @@ ovnnb_db_run(struct northd_input *input_data,
- 
++    }
+
+     LR_STATEFUL_TABLE_FOR_EACH (lr_stateful_rec,
+                                 lflow_input->lr_stateful_table) {
+@@ -19420,6 +19605,48 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+     }
+ }
+
++/* Virtual port changes currently trigger full northd processing.  The
++ * incremental path can still report an updated virtual port when one of its
++ * VIF parents has been created or deleted.  Rebuild the VIP request flows
++ * of those switches.  Return false if they cannot be synced incrementally.
++ */
++static bool
++update_virtual_port_request_flows(struct ovsdb_idl_txn *ovnsb_txn,
++                                  struct hmapx *updated_ports,
++                                  struct lflow_input *input,
++                                  struct lflow_table *lflows)
++{
++    struct hmapx switches = HMAPX_INITIALIZER(&switches);
++    struct hmapx_node *node;
++    HMAPX_FOR_EACH (node, updated_ports) {
++        const struct ovn_port *op = node->data;
++        if (!strcmp(op->nbsp->type, "virtual")) {
++            hmapx_add(&switches, op->od);
++        }
++    }
++
++    bool handled = true;
++    HMAPX_FOR_EACH (node, &switches) {
++        struct ovn_datapath *od = node->data;
++        if (od->vip_request_lflows) {
++            lflow_ref_unlink_lflows(od->vip_request_lflows);
++        }
++        build_virtual_port_request_flows(od, input->ls_ports,
++                                         input->features, lflows);
++        if (od->vip_request_lflows && !lflow_ref_sync_lflows(
++                od->vip_request_lflows, lflows, ovnsb_txn,
++                input->ls_datapaths, input->lr_datapaths,
++                input->ovn_internal_version_changed,
++                input->sbrec_logical_flow_table,
++                input->sbrec_logical_dp_group_table)) {
++            handled = false;
++            break;
++        }
++    }
++    hmapx_destroy(&switches);
++    return handled;
++}
++
+ bool
+ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
+                                  struct tracked_ovn_ports *trk_lsps,
+@@ -19533,7 +19760,8 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
+         }
+     }
+
+-    return true;
++    return update_virtual_port_request_flows(ovnsb_txn, &trk_lsps->updated,
++                                             lflow_input, lflows);
+ }
+
+ bool
+@@ -20259,6 +20487,8 @@ ovnnb_db_run(struct northd_input *input_data,
+
      use_ct_inv_match = smap_get_bool(input_data->nb_options,
                                       "use_ct_inv_match", true);
 +    bcast_arp_nd_req_flood = smap_get_bool(input_data->nb_options,
 +                                        "bcast_arp_nd_req_flood", false);
      acl_ct_translation = smap_get_bool(input_data->nb_options,
                                         "acl_ct_translation", false);
- 
+
+diff --git a/northd/northd.h b/northd/northd.h
+index c1f0b83..fd9264b 100644
+--- a/northd/northd.h
++++ b/northd/northd.h
+@@ -426,6 +426,9 @@ struct ovn_datapath {
+     /* Map of ovn_port objects belonging to this datapath.
+      * This map doesn't include derived ports. */
+     struct hmap ports;
++
++    /* Neighbor discovery flows shared by virtual ports on this switch. */
++    struct lflow_ref *vip_request_lflows;
+ };
+
+ const struct ovn_datapath *ovn_datapath_find(const struct hmap *datapaths,

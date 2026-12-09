@@ -68,6 +68,7 @@ ADD patches/737d9f932edada5a91f315b5f382daada8dee952.patch $SRC_DIR
 ADD patches/52b727b3315463668669ff423ce8bfa129861162.patch $SRC_DIR
 ADD patches/sbrec-delete-null-check.patch $SRC_DIR
 ADD patches/pinctrl-adapt-ovs-compose-nd-ns.patch $SRC_DIR
+ADD patches/ovn-controller-scope-virtual-port-neighbor-discovery.patch $SRC_DIR
 ADD patches/northd-bcast-arp-nd-req-flood-default-false.patch $SRC_DIR
 ADD patches/northd-gate-default-allow-on-acl-tier.patch $SRC_DIR
 
@@ -145,6 +146,8 @@ RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-o
     git apply $SRC_DIR/sbrec-delete-null-check.patch && \
     # adapt to the compose_nd_ns() signature change in ovs branch-3.5 commit 33825c273
     git apply $SRC_DIR/pinctrl-adapt-ovs-compose-nd-ns.patch && \
+    # Scope virtual port neighbor discovery by localnet availability.
+    git apply $SRC_DIR/ovn-controller-scope-virtual-port-neighbor-discovery.patch && \
     # northd: skip underlay ARP/ND request flood by default
     git apply $SRC_DIR/northd-bcast-arp-nd-req-flood-default-false.patch && \
     # Prevent established blocked connections from bypassing higher-tier ACLs (#7935).

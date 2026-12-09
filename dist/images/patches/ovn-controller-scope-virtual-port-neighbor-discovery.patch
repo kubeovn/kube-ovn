@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangzujian <zhangzujian.7@gmail.com>
+Date: Tue, 8 Dec 2026 08:00:00 +0000
+Subject: [PATCH] ovn-controller: scope virtual port neighbor discovery
+
+Use the localnet copy for remote parents when the source chassis
+has a localnet patch port. Keep tunnel delivery on chassis without
+a mapping, and never redirect the copy for an unmapped localnet to
+a different mapped network. Honor always_tunnel and advertise
+support to northd.
+
+Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
+---
+
+diff --git a/controller/chassis.c b/controller/chassis.c
+index 8898c50..038c603 100644
+--- a/controller/chassis.c
++++ b/controller/chassis.c
+@@ -408,6 +408,7 @@ chassis_build_other_config(const struct ovs_chassis_cfg *ovs_cfg,
+     smap_replace(config, OVN_FEATURE_CT_LABEL_FLUSH,
+                  ovs_cfg->ct_label_flush ? "true" :"false");
+     smap_replace(config, OVN_FEATURE_CT_STATE_SAVE, "true");
++    smap_replace(config, OVN_FEATURE_VIP_REQUEST_LOCALNET, "true");
+ }
+
+ /*
+@@ -581,6 +582,11 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
+         return true;
+     }
+
++    if (!smap_get_bool(&chassis_rec->other_config, OVN_FEATURE_VIP_REQUEST_LOCALNET,
++                       false)) {
++        return true;
++    }
++
+     if (!smap_get_bool(&chassis_rec->other_config, OVN_FEATURE_CT_STATE_SAVE,
+                        false)) {
+         return true;
+@@ -769,6 +775,7 @@ update_supported_sset(struct sset *supported)
+     sset_add(supported, OVN_FEATURE_CT_NEXT_ZONE);
+     sset_add(supported, OVN_FEATURE_CT_LABEL_FLUSH);
+     sset_add(supported, OVN_FEATURE_CT_STATE_SAVE);
++    sset_add(supported, OVN_FEATURE_VIP_REQUEST_LOCALNET);
+ }
+
+ static void
+diff --git a/controller/physical.c b/controller/physical.c
+index 71b3cd7..5773b46 100644
+--- a/controller/physical.c
++++ b/controller/physical.c
+@@ -1947,6 +1947,35 @@ consider_port_binding(const struct physical_ctx *ctx,
+         if (type == LP_LOCALNET) {
+             put_replace_router_port_mac_flows(ctx, binding, ofpacts_p,
+                                               ofport, flow_table);
++
++            /* Use the explicit localnet copy to reach remote parents
++             * unless always_tunnel is set.  A physical ingress copy has
++             * already been flooded on the wire, so keep it local. */
++            uint32_t flags = MLF_LOCAL_ONLY_IF_LOCALNET;
++            if (ctx->always_tunnel) {
++                flags |= MLF_LOCALNET;
++
++                /* The parent copies use tunnels instead of this uplink. */
++                match_outport_dp_and_port_keys(&match, dp_key, port_key);
++                match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
++                                     MLF_REQUIRE_LOCALNET,
++                                     MLF_REQUIRE_LOCALNET);
++                ofpbuf_clear(ofpacts_p);
++                put_drop(&ctx->debug, OFTABLE_REMOTE_OUTPUT, ofpacts_p);
++                ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 151,
++                                binding->header_.uuid.parts[0],
++                                &match, ofpacts_p, &binding->header_.uuid);
++            }
++            match_init_catchall(&match);
++            match_set_metadata(&match, htonll(dp_key));
++            match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0, flags,
++                                 flags);
++            ofpbuf_clear(ofpacts_p);
++            put_load(1, MFF_LOG_FLAGS, MLF_LOCAL_ONLY_BIT, 1, ofpacts_p);
++            put_resubmit(OFTABLE_LOCAL_OUTPUT, ofpacts_p);
++            ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 151,
++                            binding->header_.uuid.parts[0], &match,
++                            ofpacts_p, &binding->header_.uuid);
+         }
+
+         /* Table 41, priority 160.
+@@ -2066,6 +2095,19 @@ consider_port_binding(const struct physical_ctx *ctx,
+                         binding->header_.uuid.parts[0],
+                         &match, ofpacts_p, &binding->header_.uuid);
+
++        if (type == LP_LOCALNET) {
++            /* This localnet has no patch port.  Its discovery copy must
++             * not be redirected to a different localnet on the switch. */
++            ofpbuf_clear(ofpacts_p);
++            match_outport_dp_and_port_keys(&match, dp_key, port_key);
++            match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
++                                 MLF_REQUIRE_LOCALNET, MLF_REQUIRE_LOCALNET);
++            put_drop(&ctx->debug, OFTABLE_LOCAL_OUTPUT, ofpacts_p);
++            ofctrl_add_flow(flow_table, OFTABLE_LOCAL_OUTPUT, 110,
++                            binding->header_.uuid.parts[0],
++                            &match, ofpacts_p, &binding->header_.uuid);
++        }
++
+         enforce_tunneling_for_multichassis_ports(ld, binding, type,
+                                                  ctx, flow_table);
+
+diff --git a/include/ovn/features.h b/include/ovn/features.h
+index 6e9c05e..765388d 100644
+--- a/include/ovn/features.h
++++ b/include/ovn/features.h
+@@ -33,6 +33,7 @@
+ #define OVN_FEATURE_CT_NEXT_ZONE "ct-next-zone"
+ #define OVN_FEATURE_CT_LABEL_FLUSH "ct-label-flush"
+ #define OVN_FEATURE_CT_STATE_SAVE "ct-state-save"
++#define OVN_FEATURE_VIP_REQUEST_LOCALNET "vip-request-localnet"
+
+ /* OVS datapath supported features.  Based on availability OVN might generate
+  * different types of openflows.
+diff --git a/include/ovn/logical-fields.h b/include/ovn/logical-fields.h
+index dfc662f..1c62509 100644
+--- a/include/ovn/logical-fields.h
++++ b/include/ovn/logical-fields.h
+@@ -103,6 +103,8 @@ enum mff_log_flags_bits {
+     MLF_FROM_CTRL_BIT = 19,
+     MLF_UNSNAT_NEW_BIT = 20,
+     MLF_UNSNAT_NOT_TRACKED_BIT = 21,
++    MLF_LOCAL_ONLY_IF_LOCALNET_BIT = 25,
++    MLF_REQUIRE_LOCALNET_BIT = 26,
+     MLF_NETWORK_ID_START_BIT = 28,
+     MLF_NETWORK_ID_END_BIT = 31,
+ };
+@@ -169,6 +171,12 @@ enum mff_log_flags {
+     /* Indicate that the packet didn't go through unSNAT. */
+     MLF_UNSNAT_NOT_TRACKED = (1 << MLF_UNSNAT_NOT_TRACKED_BIT),
+
++    /* An explicit localnet copy carries this packet to remote chassis. */
++    MLF_LOCAL_ONLY_IF_LOCALNET = (1 << MLF_LOCAL_ONLY_IF_LOCALNET_BIT),
++
++    /* This output must use the requested localnet port. */
++    MLF_REQUIRE_LOCALNET = (1 << MLF_REQUIRE_LOCALNET_BIT),
++
+     /* Assign network ID to packet to choose correct network for snat when
+      * lb_force_snat_ip=router_ip. */
+     MLF_NETWORK_ID = (OVN_MAX_NETWORK_ID << MLF_NETWORK_ID_START_BIT),
