@@ -70,7 +70,7 @@ require (
 	k8s.io/component-helpers v0.37.3
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/kubectl v0.37.3
-	k8s.io/kubernetes v1.37.3
+	k8s.io/kubernetes v1.37.4
 	k8s.io/pod-security-admission v0.37.3
 	k8s.io/streaming v0.37.3
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab
