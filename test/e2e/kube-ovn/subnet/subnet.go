@@ -305,6 +305,8 @@ var _ = framework.Describe("[group:subnet]", func() {
 	})
 
 	framework.ConformanceIt("should reject pod with fixed IP or IP pool using subnet gateway IP", func() {
+		f.SkipVersionPriorTo(1, 14, "Rejecting static assignments of subnet gateway IPs requires release-1.14 or later")
+
 		ginkgo.By("Creating a small subnet with very limited IP range")
 		var smallCIDR string
 		var excludeIPs []string

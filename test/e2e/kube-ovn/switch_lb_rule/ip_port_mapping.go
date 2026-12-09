@@ -107,30 +107,7 @@ var _ = framework.Describe("[group:slr-ip-port-mapping]", func() {
 		vpcName, subnetName, overlaySubnet string
 	)
 
-	ginkgo.BeforeEach(func() {
-		switchLBRuleClient = f.SwitchLBRuleClient()
-		stsClient = f.StatefulSetClient()
-		podClient = f.PodClient()
-		subnetClient = f.SubnetClient()
-		vpcClient = f.VpcClient()
-		serviceClient = f.ServiceClient()
-
-		suffix = framework.RandomSuffix()
-		namespaceName = f.Namespace.Name
-		vpcName = generateVpcName(suffix)
-		subnetName = generateSubnetName(suffix)
-		overlaySubnet = framework.RandomCIDR(f.ClusterIPFamily)
-
-		ginkgo.By("Creating custom VPC " + vpcName)
-		vpc := framework.MakeVpc(vpcName, "", false, false, []string{namespaceName})
-		_ = vpcClient.CreateSync(vpc)
-
-		ginkgo.By("Creating custom subnet " + subnetName)
-		subnet := framework.MakeSubnet(subnetName, "", overlaySubnet, "", vpcName, "", nil, nil, nil)
-		_ = subnetClient.CreateSync(subnet)
-	})
-
-	ginkgo.AfterEach(func() {
+	cleanup := func() {
 		// Defensively clean up any remaining SLRs created by this spec before
 		// deleting the subnet/VPC.  This prevents the subnet from getting stuck
 		// when VIPs created by the endpoint_slice controller haven't been fully
@@ -139,7 +116,7 @@ var _ = framework.Describe("[group:slr-ip-port-mapping]", func() {
 		ginkgo.By("Cleaning up any remaining SwitchLBRules for suffix " + suffix)
 		slrs, err := switchLBRuleClient.List(context.TODO(), metav1.ListOptions{})
 		if err != nil {
-			fmt.Fprintf(ginkgo.GinkgoWriter, "failed to list SwitchLBRules for suffix %q during AfterEach cleanup: %v\n", suffix, err)
+			fmt.Fprintf(ginkgo.GinkgoWriter, "failed to list SwitchLBRules for suffix %q during cleanup: %v\n", suffix, err)
 		} else {
 			for i := range slrs.Items {
 				if strings.Contains(slrs.Items[i].Name, suffix) && slrs.Items[i].Spec.Namespace == namespaceName {
@@ -161,14 +138,39 @@ var _ = framework.Describe("[group:slr-ip-port-mapping]", func() {
 
 		ginkgo.By("Deleting VPC " + vpcName)
 		vpcClient.DeleteSync(vpcName)
-	})
+	}
 
-	ginkgo.It("should remove orphaned ip_port_mappings when backends are removed", func() {
-		f.SkipVersionPriorTo(1, 12, "SwitchLBRule was introduced in v1.12")
+	ginkgo.BeforeEach(func() {
+		f.SkipVersionPriorTo(1, 14, "SwitchLBRule health-check mapping reconciliation requires release-1.14 or later")
 		if !f.IsIPv4() {
 			ginkgo.Skip("IPv6 is not supported for SwitchLBRule healthchecks yet")
 		}
 
+		switchLBRuleClient = f.SwitchLBRuleClient()
+		stsClient = f.StatefulSetClient()
+		podClient = f.PodClient()
+		subnetClient = f.SubnetClient()
+		vpcClient = f.VpcClient()
+		serviceClient = f.ServiceClient()
+
+		suffix = framework.RandomSuffix()
+		namespaceName = f.Namespace.Name
+		vpcName = generateVpcName(suffix)
+		subnetName = generateSubnetName(suffix)
+		overlaySubnet = framework.RandomCIDR(f.ClusterIPFamily)
+
+		ginkgo.DeferCleanup(cleanup)
+
+		ginkgo.By("Creating custom VPC " + vpcName)
+		vpc := framework.MakeVpc(vpcName, "", false, false, []string{namespaceName})
+		_ = vpcClient.CreateSync(vpc)
+
+		ginkgo.By("Creating custom subnet " + subnetName)
+		subnet := framework.MakeSubnet(subnetName, "", overlaySubnet, "", vpcName, "", nil, nil, nil)
+		_ = subnetClient.CreateSync(subnet)
+	})
+
+	ginkgo.It("should remove orphaned ip_port_mappings when backends are removed", func() {
 		var err error
 		slrName := "slr-orphan-" + suffix
 		svcName := generateServiceName(slrName)
@@ -259,11 +261,6 @@ var _ = framework.Describe("[group:slr-ip-port-mapping]", func() {
 	})
 
 	ginkgo.It("should add new ip_port_mappings when backends are added", func() {
-		f.SkipVersionPriorTo(1, 12, "SwitchLBRule was introduced in v1.12")
-		if !f.IsIPv4() {
-			ginkgo.Skip("IPv6 is not supported for SwitchLBRule healthchecks yet")
-		}
-
 		var err error
 		slrName := "slr-add-" + suffix
 		svcName := generateServiceName(slrName)
@@ -364,11 +361,6 @@ var _ = framework.Describe("[group:slr-ip-port-mapping]", func() {
 	})
 
 	ginkgo.It("should not delete shared backends when updating multiple SwitchLBRules", func() {
-		f.SkipVersionPriorTo(1, 12, "SwitchLBRule was introduced in v1.12")
-		if !f.IsIPv4() {
-			ginkgo.Skip("IPv6 is not supported for SwitchLBRule healthchecks yet")
-		}
-
 		var err error
 		slr1Name := "slr-shared-1-" + suffix
 		slr2Name := "slr-shared-2-" + suffix
