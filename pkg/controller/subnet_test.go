@@ -1572,6 +1572,27 @@ func TestSyncDistributedSubnetPortGroupMembersRereadsPod(t *testing.T) {
 	require.Len(t, members, 2)
 }
 
+// lockSignalMutex reports every LockKey call before it blocks, so a test can
+// wait until the code under test has reached the lock.
+type lockSignalMutex struct {
+	keymutex.KeyMutex
+	attempts chan string
+}
+
+func (m lockSignalMutex) LockKey(key string) {
+	m.attempts <- key
+	m.KeyMutex.LockKey(key)
+}
+
+// holdPodLock takes the pod lock and returns a channel that receives the key of
+// each later attempt to lock a pod.
+func holdPodLock(c *Controller, key string) <-chan string {
+	c.podKeyMutex.LockKey(key)
+	attempts := make(chan string, 1)
+	c.podKeyMutex = lockSignalMutex{c.podKeyMutex, attempts}
+	return attempts
+}
+
 // The sync must wait for the pod lock and read the pod only after it gets the
 // lock, so a pod worker that holds the lock while the pod is rescheduled is
 // never overwritten with the old node.
@@ -1593,13 +1614,9 @@ func TestSyncDistributedSubnetPortGroupMembersWaitsForPodLock(t *testing.T) {
 	oldGroup := getOverlaySubnetsPortGroupName(subnet, "node-a")
 	newGroup := getOverlaySubnetsPortGroupName(subnet, "node-b")
 	port := ovs.PodNameToPortName("sts-0", "default", util.OvnProvider)
-	listed := make(chan struct{})
 	var released atomic.Bool
 	nb := fc.mockOvnClient.EXPECT()
-	nb.ListPortGroups(gomock.Any()).DoAndReturn(func(map[string]string) ([]ovnnb.PortGroup, error) {
-		close(listed)
-		return []ovnnb.PortGroup{{Name: oldGroup, Ports: []string{port + "-uuid"}}, {Name: newGroup}}, nil
-	})
+	nb.ListPortGroups(gomock.Any()).Return([]ovnnb.PortGroup{{Name: oldGroup, Ports: []string{port + "-uuid"}}, {Name: newGroup}}, nil)
 	nb.GetLogicalSwitchPort(port, true).DoAndReturn(func(string, bool) (*ovnnb.LogicalSwitchPort, error) {
 		assert.True(t, released.Load(), "pod synced while the pod lock was held")
 		return &ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil
@@ -1607,18 +1624,17 @@ func TestSyncDistributedSubnetPortGroupMembersWaitsForPodLock(t *testing.T) {
 	nb.PortGroupRemovePorts(oldGroup, port).Return(nil)
 	nb.PortGroupAddPorts(newGroup, port).Return(nil)
 
-	fc.fakeController.podKeyMutex.LockKey(key)
+	attempts := holdPodLock(fc.fakeController, key)
 	done := make(chan error, 1)
 	go func() {
 		// gomock ends this goroutine on an unexpected call; do not leave the test waiting
 		defer close(done)
 		done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet)
 	}()
-	<-listed
 	select {
+	case <-attempts:
 	case err := <-done:
-		t.Fatalf("sync finished while the pod lock was held: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("sync finished without taking the pod lock: %v", err)
 	}
 	require.NoError(t, fc.fakeInformers.podInformer.Informer().GetIndexer().Update(newPod("node-b")))
 	released.Store(true)
@@ -1641,27 +1657,22 @@ func TestSyncDistributedSubnetPortGroupMembersWaitsForAllocatingPod(t *testing.T
 
 	group := getOverlaySubnetsPortGroupName(subnet, "node-a")
 	port := ovs.PodNameToPortName("pod-0", "default", util.OvnProvider)
-	listed := make(chan struct{})
 	nb := fc.mockOvnClient.EXPECT()
-	nb.ListPortGroups(gomock.Any()).DoAndReturn(func(map[string]string) ([]ovnnb.PortGroup, error) {
-		close(listed)
-		return []ovnnb.PortGroup{{Name: group}}, nil
-	})
+	nb.ListPortGroups(gomock.Any()).Return([]ovnnb.PortGroup{{Name: group}}, nil)
 	nb.GetLogicalSwitchPort(port, true).Return(&ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil)
 	nb.PortGroupAddPorts(group, port).Return(nil)
 
-	fc.fakeController.podKeyMutex.LockKey(key)
+	attempts := holdPodLock(fc.fakeController, key)
 	done := make(chan error, 1)
 	go func() {
 		// gomock ends this goroutine on an unexpected call; do not leave the test waiting
 		defer close(done)
 		done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet)
 	}()
-	<-listed
 	select {
+	case <-attempts:
 	case err := <-done:
-		t.Fatalf("sync finished while the pod lock was held: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("sync finished without taking the pod lock: %v", err)
 	}
 	allocated := pod.DeepCopy()
 	allocated.Annotations = map[string]string{util.LogicalSwitchAnnotation: subnet, util.IPAddressAnnotation: "10.0.0.2"}
