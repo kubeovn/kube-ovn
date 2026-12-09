@@ -1,4 +1,21 @@
 {{- $centralImage := include "kubeovn.imageSpec" (dict "root" . "image" .Values.central.image) | fromYaml -}}
+{{- $nodeAffinity := .Values.central.nodeAffinity -}}
+{{- $userRequired := $nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution -}}
+{{- $masterRequired := list -}}
+{{- if and (not .Values.central.hcp.enabled) .Values.masterNodesLabels -}}
+  {{- if .Values.masterNodes -}}
+    {{- $expressions := list -}}
+    {{- range $key, $value := .Values.masterNodesLabels -}}
+      {{- $labelValue := ternary "" (toString $value) (kindIs "invalid" $value) -}}
+      {{- $expressions = append $expressions (dict "key" $key "operator" "In" "values" (list $labelValue)) -}}
+    {{- end -}}
+    {{- $masterRequired = list (dict "matchExpressions" $expressions) -}}
+  {{- else -}}
+    {{- $masterRequired = include "kubeovn.masterNodeRequired" . | fromYamlArray -}}
+  {{- end -}}
+  {{- /* Keep custom required terms from placing a database pod outside the configured master nodes. */ -}}
+  {{- $userRequired = list -}}
+{{- end -}}
 kind: {{ ternary "StatefulSet" "Deployment" .Values.central.hcp.enabled }}
 apiVersion: apps/v1
 metadata:
@@ -52,7 +69,7 @@ spec:
       tolerations:
         {{- toYaml .Values.central.tolerations | nindent 8 }}
       affinity:
-        {{- include "kube-ovn.affinities.nodeAffinity" (dict "hardcodedRequired" (ternary (list) (include "kubeovn.masterNodeRequired" . | fromYamlArray) .Values.central.hcp.enabled) "userPreferred" .Values.central.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution "userRequired" .Values.central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) | nindent 8 }}
+        {{- include "kube-ovn.affinities.nodeAffinity" (dict "hardcodedRequired" $masterRequired "userPreferred" $nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution "userRequired" $userRequired) | nindent 8 }}
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
@@ -211,9 +228,6 @@ spec:
         {{- end }}
       nodeSelector:
         kubernetes.io/os: "linux"
-        {{- if not .Values.central.hcp.enabled }}
-        {{ .Values.masterNodesLabels | toYaml | nindent 8 }}
-        {{- end }}
       volumes:
         {{- if .Values.central.hcp.enabled }}
         - name: run-ovn
