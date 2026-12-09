@@ -1036,8 +1036,10 @@ jobs:
           E2E_NETWORK_MODE: ${{ matrix.mode }}
         run: |
           make kube-ovn-conformance-e2e
-          make kind-install-kubevirt
-          make kube-ovn-kubevirt-e2e
+          # This branch runs Kind with Kubernetes v1.30. Keep the installer and
+          # guest disk on the KubeVirt release pinned for this branch.
+          make kind-install-kubevirt KUBEVIRT_VERSION=v1.3.1
+          make kube-ovn-kubevirt-e2e KUBEVIRT_VERSION=v1.3.1
 
       - name: kubectl ko log
         if: failure()
