@@ -25,12 +25,16 @@ func (c *Controller) AddOrUpdateUnderlaySubnetSvcLocalFlowCache(rule LbServiceRu
 		return err
 	}
 
-	key := buildFlowKey(flowKindUnderlayService, rule.IP, rule.Port, rule.Protocol, "")
+	key := rule.cacheKey()
 	c.setFlowCache(c.flowCache, rule.BridgeName, key, rule)
 
 	klog.V(5).Infof("updated underlay flow cache for service %s", key)
 	c.requestFlowSync()
 	return nil
+}
+
+func (rule LbServiceRules) cacheKey() string {
+	return buildFlowKey(flowKindUnderlayService, rule.IP, rule.Port, rule.Protocol, "")
 }
 
 func (rule LbServiceRules) flows(getPortID func(string) (int, error)) ([]string, error) {
