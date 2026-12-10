@@ -96,7 +96,12 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		}
 	})
 
-	framework.ConformanceIt("should scope network policy to selected provider", func() {
+	// checkProviderScopedIngress creates server/client pods attached to both the
+	// default network and a secondary NAD, applies a deny-all ingress policy
+	// carrying the given network_policy_for annotation (rendered with
+	// fmt.Sprintf(policyFor, namespace, nad)), and verifies reachability of the
+	// server on each network.
+	checkProviderScopedIngress := func(policyFor string, primaryReachable, secondaryReachable bool) {
 		provider := fmt.Sprintf("%s.%s.%s", nadName, namespaceName, util.OvnProvider)
 
 		ginkgo.By("Creating VPC " + vpcName)
@@ -129,7 +134,7 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		netpol := &netv1.NetworkPolicy{
 			Name: netpolName,
 			Annotations: map[string]string{
-				util.NetworkPolicyForAnnotation: fmt.Sprintf("%s/%s", namespaceName, nadName),
+				util.NetworkPolicyForAnnotation: fmt.Sprintf(policyFor, namespaceName, nadName),
 			},
 			Spec: netv1.NetworkPolicySpec{
 				PodSelector: metav1.LabelSelector{MatchLabels: serverLabels},
@@ -154,18 +159,32 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		}
 
 		cmd := "curl -q -s --connect-timeout 2 --max-time 2 " + net.JoinHostPort(primaryIP, port)
-		ginkgo.By(fmt.Sprintf("Checking primary IP connectivity from client pod via %s", primaryProtocol))
+		ginkgo.By(fmt.Sprintf("Checking primary IP reachable=%v from client pod via %s", primaryReachable, primaryProtocol))
 		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 			_, _, err := framework.ExecShellInPod(context.Background(), f, namespaceName, clientPod.Name, cmd)
-			return err == nil, nil
+			return (err == nil) == primaryReachable, nil
 		}, "")
 
 		cmd = "curl -q -s --connect-timeout 2 --max-time 2 " + net.JoinHostPort(secondaryIP, port)
-		ginkgo.By(fmt.Sprintf("Checking secondary IP connectivity from client pod via %s", secondaryProtocol))
+		ginkgo.By(fmt.Sprintf("Checking secondary IP reachable=%v from client pod via %s", secondaryReachable, secondaryProtocol))
 		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 			_, _, err := framework.ExecShellInPod(context.Background(), f, namespaceName, clientPod.Name, cmd)
-			return err != nil, nil
+			return (err == nil) == secondaryReachable, nil
 		}, "")
+	}
+
+	framework.ConformanceIt("should scope network policy to selected provider", func() {
+		checkProviderScopedIngress("%s/%s", true, false)
+	})
+
+	framework.ConformanceIt("should exclude denied provider from network policy", func() {
+		f.SkipVersionPriorTo(1, 18, "network_policy_for deny syntax is supported from v1.18")
+		checkProviderScopedIngress("!%s/%s", false, true)
+	})
+
+	framework.ConformanceIt("should exclude denied provider from network policy with allow list", func() {
+		f.SkipVersionPriorTo(1, 18, "network_policy_for deny syntax is supported from v1.18")
+		checkProviderScopedIngress("ovn,%[1]s/%[2]s,!%[1]s/%[2]s", false, true)
 	})
 
 	framework.ConformanceIt("should not include Service ClusterIP for custom VPC default provider", func() {
