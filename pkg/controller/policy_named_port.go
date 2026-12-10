@@ -418,7 +418,7 @@ func namedPortNumber(protocol corev1.Protocol, port int32) v1alpha1.AdminNetwork
 	return v1alpha1.AdminNetworkPolicyPort{PortNumber: &v1alpha1.Port{Protocol: protocol, Port: port}}
 }
 
-func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Selector, providers, podNames set.Set[string]) ([]string, error) {
+func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Selector, providers *policyProviders, podNames set.Set[string]) ([]string, error) {
 	pods, err := c.podsLister.Pods(namespace).List(selector)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pods: %w", err)

@@ -76,14 +76,14 @@ func TestNetworkPolicyNamedPortVariantsUseSelectedPodsAndProviders(t *testing.T)
 		},
 	}
 
-	variants, err := controller.networkPolicyNamedPortVariants(np, set.Of(util.OvnProvider))
+	variants, err := controller.networkPolicyNamedPortVariants(np, allowProviders(util.OvnProvider))
 	require.NoError(t, err)
 	require.Len(t, variants, 1)
 	require.Equal(t, "http", variants[0].name)
 	require.Equal(t, port, variants[0].port)
 	require.Equal(t, []string{ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)}, variants[0].ports)
 
-	variants, err = controller.networkPolicyNamedPortVariants(np, set.Of("other.default.ovn"))
+	variants, err = controller.networkPolicyNamedPortVariants(np, allowProviders("other.default.ovn"))
 	require.NoError(t, err)
 	require.Empty(t, variants)
 
@@ -205,13 +205,20 @@ func TestNamedOnlyPolicyDoesNotAllowOtherPorts(t *testing.T) {
 	require.Positive(t, allowCount)
 }
 
+func allowProviders(providers ...string) *policyProviders {
+	return &policyProviders{allow: set.Of(providers...), deny: set.Of[string]()}
+}
+
 func TestParsePolicyFor(t *testing.T) {
 	t.Parallel()
 
+	netA := "net-a.default." + util.OvnProvider
+	netB := "net-b.default." + util.OvnProvider
+	abcDef := "def.abc." + util.OvnProvider
 	tests := []struct {
 		name          string
 		annotation    *string
-		wantProviders set.Set[string]
+		wantProviders *policyProviders
 	}{
 		{
 			name:          "annotation omitted",
@@ -221,47 +228,77 @@ func TestParsePolicyFor(t *testing.T) {
 		{
 			name:          "ovn only",
 			annotation:    new("ovn"),
-			wantProviders: set.Of(util.OvnProvider),
+			wantProviders: allowProviders(util.OvnProvider),
 		},
 		{
 			name:          "duplicate ovn",
 			annotation:    new("ovn, ovn"),
-			wantProviders: set.Of(util.OvnProvider),
+			wantProviders: allowProviders(util.OvnProvider),
 		},
 		{
 			name:          "secondary only",
 			annotation:    new("ns1/net1"),
-			wantProviders: set.Of("net1.ns1." + util.OvnProvider),
+			wantProviders: allowProviders("net1.ns1." + util.OvnProvider),
 		},
 		{
 			name:          "ovn and secondary",
 			annotation:    new(" ovn , ns1/net1 "),
-			wantProviders: set.Of(util.OvnProvider, "net1.ns1."+util.OvnProvider),
+			wantProviders: allowProviders(util.OvnProvider, "net1.ns1."+util.OvnProvider),
 		},
 		{
 			name:          "ovn and invalid",
 			annotation:    new("ovn, foo"),
-			wantProviders: set.Of(util.OvnProvider),
+			wantProviders: allowProviders(util.OvnProvider),
 		},
 		{
 			name:          "invalid all",
 			annotation:    new("all"),
-			wantProviders: set.Of[string](),
+			wantProviders: allowProviders(),
 		},
 		{
 			name:          "invalid default",
 			annotation:    new("default"),
-			wantProviders: set.Of[string](),
+			wantProviders: allowProviders(),
 		},
 		{
 			name:          "invalid no entries",
 			annotation:    new(","),
-			wantProviders: set.Of[string](),
+			wantProviders: allowProviders(),
 		},
 		{
 			name:          "invalid token",
 			annotation:    new("foo"),
-			wantProviders: set.Of[string](),
+			wantProviders: allowProviders(),
+		},
+		{
+			name:          "deny secondary only",
+			annotation:    new("!default/net-a"),
+			wantProviders: &policyProviders{deny: set.Of(netA)},
+		},
+		{
+			name:          "deny ovn only",
+			annotation:    new("!OVN"),
+			wantProviders: &policyProviders{deny: set.Of(util.OvnProvider)},
+		},
+		{
+			name:          "deny with space after bang",
+			annotation:    new("! default/net-a"),
+			wantProviders: &policyProviders{deny: set.Of(netA)},
+		},
+		{
+			name:          "allow and deny mixed",
+			annotation:    new("!ovn,default/net-a,default/net-b,!abc/def"),
+			wantProviders: &policyProviders{allow: set.Of(netA, netB), deny: set.Of(util.OvnProvider, abcDef)},
+		},
+		{
+			name:          "deny and invalid",
+			annotation:    new("foo,!default/net-a"),
+			wantProviders: &policyProviders{deny: set.Of(netA)},
+		},
+		{
+			name:          "invalid deny",
+			annotation:    new("!,!foo,!/net-a"),
+			wantProviders: allowProviders(),
 		},
 	}
 
@@ -289,9 +326,42 @@ func TestParsePolicyFor(t *testing.T) {
 
 func TestNetpolAppliesToProvider(t *testing.T) {
 	t.Parallel()
-	providers := set.Of("ovn", "net1.ns1.ovn")
+	netA, netB := "net-a.default.ovn", "net-b.default.ovn"
+
+	providers := allowProviders("ovn", "net1.ns1.ovn")
 	require.True(t, netpolAppliesToProvider("ovn", providers))
 	require.False(t, netpolAppliesToProvider("net2.ns2.ovn", providers))
 	require.True(t, netpolAppliesToProvider("ovn", nil))
-	require.False(t, netpolAppliesToProvider("ovn", set.Of[string]()))
+	require.False(t, netpolAppliesToProvider("ovn", allowProviders()))
+
+	denyOnly := &policyProviders{deny: set.Of(netA)}
+	require.False(t, netpolAppliesToProvider(netA, denyOnly))
+	require.True(t, netpolAppliesToProvider(netB, denyOnly))
+	require.True(t, netpolAppliesToProvider("ovn", denyOnly))
+
+	mixed := &policyProviders{allow: set.Of(netA, netB), deny: set.Of("ovn", netB)}
+	require.True(t, netpolAppliesToProvider(netA, mixed))
+	require.False(t, netpolAppliesToProvider(netB, mixed), "deny wins over allow")
+	require.False(t, netpolAppliesToProvider("ovn", mixed))
+	require.False(t, netpolAppliesToProvider("def.abc.ovn", mixed))
+}
+
+func TestPolicyProvidersCacheKey(t *testing.T) {
+	t.Parallel()
+	var nilProviders *policyProviders
+	keys := []string{
+		nilProviders.cacheKey(),
+		allowProviders().cacheKey(),
+		allowProviders("ovn").cacheKey(),
+		(&policyProviders{deny: set.Of("ovn")}).cacheKey(),
+		(&policyProviders{allow: set.Of("ovn"), deny: set.Of[string]()}).cacheKey(),
+		(&policyProviders{allow: set.Of("b", "a"), deny: set.Of("c")}).cacheKey(),
+	}
+	require.Equal(t, "all", keys[0])
+	require.Empty(t, keys[1])
+	require.Equal(t, "ovn", keys[2])
+	require.Equal(t, "!ovn,*", keys[3])
+	require.Equal(t, keys[2], keys[4])
+	require.Equal(t, "!c,a,b", keys[5])
+	require.NotEqual(t, keys[0], keys[3], "deny-only must not share the unrestricted cache entry")
 }
