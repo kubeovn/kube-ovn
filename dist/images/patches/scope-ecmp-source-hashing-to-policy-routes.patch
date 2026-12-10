@@ -9,22 +9,17 @@ egress-gateway replica, at the cost of per-port load balancing.
 
 Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
- northd/northd.c | 11 +++++++---
- 1 file changed, 7 insertions(+), 3 deletions(-)
+ northd/northd.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
 
 diff --git a/northd/northd.c b/northd/northd.c
-index 1ca8dedafa..2522df5b20 100644
+index 388c8befad..59e26b269e 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
-@@ -11883,0 +11884,3 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
-+        /* Hash policy-route ECMP on source and destination IP addresses.
-+         * A pure L3 hash keeps fragmented and unfragmented packets from
-+         * the same flow on the same egress-gateway replica. */
-@@ -11885 +11888,2 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
+@@ -11099 +11099 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
 -                      "; %s = select(", REG_ECMP_GROUP_ID, ecmp_group_id,
-+                      "; %s = select(values=(", REG_ECMP_GROUP_ID,
-+                      ecmp_group_id,
-@@ -11895 +11899,2 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
++                      "; %s = select(values=(", REG_ECMP_GROUP_ID, ecmp_group_id,
+@@ -11109 +11109,2 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
 -        ds_put_cstr(&actions, ");");
 +        ds_put_cstr(&actions,
 +                    "); hash_fields=\"ip_src,ip_dst,ipv6_src,ipv6_dst\");");
