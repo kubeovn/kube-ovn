@@ -7,91 +7,131 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/listtype"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
+	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	celconfig "k8s.io/apiserver/pkg/apis/cel"
 )
+
+func TestGeneratedCRDRegistration(t *testing.T) {
+	for name, crd := range loadGeneratedCRDs(t) {
+		t.Run(name, func(t *testing.T) {
+			require.Empty(t, crdvalidation.ValidateCustomResourceDefinition(t.Context(), crd))
+		})
+	}
+}
 
 func TestGeneratedCRDValidationRules(t *testing.T) {
 	crds := loadGeneratedCRDs(t)
-
 	tests := []struct {
-		name  string
-		path  []string
-		value any
-		valid bool
+		name, resource, object, oldObject, wantError string
 	}{
-		{name: "ippool non-empty ips", path: []string{"spec", "ips"}, value: []any{"192.0.2.10"}, valid: true},
-		{name: "ippool empty ips", path: []string{"spec", "ips"}, value: []any{}, valid: false},
-		{name: "security group valid port", path: []string{"spec", "ingressRules"}, value: []any{map[string]any{"priority": 1, "portRangeMin": 1, "portRangeMax": 65535, "sourcePortRangeMin": 1, "sourcePortRangeMax": 65535}}, valid: true},
-		{name: "security group invalid port", path: []string{"spec", "ingressRules"}, value: []any{map[string]any{"priority": 0}}, valid: false},
-		{name: "subnet valid mtu", path: []string{"spec", "mtu"}, value: int64(1500), valid: true},
-		{name: "subnet invalid mtu", path: []string{"spec", "mtu"}, value: int64(67), valid: false},
-		{name: "switch lb valid port", path: []string{"spec", "ports"}, value: []any{map[string]any{"port": 65535, "targetPort": 1}}, valid: true},
-		{name: "switch lb invalid port", path: []string{"spec", "ports"}, value: []any{map[string]any{"port": 65536}}, valid: false},
+		{name: "IPPool explicit IPs", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ips":["192.0.2.10"]}}`},
+		{name: "IPPool dynamic allocation", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ipCount":1}}`},
+		{name: "IPPool empty IPs", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ips":[]}}`, wantError: "spec.ips"},
+		{name: "IPPool invalid IP", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ips":["invalid"]}}`, wantError: "spec.ips"},
+		{name: "IPPool CIDR and ranges", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ips":["192.0.2.0/24","192.0.2.10..192.0.2.12","2001:db8::1..2001:db8::4"]}}`},
+		{name: "IPPool duplicate IP", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ips":["192.0.2.10","192.0.2.10"]}}`, wantError: "Duplicate value"},
+		{name: "IPPool subnet unchanged", resource: "ippools", object: `{"spec":{"subnet":"subnet-a","ipCount":2}}`, oldObject: `{"spec":{"subnet":"subnet-a","ipCount":1}}`},
+		{name: "IPPool subnet changed", resource: "ippools", object: `{"spec":{"subnet":"subnet-b","ipCount":1}}`, oldObject: `{"spec":{"subnet":"subnet-a","ipCount":1}}`, wantError: "This field is immutable"},
+		{name: "ProviderNetwork reserved name", resource: "provider-networks", object: `{"metadata":{"name":"int"},"spec":{"defaultInterface":"eth1"}}`, wantError: "cannot be int"},
+		{name: "QoSPolicy invalid burst", resource: "qos-policies", object: `{"spec":{"bandwidthLimitRules":[{"name":"rule","burstMax":"10Mb"}]}}`, wantError: "burstMax"},
+		{name: "QoSPolicy duplicate name", resource: "qos-policies", object: `{"spec":{"bandwidthLimitRules":[{"name":"rule","rateMax":"1"},{"name":"rule","rateMax":"2"}]}}`, wantError: "Duplicate value"},
+		{name: "SecurityGroup port bounds", resource: "security-groups", object: `{"spec":{"ingressRules":[{"priority":1,"portRangeMin":1,"portRangeMax":65535}]}}`},
+		{name: "SecurityGroup priority out of range", resource: "security-groups", object: `{"spec":{"egressRules":[{"priority":16385}]}}`, wantError: "priority"},
+		{name: "Subnet MAC-only protocol", resource: "subnets", object: `{"metadata":{"name":"subnet-a"},"spec":{"protocol":"Mac","mtu":1500}}`},
+		{name: "Subnet MTU out of range", resource: "subnets", object: `{"metadata":{"name":"subnet-a"},"spec":{"mtu":67}}`, wantError: "mtu"},
+		{name: "Subnet numeric prefix", resource: "subnets", object: `{"metadata":{"name":"1subnet"},"spec":{}}`, wantError: "must not start with a digit"},
+		{name: "Subnet reserved table ID", resource: "subnets", object: `{"metadata":{"name":"subnet-a"},"spec":{"policyRoutingTableID":254}}`, wantError: "are reserved"},
+		{name: "RouterLBRule port out of range", resource: "router-lb-rules", object: `{"spec":{"ports":[{"port":65536}]}}`, wantError: "port"},
+		{name: "BGP four-byte ASN", resource: "bgp-confs", object: `{"spec":{"localASN":4294967295,"peerASN":4200000000}}`},
+		{name: "BGP ASN out of range", resource: "bgp-confs", object: `{"spec":{"localASN":4294967296,"peerASN":4200000000}}`, wantError: "localASN"},
+		{name: "SwitchLBRule port bounds", resource: "switch-lb-rules", object: `{"spec":{"ports":[{"port":65535,"targetPort":1}]}}`},
+		{name: "SwitchLBRule port out of range", resource: "switch-lb-rules", object: `{"spec":{"ports":[{"port":65536}]}}`, wantError: "port"},
+		{name: "SwitchLBRule target port out of range", resource: "switch-lb-rules", object: `{"spec":{"ports":[{"port":1,"targetPort":0}]}}`, wantError: "targetPort"},
+		{name: "VPC DNS replicas out of range", resource: "vpc-dnses", object: `{"spec":{"replicas":4}}`, wantError: "replicas"},
+		{name: "VpcNatGateway invalid route CIDR", resource: "vpc-nat-gateways", object: `{"spec":{"routes":[{"cidr":"invalid","nextHopIP":"192.0.2.1"}]}}`, wantError: "cidr"},
+		{name: "VpcNatGateway affinity weight out of range", resource: "vpc-nat-gateways", object: `{"spec":{"affinity":{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":101,"preference":{}}]}}}}`, wantError: "weight"},
+		{name: "VpcNatGateway default toleration semantics", resource: "vpc-nat-gateways", object: `{"spec":{"tolerations":[{"key":"example","operator":"","effect":""}]}}`},
+		{name: "VpcEgressGateway invalid node selector operator", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","policies":[{"subnets":["source"]}],"nodeSelector":[{"matchExpressions":[{"key":"node","operator":"Invalid"}]}]}}`, wantError: "operator"},
+		{name: "VpcEgressGateway invalid IP block", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","policies":[{"ipBlocks":["invalid"]}]}}`, wantError: "ipBlocks"},
+		{name: "VpcEgressGateway valid policy", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","policies":[{"ipBlocks":[],"subnets":["source"]}]}}`},
+		{name: "VpcEgressGateway empty policy", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","policies":[{"ipBlocks":[],"subnets":[]}]}}`, wantError: "Each policy MUST have at least one"},
+		{name: "VpcEgressGateway empty namespace selector", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","selectors":[{"namespaceSelector":{"matchLabels":{}}}]}}`, wantError: "Each namespace selector MUST have at least one"},
+		{name: "VpcEgressGateway empty pod selector", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","selectors":[{"podSelector":{"matchExpressions":[]}}]}}`, wantError: "Each pod selector MUST have at least one"},
+		{name: "VpcEgressGateway valid selector", resource: "vpc-egress-gateways", object: `{"spec":{"replicas":1,"externalSubnet":"external","selectors":[{"podSelector":{"matchLabels":{"app":"example"},"matchExpressions":[]}}]}}`},
+		{name: "VPC BFD disabled", resource: "vpcs", object: `{"spec":{"bfdPort":{"enabled":false}}}`},
+		{name: "VPC BFD IP omitted", resource: "vpcs", object: `{"spec":{"bfdPort":{"enabled":true}}}`, wantError: "Port IP must be set"},
+		{name: "VPC BFD IP set", resource: "vpcs", object: `{"spec":{"bfdPort":{"enabled":true,"ip":"192.0.2.10"}}}`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			crd := crds[map[string]string{
-				"ippool non-empty ips":        "ippools.kubeovn.io",
-				"ippool empty ips":            "ippools.kubeovn.io",
-				"security group valid port":   "security-groups.kubeovn.io",
-				"security group invalid port": "security-groups.kubeovn.io",
-				"subnet valid mtu":            "subnets.kubeovn.io",
-				"subnet invalid mtu":          "subnets.kubeovn.io",
-				"switch lb valid port":        "switch-lb-rules.kubeovn.io",
-				"switch lb invalid port":      "switch-lb-rules.kubeovn.io",
-			}[tt.name]]
-			var schema apiextensions.JSONSchemaProps
-			require.NoError(t, apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(crd.Spec.Versions[0].Schema.OpenAPIV3Schema, &schema, nil))
-			validator, _, err := validation.NewSchemaValidator(&schema)
+			crd := crds[tt.resource+".kubeovn.io"]
+			require.NotNil(t, crd)
+			openAPI := crd.Spec.Validation.OpenAPIV3Schema
+			validator, _, err := validation.NewSchemaValidator(openAPI)
 			require.NoError(t, err)
-			object := map[string]any{"spec": map[string]any{"subnet": "subnet-a"}}
-			setNested(object, tt.path, tt.value)
-			result := validator.Validate(object)
-			require.Equal(t, tt.valid, result.IsValid(), "%v", result.Errors)
+			structural, err := schema.NewStructural(openAPI)
+			require.NoError(t, err)
+
+			var obj, oldObj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(tt.object), &obj))
+			if tt.oldObject != "" {
+				require.NoError(t, json.Unmarshal([]byte(tt.oldObject), &oldObj))
+			}
+
+			validationErrors := validator.Validate(obj).Errors
+			for _, err := range listtype.ValidateListSetsAndMaps(nil, structural, obj) {
+				validationErrors = append(validationErrors, err)
+			}
+			if rules := cel.NewValidator(structural, true, celconfig.PerCallLimit); rules != nil {
+				var old any
+				if oldObj != nil {
+					old = oldObj
+				}
+				celErrors, _ := rules.Validate(t.Context(), nil, structural, obj, old, celconfig.RuntimeCELCostBudget)
+				for _, err := range celErrors {
+					validationErrors = append(validationErrors, err)
+				}
+			}
+			if tt.wantError == "" {
+				require.Empty(t, validationErrors)
+			} else {
+				require.ErrorContains(t, errors.Join(validationErrors...), tt.wantError)
+			}
 		})
 	}
-
-	ippool := crds["ippools.kubeovn.io"].Spec.Versions[0].Schema.OpenAPIV3Schema
-	require.Contains(t, ippool.Properties["spec"].Properties["subnet"].XValidations[0].Rule, "self == oldSelf")
-
-	veg := crds["vpc-egress-gateways.kubeovn.io"].Spec.Versions[0].Schema.OpenAPIV3Schema
-	policy := veg.Properties["spec"].Properties["policies"].Items.Schema.XValidations[0].Rule
-	require.Contains(t, policy, "size(self.ipBlocks) != 0")
-	require.Contains(t, policy, "size(self.subnets) != 0")
-
 }
 
-func loadGeneratedCRDs(t *testing.T) map[string]*apiextensionsv1.CustomResourceDefinition {
+func loadGeneratedCRDs(t *testing.T) map[string]*apiextensions.CustomResourceDefinition {
 	t.Helper()
 	file, err := os.Open("../../../../charts/kube-ovn-v2/crds/kube-ovn-crd.yaml")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
+
 	decoder := yaml.NewYAMLOrJSONDecoder(file, 4096)
-	crds := make(map[string]*apiextensionsv1.CustomResourceDefinition)
+	crds := make(map[string]*apiextensions.CustomResourceDefinition)
 	for {
 		var crd apiextensionsv1.CustomResourceDefinition
 		err := decoder.Decode(&crd)
 		if errors.Is(err, io.EOF) {
+			require.NotEmpty(t, crds)
 			return crds
 		}
 		require.NoError(t, err)
-		crds[crd.Name] = &crd
-	}
-}
-
-func setNested(object map[string]any, path []string, value any) {
-	current := object
-	for _, key := range path[:len(path)-1] {
-		next, ok := current[key].(map[string]any)
-		if !ok {
-			next = make(map[string]any)
-			current[key] = next
+		if crd.Name == "" {
+			continue
 		}
-		current = next
+		apiextensionsv1.SetDefaults_CustomResourceDefinition(&crd)
+		var internal apiextensions.CustomResourceDefinition
+		require.NoError(t, apiextensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&crd, &internal, nil))
+		crds[crd.Name] = &internal
 	}
-	current[path[len(path)-1]] = value
 }

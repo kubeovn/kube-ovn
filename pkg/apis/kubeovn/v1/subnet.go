@@ -101,6 +101,7 @@ type SubnetSpec struct {
 	// Policy routing table ID.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=2147483647
+	// +kubebuilder:validation:XValidation:rule="!(self in [252, 253, 254, 255])",message="Policy routing table IDs 252 through 255 are reserved"
 	PolicyRoutingTableID uint32 `json:"policyRoutingTableID,omitempty"`
 	// MTU for pods in this subnet.
 	// +kubebuilder:validation:Minimum=68

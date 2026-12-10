@@ -42,8 +42,12 @@ type RouterLBRuleSpec struct {
 }
 
 type RouterLBRulePort struct {
-	Name       string `json:"name"`
-	Port       int32  `json:"port"`
+	Name string `json:"name"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
 	TargetPort int32  `json:"targetPort,omitempty"`
 	Protocol   string `json:"protocol"`
 }

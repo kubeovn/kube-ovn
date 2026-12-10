@@ -12,6 +12,10 @@ rm -f ./yamls/gen/*.yaml
 
 "${CONTROLLER_GEN_BIN}" crd:allowDangerousTypes=true paths=./pkg/apis/kubeovn/v1 output:crd:artifacts:config=./yamls/gen
 
+# Restore nested validation on Kubernetes types whose constraints are not
+# emitted by controller-gen.
+go run ./hack/crd-schema ./yamls/gen
+
 GEN_DIR="yamls/gen"
 BUNDLE_FILE="yamls/gen/kube-ovn-crd.yaml"
 

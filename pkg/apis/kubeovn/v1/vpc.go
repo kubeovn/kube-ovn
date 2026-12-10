@@ -83,7 +83,7 @@ type VpcSpec struct {
 	BFDPort *BFDPort `json:"bfdPort"`
 }
 
-// +kubebuilder:validation:XValidation:rule="self.enabled == false || self.ip != \"\"",message="Port IP must be set when BFD Port is enabled"
+// +kubebuilder:validation:XValidation:rule="!self.enabled || (has(self.ip) && size(self.ip) > 0)",message="Port IP must be set when BFD Port is enabled"
 type BFDPort struct {
 	// Enable BFD port
 	// +kubebuilder:default=false
