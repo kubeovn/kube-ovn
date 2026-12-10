@@ -244,6 +244,9 @@ features:
   # -- Enable optimized live migrations for VMs
   # @section -- Opt-in/out Features
   enableLiveMigrationOptimization: true
+  # -- Set the outer UDP checksum on tunnel packets (ovn-encap-csum).
+  # @section -- Opt-in/out Features
+  enableEncapChecksum: true
 
   ENABLE_BIND_LOCAL_IP: true
   LS_DNAT_MOD_DL_DST: true
