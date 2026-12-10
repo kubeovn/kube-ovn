@@ -70,6 +70,8 @@ CERT_MANAGER_ISSUER_NAME=${CERT_MANAGER_ISSUER_NAME:-kube-ovn}
 ENABLE_ANP=${ENABLE_ANP:-false}
 ENABLE_DNS_NAME_RESOLVER=${ENABLE_DNS_NAME_RESOLVER:-false}
 MAC_LEARNING_FALLBACK=${MAC_LEARNING_FALLBACK:-true}
+# Set the outer UDP checksum on tunnel packets (ovn-encap-csum).
+ENCAP_CHECKSUM=${ENCAP_CHECKSUM:-true}
 SET_GENEVE_TX_OFF=${SET_GENEVE_TX_OFF:-true}
 SET_VXLAN_TX_OFF=${SET_VXLAN_TX_OFF:-false}
 HOST_TUNNEL_SRC=${HOST_TUNNEL_SRC:-false}
@@ -8813,7 +8815,7 @@ spec:
         args:
           - --enable-mirror=$ENABLE_MIRROR
           - --enable-arp-detect-ip-conflict=$ENABLE_ARP_DETECT_IP_CONFLICT
-          - --encap-checksum=true
+          - --encap-checksum=$ENCAP_CHECKSUM
           - --service-cluster-ip-range=$SVC_CIDR
           - --iface=${IFACE}
           - --dpdk-tunnel-iface=${DPDK_TUNNEL_IFACE}
