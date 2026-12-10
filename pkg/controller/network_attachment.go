@@ -2,11 +2,9 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
 	multustypes "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -101,15 +99,5 @@ func (c *Controller) StartNetAttachInformerFactory(ctx context.Context) {
 }
 
 func loadNetConf(bytes []byte) (*multustypes.DelegateNetConf, error) {
-	delegateConf := &multustypes.DelegateNetConf{}
-	if err := json.Unmarshal(bytes, &delegateConf.Conf); err != nil {
-		return nil, logging.Errorf("LoadDelegateNetConf: error unmarshalling delegate config: %v", err)
-	}
-
-	if delegateConf.Conf.Type == "" {
-		if err := multustypes.LoadDelegateNetConfList(bytes, delegateConf); err != nil {
-			return nil, logging.Errorf("LoadDelegateNetConf: failed with: %v", err)
-		}
-	}
-	return delegateConf, nil
+	return util.LoadDelegateNetConf(bytes)
 }

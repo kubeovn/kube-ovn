@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -607,7 +609,44 @@ func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatG
 		}
 	}
 
+	if gw.Spec.NoDefaultEIP && gw.DeletionTimestamp.IsZero() {
+		if err := v.validateNoDefaultEIPExternalNad(ctx, gw); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+func (v *ValidatingHook) validateNoDefaultEIPExternalNad(ctx context.Context, gw *ovnv1.VpcNatGateway) error {
+	externalSubnetName := util.GetNatGwExternalNetwork(gw.Spec.ExternalSubnets)
+	externalSubnet := &ovnv1.Subnet{}
+	if err := v.cache.Get(ctx, cli.ObjectKey{Name: externalSubnetName}, externalSubnet); err != nil {
+		return fmt.Errorf("failed to get external subnet %s for NAT gateway %s: %w", externalSubnetName, gw.Name, err)
+	}
+
+	nadName, nadNamespace, ok := util.GetNadBySubnetProvider(externalSubnet.Spec.Provider)
+	if !ok {
+		nadName = externalSubnetName
+		nadNamespace = os.Getenv(util.EnvPodNamespace)
+		if nadNamespace == "" {
+			nadNamespace = metav1.NamespaceSystem
+		}
+	}
+
+	// Read via apiReader rather than cache so clusters without the optional Multus CRD
+	// do not start a controller-runtime informer watch on NetworkAttachmentDefinition.
+	reader := v.apiReader
+	if reader == nil {
+		reader = v.cache
+	}
+	nad := &nadv1.NetworkAttachmentDefinition{}
+	if err := reader.Get(ctx, cli.ObjectKey{Namespace: nadNamespace, Name: nadName}, nad); err != nil {
+		return fmt.Errorf("failed to get external NetworkAttachmentDefinition %s/%s for NAT gateway %s with noDefaultEIP: %w",
+			nadNamespace, nadName, gw.Name, err)
+	}
+
+	return util.ValidateNoDefaultEIPExternalNad(nad)
 }
 
 func (v *ValidatingHook) getNatGwNamePrefix(ctx context.Context) (string, error) {

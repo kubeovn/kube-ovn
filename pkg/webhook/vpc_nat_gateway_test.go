@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -49,6 +50,8 @@ func (m *mockCache) Get(_ context.Context, key client.ObjectKey, obj client.Obje
 		*t = *o.(*ovnv1.IptablesEIP)
 	case *ovnv1.VpcNatGateway:
 		*t = *o.(*ovnv1.VpcNatGateway)
+	case *nadv1.NetworkAttachmentDefinition:
+		*t = *o.(*nadv1.NetworkAttachmentDefinition)
 	default:
 		return fmt.Errorf("unsupported type in mock cache: %T", obj)
 	}
@@ -1112,4 +1115,301 @@ func TestValidateIptablesSnatAcceptsBareHostAddress(t *testing.T) {
 	require.NoError(t, v.ValidateIptablesSnat(context.Background(), snat("10.0.0.5")), "a bare host address is normalized to /32 by the controller")
 	require.Error(t, v.ValidateIptablesSnat(context.Background(), snat("10.0.0.300")))
 	require.Error(t, v.ValidateIptablesSnat(context.Background(), snat("not-a-cidr")))
+}
+
+func TestVpcNatGwNoDefaultEIPValidation(t *testing.T) {
+	t.Setenv(util.EnvPodNamespace, "")
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, ovnv1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, nadv1.AddToScheme(scheme))
+	decoder := admission.NewDecoder(scheme)
+
+	baseCacheObjects := func(externalSubnet *ovnv1.Subnet) map[string]runtime.Object {
+		objs := map[string]runtime.Object{
+			"kube-system/ovn-vpc-nat-config": &corev1.ConfigMap{
+				Name: util.VpcNatConfig, Namespace: metav1.NamespaceSystem,
+				Data: map[string]string{"image": "test-image"},
+			},
+			"kube-system/ovn-vpc-nat-gw-config": &corev1.ConfigMap{
+				Name: util.VpcNatGatewayConfig, Namespace: metav1.NamespaceSystem,
+				Data: map[string]string{"enable-vpc-nat-gw": "true"},
+			},
+			"/test-vpc": &ovnv1.Vpc{Name: "test-vpc"},
+			"/test-subnet": &ovnv1.Subnet{
+				Name: "test-subnet",
+				Spec: ovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24"},
+			},
+		}
+		if externalSubnet != nil {
+			objs["/"+externalSubnet.Name] = externalSubnet
+		}
+		return objs
+	}
+
+	makeReq := func(gw ovnv1.VpcNatGateway, oldGw *ovnv1.VpcNatGateway) admission.Request {
+		raw, err := json.Marshal(gw)
+		require.NoError(t, err)
+		req := admission.Request{
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: raw},
+		}
+		if oldGw != nil {
+			oldRaw, err := json.Marshal(oldGw)
+			require.NoError(t, err)
+			req.Operation = admissionv1.Update
+			req.OldObject = runtime.RawExtension{Raw: oldRaw}
+		}
+		return req
+	}
+
+	now := metav1.Now()
+
+	tests := []struct {
+		name           string
+		gw             ovnv1.VpcNatGateway
+		oldGw          *ovnv1.VpcNatGateway
+		externalSubnet *ovnv1.Subnet
+		nad            *nadv1.NetworkAttachmentDefinition
+		useAPIReader   bool
+		wantAllowed    bool
+		wantErrPart    string
+	}{
+		{
+			name: "noDefaultEIP true with kube-ovn IPAM NAD is rejected",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ext-subnet",
+				Spec: ovnv1.SubnetSpec{Provider: "ext-nad.kube-system"},
+			},
+			nad: &nadv1.NetworkAttachmentDefinition{
+				Name:      "ext-nad",
+				Namespace: "kube-system",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge","ipam":{"type":"kube-ovn","provider":"ext-nad.kube-system"}}`,
+				},
+			},
+			useAPIReader: true,
+			wantAllowed:  false,
+			wantErrPart:  `found ipam.type "kube-ovn"`,
+		},
+		{
+			name: "noDefaultEIP true with third-party IPAM NAD is rejected",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ext-subnet",
+				Spec: ovnv1.SubnetSpec{Provider: "ext-nad.kube-system"},
+			},
+			nad: &nadv1.NetworkAttachmentDefinition{
+				Name:      "ext-nad",
+				Namespace: "kube-system",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge","ipam":{"type":"host-local","subnet":"192.168.0.0/24"}}`,
+				},
+			},
+			useAPIReader: true,
+			wantAllowed:  false,
+			wantErrPart:  `found ipam.type "host-local"`,
+		},
+		{
+			name: "noDefaultEIP true with kube-ovn CNI NAD is rejected",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ext-subnet",
+				Spec: ovnv1.SubnetSpec{Provider: "ext-nad.kube-system.ovn"},
+			},
+			nad: &nadv1.NetworkAttachmentDefinition{
+				Name:      "ext-nad",
+				Namespace: "kube-system",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.0","type":"kube-ovn","provider":"ext-nad.kube-system.ovn"}`,
+				},
+			},
+			useAPIReader: true,
+			wantAllowed:  false,
+			wantErrPart:  `uses "kube-ovn" CNI`,
+		},
+		{
+			name: "noDefaultEIP true with no-IPAM macvlan NAD via apiReader is allowed",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ext-subnet",
+				Spec: ovnv1.SubnetSpec{Provider: "ext-nad.kube-system"},
+			},
+			nad: &nadv1.NetworkAttachmentDefinition{
+				Name:      "ext-nad",
+				Namespace: "kube-system",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge"}`,
+				},
+			},
+			useAPIReader: true,
+			wantAllowed:  true,
+		},
+		{
+			name: "noDefaultEIP true with fallback default external subnet name and nil apiReader is allowed",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:          "test-vpc",
+					Subnet:       "test-subnet",
+					NoDefaultEIP: true,
+					Replicas:     1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ovn-vpc-external-network",
+				Spec: ovnv1.SubnetSpec{Provider: util.OvnProvider},
+			},
+			nad: &nadv1.NetworkAttachmentDefinition{
+				Name:      "ovn-vpc-external-network",
+				Namespace: metav1.NamespaceSystem,
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge"}`,
+				},
+			},
+			useAPIReader: false,
+			wantAllowed:  true,
+		},
+		{
+			name: "noDefaultEIP false with kube-ovn IPAM NAD is allowed",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"ext-subnet"},
+					NoDefaultEIP:    false,
+					Replicas:        1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ext-subnet",
+				Spec: ovnv1.SubnetSpec{Provider: "ext-nad.kube-system"},
+			},
+			nad: &nadv1.NetworkAttachmentDefinition{
+				Name:      "ext-nad",
+				Namespace: "kube-system",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge","ipam":{"type":"kube-ovn","provider":"ext-nad.kube-system"}}`,
+				},
+			},
+			useAPIReader: true,
+			wantAllowed:  true,
+		},
+		{
+			name: "noDefaultEIP true with missing external NAD is rejected",
+			gw: ovnv1.VpcNatGateway{
+				Name: "test-gw",
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			externalSubnet: &ovnv1.Subnet{
+				Name: "ext-subnet",
+				Spec: ovnv1.SubnetSpec{Provider: "ext-nad.kube-system"},
+			},
+			useAPIReader: true,
+			wantAllowed:  false,
+			wantErrPart:  "failed to get external NetworkAttachmentDefinition kube-system/ext-nad",
+		},
+		{
+			name: "terminating update with DeletionTimestamp set skips external NAD validation",
+			gw: ovnv1.VpcNatGateway{
+				Name:              "test-gw",
+				DeletionTimestamp: &now,
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"deleted-ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			oldGw: &ovnv1.VpcNatGateway{
+				Name:              "test-gw",
+				DeletionTimestamp: &now,
+				Finalizers:        []string{util.KubeOVNControllerFinalizer},
+				Spec: ovnv1.VpcNatGatewaySpec{
+					Vpc:             "test-vpc",
+					Subnet:          "test-subnet",
+					ExternalSubnets: []string{"deleted-ext-subnet"},
+					NoDefaultEIP:    true,
+					Replicas:        1,
+				},
+			},
+			useAPIReader: true,
+			wantAllowed:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cacheObjs := baseCacheObjects(tt.externalSubnet)
+			apiObjs := map[string]runtime.Object{}
+			if tt.nad != nil {
+				key := tt.nad.Namespace + "/" + tt.nad.Name
+				if tt.useAPIReader {
+					// Put NAD only in apiReader to prove ValidateVpcNatGW does not query v.cache for NADs.
+					apiObjs[key] = tt.nad
+				} else {
+					cacheObjs[key] = tt.nad
+				}
+			}
+			v := &ValidatingHook{
+				decoder: decoder,
+				cache:   &mockCache{objects: cacheObjs},
+			}
+			if tt.useAPIReader {
+				v.apiReader = &mockCache{objects: apiObjs}
+			}
+
+			resp := v.VpcNatGwCreateOrUpdateHook(context.Background(), makeReq(tt.gw, tt.oldGw))
+			require.Equal(t, tt.wantAllowed, resp.Allowed, "unexpected admission result: %+v", resp.Result)
+			if !tt.wantAllowed {
+				require.Contains(t, resp.Result.Message, tt.wantErrPart)
+			}
+		})
+	}
 }

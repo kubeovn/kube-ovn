@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"testing"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -906,4 +909,179 @@ func TestHandleAddOrUpdateVpcNatGwImagePullSecretsOnCreate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVpcNatGwNoDefaultEIPExternalNadValidation(t *testing.T) {
+	const (
+		gwName       = "no-default-eip-gw"
+		vpcName      = "test-vpc"
+		internalName = "internal-subnet"
+		externalName = "external-subnet"
+		nadNamespace = "kube-system"
+		nadName      = "external-nad"
+	)
+
+	makeFixtures := func(provider string, replicas int32, nads []*nadv1.NetworkAttachmentDefinition) (*Controller, *kubeovnv1.VpcNatGateway) {
+		gw := &kubeovnv1.VpcNatGateway{
+			Name: gwName,
+			UID:  "gw-uid",
+			Spec: kubeovnv1.VpcNatGatewaySpec{
+				Vpc:             vpcName,
+				Subnet:          internalName,
+				ExternalSubnets: []string{externalName},
+				Replicas:        replicas,
+				NoDefaultEIP:    true,
+			},
+		}
+		subnets := []*kubeovnv1.Subnet{
+			{
+				Name: internalName,
+				Spec: kubeovnv1.SubnetSpec{
+					CIDRBlock: "10.0.0.0/24",
+					Gateway:   "10.0.0.1",
+					Provider:  util.OvnProvider,
+				},
+			},
+			{
+				Name: externalName,
+				Spec: kubeovnv1.SubnetSpec{
+					CIDRBlock: "192.168.0.0/24",
+					Gateway:   "192.168.0.1",
+					Provider:  provider,
+				},
+			},
+		}
+		vpcs := []*kubeovnv1.Vpc{
+			{
+				Name: vpcName,
+				Status: kubeovnv1.VpcStatus{
+					Subnets: []string{internalName},
+				},
+			},
+		}
+		fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+			Vpcs:               vpcs,
+			Subnets:            subnets,
+			VpcNatGateways:     []*kubeovnv1.VpcNatGateway{gw},
+			NetworkAttachments: nads,
+		})
+		require.NoError(t, err)
+		controller := fakeController.fakeController
+		controller.config.PodNamespace = nadNamespace
+		controller.serviceCIDRStore = util.NewServiceCIDRStore("10.96.0.0/12")
+		return controller, gw
+	}
+
+	macvlanWithKubeOvnIPAM := &nadv1.NetworkAttachmentDefinition{
+		Name:      nadName,
+		Namespace: nadNamespace,
+		Spec: nadv1.NetworkAttachmentDefinitionSpec{
+			Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge","ipam":{"type":"kube-ovn","server_socket":"/run/openvswitch/kube-ovn-daemon.sock","provider":"external-nad.kube-system"}}`,
+		},
+	}
+	kubeOvnCNINad := &nadv1.NetworkAttachmentDefinition{
+		Name:      nadName,
+		Namespace: nadNamespace,
+		Spec: nadv1.NetworkAttachmentDefinitionSpec{
+			Config: `{"cniVersion":"0.3.0","type":"kube-ovn","server_socket":"/run/openvswitch/kube-ovn-daemon.sock","provider":"external-nad.kube-system.ovn"}`,
+		},
+	}
+	macvlanNoIPAM := &nadv1.NetworkAttachmentDefinition{
+		Name:      nadName,
+		Namespace: nadNamespace,
+		Spec: nadv1.NetworkAttachmentDefinitionSpec{
+			Config: `{"cniVersion":"0.3.0","type":"macvlan","master":"eth0","mode":"bridge"}`,
+		},
+	}
+
+	t.Run("macvlan with kube-ovn IPAM fails generation and emits ReconcileFailed without creating workload", func(t *testing.T) {
+		for _, replicas := range []int32{1, 2} {
+			mode := "statefulset"
+			if replicas > 1 {
+				mode = "deployment"
+			}
+			t.Run(mode, func(t *testing.T) {
+				controller, gw := makeFixtures("external-nad.kube-system", replicas, []*nadv1.NetworkAttachmentDefinition{macvlanWithKubeOvnIPAM})
+				oldEnabled := vpcNatEnabled
+				vpcNatEnabled = "true"
+				t.Cleanup(func() { vpcNatEnabled = oldEnabled })
+
+				if replicas > 1 {
+					_, err := controller.genNatGwDeployment(gw)
+					require.Error(t, err)
+					require.Contains(t, err.Error(), `found ipam.type "kube-ovn"`)
+				} else {
+					_, err := controller.genNatGwStatefulSet(gw)
+					require.Error(t, err)
+					require.Contains(t, err.Error(), `found ipam.type "kube-ovn"`)
+				}
+
+				err := controller.handleAddOrUpdateVpcNatGw(gw.Name)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), `found ipam.type "kube-ovn"`)
+
+				event := requireRecorderEvent(t, controller.recorder.(*record.FakeRecorder))
+				require.Contains(t, event, "Warning ReconcileFailed")
+				require.Contains(t, event, `found ipam.type "kube-ovn"`)
+
+				if replicas > 1 {
+					_, getErr := controller.config.KubeClient.AppsV1().Deployments(controller.natGwNamespace(gw)).
+						Get(context.Background(), util.GenNatGwName(gw.Name), metav1.GetOptions{})
+					require.True(t, k8serrors.IsNotFound(getErr), "expected no Deployment to be created, got err: %v", getErr)
+				} else {
+					_, getErr := controller.config.KubeClient.AppsV1().StatefulSets(controller.natGwNamespace(gw)).
+						Get(context.Background(), util.GenNatGwName(gw.Name), metav1.GetOptions{})
+					require.True(t, k8serrors.IsNotFound(getErr), "expected no StatefulSet to be created, got err: %v", getErr)
+				}
+			})
+		}
+	})
+
+	t.Run("kube-ovn CNI NAD fails with descriptive error", func(t *testing.T) {
+		for _, replicas := range []int32{1, 2} {
+			controller, gw := makeFixtures("external-nad.kube-system.ovn", replicas, []*nadv1.NetworkAttachmentDefinition{kubeOvnCNINad})
+			if replicas > 1 {
+				_, err := controller.genNatGwDeployment(gw)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), `uses "kube-ovn" CNI`)
+			} else {
+				_, err := controller.genNatGwStatefulSet(gw)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), `uses "kube-ovn" CNI`)
+			}
+		}
+	})
+
+	t.Run("missing external NAD fails with descriptive error", func(t *testing.T) {
+		for _, replicas := range []int32{1, 2} {
+			controller, gw := makeFixtures("external-nad.kube-system", replicas, nil)
+			if replicas > 1 {
+				_, err := controller.genNatGwDeployment(gw)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "failed to get external NetworkAttachmentDefinition kube-system/external-nad")
+			} else {
+				_, err := controller.genNatGwStatefulSet(gw)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "failed to get external NetworkAttachmentDefinition kube-system/external-nad")
+			}
+		}
+	})
+
+	t.Run("macvlan without ipam succeeds for both StatefulSet and Deployment", func(t *testing.T) {
+		const provider = "external-nad.kube-system"
+		allocatedKey := fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)
+		routesKey := fmt.Sprintf(util.RoutesAnnotationTemplate, provider)
+
+		controllerSts, gwSts := makeFixtures(provider, 1, []*nadv1.NetworkAttachmentDefinition{macvlanNoIPAM})
+		sts, err := controllerSts.genNatGwStatefulSet(gwSts)
+		require.NoError(t, err)
+		assert.Equal(t, "true", sts.Spec.Template.Annotations[allocatedKey])
+		assert.NotContains(t, sts.Spec.Template.Annotations, routesKey)
+
+		controllerDeploy, gwDeploy := makeFixtures(provider, 2, []*nadv1.NetworkAttachmentDefinition{macvlanNoIPAM})
+		deploy, err := controllerDeploy.genNatGwDeployment(gwDeploy)
+		require.NoError(t, err)
+		assert.Equal(t, "true", deploy.Spec.Template.Annotations[allocatedKey])
+		assert.NotContains(t, deploy.Spec.Template.Annotations, routesKey)
+	})
 }
