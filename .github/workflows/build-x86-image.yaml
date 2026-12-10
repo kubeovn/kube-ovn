@@ -296,6 +296,7 @@ jobs:
           python3 hack/test-ovn-db-check.py
           bash dist/images/init-vpc-egress-gateway_test.sh
           bash dist/images/init-vpc-egress-gateway-primary-cni_test.sh
+          bash dist/images/install-cni-bundle_test.sh
           make ut
           go test -race ./pkg/ipsec
           go test -race ./pkg/controller -run TestIPsec -count=1
