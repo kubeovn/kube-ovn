@@ -267,6 +267,9 @@ features:
   # -- Enable optimized live migrations for VMs
   # @section -- Opt-in/out Features
   enableLiveMigrationOptimization: true
+  # -- Set the outer UDP checksum on tunnel packets (ovn-encap-csum).
+  # @section -- Opt-in/out Features
+  enableEncapChecksum: true
   # -- Allow a /32 address to be selected as the tunnel source (required on clouds that assign /32 to the host interface)
   # @section -- Opt-in/out Features
   enableHostTunnelSrc: false
