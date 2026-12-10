@@ -83,6 +83,7 @@ type VpcSpec struct {
 	BFDPort *BFDPort `json:"bfdPort"`
 }
 
+// +kubebuilder:validation:XValidation:rule="self.enabled == false || self.ip != \"\"",message="Port IP must be set when BFD Port is enabled"
 type BFDPort struct {
 	// Enable BFD port
 	// +kubebuilder:default=false
@@ -115,6 +116,8 @@ type StaticRoute struct {
 
 type PolicyRoute struct {
 	// Priority of the policy route (0-32767)
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=32767
 	Priority int `json:"priority,omitempty"`
 	// Match of the policy route
 	Match string `json:"match,omitempty"`

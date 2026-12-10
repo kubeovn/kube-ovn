@@ -44,11 +44,13 @@ type IPPool struct {
 type IPPoolSpec struct {
 	// Subnet name for the IP pool. This field is immutable.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="This field is immutable."
 	Subnet string `json:"subnet,omitempty"`
 	// Namespaces that can use this IP pool
 	Namespaces []string `json:"namespaces,omitempty"`
 	// IP addresses or ranges in the pool (IPv4/IPv6 addresses or CIDR ranges).
 	// Mutually exclusive with ipCount.
+	// +kubebuilder:validation:MinItems=1
 	IPs []string `json:"ips,omitempty"`
 	// Number of addresses to pick automatically from the subnet's free addresses,
 	// per IP family (a dual-stack subnet yields ipCount IPv4 plus ipCount IPv6 addresses).

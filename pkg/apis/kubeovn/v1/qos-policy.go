@@ -67,8 +67,10 @@ type QoSPolicyBandwidthLimitRule struct {
 	// Interface name
 	Interface string `json:"interface,omitempty"`
 	// Maximum rate in Mbps (e.g., 100 or 0.5 for 500Kbps)
+	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`
 	RateMax string `json:"rateMax,omitempty"`
 	// Maximum burst in MB (e.g., 10 or 0.5 for 500KB)
+	// +kubebuilder:validation:Pattern=`^[0-9]+(\.[0-9]+)?$`
 	BurstMax string `json:"burstMax,omitempty"`
 	// Rule priority
 	Priority int `json:"priority,omitempty"`

@@ -873,6 +873,7 @@ spec:
                   Mutually exclusive with ipCount.
                 items:
                   type: string
+                minItems: 1
                 type: array
               namespaces:
                 description: Namespaces that can use this IP pool
@@ -882,6 +883,9 @@ spec:
               subnet:
                 description: Subnet name for the IP pool. This field is immutable.
                 type: string
+                x-kubernetes-validations:
+                - message: This field is immutable.
+                  rule: self == oldSelf
             required:
             - subnet
             type: object
@@ -2488,6 +2492,10 @@ spec:
                 type: array
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: ProviderNetwork name must be at most 12 characters and cannot be
+            int
+          rule: size(self.metadata.name) <= 12 && self.metadata.name != 'int'
     served: true
     storage: true
     subresources:
@@ -2549,6 +2557,7 @@ spec:
                   properties:
                     burstMax:
                       description: Maximum burst in MB (e.g., 10 or 0.5 for 500KB)
+                      pattern: ^[0-9]+(\.[0-9]+)?$
                       type: string
                     direction:
                       description: Traffic direction (ingress/egress)
@@ -2570,6 +2579,7 @@ spec:
                       type: integer
                     rateMax:
                       description: Maximum rate in Mbps (e.g., 100 or 0.5 for 500Kbps)
+                      pattern: ^[0-9]+(\.[0-9]+)?$
                       type: string
                   required:
                   - name
@@ -2592,6 +2602,7 @@ spec:
                   properties:
                     burstMax:
                       description: Maximum burst in MB (e.g., 10 or 0.5 for 500KB)
+                      pattern: ^[0-9]+(\.[0-9]+)?$
                       type: string
                     direction:
                       description: Traffic direction (ingress/egress)
@@ -2613,6 +2624,7 @@ spec:
                       type: integer
                     rateMax:
                       description: Maximum rate in Mbps (e.g., 100 or 0.5 for 500Kbps)
+                      pattern: ^[0-9]+(\.[0-9]+)?$
                       type: string
                   required:
                   - name
@@ -2865,12 +2877,18 @@ spec:
                       type: string
                     portRangeMax:
                       description: End of port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     portRangeMin:
                       description: Start of port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     priority:
                       description: Rule priority (1-16384)
+                      maximum: 16384
+                      minimum: 1
                       type: integer
                     protocol:
                       description: Protocol (tcp, udp, icmp, or all)
@@ -2892,9 +2910,13 @@ spec:
                       type: string
                     sourcePortRangeMax:
                       description: End of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     sourcePortRangeMin:
                       description: Start of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                   type: object
                 type: array
@@ -2913,12 +2935,18 @@ spec:
                       type: string
                     portRangeMax:
                       description: End of port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     portRangeMin:
                       description: Start of port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     priority:
                       description: Rule priority (1-16384)
+                      maximum: 16384
+                      minimum: 1
                       type: integer
                     protocol:
                       description: Protocol (tcp, udp, icmp, or all)
@@ -2940,14 +2968,20 @@ spec:
                       type: string
                     sourcePortRangeMax:
                       description: End of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     sourcePortRangeMin:
                       description: Start of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                   type: object
                 type: array
               tier:
                 description: ACL tier to which the rules are added
+                maximum: 1
+                minimum: 0
                 type: integer
             type: object
           status:
@@ -3069,12 +3103,23 @@ spec:
                 items:
                   properties:
                     action:
+                      enum:
+                      - allow-related
+                      - allow-stateless
+                      - allow
+                      - drop
+                      - reject
                       type: string
                     direction:
+                      enum:
+                      - from-lport
+                      - to-lport
                       type: string
                     match:
                       type: string
                     priority:
+                      maximum: 32767
+                      minimum: 0
                       type: integer
                   type: object
                 type: array
@@ -3200,6 +3245,8 @@ spec:
               mtu:
                 description: MTU for pods in this subnet.
                 format: int32
+                maximum: 65535
+                minimum: 68
                 type: integer
               namespaceSelectors:
                 description: Namespace label selectors to associate with this subnet.
@@ -3266,6 +3313,9 @@ spec:
                 items:
                   properties:
                     action:
+                      enum:
+                      - nat
+                      - forward
                       type: string
                     match:
                       properties:
@@ -3282,17 +3332,26 @@ spec:
               policyRoutingPriority:
                 description: Policy routing priority.
                 format: int32
+                maximum: 32765
+                minimum: 1
                 type: integer
               policyRoutingTableID:
                 description: Policy routing table ID.
                 format: int32
+                maximum: 2147483647
+                minimum: 1
                 type: integer
               private:
                 description: Whether the subnet is private.
                 type: boolean
               protocol:
-                description: Network protocol (IPv4, IPv6, or Dual). Immutable after
-                  creation.
+                description: Network protocol (IPv4, IPv6, Dual, or Mac). Immutable
+                  after creation.
+                enum:
+                - IPv4
+                - IPv6
+                - Dual
+                - Mac
                 type: string
               provider:
                 description: Provider network name.
@@ -3394,6 +3453,9 @@ spec:
                 items:
                   properties:
                     action:
+                      enum:
+                      - nat
+                      - forward
                       type: string
                     match:
                       properties:
@@ -3431,6 +3493,9 @@ spec:
                 type: number
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: Subnet name must not start with a digit
+          rule: self.metadata.name.matches('^[^0-9]')
     served: true
     storage: true
     subresources:
@@ -3505,6 +3570,8 @@ spec:
                     port:
                       description: Service port number (1-65535)
                       format: int32
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     protocol:
                       description: Protocol (TCP or UDP)
@@ -3512,6 +3579,8 @@ spec:
                     targetPort:
                       description: Target port number (1-65535)
                       format: int32
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                   type: object
                 type: array
@@ -3917,6 +3986,8 @@ spec:
               replicas:
                 description: Number of DNS server replicas (1-3)
                 format: int32
+                maximum: 3
+                minimum: 1
                 type: integer
               subnet:
                 description: Subnet name for the DNS service. This field is immutable
@@ -4736,13 +4807,15 @@ spec:
                       type: boolean
                     subnets:
                       items:
+                        minLength: 1
                         type: string
                       type: array
                       x-kubernetes-list-type: set
                   type: object
                   x-kubernetes-validations:
                   - message: Each policy MUST have at least one ipBlocks or subnets
-                    rule: has(self.ipBlocks) || has(self.subnets)
+                    rule: (has(self.ipBlocks) && size(self.ipBlocks) != 0) || (has(self.subnets)
+                      && size(self.subnets) != 0)
                 type: array
               prefix:
                 description: |-
@@ -4882,7 +4955,9 @@ spec:
                       x-kubernetes-validations:
                       - message: Each namespace selector MUST have at least one matchLabels
                           or matchExpressions
-                        rule: has(self.matchLabels) || has(self.matchExpressions)
+                        rule: (has(self.matchLabels) && size(self.matchLabels) !=
+                          0) || (has(self.matchExpressions) && size(self.matchExpressions)
+                          != 0)
                     podSelector:
                       description: |-
                         A label selector is a label query over a set of resources. The result of matchLabels and
@@ -4935,7 +5010,9 @@ spec:
                       x-kubernetes-validations:
                       - message: Each pod selector MUST have at least one matchLabels
                           or matchExpressions
-                        rule: has(self.matchLabels) || has(self.matchExpressions)
+                        rule: (has(self.matchLabels) && size(self.matchLabels) !=
+                          0) || (has(self.matchExpressions) && size(self.matchExpressions)
+                          != 0)
                   type: object
                 type: array
               tolerations:
@@ -7530,6 +7607,9 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                 type: object
+                x-kubernetes-validations:
+                - message: Port IP must be set when BFD Port is enabled
+                  rule: self.enabled == false || self.ip != ""
               defaultSubnet:
                 description: The default subnet name for the VPC
                 type: string
@@ -7567,6 +7647,8 @@ spec:
                       type: string
                     priority:
                       description: Priority of the policy route (0-32767)
+                      maximum: 32767
+                      minimum: 0
                       type: integer
                   type: object
                 type: array

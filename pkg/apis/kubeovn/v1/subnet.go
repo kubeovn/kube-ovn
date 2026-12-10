@@ -55,6 +55,7 @@ type SubnetList struct {
 // +kubebuilder:printcolumn:name="V6Available",type="number",JSONPath=".status.v6availableIPs"
 // +kubebuilder:printcolumn:name="ExcludeIPs",type="string",JSONPath=".spec.excludeIps"
 // +kubebuilder:printcolumn:name="U2OInterconnectionIP",type="string",JSONPath=".status.u2oInterconnectionIP"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[^0-9]')",message="Subnet name must not start with a digit"
 type Subnet struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
@@ -68,7 +69,8 @@ type SubnetSpec struct {
 	Default bool `json:"default"`
 	// VPC name for the subnet. Immutable after creation.
 	Vpc string `json:"vpc,omitempty"`
-	// Network protocol (IPv4, IPv6, or Dual). Immutable after creation.
+	// Network protocol (IPv4, IPv6, Dual, or Mac). Immutable after creation.
+	// +kubebuilder:validation:Enum=IPv4;IPv6;Dual;Mac
 	Protocol string `json:"protocol,omitempty"`
 	// List of namespaces associated with this subnet.
 	Namespaces []string `json:"namespaces,omitempty"`
@@ -93,10 +95,16 @@ type SubnetSpec struct {
 	// External egress gateway IPs.
 	ExternalEgressGateway string `json:"externalEgressGateway,omitempty"`
 	// Policy routing priority.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=32765
 	PolicyRoutingPriority uint32 `json:"policyRoutingPriority,omitempty"`
 	// Policy routing table ID.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
 	PolicyRoutingTableID uint32 `json:"policyRoutingTableID,omitempty"`
 	// MTU for pods in this subnet.
+	// +kubebuilder:validation:Minimum=68
+	// +kubebuilder:validation:Maximum=65535
 	Mtu uint32 `json:"mtu,omitempty"`
 
 	// Whether the subnet is private.
@@ -171,15 +179,20 @@ type U2OFeatures struct {
 }
 
 type ACL struct {
+	// +kubebuilder:validation:Enum=from-lport;to-lport
 	Direction string `json:"direction,omitempty"`
-	Priority  int    `json:"priority,omitempty"`
-	Match     string `json:"match,omitempty"`
-	Action    string `json:"action,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=32767
+	Priority int    `json:"priority,omitempty"`
+	Match    string `json:"match,omitempty"`
+	// +kubebuilder:validation:Enum=allow-related;allow-stateless;allow;drop;reject
+	Action string `json:"action,omitempty"`
 }
 
 type NatOutgoingPolicyRule struct {
-	Match  NatOutGoingPolicyMatch `json:"match"`
-	Action string                 `json:"action"`
+	Match NatOutGoingPolicyMatch `json:"match"`
+	// +kubebuilder:validation:Enum=nat;forward
+	Action string `json:"action"`
 }
 
 type NatOutGoingPolicyMatch struct {

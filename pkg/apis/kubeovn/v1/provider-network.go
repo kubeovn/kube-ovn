@@ -23,6 +23,7 @@ type ProviderNetworkList struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="DefaultInterface",type="string",JSONPath=".spec.defaultInterface"
 // +kubebuilder:printcolumn:name="Ready",type="boolean",JSONPath=".status.ready"
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 12 && self.metadata.name != 'int'",message="ProviderNetwork name must be at most 12 characters and cannot be int"
 type ProviderNetwork struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
