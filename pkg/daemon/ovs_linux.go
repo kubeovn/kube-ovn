@@ -1967,6 +1967,21 @@ func TurnOffNicTxChecksum(nicName string) error {
 	return nil
 }
 
+// TurnOnNicTxChecksum undoes TurnOffNicTxChecksum on a NIC that outlived the
+// daemon which turned it off.
+func TurnOnNicTxChecksum(nicName string) error {
+	start := time.Now()
+	args := []string{"-K", nicName, "tx", "on"}
+	output, err := exec.Command("ethtool", args...).CombinedOutput() // #nosec G204
+	elapsed := float64(time.Since(start) / time.Millisecond)
+	klog.V(4).Infof("command %s %s in %vms", "ethtool", strings.Join(args, " "), elapsed)
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("failed to turn on nic tx checksum, output %s, err %s", string(output), err.Error())
+	}
+	return nil
+}
+
 func getShortSharedDir(uid types.UID, volumeName string) string {
 	return filepath.Clean(filepath.Join(util.DefaultHostVhostuserBaseDir, string(uid), volumeName))
 }

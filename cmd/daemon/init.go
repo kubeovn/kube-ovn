@@ -9,26 +9,41 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+var (
+	linkByName           = netlink.LinkByName
+	turnOnNicTxChecksum  = daemon.TurnOnNicTxChecksum
+	turnOffNicTxChecksum = daemon.TurnOffNicTxChecksum
+)
+
 func printCaps() {
 	currentCaps := cap.GetProc()
 	klog.Infof("current capabilities: %s", currentCaps.String())
 }
 
 func initForOS(setGeneveTxOff bool) error {
-	if !setGeneveTxOff {
-		return nil
-	}
-
-	if _, err := netlink.LinkByName(util.GeneveNic); err != nil {
+	if _, err := linkByName(util.GeneveNic); err != nil {
 		if _, ok := err.(netlink.LinkNotFoundError); ok {
+			return nil
+		}
+		if !setGeneveTxOff {
+			klog.Warningf("failed to get link %s: %v", util.GeneveNic, err)
 			return nil
 		}
 		klog.Errorf("failed to get link %s: %v", util.GeneveNic, err)
 		return err
 	}
 
-	// disable checksum for geneve_sys_6081 as default
-	return daemon.TurnOffNicTxChecksum(util.GeneveNic)
+	if setGeneveTxOff {
+		return turnOffNicTxChecksum(util.GeneveNic)
+	}
+	// Daemons that predate --set-geneve-tx-off turned TX checksum off at
+	// every start, and the device outlives the daemon, so an upgraded node
+	// keeps it off (and loses TSO on the tunnel) until something turns it
+	// back on. Failing to restore an offload is no reason to keep the CNI down.
+	if err := turnOnNicTxChecksum(util.GeneveNic); err != nil {
+		klog.Warningf("failed to turn TX checksum back on for %s: %v", util.GeneveNic, err)
+	}
+	return nil
 }
 
 func setVxlanNicTxOff() error {
