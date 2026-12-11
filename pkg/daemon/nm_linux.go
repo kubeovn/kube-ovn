@@ -41,6 +41,12 @@ type networkManagerSyncer struct {
 	devices     set.Set[string]
 	bridgeMap   map[string]string
 	lock        sync.Mutex
+
+	// reconnectMin and reconnectMax bound the backoff between the attempts to
+	// connect again after the system bus closed. done stops those attempts.
+	reconnectMin time.Duration
+	reconnectMax time.Duration
+	done         chan struct{}
 }
 
 // newNetworkManagerSyncer returns a syncer that does nothing unless the
@@ -55,6 +61,10 @@ func newNetworkManagerSyncer(enableHelper bool) *networkManagerSyncer {
 		workqueue: workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Name: "NetworkManagerSyncer"}),
 		devices:   set.Of[string](),
 		bridgeMap: make(map[string]string),
+
+		reconnectMin: time.Second,
+		reconnectMax: 30 * time.Second,
+		done:         make(chan struct{}),
 	}
 }
 
@@ -83,6 +93,28 @@ func (n *networkManagerSyncer) disconnect(manager gonetworkmanager.NetworkManage
 	defer n.connectLock.Unlock()
 	if n.manager == manager {
 		n.manager = nil
+	}
+}
+
+// reconnect connects to NetworkManager again after the system bus closed, with
+// an exponential backoff, so that the watch comes back once the bus and
+// NetworkManager do, even if no ProviderNetwork setup calls SetManaged. It
+// stops once a connection (its own or one made by SetManaged) is up.
+func (n *networkManagerSyncer) reconnect() {
+	delay := n.reconnectMin
+	for {
+		select {
+		case <-n.done:
+			return
+		case <-time.After(delay):
+		}
+		_, err := n.connect()
+		if err == nil {
+			klog.Info("connected to NetworkManager again; watching IP configuration changes")
+			return
+		}
+		delay = min(2*delay, n.reconnectMax)
+		klog.V(3).Infof("connecting to NetworkManager again failed, retrying in %v: %v", delay, err)
 	}
 }
 
@@ -137,8 +169,9 @@ func (n *networkManagerSyncer) watch(manager gonetworkmanager.NetworkManager) {
 			event, ok := <-ch
 			if !ok {
 				// The system bus connection dropped and closed the channel.
-				klog.Warning("the system bus closed the NetworkManager signal channel; the next ProviderNetwork setup on this node connects again")
+				klog.Warning("the system bus closed the NetworkManager signal channel; connecting to NetworkManager again")
 				n.disconnect(manager)
+				go n.reconnect()
 				return
 			}
 			if event.Name != nmIP4ConfigInterfacePropertiesChanged &&

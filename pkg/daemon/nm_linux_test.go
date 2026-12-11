@@ -68,23 +68,50 @@ func (m *signalOnlyManager) Subscribe() <-chan *godbus.Signal { return m.signals
 func (m *signalOnlyManager) Unsubscribe()                     { m.unsubscribe.Add(1) }
 
 // When the system bus drops, godbus closes the signal channels. The watch must
-// then stop instead of dereferencing the nil event, and the syncer must forget
-// the dead connection, so that the next SetManaged connects again.
+// then stop instead of dereferencing the nil event, forget the dead connection,
+// and connect again on its own, without waiting for a SetManaged call, so that
+// IP configuration changes are watched again once the bus is back.
 func TestNetworkManagerWatchStopsWhenSignalChannelCloses(t *testing.T) {
 	connections := systemBus(t)
 	manager := &signalOnlyManager{signals: make(chan *godbus.Signal)}
 	syncer := newNetworkManagerSyncer(true)
+	syncer.reconnectMin = time.Millisecond
+	syncer.reconnectMax = 5 * time.Millisecond
+	t.Cleanup(func() { close(syncer.done) })
 	syncer.manager = manager
 	syncer.watch(manager)
 
 	close(manager.signals)
 	require.Eventually(t, func() bool { return manager.unsubscribe.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
-	syncer.connectLock.Lock()
-	require.Nil(t, syncer.manager)
-	syncer.connectLock.Unlock()
 
-	require.ErrorIs(t, syncer.SetManaged("eth0", false), errNetworkManagerUnavailable)
-	require.Eventually(t, func() bool { return connections.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	// The fake bus drops every connection, so the syncer keeps retrying.
+	require.Eventually(t, func() bool { return connections.Load() >= 2 }, 5*time.Second, 10*time.Millisecond)
+	syncer.connectLock.Lock()
+	require.Nil(t, syncer.manager, "the dead connection must be forgotten")
+	syncer.connectLock.Unlock()
+}
+
+// Once a reconnect attempt works, the syncer keeps that connection and stops
+// retrying.
+func TestNetworkManagerReconnectStopsOnceConnected(t *testing.T) {
+	manager := &signalOnlyManager{signals: make(chan *godbus.Signal)}
+	syncer := newNetworkManagerSyncer(true)
+	syncer.reconnectMin = time.Millisecond
+	syncer.reconnectMax = time.Millisecond
+	t.Cleanup(func() { close(syncer.done) })
+	// A connection made elsewhere (for example by SetManaged) also counts.
+	syncer.manager = manager
+
+	finished := make(chan struct{})
+	go func() {
+		syncer.reconnect()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect kept retrying although a connection was up")
+	}
 }
 
 // Cleanup renames the NIC back while cni-server cannot reach NetworkManager, and
