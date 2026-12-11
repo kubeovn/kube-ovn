@@ -91,6 +91,7 @@ type VpcEgressGateway struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
 
+	// +kubebuilder:validation:Required
 	Spec   VpcEgressGatewaySpec   `json:"spec"`
 	Status VpcEgressGatewayStatus `json:"status"`
 }

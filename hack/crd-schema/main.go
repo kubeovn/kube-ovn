@@ -26,7 +26,7 @@ func main() {
 	}
 }
 
-func applyValidations(path string) error {
+func applyValidations(path string) (err error) {
 	var validations map[string]map[string]map[string]any
 	if err := yaml.UnmarshalStrict(validationsYAML, &validations); err != nil {
 		return err
@@ -36,7 +36,7 @@ func applyValidations(path string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dir.Close() }()
+	defer func() { err = errors.Join(err, dir.Close()) }()
 
 	for _, resource := range slices.Sorted(maps.Keys(validations)) {
 		if err := apply(dir, resource, validations[resource]); err != nil {

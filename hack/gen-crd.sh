@@ -22,14 +22,16 @@ BUNDLE_FILE="yamls/gen/kube-ovn-crd.yaml"
 rm -f "$BUNDLE_FILE"
 
 # Extract metadata.name and sort
-for file in "$GEN_DIR"/*.yaml; do
-    if [ ! -f "$file" ] || [[ "$file" == "$BUNDLE_FILE" ]]; then
-        continue
-    fi
-    # Use grep to safely extract metadata.name
-    name=$(grep -E "^  name: " "$file" | head -n1 | awk '{print $2}' | tr -d '"'"'")
-    echo "$name $file"
-done | sort | awk '{print $2}' > /tmp/crd_files_sorted.txt
+sorted_files=$(
+    for file in "$GEN_DIR"/*.yaml; do
+        if [ ! -f "$file" ] || [[ "$file" == "$BUNDLE_FILE" ]]; then
+            continue
+        fi
+        # Use grep to safely extract metadata.name
+        name=$(grep -E "^  name: " "$file" | head -n1 | awk '{print $2}' | tr -d '"'"'")
+        echo "$name $file"
+    done | sort | awk '{print $2}'
+)
 
 # Concatenate files with '---' separator
 > "$BUNDLE_FILE"
@@ -42,7 +44,7 @@ while read -r file; do
         echo "---" >> "$BUNDLE_FILE"
         cat "$file" >> "$BUNDLE_FILE"
     fi
-done < /tmp/crd_files_sorted.txt
+done <<< "$sorted_files"
 
 # Sync to other locations
 CHART_V1_CRD_PATH="charts/kube-ovn/templates/kube-ovn-crd.yaml"

@@ -55,7 +55,6 @@ type SubnetList struct {
 // +kubebuilder:printcolumn:name="V6Available",type="number",JSONPath=".status.v6availableIPs"
 // +kubebuilder:printcolumn:name="ExcludeIPs",type="string",JSONPath=".spec.excludeIps"
 // +kubebuilder:printcolumn:name="U2OInterconnectionIP",type="string",JSONPath=".status.u2oInterconnectionIP"
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[^0-9]')",message="Subnet name must not start with a digit"
 type Subnet struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
@@ -103,9 +102,10 @@ type SubnetSpec struct {
 	// +kubebuilder:validation:Maximum=2147483647
 	// +kubebuilder:validation:XValidation:rule="!(self in [252, 253, 254, 255])",message="Policy routing table IDs 252 through 255 are reserved"
 	PolicyRoutingTableID uint32 `json:"policyRoutingTableID,omitempty"`
-	// MTU for pods in this subnet.
-	// +kubebuilder:validation:Minimum=68
+	// MTU for pods in this subnet. Zero uses the default.
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:validation:XValidation:rule="self == 0 || self >= 68",message="MTU must be 0 or at least 68"
 	Mtu uint32 `json:"mtu,omitempty"`
 
 	// Whether the subnet is private.

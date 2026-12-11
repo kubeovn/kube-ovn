@@ -36,6 +36,7 @@ type IPPool struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
 
+	// +kubebuilder:validation:Required
 	Spec   IPPoolSpec   `json:"spec"`
 	Status IPPoolStatus `json:"status"`
 }
@@ -44,7 +45,8 @@ type IPPool struct {
 type IPPoolSpec struct {
 	// Subnet name for the IP pool. This field is immutable.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="This field is immutable."
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="size(oldSelf) == 0 || self == oldSelf",message="This field is immutable."
 	Subnet string `json:"subnet,omitempty"`
 	// Namespaces that can use this IP pool
 	// +listType=set

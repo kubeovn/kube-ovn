@@ -43,6 +43,7 @@ type SwitchLBRulePort struct {
 	// Port name
 	Name string `json:"name"`
 	// Service port number (1-65535)
+	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port"`
