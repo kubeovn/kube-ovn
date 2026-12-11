@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.17.4 (2026-12-11)
+
+ * [271007ca2](https://github.com/kubeovn/kube-ovn/commit/271007ca2e38a2ea8d428468abf9ba86b93c5479) release v1.17.4
+ * [acb3898ef](https://github.com/kubeovn/kube-ovn/commit/acb3898ef201a31e32f1292064818d7d669c8bad) feat: make tunnel encapsulation checksum configurable at deployment (#8324)
+ * [43ccab459](https://github.com/kubeovn/kube-ovn/commit/43ccab45981d1bea7f9e641e6700184c373d9d5e) fix(images): update OVS IPsec patch context (#8323)
+ * [deb50f381](https://github.com/kubeovn/kube-ovn/commit/deb50f38123e534e7c7533d1655de2b855dcd00c) [release-1.17] fix(daemon): turn Geneve TX checksum back on when the switch is off (#8320)
+ * [eb7900f30](https://github.com/kubeovn/kube-ovn/commit/eb7900f30903d6fe9dffdea467b9ecf76c48cf30) [release-1.17] fix(cni): remove superseded CNI bundles on install (#8319)
+ * [a0818200e](https://github.com/kubeovn/kube-ovn/commit/a0818200ef949720cbf7fe0745c734589826d8c5) Update module golang.org/x/tools to v0.54.0 (release-1.17) (#8316)
+ * [204b673d5](https://github.com/kubeovn/kube-ovn/commit/204b673d5204aed5e98c1348be4d826ffef4592d) Update golang (release-1.17) (#8310)
+ * [d0a613407](https://github.com/kubeovn/kube-ovn/commit/d0a613407ce1edcda9f8c247b4ffc7c829d113d5) Update Kubernetes and Go modules on release-1.17 (#8303)
+ * [91fa9f2c4](https://github.com/kubeovn/kube-ovn/commit/91fa9f2c4c96b2891ad9c271204c0da7ed64a38b) [release-1.17] fix(controller): release only the deleted NIC during LSP GC (#8272)
+ * [6ed22306e](https://github.com/kubeovn/kube-ovn/commit/6ed22306ef2040f1dbd5636841c3245ef27e74fd) [release-1.17] fix(ovn): preserve underlay virtual port VIP ARP and ND (#8298)
+ * [a67db02a8](https://github.com/kubeovn/kube-ovn/commit/a67db02a89c55f2c0d1db7d059faa524a9223146) [release-1.17] fix(chart): align v2 OVN central scheduling with master discovery (#8288)
+ * [cd2f4dafb](https://github.com/kubeovn/kube-ovn/commit/cd2f4dafb1730f41a85dea6fbc0a2c4f646d07ce) fix(deps): update golang (release-1.17) (#8292)
+ * [632e576a5](https://github.com/kubeovn/kube-ovn/commit/632e576a5237adb430d169ddba9c10ae87a479f1) [release-1.17] fix(cni): install on-link routes before dependent routes (#8283)
+ * [01ede3f5b](https://github.com/kubeovn/kube-ovn/commit/01ede3f5b04c2ed1e5bf78102522428906750684) [release-1.17] fix(ovn): preserve node runtime files during Central startup (#8278)
+ * [05775ca11](https://github.com/kubeovn/kube-ovn/commit/05775ca116c856bee4d0adcc1b6004af29943cc4) [release-1.17] fix(cni): wait for controller IP allocation (#8270)
+ * [2fb725d87](https://github.com/kubeovn/kube-ovn/commit/2fb725d8773cab0ec9d6cef2520772a75f719b2a) [release-1.17] fix(controller): release CNP priority after deletion (#8271)
+ * [d02db2950](https://github.com/kubeovn/kube-ovn/commit/d02db2950b16bd1c8d3cdfe62b67c1a251d78c7e) [release-1.17] ci: migrate deprecated gofumpt extra rules (#8269)
+ * [38671b0e6](https://github.com/kubeovn/kube-ovn/commit/38671b0e63279416ebc8c5c839aa4b14ffcf0d8b) prepare for next release
+
+### Contributors
+
+ * renovate[bot]
+ * zhangzujian
+ * 张祖建
+
 ## v1.17.3 (2026-12-07)
 
  * [ff4605c5d](https://github.com/kubeovn/kube-ovn/commit/ff4605c5d2a30d73ef4ab4eb85526d9c070f2300) release v1.17.3
@@ -921,6 +948,28 @@
  * zhaoxuan
  * 张祖建
 
+## v1.16.23 (2026-12-11)
+
+ * [ec56c2215](https://github.com/kubeovn/kube-ovn/commit/ec56c2215f5f7f7fd6d78e207962186d887a56e3) release v1.16.23
+ * [736931b9b](https://github.com/kubeovn/kube-ovn/commit/736931b9bd028ebba9eec1deb59e3df6af19faa8) feat: make tunnel encapsulation checksum configurable at deployment (#8325)
+ * [86f74e06f](https://github.com/kubeovn/kube-ovn/commit/86f74e06fb389d88f0cbc3330fdfec1e804a064b) Update Kubernetes and Go modules on release-1.16 (#8304)
+ * [4b8848b23](https://github.com/kubeovn/kube-ovn/commit/4b8848b232a8a30c9205e2d8ccec06f7c9ebfa77) [release-1.16] fix(daemon): turn Geneve TX checksum back on when the switch is off (#8321)
+ * [bc29ad8cf](https://github.com/kubeovn/kube-ovn/commit/bc29ad8cf345e2cc411b05053080764c2a374e1c) fix(deps): update module golang.org/x/tools to v0.54.0 (release-1.16) (#8315)
+ * [420535242](https://github.com/kubeovn/kube-ovn/commit/42053524218101f52a0d811e4a75ec33189403bd) fix(deps): update golang (release-1.16) (#8311)
+ * [a4cd3d9f5](https://github.com/kubeovn/kube-ovn/commit/a4cd3d9f5535fd0606a43b3b594b9caea7a8ec4c) [release-1.16] fix(ovn): preserve underlay virtual port VIP ARP and ND (#8267)
+ * [7f3f10c2e](https://github.com/kubeovn/kube-ovn/commit/7f3f10c2edd16a0d3cd64fa8db92aebe65bba109) [release-1.16] fix(chart): align v2 OVN central scheduling with master discovery (#8287)
+ * [6abfa20fa](https://github.com/kubeovn/kube-ovn/commit/6abfa20fab0cc8d416f8e631775f1a0dd5c86364) fix(deps): update golang (release-1.16) (#8293)
+ * [dcf118288](https://github.com/kubeovn/kube-ovn/commit/dcf1182880edad46ef3c5161f4d4d535b3f00970) [release-1.16] fix(controller): release CNP priority after deletion (#8284)
+ * [f32b759ef](https://github.com/kubeovn/kube-ovn/commit/f32b759ef8e0300cad8b4f6768a4b00dbae97fbf) [release-1.16] fix(ovn): preserve node runtime files during Central startup (#8279)
+ * [e44c6f909](https://github.com/kubeovn/kube-ovn/commit/e44c6f9095efba94253725a138a2ab9e1e3e011c) [release-1.16] fix(cni): wait for controller IP allocation (#8273)
+ * [930346be5](https://github.com/kubeovn/kube-ovn/commit/930346be5edad71413af13ec8c008c8197822c41) prepare for next release
+
+### Contributors
+
+ * renovate[bot]
+ * zhangzujian
+ * 张祖建
+
 ## v1.16.22 (2026-12-07)
 
  * [1b1056965](https://github.com/kubeovn/kube-ovn/commit/1b1056965bc16c5e597759fa39e1ae6212c63087) release v1.16.22
@@ -1813,6 +1862,22 @@
  * renovate[bot]
  * zbb88888
  * zhangzujian
+ * 张祖建
+
+## v1.15.38 (2026-12-11)
+
+ * [1cf741776](https://github.com/kubeovn/kube-ovn/commit/1cf741776fa38f37e89465187af043491d9e0c87) release v1.15.38
+ * [c7ae22b28](https://github.com/kubeovn/kube-ovn/commit/c7ae22b285cb8bbe91e963b47d95559f1c77cf1e) [release-1.15] Update Go to 1.27.5 and golang.org/x modules (#8336)
+ * [f0450d2bc](https://github.com/kubeovn/kube-ovn/commit/f0450d2bc48723f1bc22955e0a45cf7f42770f8d) Update Go 1.26 patch and Go modules on release-1.15 (#8305)
+ * [c1bc2ec9d](https://github.com/kubeovn/kube-ovn/commit/c1bc2ec9dbf97efd66a1684f6c27952327f030bc) [release-1.15] fix(cni): handle invalid allocation data (#8282)
+ * [dd79cd527](https://github.com/kubeovn/kube-ovn/commit/dd79cd527785b442470f1a89d08aa58a532e85c3) [release-1.15] fix(controller): reclaim leaked IPAM allocations on pod deletion (#8254)
+ * [5fa818a69](https://github.com/kubeovn/kube-ovn/commit/5fa818a69b5b59edc84048ec03431bf199617ee7) [release-1.15] ci: fix Talos KVM setup and registry mirroring (#8251)
+ * [45902f058](https://github.com/kubeovn/kube-ovn/commit/45902f058cb4ac15817bbe1c54b3996aeb7dec73) prepare for next release
+
+### Contributors
+
+ * zhangzujian
+ * zhongxie
  * 张祖建
 
 ## v1.15.37 (2026-12-04)
@@ -5657,6 +5722,21 @@
  * 夜微澜
  * 张祖建
  * 袁又袁
+
+## v1.12.36 (2026-12-09)
+
+ * [cca58dc65](https://github.com/kubeovn/kube-ovn/commit/cca58dc65e43d02c325a70d0aaa0006cc9a21ba6) release v1.12.36
+ * [eb82a2074](https://github.com/kubeovn/kube-ovn/commit/eb82a2074f4cf59338adcd039628dfc24a1fb2cf) ci: tolerate trivy scan failures
+ * [d03a566a7](https://github.com/kubeovn/kube-ovn/commit/d03a566a7cba3732b7207cc43649d28d1c119091) ci: pin KubeVirt for release-1.12 E2E
+ * [23c04aff5](https://github.com/kubeovn/kube-ovn/commit/23c04aff58209c57685802dcfec3d41135691a56) ci: update trivy-action to v0.36.0
+ * [57ba9fb27](https://github.com/kubeovn/kube-ovn/commit/57ba9fb27de4039f9ad1e0e6961b7605aa10589d) [release-1.12] fix: use desired status in loopOvn0Check (#8277)
+ * [69bd76141](https://github.com/kubeovn/kube-ovn/commit/69bd76141648b0152ad2b9dec56d2ef3814ada4e) prepare for next release
+
+### Contributors
+
+ * Mengxin Liu
+ * zhangzujian
+ * 张祖建
 
 ## v1.12.35 (2025-08-20)
 
