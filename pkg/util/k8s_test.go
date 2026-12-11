@@ -1109,7 +1109,7 @@ func TestTrimPodForController(t *testing.T) {
 	require.NotNil(t, cs0.State.Running)
 	require.False(t, cs0.State.Running.StartedAt.IsZero())
 	require.Equal(t, corev1.ContainerState{}, cs0.LastTerminationState)
-	require.False(t, cs0.Ready)
+	require.True(t, cs0.Ready)
 	require.Empty(t, cs0.Image)
 	require.Empty(t, cs0.ImageID)
 	require.Empty(t, cs0.ContainerID)

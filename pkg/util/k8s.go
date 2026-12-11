@@ -297,9 +297,8 @@ func TrimManagedFields(obj any) (any, error) {
 //   - Spec.Containers[].Name and .Ports (named-port policy lookup)
 //   - Spec.InitContainers[].Name, .Ports, .RestartPolicy (restartable sidecars)
 //   - Status.Phase, .PodIP, .PodIPs, .HostIP, .Reason
-//   - Status.ContainerStatuses[].{Name, RestartCount, State} (vpc-nat-gw
-//     restart detection and the FIP/DNAT/SNAT/EIP redo path which reads
-//     State.Running.StartedAt)
+//   - Status.ContainerStatuses[].{Name, Ready, RestartCount, State} (gateway
+//     conntrack sidecar readiness, NAT gateway restarts, and rule replay)
 //   - Status.Conditions[].{Type, Status, LastTransitionTime}
 //
 // Non-pod objects fall through to TrimManagedFields.
@@ -391,7 +390,6 @@ func trimPodContainerStatuses(statuses []v1.ContainerStatus) {
 		// State.Running.StartedAt to decide whether to reapply iptables
 		// rules after a gateway pod restart.
 		s.LastTerminationState = v1.ContainerState{}
-		s.Ready = false
 		s.Image = ""
 		s.ImageID = ""
 		s.ContainerID = ""
