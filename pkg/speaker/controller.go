@@ -1,13 +1,10 @@
 package speaker
 
 import (
-	"time"
-
 	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/apimachinery/pkg/util/wait"
 	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -134,7 +131,11 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 	}
 
 	klog.Info("Started workers")
-	go wait.Until(c.Reconcile, 5*time.Second, stopCh)
+	trigger := make(chan struct{}, 1)
+	if c.config.NatGwMode != nil && *c.config.NatGwMode {
+		go watchLocalAddresses(stopCh, trigger, netlinkAddrSubscribe)
+	}
+	go runReconcileLoop(stopCh, trigger, reconcileInterval, c.Reconcile)
 
 	<-stopCh
 	klog.Info("Shutting down workers")

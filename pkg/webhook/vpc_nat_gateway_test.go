@@ -25,9 +25,10 @@ import (
 )
 
 type mockCache struct {
-	objects   map[string]runtime.Object
-	dnatRules []ovnv1.IptablesDnatRule
-	services  []corev1.Service
+	objects     map[string]runtime.Object
+	dnatRules   []ovnv1.IptablesDnatRule
+	services    []corev1.Service
+	natGateways []ovnv1.VpcNatGateway
 }
 
 func (m *mockCache) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
@@ -61,6 +62,9 @@ func (m *mockCache) List(_ context.Context, list client.ObjectList, opts ...clie
 	// tests that do not exercise them stay unchanged.
 	if dnats, ok := list.(*ovnv1.IptablesDnatRuleList); ok && len(opts) == 0 {
 		dnats.Items = m.dnatRules
+	}
+	if gws, ok := list.(*ovnv1.VpcNatGatewayList); ok && len(opts) == 0 {
+		gws.Items = m.natGateways
 	}
 	// Service admission reads from the API reader and filters the cluster-wide list in memory.
 	if svcs, ok := list.(*corev1.ServiceList); ok {

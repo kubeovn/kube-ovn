@@ -592,6 +592,14 @@ func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatG
 		return fmt.Errorf("BFD is enabled on NAT gateway but VPC %s does not have BFD enabled (vpc.spec.enableBfd must be true)", gw.Spec.Vpc)
 	}
 
+	if err := v.validateNatGwConntrackSync(ctx, gw, subnet); err != nil {
+		return err
+	}
+
+	if err := validateNatGwHAMode(gw); err != nil {
+		return err
+	}
+
 	for _, t := range gw.Spec.Tolerations {
 		if t.Operator != corev1.TolerationOpExists &&
 			t.Operator != corev1.TolerationOpEqual {
@@ -608,6 +616,103 @@ func (v *ValidatingHook) ValidateVpcNatGW(ctx context.Context, gw *ovnv1.VpcNatG
 	}
 
 	return nil
+}
+
+// validateNatGwConntrackSync checks the conntrack synchronization settings of a NAT gateway:
+// synchronization only makes sense between several replicas, the replicas synchronize over IPv4,
+// the multicast group has to be an IPv4 multicast address that is routable inside the gateway
+// subnet, and no other gateway of the same subnet may already synchronize over the same group and
+// port, which would mix the NAT state of two gateways.
+func (v *ValidatingHook) validateNatGwConntrackSync(ctx context.Context, gw *ovnv1.VpcNatGateway, subnet *ovnv1.Subnet) error {
+	if !gw.Spec.ConntrackSync.Enabled {
+		return nil
+	}
+
+	if !util.IsNatGwHAMode(gw) {
+		return fmt.Errorf("conntrack synchronization requires HA mode: NAT gateway %q has %d replica, set spec.replicas > 1",
+			gw.Name, max(gw.Spec.Replicas, 1))
+	}
+
+	// The replicas bind the synchronization channel to the IPv4 address of the gateway subnet
+	// interface. Only IPv4 entries are synchronized anyway: the gateway NATs IPv4 only, so an
+	// IPv6 flow crossing it is routed and needs no state on the replica handling the reply.
+	if util.CheckProtocol(subnet.Spec.CIDRBlock) == ovnv1.ProtocolIPv6 {
+		return fmt.Errorf("conntrack synchronization requires an IPv4 gateway subnet, %q is IPv6 only", subnet.Name)
+	}
+
+	group := gw.Spec.ConntrackSync.MulticastGroup
+	if group != "" {
+		ip := net.ParseIP(group)
+		if ip == nil || ip.To4() == nil || !ip.IsMulticast() {
+			return fmt.Errorf("conntrackSync.multicastGroup %q is not an IPv4 multicast address, use an address in 239.0.0.0/8", group)
+		}
+		// 224.0.0.0/24 carries the well-known control groups and is never forwarded.
+		if ip.IsLinkLocalMulticast() {
+			return fmt.Errorf("conntrackSync.multicastGroup %q is reserved for link-local control traffic, use an address in 239.0.0.0/8", group)
+		}
+	} else if gw.UID == "" {
+		// The group is derived from the UID, which has not been assigned yet: there is nothing
+		// to compare against the other gateways.
+		return nil
+	}
+
+	gwList := &ovnv1.VpcNatGatewayList{}
+	if err := v.cache.List(ctx, gwList); err != nil {
+		return err
+	}
+
+	syncGroup, syncPort := util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw)
+	for _, other := range gwList.Items {
+		if other.Name == gw.Name || !other.Spec.ConntrackSync.Enabled || other.Spec.Subnet != gw.Spec.Subnet {
+			continue
+		}
+		if util.NatGwConntrackSyncGroup(&other) == syncGroup && util.NatGwConntrackSyncPort(&other) == syncPort {
+			return fmt.Errorf("NAT gateway %q already synchronizes conntrack entries over %s:%d on subnet %s, set another conntrackSync.multicastGroup or conntrackSync.port",
+				other.Name, syncGroup, syncPort, gw.Spec.Subnet)
+		}
+	}
+
+	return nil
+}
+
+// validateNatGwHAMode checks that ActiveBackup is only requested where a backup can take over.
+func validateNatGwHAMode(gw *ovnv1.VpcNatGateway) error {
+	if gw.Spec.HAMode != ovnv1.VpcNatGatewayHAModeActiveBackup {
+		return nil
+	}
+	if !util.IsNatGwHAMode(gw) {
+		return fmt.Errorf("haMode %s requires HA mode: NAT gateway %q has %d replica, set spec.replicas > 1",
+			gw.Spec.HAMode, gw.Name, max(gw.Spec.Replicas, 1))
+	}
+	// With graceful restart, the BGP peers keep the routes of a failed active replica for the
+	// restart time, which blackholes the EIPs while a backup already announces them.
+	if gw.Spec.BgpSpeaker.Enabled && gw.Spec.BgpSpeaker.EnableGracefulRestart {
+		return fmt.Errorf("haMode %s cannot be used with bgpSpeaker.enableGracefulRestart", gw.Spec.HAMode)
+	}
+	if gw.Spec.BgpSpeaker.Enabled && bgpSpeakerArgsEnableGracefulRestart(gw.Spec.BgpSpeaker.ExtraArgs) {
+		return fmt.Errorf("haMode %s cannot be used with --graceful-restart in bgpSpeaker.extraArgs", gw.Spec.HAMode)
+	}
+	return nil
+}
+
+// bgpSpeakerArgsEnableGracefulRestart reports whether the speaker arguments enable graceful
+// restart: the last --graceful-restart flag wins, as when the speaker parses them.
+func bgpSpeakerArgsEnableGracefulRestart(args []string) bool {
+	enabled := false
+	for _, arg := range args {
+		name, value, hasValue := strings.Cut(arg, "=")
+		if name != "--graceful-restart" {
+			continue
+		}
+		if !hasValue {
+			enabled = true
+			continue
+		}
+		// The speaker refuses an invalid value: count it as enabled to be safe
+		parsed, err := strconv.ParseBool(value)
+		enabled = err != nil || parsed
+	}
+	return enabled
 }
 
 func (v *ValidatingHook) getNatGwNamePrefix(ctx context.Context) (string, error) {

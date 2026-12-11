@@ -6,6 +6,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
@@ -127,6 +128,23 @@ func (c *OVNNbClient) MonitorBFD() {
 		},
 		DeleteFunc: func(table string, model model.Model) {
 			c.bfdDelL3HAHandler(table, model)
+		},
+	})
+}
+
+// OnNatGwBFDStatusChange calls handler with the name of the VPC NAT gateway whenever one of its
+// BFD sessions changes status, so that an ActiveBackup gateway fails over as soon as BFD detects
+// the failure of its active replica.
+func (c *OVNNbClient) OnNatGwBFDStatusChange(handler func(gateway string)) {
+	c.Database.Cache().AddEventHandler(&table.EventHandlerFuncs{
+		UpdateFunc: func(table string, oldModel, newModel model.Model) {
+			if table != ovnnb.BFDTable {
+				return
+			}
+			oldBfd, newBfd := oldModel.(*ovnnb.BFD), newModel.(*ovnnb.BFD)
+			if gateway := newBfd.ExternalIDs[ExternalIDVpcNatGateway]; gateway != "" && !ptr.Equal(oldBfd.Status, newBfd.Status) {
+				handler(gateway)
+			}
 		},
 	})
 }

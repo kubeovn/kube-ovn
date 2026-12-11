@@ -43,6 +43,7 @@ const (
 	natGwInit             = "init"
 	natGwEipAdd           = "eip-add"
 	natGwEipDel           = "eip-del"
+	natGwEipGarp          = "eip-garp"
 	natGwDnatAdd          = "dnat-add"
 	natGwDnatDel          = "dnat-del"
 	natGwSnatAdd          = "snat-add"
@@ -267,7 +268,7 @@ func (c *Controller) handleDelVpcNatGw(key string) (retErr error) {
 	// The gateway is being deleted, so no next hop is derived from its Pods and none is needed.
 	// This covers the internal CIDR policies (29200/29190); the share DNAT VIP routes (29210) are
 	// keyed by gateway and are released right after.
-	if err := c.reconcileVpcNatGatewayOVNRoutes(gw, nil); err != nil {
+	if err := c.reconcileVpcNatGatewayOVNRoutes(gw, nil, nil); err != nil {
 		klog.Error(err)
 		return err
 	}
@@ -556,9 +557,7 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) (retErr error) {
 
 	// Reconcile BFD sessions and OVN routes for HA mode
 	if util.IsNatGwHAMode(gw) {
-		// Reconcile routes to the NAT gateways so that the traffic from internal subnets is routed to it
-		if err = c.reconcileVpcNatGatewayOVNRoutes(gw, pods); err != nil {
-			klog.Errorf("failed to reconcile OVN routes for nat gw %s: %v", key, err)
+		if err = c.reconcileNatGwHA(gw, pods); err != nil {
 			return err
 		}
 	}
@@ -1242,6 +1241,9 @@ func (c *Controller) natGwPodInited(pod *corev1.Pod) (bool, error) {
 }
 
 func (c *Controller) execNatGwRules(pod *corev1.Pod, operation string, rules []string) error {
+	if c.natGwExecHook != nil {
+		return c.natGwExecHook(pod, operation, rules)
+	}
 	lockKey := fmt.Sprintf("nat-gw-exec:%s/%s", pod.Namespace, pod.Name)
 
 	c.vpcNatGwExecKeyMutex.LockKey(lockKey)
@@ -1809,6 +1811,14 @@ func (c *Controller) genNatGwDeployment(gw *kubeovnv1.VpcNatGateway) (*v1.Deploy
 		deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, bfdContainer)
 	}
 
+	// Synchronize the conntrack entries between the replicas so that a flow NATed by one of them
+	// can be translated back by any other one. Unlike bfdd, conntrackd ships in the NAT gateway
+	// image, so the sidecar runs from the same image as the gateway container.
+	if util.IsNatGwConntrackSyncEnabled(gw) {
+		conntrackdContainer := genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))
+		deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, conntrackdContainer)
+	}
+
 	// BGP speaker is enabled on this instance
 	if gw.Spec.BgpSpeaker.Enabled {
 		deploy.Spec.Template.Spec.ServiceAccountName = "vpc-nat-gw"
@@ -2190,6 +2200,43 @@ func (c *Controller) persistNatGwLanIP(gw *kubeovnv1.VpcNatGateway, observedLanI
 	return nil
 }
 
+// natGwConntrackSyncStatus reports the conntrack synchronization settings in use on a NAT gateway
+// and whether the conntrackd container is ready on every replica. Synchronization is only
+// complete when it is: a replica whose daemon is not running yet keeps its own NAT state.
+func natGwConntrackSyncStatus(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) kubeovnv1.VpcNatGatewayConntrackSyncStatus {
+	if !util.IsNatGwConntrackSyncEnabled(gw) {
+		return kubeovnv1.VpcNatGatewayConntrackSyncStatus{}
+	}
+
+	status := kubeovnv1.VpcNatGatewayConntrackSyncStatus{
+		Enabled:        true,
+		MulticastGroup: util.NatGwConntrackSyncGroup(gw),
+		Port:           util.NatGwConntrackSyncPort(gw),
+		Ready:          len(pods) == int(getNatGwReplicas(gw)),
+	}
+	for _, pod := range pods {
+		if !isNatGwContainerReady(pod, "conntrackd") {
+			status.Ready = false
+			break
+		}
+	}
+	return status
+}
+
+// isNatGwContainerReady returns true if the named container of a NAT gateway Pod passes its
+// readiness probe.
+func isNatGwContainerReady(pod *corev1.Pod, name string) bool {
+	if pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == name {
+			return status.Ready
+		}
+	}
+	return false
+}
+
 // patchNatGwStatus publishes the observed gateway state and pins a dynamically allocated
 // address into spec.lanIp. pods must be the freshly read gateway Pods, see listNatGwPods.
 func (c *Controller) patchNatGwStatus(oriGw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
@@ -2244,6 +2291,14 @@ func (c *Controller) patchNatGwStatus(oriGw *kubeovnv1.VpcNatGateway, pods []*co
 	}
 	if gw.Status.LanIP != lanIP {
 		gw.Status.LanIP = lanIP
+		changed = true
+	}
+	if activeInstance := natGwActivePodName(gw, pods); activeInstance != gw.Status.ActiveInstance {
+		gw.Status.ActiveInstance = activeInstance
+		changed = true
+	}
+	if conntrackSync := natGwConntrackSyncStatus(gw, pods); conntrackSync != gw.Status.ConntrackSync {
+		gw.Status.ConntrackSync = conntrackSync
 		changed = true
 	}
 	if updateNatGwWorkloadStatus(gw, pods, c.deploymentsLister, c.statefulSetsLister, c.natGwNamespace(gw)) {
@@ -2388,12 +2443,38 @@ func (c *Controller) initVpcNatGw() error {
 	return nil
 }
 
+// reconcileNatGwHA elects the active replica of an HA gateway, routes the traffic to it and
+// takes the EIPs from the other replicas, under the role lock of the gateway, so that an EIP
+// added meanwhile goes to the replica that is active once this returns.
+func (c *Controller) reconcileNatGwHA(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
+	return c.withNatGwRoleLock(gw.Name, func() error {
+		// Elect the active replica first in ActiveBackup mode, the routes point to it alone
+		active, err := c.reconcileNatGwActiveBackup(gw, pods)
+		if err != nil {
+			klog.Errorf("failed to elect the active instance of nat gw %s: %v", gw.Name, err)
+			return err
+		}
+		// Reconcile routes to the NAT gateways so that the traffic from internal subnets is routed to it
+		if err = c.reconcileVpcNatGatewayOVNRoutes(gw, pods, active); err != nil {
+			klog.Errorf("failed to reconcile OVN routes for nat gw %s: %v", gw.Name, err)
+			return err
+		}
+		// Only now that the traffic reaches the active replica, take the EIPs from the others
+		if err = c.demoteNatGwStandbyPods(gw, pods, active); err != nil {
+			klog.Errorf("failed to demote the standby instances of nat gw %s: %v", gw.Name, err)
+			return err
+		}
+		return nil
+	})
+}
+
 // reconcileVpcNatGatewayOVNRoutes reconciles OVN routing policies for VPC NAT Gateways.
 // It creates policy-based routes for traffic from specified internal CIDRs,
 // directing them to NAT gateway instances (with BFD-based automatic failover if enabled).
 // Stale routes (and stale BFD entries) are removed during the reconciliation process.
-// pods must be the freshly read gateway Pods, see Controller.listNatGwPods.
-func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) error {
+// pods must be the freshly read gateway Pods, see Controller.listNatGwPods. In ActiveBackup mode,
+// active is the only replica the traffic is routed to.
+func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod, active *corev1.Pod) error {
 	// Resolve internal CIDRs from subnet names and direct CIDRs. We'll inject routes to redirect traffic coming from those CIDRs into the VPC NAT gateway.
 	internalCIDRs := resolveInternalCIDRs(c.subnetsLister, gw.Spec.InternalSubnets, gw.Spec.InternalCIDRs)
 
@@ -2423,10 +2504,11 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway
 
 	// Group internal CIDRs and nexthops by address family
 	cidrsByAF, nextHopsByAF := util.GroupInternalCIDRsAndNextHops(internalCIDRs, nextHops)
+	_, policyNextHopsByAF := util.GroupInternalCIDRsAndNextHops(internalCIDRs, natGwPolicyNextHops(gw, nextHops, active))
 
 	// Process each address family
 	for _, af := range []int{4, 6} {
-		if err := c.reconcileVpcNatGatewayOVNRoutesAF(gw, af, vpc.Status.BFDPort.Name, bfdIPs[af], cidrsByAF[af], nextHopsByAF[af]); err != nil {
+		if err := c.reconcileVpcNatGatewayOVNRoutesAF(gw, af, vpc.Status.BFDPort.Name, bfdIPs[af], cidrsByAF[af], nextHopsByAF[af], policyNextHopsByAF[af]); err != nil {
 			return err
 		}
 	}
@@ -2434,8 +2516,26 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutes(gw *kubeovnv1.VpcNatGateway
 	return nil
 }
 
+// natGwPolicyNextHops returns the next hops the traffic of the gateway is routed to: every
+// replica, or the active one alone in ActiveBackup mode. nextHops is keyed by node name, and the
+// replicas of an HA gateway never share a node.
+//
+// An ActiveBackup gateway without an active replica is routed to every replica, so that the
+// traffic still flows through the replicas OVN sees up over BFD until one is elected.
+func natGwPolicyNextHops(gw *kubeovnv1.VpcNatGateway, nextHops map[string]string, active *corev1.Pod) map[string]string {
+	if !util.IsNatGwActiveBackup(gw) || active == nil {
+		return nextHops
+	}
+	if ip, ok := nextHops[active.Spec.NodeName]; ok {
+		return map[string]string{active.Spec.NodeName: ip}
+	}
+	return nextHops
+}
+
 // reconcileVpcNatGatewayOVNRoutesAF reconciles OVN routing policies and BFD sessions for a specific address family.
-func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGateway, af int, bfdLrp, bfdIP string, internalCIDRsAF []string, nextHopsAF map[string]string) error {
+// BFD sessions are kept with every replica in nextHopsAF, so that a standby replica is known healthy
+// before it is elected, while the traffic is routed to policyNextHopsAF only.
+func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGateway, af int, bfdLrp, bfdIP string, internalCIDRsAF []string, nextHopsAF, policyNextHopsAF map[string]string) error {
 	externalIDs := map[string]string{
 		ovs.ExternalIDVendor:        util.CniTypeName,
 		ovs.ExternalIDVpcNatGateway: gw.Name,
@@ -2453,15 +2553,46 @@ func (c *Controller) reconcileVpcNatGatewayOVNRoutesAF(gw *kubeovnv1.VpcNatGatew
 		return err
 	}
 
+	// OVN only probes the BFD sessions of policy next hops: the replicas the traffic is not routed
+	// to get a policy of their own, shadowed by the drop policy. It is removed before the drop
+	// policy may be, and added after it is, so that it never carries traffic.
+	var standbyNextHopsAF map[string]string
+	if gw.Spec.BFD.Enabled {
+		standbyNextHopsAF = natGwStandbyNextHops(nextHopsAF, policyNextHopsAF)
+	}
+	if len(standbyNextHopsAF) == 0 || len(internalCIDRsAF) == 0 {
+		if err := c.reconcileNatGatewayStandbyPolicies(gw.Name, gw.Spec.Vpc, af, bfdIDs, nil, nil, externalIDs); err != nil {
+			klog.Errorf("failed to delete standby policies for nat gw %s af %d: %v", gw.Name, af, err)
+			return err
+		}
+	}
+
 	// Reconcile the OVN policy routes for this address family
 	if err := c.reconcileNatGatewayPolicies(
-		gw.Name, gw.Spec.Vpc, af, gw.Spec.BFD.Enabled, bfdIDs, internalCIDRsAF, nextHopsAF, externalIDs,
+		gw.Name, gw.Spec.Vpc, af, gw.Spec.BFD.Enabled, bfdIDs, internalCIDRsAF, policyNextHopsAF, externalIDs,
 	); err != nil {
 		klog.Errorf("failed to reconcile policies for nat gw %s af %d: %v", gw.Name, af, err)
 		return err
 	}
 
+	if len(standbyNextHopsAF) != 0 && len(internalCIDRsAF) != 0 {
+		if err := c.reconcileNatGatewayStandbyPolicies(gw.Name, gw.Spec.Vpc, af, bfdIDs, internalCIDRsAF, standbyNextHopsAF, externalIDs); err != nil {
+			klog.Errorf("failed to reconcile standby policies for nat gw %s af %d: %v", gw.Name, af, err)
+			return err
+		}
+	}
 	return nil
+}
+
+// natGwStandbyNextHops returns the next hops of nextHops the traffic is not routed to.
+func natGwStandbyNextHops(nextHops, policyNextHops map[string]string) map[string]string {
+	standby := make(map[string]string)
+	for node, ip := range nextHops {
+		if _, ok := policyNextHops[node]; !ok {
+			standby[node] = ip
+		}
+	}
+	return standby
 }
 
 // getNatGwNextHops collects the IP addresses of the running NAT gateway pods to be used as next hops in OVN routes.
@@ -2478,14 +2609,13 @@ func getNatGwNextHops(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) (map[stri
 		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
 			continue
 		}
-		ready := true
-		for _, cond := range pod.Status.Conditions {
-			if cond.Type == corev1.PodReady && cond.Status != corev1.ConditionTrue {
-				ready = false
-				break
+		// With BFD, OVN probes the replicas and leaves the dead ones out of the policies itself, so
+		// an initialized replica is routable: OVN, not the readiness, decides whether it is up.
+		if gw.Spec.BFD.Enabled {
+			if natGwPodPendingInit(pod) {
+				continue
 			}
-		}
-		if !ready {
+		} else if !podReady(pod) {
 			continue
 		}
 
