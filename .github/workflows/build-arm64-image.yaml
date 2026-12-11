@@ -60,15 +60,9 @@ jobs:
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-arm64-${{ github.base_ref }}-
 
       - name: Build candidate base images when inputs change
-        env:
-          BEFORE: ${{ github.event.before }}
         run: |
-          base="$BEFORE"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            base=HEAD^
-          fi
-          if ! git diff --quiet "${base}^{commit}" HEAD -- dist/images/Dockerfile.base \
-              dist/images/patches/ 'dist/images/OpenBFDD-*.patch' dist/images/go-deps/; then
+          if ! bash hack/ci-base-image-matches.sh regular arm64 \
+              "kubeovn/kube-ovn-base:$TAG" "kubeovn/kube-ovn-base:$TAG-debug"; then
             make base-arm64
             docker tag "kubeovn/kube-ovn-base:$TAG-arm64" "kubeovn/kube-ovn-base:$TAG"
             docker tag "kubeovn/kube-ovn-base:$TAG-debug-arm64" "kubeovn/kube-ovn-base:$TAG-debug"

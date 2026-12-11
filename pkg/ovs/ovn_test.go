@@ -1,6 +1,8 @@
 package ovs
 
 import (
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -53,7 +55,7 @@ func TestOvnModelsSupportPreviousSchema(t *testing.T) {
 		// OVN 26.03 has no Address_Set options and requires a single outport.
 		schema := ovnnb.Schema()
 		delete(schema.Tables[ovnnb.AddressSetTable].Columns, "options")
-		schema.Tables[ovnnb.NetworkFunctionTable].Columns["outport"] = &ovsdb.ColumnSchema{Type: ovsdb.TypeString}
+		schema.Tables[ovnnb.NetworkFunctionTable].Columns["outport"] = &ovsdb.ColumnSchema{Type: ovsdb.TypeUUID}
 
 		clientModel, err := ovnnb.FullDatabaseModel()
 		require.NoError(t, err)
@@ -71,6 +73,41 @@ func TestOvnModelsSupportPreviousSchema(t *testing.T) {
 		_, errs := model.NewDatabaseModel(schema, clientModel)
 		require.Empty(t, errs)
 	})
+}
+
+func TestOvnNbAddressSetUpdateWithServerOnlyOptions(t *testing.T) {
+	type addressSetWithOptions struct {
+		UUID        string            `ovsdb:"_uuid"`
+		Addresses   []string          `ovsdb:"addresses"`
+		ExternalIDs map[string]string `ovsdb:"external_ids"`
+		Name        string            `ovsdb:"name"`
+		Options     map[string]string `ovsdb:"options"`
+	}
+
+	serverModel, err := ovnnb.FullDatabaseModel()
+	require.NoError(t, err)
+	serverModel.Types()[ovnnb.AddressSetTable] = reflect.TypeFor[*addressSetWithOptions]()
+	_, socket := newOVSDBServer(t, "nb-address-set-options", serverModel, ovnnb.Schema())
+	nb, err := NewOvnNbClient("unix:"+socket, 3, 3, 0, 1)
+	require.NoError(t, err)
+	t.Cleanup(nb.Close)
+	require.NoError(t, nb.CreateAddressSet("test_as", nil))
+
+	options, err := ovsdb.NewOvsMap(map[string]string{"test": "value"})
+	require.NoError(t, err)
+	addresses, err := ovsdb.NewOvsSet([]string{"192.0.2.1"})
+	require.NoError(t, err)
+	require.NoError(t, nb.Transact("update-address-set-with-options", []ovsdb.Operation{{
+		Op:    ovsdb.OperationUpdate,
+		Table: ovnnb.AddressSetTable,
+		Where: []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: "test_as"}},
+		Row:   ovsdb.Row{"addresses": addresses, "options": options},
+	}}))
+
+	require.Eventually(t, func() bool {
+		addressSet, err := nb.GetAddressSet("test_as", false)
+		return err == nil && slices.Equal(addressSet.Addresses, []string{"192.0.2.1"})
+	}, time.Second, 10*time.Millisecond)
 }
 
 func (suite *OvnClientTestSuite) testNewOvnNbClient() {

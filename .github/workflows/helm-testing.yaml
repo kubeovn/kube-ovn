@@ -15,6 +15,7 @@ on:
       - 'dist/images/patches/**'
       - 'dist/images/OpenBFDD-*.patch'
       - 'dist/images/go-deps/**'
+      - 'hack/ci-base-image-matches.sh'
       - 'pkg/daemon/ovs_linux.go'
       - 'pkg/daemon/vlan_interfaces_linux_test.go'
 
@@ -60,24 +61,25 @@ jobs:
 
       - name: Set up Go
         uses: actions/setup-go@v7
+        id: setup-go
         with:
           go-version-file: go.mod
 
-      - name: Check for base image changes
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Check the published base image
         id: base
         run: |
-          if ! git diff --quiet HEAD^ HEAD -- dist/images/Dockerfile.base \
-            dist/images/patches/ 'dist/images/OpenBFDD-*.patch' dist/images/go-deps/; then
+          if ! bash hack/ci-base-image-matches.sh regular amd64 "kubeovn/kube-ovn-base:$(cat VERSION)"; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: docker/setup-buildx-action@v4
-        if: steps.base.outputs.changed == 'true'
-
       - name: Build candidate base image
         if: steps.base.outputs.changed == 'true'
+        env:
+          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
         run: |
-          docker buildx build --platform linux/amd64 --load --build-arg ARCH=amd64 \
+          docker buildx build --platform linux/amd64 --load --build-arg ARCH=amd64 --build-arg GO_VERSION \
             --tag "kubeovn/kube-ovn-base:$(cat VERSION)" \
             -f dist/images/Dockerfile.base dist/images/
 
