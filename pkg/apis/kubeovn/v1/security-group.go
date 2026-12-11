@@ -85,8 +85,8 @@ type SecurityGroupSpec struct {
 	Tier int `json:"tier,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin <= self.portRangeMax)",message="TCP and UDP rules require an ordered portRangeMin and portRangeMax"
-// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || !has(self.localAddress) || size(self.localAddress) == 0 || (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax) && self.sourcePortRangeMin <= self.sourcePortRangeMax)",message="TCP and UDP rules with a localAddress require an ordered sourcePortRangeMin and sourcePortRangeMax"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin > 0 && self.portRangeMin <= self.portRangeMax)",message="TCP and UDP rules require an ordered portRangeMin and portRangeMax"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || !has(self.localAddress) || size(self.localAddress) == 0 || (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax) && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <= self.sourcePortRangeMax)",message="TCP and UDP rules with a localAddress require an ordered sourcePortRangeMin and sourcePortRangeMax"
 type SecurityGroupRule struct {
 	// IP version (IPv4 or IPv6)
 	IPVersion string `json:"ipVersion"`
@@ -105,21 +105,21 @@ type SecurityGroupRule struct {
 	// Remote security group name
 	RemoteSecurityGroup string `json:"remoteSecurityGroup,omitempty"`
 	// Start of port range (1-65535)
-	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
 	PortRangeMin int `json:"portRangeMin,omitempty"`
 	// End of port range (1-65535)
-	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
 	PortRangeMax int `json:"portRangeMax,omitempty"`
 	// Local address or CIDR
 	LocalAddress string `json:"localAddress,omitempty"`
 	// Start of source port range (1-65535)
-	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
 	SourcePortRangeMin int `json:"sourcePortRangeMin,omitempty"`
 	// End of source port range (1-65535)
-	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
 	SourcePortRangeMax int `json:"sourcePortRangeMax,omitempty"`
 	// Policy action (allow, pass or deny)

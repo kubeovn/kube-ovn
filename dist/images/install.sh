@@ -2916,12 +2916,12 @@ spec:
                     portRangeMax:
                       description: End of port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                     portRangeMin:
                       description: Start of port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                     priority:
                       description: Rule priority (1-16384)
@@ -2949,12 +2949,12 @@ spec:
                     sourcePortRangeMax:
                       description: End of source port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                     sourcePortRangeMin:
                       description: Start of source port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                   required:
                   - priority
@@ -2964,13 +2964,14 @@ spec:
                       portRangeMax
                     rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
                       || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
-                      <= self.portRangeMax)'
+                      > 0 && self.portRangeMin <= self.portRangeMax)'
                   - message: TCP and UDP rules with a localAddress require an ordered
                       sourcePortRangeMin and sourcePortRangeMax
                     rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
                       || !has(self.localAddress) || size(self.localAddress) == 0 ||
                       (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
-                      && self.sourcePortRangeMin <= self.sourcePortRangeMax)'
+                      && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <=
+                      self.sourcePortRangeMax)'
                 maxItems: 65535
                 type: array
               ingressRules:
@@ -2991,12 +2992,12 @@ spec:
                     portRangeMax:
                       description: End of port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                     portRangeMin:
                       description: Start of port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                     priority:
                       description: Rule priority (1-16384)
@@ -3024,12 +3025,12 @@ spec:
                     sourcePortRangeMax:
                       description: End of source port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                     sourcePortRangeMin:
                       description: Start of source port range (1-65535)
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                   required:
                   - priority
@@ -3039,13 +3040,14 @@ spec:
                       portRangeMax
                     rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
                       || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
-                      <= self.portRangeMax)'
+                      > 0 && self.portRangeMin <= self.portRangeMax)'
                   - message: TCP and UDP rules with a localAddress require an ordered
                       sourcePortRangeMin and sourcePortRangeMax
                     rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
                       || !has(self.localAddress) || size(self.localAddress) == 0 ||
                       (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
-                      && self.sourcePortRangeMin <= self.sourcePortRangeMax)'
+                      && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <=
+                      self.sourcePortRangeMax)'
                 maxItems: 65535
                 type: array
               tier:
@@ -7753,8 +7755,11 @@ spec:
                     description: Enable BFD port
                     type: boolean
                   ip:
+                    anyOf:
+                    - format: ipv6
+                    - format: cidr
+                    - pattern: ^$|^\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*(?:,\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*)*$
                     description: ip address(es) of the BFD port
-                    pattern: ^$|^\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*(?:,\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*)*$
                     type: string
                   nodeSelector:
                     description: |-
