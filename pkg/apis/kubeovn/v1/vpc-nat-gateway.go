@@ -55,6 +55,9 @@ type VpcNatGateway struct {
 	Status VpcNatGatewayStatus `json:"status"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.haMode) || self.haMode != 'ActiveBackup' || (has(self.replicas) && self.replicas > 1)",message="ActiveBackup requires replicas greater than 1"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.replicas) && self.replicas > 1)",message="Conntrack synchronization requires replicas greater than 1"
+// +kubebuilder:validation:XValidation:rule="!has(self.haMode) || self.haMode != 'ActiveBackup' || !has(self.bgpSpeaker) || !has(self.bgpSpeaker.enabled) || !self.bgpSpeaker.enabled || !has(self.bgpSpeaker.enableGracefulRestart) || !self.bgpSpeaker.enableGracefulRestart",message="ActiveBackup cannot be used with BGP graceful restart"
 type VpcNatGatewaySpec struct {
 	// Namespace where the NAT gateway StatefulSet/Pod will be created.
 	// If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).

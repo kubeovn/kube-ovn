@@ -1,0 +1,60 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+const ipv4Pattern = `(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])`
+
+// ipv6Pattern allows the same group counts with a hexadecimal or dotted tail.
+// The dotted tail occupies the space of two hexadecimal groups.
+func ipv6Pattern() string {
+	const group = `[0-9A-Fa-f]{1,4}`
+	patterns := []string{
+		`(?:` + group + `:){7}` + group,
+		`(?:` + group + `:){6}` + ipv4Pattern,
+	}
+	for left := range 8 {
+		prefix := "::"
+		if left > 0 {
+			prefix = fmt.Sprintf("(?:%s:){%d}:", group, left)
+		}
+		// "::" must replace at least one group, leaving at most seven explicit groups.
+		if left == 7 {
+			patterns = append(patterns, prefix)
+			continue
+		}
+		patterns = append(patterns, fmt.Sprintf("%s(?:(?:%s:){0,%d}%s)?", prefix, group, 6-left, group))
+		if left <= 5 {
+			patterns = append(patterns, fmt.Sprintf("%s(?:%s:){0,%d}%s", prefix, group, 5-left, ipv4Pattern))
+		}
+	}
+	return "(?:" + strings.Join(patterns, "|") + ")"
+}
+
+// Use OpenAPI alternatives so the composite formats also work on Kubernetes
+// versions without the CEL IP and CIDR libraries.
+func addAddressValidations(validations map[string]map[string]map[string]any) {
+	ipv6 := ipv6Pattern()
+	singleIP := []map[string]string{{"format": "ipv4"}, {"format": "ipv6"}}
+	ranges := append(singleIP,
+		map[string]string{"format": "cidr"},
+		map[string]string{"pattern": "^" + ipv4Pattern + `\.\.` + ipv4Pattern + "$"},
+		map[string]string{"pattern": "^" + ipv6 + `\.\.` + ipv6 + "$"},
+	)
+	validations["ippools"] = map[string]map[string]any{"spec.ips[]": {"anyOf": ranges}}
+
+	dualStack := append(singleIP,
+		map[string]string{"pattern": "^" + ipv4Pattern + "," + ipv6 + "$"},
+		map[string]string{"pattern": "^" + ipv6 + "," + ipv4Pattern + "$"},
+	)
+	validations["vpc-egress-gateways"]["spec.externalIPs[]"] = map[string]any{"anyOf": dualStack}
+	validations["vpc-egress-gateways"]["spec.internalIPs[]"] = map[string]any{"anyOf": dualStack}
+
+	withPrefix := `\s*(?:` + ipv4Pattern + `(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|` +
+		ipv6 + `(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*`
+	validations["vpcs"]["spec.bfdPort.ip"] = map[string]any{
+		"pattern": "^(?:" + withPrefix + "(?:," + withPrefix + ")*)?$",
+	}
+}

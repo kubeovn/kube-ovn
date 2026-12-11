@@ -68,6 +68,7 @@ type SecurityGroup struct {
 	Status SecurityGroupStatus `json:"status"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.tier) || self.tier == 0 || ((!has(self.ingressRules) || self.ingressRules.all(r, !has(r.policy) || r.policy != 'pass')) && (!has(self.egressRules) || self.egressRules.all(r, !has(r.policy) || r.policy != 'pass')))",message="Policy pass requires a subsequent tier"
 type SecurityGroupSpec struct {
 	// Ingress traffic rules for the security group
 	// Bounded for the per-rule CEL cost estimate.
@@ -89,6 +90,8 @@ type SecurityGroupSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || !has(self.localAddress) || size(self.localAddress) == 0 || (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax) && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <= self.sourcePortRangeMax)",message="TCP and UDP rules with a localAddress require an ordered sourcePortRangeMin and sourcePortRangeMax"
 type SecurityGroupRule struct {
 	// IP version (IPv4 or IPv6)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=ipv4;ipv6
 	IPVersion string `json:"ipVersion"`
 	// Protocol (tcp, udp, icmp, or all)
 	// +kubebuilder:validation:Enum="";all;icmp;tcp;udp
@@ -98,7 +101,9 @@ type SecurityGroupRule struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=16384
 	Priority int `json:"priority,omitempty"`
-	// Type of remote (address, cidr, or securityGroup)
+	// Type of remote (address for an IP or CIDR, or securityGroup)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=address;securityGroup
 	RemoteType SgRemoteType `json:"remoteType"`
 	// Remote address or CIDR
 	RemoteAddress string `json:"remoteAddress,omitempty"`

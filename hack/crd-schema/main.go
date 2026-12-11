@@ -31,6 +31,7 @@ func applyValidations(path string) (err error) {
 	if err := yaml.UnmarshalStrict(validationsYAML, &validations); err != nil {
 		return err
 	}
+	addAddressValidations(validations)
 
 	dir, err := os.OpenRoot(path)
 	if err != nil {

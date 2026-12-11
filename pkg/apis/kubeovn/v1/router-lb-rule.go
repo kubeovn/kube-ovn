@@ -53,8 +53,10 @@ type RouterLBRulePort struct {
 	// Target port number (1-65535). Zero uses the service port for selector-based backends.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
-	TargetPort int32  `json:"targetPort,omitempty"`
-	Protocol   string `json:"protocol"`
+	TargetPort int32 `json:"targetPort,omitempty"`
+	// Protocol (TCP, UDP or SCTP). Empty defaults to TCP.
+	// +kubebuilder:validation:Enum="";TCP;UDP;SCTP
+	Protocol string `json:"protocol"`
 }
 
 type RouterLBRuleStatus struct {
