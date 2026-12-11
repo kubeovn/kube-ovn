@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -21,18 +23,32 @@ var frrConfigTemplate string
 var frrDaemonsConfig string
 
 type Config struct {
-	LocalASN      string
-	PeerASN       string
-	RouterID      string
-	Neighbours    []string
-	VNI           string
-	RouteTargets  []string
-	EnableEVPN    bool
-	Password      string //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
-	HoldTime      string
-	KeepaliveTime string
-	ConnectTime   string
-	EbgpMultiHop  bool
+	LocalASN           string
+	PeerASN            string
+	RouterID           string
+	Neighbours         []string
+	VNI                string
+	RouteTargets       []string
+	EnableEVPN         bool
+	Password           string //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
+	HoldTime           string
+	KeepaliveTime      string
+	ConnectTime        string
+	EbgpMultiHop       bool
+	ReturnPrefixesIPv4 []string
+	ReturnPrefixesIPv6 []string
+}
+
+func (c Config) HasReturnPrefixes() bool {
+	return len(c.ReturnPrefixesIPv4)+len(c.ReturnPrefixesIPv6) != 0
+}
+
+func (c Config) NeighboursForFamily(family int) []string {
+	peers := slices.Clone(c.Neighbours)
+	return slices.DeleteFunc(peers, func(peer string) bool {
+		ip, err := netip.ParseAddr(peer)
+		return err != nil || ip.Is4() != (family == 4)
+	})
 }
 
 func CmdMain() {
@@ -65,6 +81,25 @@ func renderFRRConfig() error {
 	}
 
 	config.EnableEVPN = config.VNI != ""
+
+	for _, af := range []struct {
+		name     string
+		prefixes *[]string
+		ipv4     bool
+	}{
+		{"BGP_RETURN_PREFIXES_IPV4", &config.ReturnPrefixesIPv4, true},
+		{"BGP_RETURN_PREFIXES_IPV6", &config.ReturnPrefixesIPv6, false},
+	} {
+		if value := os.Getenv(af.name); value != "" {
+			for raw := range strings.SplitSeq(value, ",") {
+				prefix, err := netip.ParsePrefix(raw)
+				if err != nil || prefix.Addr().Is4() != af.ipv4 || prefix.Bits() == 0 {
+					return fmt.Errorf("invalid return prefix %q in %s", raw, af.name)
+				}
+				*af.prefixes = append(*af.prefixes, prefix.Masked().String())
+			}
+		}
+	}
 
 	config.Password = os.Getenv("BGP_PASSWORD")
 	if holdTime := os.Getenv("BGP_HOLD_TIME"); holdTime != "" {
@@ -188,6 +223,11 @@ func renderTemplateToFile(templateContent, outputPath string, data any) error {
 }
 
 func getFirstPodIP() string {
+	for candidate := range strings.SplitSeq(os.Getenv("POD_IPS"), ",") {
+		if addr, err := netip.ParseAddr(candidate); err == nil && addr.Is4() {
+			return addr.String()
+		}
+	}
 	if podIP := os.Getenv("POD_IP"); podIP != "" {
 		return podIP
 	}

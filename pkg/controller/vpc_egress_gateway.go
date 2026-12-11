@@ -315,6 +315,11 @@ func (c *Controller) reconcileVpcEgressGatewayWorkloadState(ctx *vpcEgressGatewa
 			reason = "InvalidSpec"
 			gw.Status.Conditions.SetCondition(kubeovnv1.Validated, corev1.ConditionFalse, reason, err.Error(), gw.Generation)
 		}
+		if util.VpcEgressGatewayConntrackEnabled(gw) {
+			gw.Status.Conditions.SetCondition(kubeovnv1.ConntrackSyncReady, corev1.ConditionFalse, reason, err.Error(), gw.Generation)
+		} else {
+			gw.Status.Conditions.RemoveCondition(kubeovnv1.ConntrackSyncReady)
+		}
 		return nil, c.failVpcEgressGatewayReconcile(gw, reason, err)
 	}
 
@@ -346,6 +351,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkloadState(ctx *vpcEgressGatewa
 	}
 
 	nodeNexthopIPv4, nodeNexthopIPv6, notReadyMessages := collectVpcEgressGatewayWorkloadStatus(gw, pods, attachmentNetworkName)
+	c.reconcileVpcEgressGatewayConntrackStatus(gw, pods)
 	workloadReady := len(notReadyMessages) == 0
 	if !workloadReady {
 		if deploymentReady {
@@ -654,6 +660,16 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		return "", nil, nil, nil, err
 	}
 
+	syncEnabled := util.VpcEgressGatewayConntrackEnabled(gw)
+	if syncEnabled {
+		if err := util.ValidateVpcEgressGatewayConntrack(gw, intSubnet); err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+		if err := c.validateVpcEgressGatewayConntrackChannel(gw, internalSubnet); err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+	}
+
 	plan, err := c.resolveVpcEgressGatewayNetworkPlan(gw, intSubnet)
 	if err != nil {
 		klog.Error(err)
@@ -951,6 +967,22 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		}
 
 		frrInitContainer := vpcEgressGatewayInitContainerFRRConfig(c.config.Image, bgpConf, evpnConf)
+		if syncEnabled {
+			v4, err := vpcEgressGatewayBGPReturnPrefixes(ipv4ForwardSrc, intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+			if err != nil {
+				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			v6, err := vpcEgressGatewayBGPReturnPrefixes(ipv6ForwardSrc, intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+			if err != nil {
+				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			if len(v4)+len(v6) == 0 {
+				err := errors.New("conntrackSync requires at least one BGP return prefix")
+				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			configureVpcEgressGatewayBGPReturnPrefixes(&frrInitContainer, v4, v6)
+			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, gw))
+		}
 		deploy.Spec.Template.Spec.InitContainers = append(deploy.Spec.Template.Spec.InitContainers, frrInitContainer)
 
 		frrContainer := vpcEgressGatewayContainerFRR(c.config.FRRImage)

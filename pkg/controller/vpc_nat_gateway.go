@@ -1648,6 +1648,12 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway) (*v1.State
 // genNatGwDeployment generates a Deployment for HA mode NAT gateway (replicas > 1).
 // It reuses most of the logic from genNatGwStatefulSet but creates a Deployment instead.
 func (c *Controller) genNatGwDeployment(gw *kubeovnv1.VpcNatGateway) (*v1.Deployment, error) {
+	if util.IsNatGwConntrackSyncEnabled(gw) {
+		if err := c.checkEgressGatewayConntrackChannel(gw.Spec.Subnet, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw), nil); err != nil {
+			return nil, err
+		}
+	}
+
 	// Reuse all the annotation and routing logic from StatefulSet generation
 	externalNadNamespace, externalNadName, err := c.getExternalSubnetNad(gw)
 	if err != nil {
@@ -1815,7 +1821,7 @@ func (c *Controller) genNatGwDeployment(gw *kubeovnv1.VpcNatGateway) (*v1.Deploy
 	// can be translated back by any other one. Unlike bfdd, conntrackd ships in the NAT gateway
 	// image, so the sidecar runs from the same image as the gateway container.
 	if util.IsNatGwConntrackSyncEnabled(gw) {
-		conntrackdContainer := genNatGwConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))
+		conntrackdContainer := genGatewayConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))
 		deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, conntrackdContainer)
 	}
 
@@ -2215,26 +2221,12 @@ func natGwConntrackSyncStatus(gw *kubeovnv1.VpcNatGateway, pods []*corev1.Pod) k
 		Ready:          len(pods) == int(getNatGwReplicas(gw)),
 	}
 	for _, pod := range pods {
-		if !isNatGwContainerReady(pod, "conntrackd") {
+		if !gatewayContainerReady(pod, gatewayConntrackdContainerName) {
 			status.Ready = false
 			break
 		}
 	}
 	return status
-}
-
-// isNatGwContainerReady returns true if the named container of a NAT gateway Pod passes its
-// readiness probe.
-func isNatGwContainerReady(pod *corev1.Pod, name string) bool {
-	if pod.DeletionTimestamp != nil {
-		return false
-	}
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == name {
-			return status.Ready
-		}
-	}
-	return false
 }
 
 // patchNatGwStatus publishes the observed gateway state and pins a dynamically allocated

@@ -68,6 +68,8 @@ func NewValidatingHook(client client.Client, apiReader client.Reader, scheme *ru
 	createHooks[vpcNatGatewayGVK] = v.VpcNatGwCreateOrUpdateHook
 	updateHooks[vpcNatGatewayGVK] = v.VpcNatGwCreateOrUpdateHook
 	deleteHooks[vpcNatGatewayGVK] = v.VpcNatGwDeleteHook
+	createHooks[vpcEgressGatewayGVK] = v.VpcEgressGatewayCreateOrUpdateHook
+	updateHooks[vpcEgressGatewayGVK] = v.VpcEgressGatewayCreateOrUpdateHook
 	createHooks[iptablesEIPGVK] = v.iptablesEIPCreateHook
 	updateHooks[iptablesEIPGVK] = v.iptablesEIPUpdateHook
 	deleteHooks[iptablesEIPGVK] = v.iptablesEIPDeleteHook
