@@ -9,7 +9,7 @@ case "$variant" in
   regular)
     paths=(dist/images/Dockerfile.base dist/images/patches/ dist/images/tests/
            'dist/images/OpenBFDD-*.patch' dist/images/go-deps/)
-    go_version=$(awk '/^go / {print $2; exit}' go.mod)
+    go_directives=$(awk '/^(go|toolchain) / {print}' go.mod)
     ;;
   dpdk)
     paths=(dist/images/Dockerfile.base-dpdk dist/images/patches/ dist/images/tests/ovsdb-raft-rejoin.py)
@@ -20,10 +20,14 @@ case "$variant" in
     ;;
 esac
 
+pinned_images=()
 for image in "$@"; do
   # Check the platform's source revision. A tag may still point to an older
   # build after a base change merges and before the scheduled build publishes.
-  revision=$(docker buildx imagetools inspect --format '{{json .Image}}' "$image" |
+  digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+  pinned_image="$image@$digest"
+  revision=$(docker buildx imagetools inspect --format '{{json .Image}}' "$pinned_image" |
     jq -er --arg arch "$architecture" '
       [if has("architecture") then . else .[] end
        | select(.os == "linux" and .architecture == $arch)
@@ -35,7 +39,10 @@ for image in "$@"; do
   fi
   git diff --quiet "$revision" HEAD -- "${paths[@]}"
   if [[ "$variant" == regular ]]; then
-    image_go_version=$(git show "$revision:go.mod" | awk '/^go / {print $2; exit}')
-    [[ "$image_go_version" == "$go_version" ]]
+    image_go_directives=$(git show "$revision:go.mod" | awk '/^(go|toolchain) / {print}')
+    [[ "$image_go_directives" == "$go_directives" ]]
   fi
+  pinned_images+=("$pinned_image")
 done
+
+jq -cn '$ARGS.positional' --args "${pinned_images[@]}"

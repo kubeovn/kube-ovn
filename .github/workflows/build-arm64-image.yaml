@@ -59,10 +59,16 @@ jobs:
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-arm64-${{ github.ref_name }}-
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-arm64-${{ github.base_ref }}-
 
-      - name: Build candidate base images when inputs change
+      - name: Load or build matching base images
         run: |
-          if ! bash hack/ci-base-image-matches.sh regular arm64 \
-              "kubeovn/kube-ovn-base:$TAG" "kubeovn/kube-ovn-base:$TAG-debug"; then
+          if images=$(bash hack/ci-base-image-matches.sh regular arm64 \
+              "kubeovn/kube-ovn-base:$TAG" "kubeovn/kube-ovn-base:$TAG-debug"); then
+            images=$(jq -r '.[]' <<< "$images")
+            while IFS= read -r image; do
+              docker pull --platform linux/arm64 "$image"
+              docker tag "$image" "${image%@*}"
+            done <<< "$images"
+          else
             make base-arm64
             docker tag "kubeovn/kube-ovn-base:$TAG-arm64" "kubeovn/kube-ovn-base:$TAG"
             docker tag "kubeovn/kube-ovn-base:$TAG-debug-arm64" "kubeovn/kube-ovn-base:$TAG-debug"

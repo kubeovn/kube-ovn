@@ -81,6 +81,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-base: ${{ steps.check.outputs.build-base }}
+      images: ${{ steps.check.outputs.images }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -93,9 +94,11 @@ jobs:
       - id: check
         run: |
           tag=$(cat VERSION)
-          if ! bash hack/ci-base-image-matches.sh regular amd64 \
+          if images=$(bash hack/ci-base-image-matches.sh regular amd64 \
               "kubeovn/kube-ovn-base:$tag" "kubeovn/kube-ovn-base:$tag-debug" \
-              "kubeovn/kube-ovn-base:$tag-amd64-legacy"; then
+              "kubeovn/kube-ovn-base:$tag-amd64-legacy"); then
+            echo "images=$images" >> "$GITHUB_OUTPUT"
+          else
             echo "build-base=1" >> "$GITHUB_OUTPUT"
           fi
 
@@ -157,6 +160,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-dpdk-base: ${{ steps.check.outputs.build-dpdk-base }}
+      images: ${{ steps.check.outputs.images }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -166,7 +170,9 @@ jobs:
 
       - id: check
         run: |
-          if ! bash hack/ci-base-image-matches.sh dpdk amd64 "kubeovn/kube-ovn-base:$(cat VERSION)-dpdk"; then
+          if images=$(bash hack/ci-base-image-matches.sh dpdk amd64 "kubeovn/kube-ovn-base:$(cat VERSION)-dpdk"); then
+            echo "images=$images" >> "$GITHUB_OUTPUT"
+          else
             echo "build-dpdk-base=1" >> "$GITHUB_OUTPUT"
           fi
 
@@ -301,6 +307,18 @@ jobs:
           docker tag kubeovn/kube-ovn-base:$TAG-amd64 kubeovn/kube-ovn-base:$TAG
           docker tag kubeovn/kube-ovn-base:$TAG-debug-amd64 kubeovn/kube-ovn-base:$TAG-debug
 
+      - name: Load verified published base images
+        if: needs.build-kube-ovn-base.outputs.images != '' || needs.build-kube-ovn-dpdk-base.outputs.images != ''
+        env:
+          REGULAR_BASE_IMAGES: ${{ needs.build-kube-ovn-base.outputs.images }}
+          DPDK_BASE_IMAGES: ${{ needs.build-kube-ovn-dpdk-base.outputs.images }}
+        run: |
+          images=$(jq -r -s 'add[]' <<< "${REGULAR_BASE_IMAGES:-[]} ${DPDK_BASE_IMAGES:-[]}")
+          while IFS= read -r image; do
+            docker pull --platform linux/amd64 "$image"
+            docker tag "$image" "${image%@*}"
+          done <<< "$images"
+
       - name: Test static NodePort logical flows
         run: |
           go test -c -o /tmp/nodeport-lb.test ./pkg/controller
@@ -400,6 +418,9 @@ jobs:
           done
 
       - name: Build
+        env:
+          # The Docker driver can resolve the locally tagged base images.
+          BUILDX_BUILDER: default
         run: |
           go mod tidy
           go mod verify
@@ -421,6 +442,8 @@ jobs:
             "kubeovn/kube-ovn:$TAG" python3 /tmp/test-ipsec-monitor.py /usr/share/openvswitch/scripts/ovs-monitor-ipsec
 
       - name: Build dpdk
+        env:
+          BUILDX_BUILDER: default
         run: |
           if [ ${{ needs.build-kube-ovn-dpdk-base.outputs.build-dpdk-base || 0 }} = 1 ]; then
             make build-kube-ovn-dpdk

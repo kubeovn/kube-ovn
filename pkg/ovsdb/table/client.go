@@ -134,16 +134,16 @@ type MonitorCookie struct {
 }
 
 type monitorConfig struct {
-	options []client.MonitorOption
+	tables []model.Model
 }
 
 // MonitorOption configures a compatibility monitor.
 type MonitorOption func(*monitorConfig) error
 
-// WithTable monitors the selected fields of a model table, or all columns if none are given.
-func WithTable(m model.Model, fields ...any) MonitorOption {
+// WithTable creates a monitor option for a model table.
+func WithTable(m model.Model) MonitorOption {
 	return func(config *monitorConfig) error {
-		config.options = append(config.options, client.WithTable(m, fields...))
+		config.tables = append(config.tables, m)
 		return nil
 	}
 }
@@ -227,7 +227,11 @@ func (b *rawBackend) NewMonitor(options ...MonitorOption) *Monitor {
 			monitor.Errors = append(monitor.Errors, err)
 		}
 	}
-	monitor.raw = b.client.NewMonitor(config.options...)
+	rawOptions := make([]client.MonitorOption, 0, len(config.tables))
+	for _, table := range config.tables {
+		rawOptions = append(rawOptions, client.WithTable(table))
+	}
+	monitor.raw = b.client.NewMonitor(rawOptions...)
 	monitor.Method = monitor.raw.Method
 	monitor.Errors = append(monitor.Errors, monitor.raw.Errors...)
 	return monitor

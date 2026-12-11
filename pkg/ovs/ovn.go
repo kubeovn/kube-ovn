@@ -185,11 +185,9 @@ func NewDynamicOvnNbClient(
 }
 
 func ovnNBMonitorOptions() []table.MonitorOption {
-	addressSet := &ovnnb.AddressSet{}
 	return []table.MonitorOption{
 		table.WithTable(&ovnnb.ACL{}),
-		// The schema can contain options even when the client model omits them.
-		table.WithTable(addressSet, &addressSet.Name, &addressSet.Addresses, &addressSet.ExternalIDs),
+		table.WithTable(&ovnnb.AddressSet{}),
 		table.WithTable(&ovnnb.BFD{}),
 		table.WithTable(&ovnnb.DHCPOptions{}),
 		table.WithTable(&ovnnb.GatewayChassis{}),

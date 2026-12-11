@@ -70,7 +70,12 @@ jobs:
       - name: Check the published base image
         id: base
         run: |
-          if ! bash hack/ci-base-image-matches.sh regular amd64 "kubeovn/kube-ovn-base:$(cat VERSION)"; then
+          tag="kubeovn/kube-ovn-base:$(cat VERSION)"
+          if images=$(bash hack/ci-base-image-matches.sh regular amd64 "$tag"); then
+            image=$(jq -er '.[0]' <<< "$images")
+            docker pull --platform linux/amd64 "$image"
+            docker tag "$image" "$tag"
+          else
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -84,6 +89,8 @@ jobs:
             -f dist/images/Dockerfile.base dist/images/
 
       - name: Build candidate image
+        env:
+          BUILDX_BUILDER: default
         run: |
           make build-go
           docker build --build-arg VERSION="$(cat VERSION)" \
