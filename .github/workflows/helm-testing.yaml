@@ -12,6 +12,9 @@ on:
       - 'hack/test-non-root-nft.sh'
       - 'dist/images/Dockerfile'
       - 'dist/images/Dockerfile.base'
+      - 'dist/images/patches/**'
+      - 'dist/images/OpenBFDD-*.patch'
+      - 'dist/images/go-deps/**'
       - 'pkg/daemon/ovs_linux.go'
       - 'pkg/daemon/vlan_interfaces_linux_test.go'
 
@@ -59,6 +62,24 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+
+      - name: Check for base image changes
+        id: base
+        run: |
+          if ! git diff --quiet HEAD^ HEAD -- dist/images/Dockerfile.base \
+            dist/images/patches/ 'dist/images/OpenBFDD-*.patch' dist/images/go-deps/; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.base.outputs.changed == 'true'
+
+      - name: Build candidate base image
+        if: steps.base.outputs.changed == 'true'
+        run: |
+          docker buildx build --platform linux/amd64 --load --build-arg ARCH=amd64 \
+            --tag "kubeovn/kube-ovn-base:$(cat VERSION)" \
+            -f dist/images/Dockerfile.base dist/images/
 
       - name: Build candidate image
         run: |

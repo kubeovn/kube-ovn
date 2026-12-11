@@ -13,5 +13,4 @@ type NetworkFunction struct {
 	ID          int               `ovsdb:"id" validate:"min=1,max=255"`
 	Inport      string            `ovsdb:"inport"`
 	Name        string            `ovsdb:"name"`
-	Outport     *string           `ovsdb:"outport"`
 }

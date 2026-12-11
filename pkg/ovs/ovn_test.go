@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
 
@@ -45,6 +46,31 @@ func TestConstructWaitForUniqueOperation(t *testing.T) {
 	require.Equal(t, []string{column}, op.Columns)
 	require.Equal(t, string(ovsdb.WaitConditionNotEqual), op.Until)
 	require.Equal(t, []ovsdb.Row{{column: value}}, op.Rows)
+}
+
+func TestOvnModelsSupportPreviousSchema(t *testing.T) {
+	t.Run("northbound", func(t *testing.T) {
+		// OVN 26.03 has no Address_Set options and requires a single outport.
+		schema := ovnnb.Schema()
+		delete(schema.Tables[ovnnb.AddressSetTable].Columns, "options")
+		schema.Tables[ovnnb.NetworkFunctionTable].Columns["outport"] = &ovsdb.ColumnSchema{Type: ovsdb.TypeString}
+
+		clientModel, err := ovnnb.FullDatabaseModel()
+		require.NoError(t, err)
+		_, errs := model.NewDatabaseModel(schema, clientModel)
+		require.Empty(t, errs)
+	})
+
+	t.Run("southbound", func(t *testing.T) {
+		schema := ovnsb.Schema()
+		delete(schema.Tables[ovnsb.AddressSetTable].Columns, "options")
+		delete(schema.Tables[ovnsb.SBGlobalTable].Columns, "nb_cfg_timestamp")
+
+		clientModel, err := ovnsb.FullDatabaseModel()
+		require.NoError(t, err)
+		_, errs := model.NewDatabaseModel(schema, clientModel)
+		require.Empty(t, errs)
+	})
 }
 
 func (suite *OvnClientTestSuite) testNewOvnNbClient() {

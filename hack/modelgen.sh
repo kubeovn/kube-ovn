@@ -26,6 +26,13 @@ go tool github.com/ovn-kubernetes/libovsdb/cmd/modelgen \
 go tool github.com/ovn-kubernetes/libovsdb/cmd/modelgen \
     -p ovnsb -o pkg/ovsdb/ovnsb ovn-sb.ovsschema
 
+# Keep the upstream schemas embedded in model.go, but omit unused fields that
+# cannot be mapped against both OVN 26.03 and 26.09 during a rolling upgrade.
+sed -i '/ovsdb:"options"/d' pkg/ovsdb/ovnnb/address_set.go pkg/ovsdb/ovnsb/address_set.go
+sed -i '/ovsdb:"outport"/d' pkg/ovsdb/ovnnb/network_function.go
+sed -i '/ovsdb:"nb_cfg_timestamp"/d' pkg/ovsdb/ovnsb/sb_global.go
+gofmt -w pkg/ovsdb/ovnnb/{address_set,network_function}.go pkg/ovsdb/ovnsb/{address_set,sb_global}.go
+
 # remove downloaded schema files
 rm -fv vswitch.ovsschema ovn-nb.ovsschema ovn-sb.ovsschema
 
