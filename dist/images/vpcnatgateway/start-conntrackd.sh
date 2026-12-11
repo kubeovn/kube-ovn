@@ -39,8 +39,8 @@ if [ -z "$SYNC_GROUP" ]; then
 fi
 
 # 224.0.0.0/4, with 224.0.0.0/24 excluded: it carries the link-local control groups.
-if ! echo "$SYNC_GROUP" | grep -qE '^(22[4-9]|23[0-9])\.[0-9]+\.[0-9]+\.[0-9]+$' || \
-   echo "$SYNC_GROUP" | grep -qE '^224\.0\.0\.[0-9]+$'; then
+if ! grep -qE '^(22[4-9]|23[0-9])\.[0-9]+\.[0-9]+\.[0-9]+$' <<< "$SYNC_GROUP" ||
+   grep -qE '^224\.0\.0\.[0-9]+$' <<< "$SYNC_GROUP"; then
     >&2 echo "Error: CONNTRACK_SYNC_GROUP $SYNC_GROUP is not a usable IPv4 multicast address"
     exit 1
 fi
@@ -73,10 +73,10 @@ fi
 
 # Insert a rule once, at the head of its chain.
 function ensure_rule() {
-    local table=$1 chain=$2
-    shift 2
-    if ! $iptables_cmd -t "$table" -C "$chain" "$@" 2>/dev/null; then
-        $iptables_cmd -t "$table" -I "$chain" "$@"
+    local command=$1 table=$2 chain=$3
+    shift 3
+    if ! "$command" -t "$table" -C "$chain" "$@" 2>/dev/null; then
+        "$command" -t "$table" -I "$chain" "$@"
     fi
 }
 
@@ -84,11 +84,20 @@ function ensure_rule() {
 # traffic: accept it explicitly, keep it out of the conntrack table (the entries would be
 # replicated back to the peers), and out of the mangle PREROUTING chain, whose mark sends the
 # traffic received on the VPC interface to the policy routing table of the external network.
-ensure_rule filter INPUT -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
-ensure_rule filter OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
-ensure_rule raw PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
-ensure_rule raw OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
-ensure_rule mangle PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+ensure_rule "$iptables_cmd" filter INPUT -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+ensure_rule "$iptables_cmd" filter OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+ensure_rule "$iptables_cmd" raw PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
+ensure_rule "$iptables_cmd" raw OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
+ensure_rule "$iptables_cmd" mangle PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+
+if [ "$ROUTED" = true ]; then
+    # Routed gateways do not install NAT rules. A conntrack match registers the
+    # hooks in this namespace. Omitting a target preserves the forwarding verdict.
+    ensure_rule "$iptables_cmd" filter FORWARD -m conntrack --ctstate ESTABLISHED
+    if [ -n "$(ip -6 -o addr show dev "$SYNC_INTERFACE" scope global)" ]; then
+        ensure_rule ip6tables filter FORWARD -m conntrack --ctstate ESTABLISHED
+    fi
+fi
 
 # A synchronized entry carries the TCP window state of the replica that created it, which does not
 # match what this replica observes: without a liberal tracker the kernel marks the packets of a
@@ -186,31 +195,36 @@ EOF
 RESYNC_INTERVAL=${CONNTRACK_RESYNC_INTERVAL:-10}
 
 function resync_loop() {
-    local rounds=0 received previous=0
+    local rounds=0 received previous=0 request_resync
     while sleep "$RESYNC_INTERVAL"; do
         if ! conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1; then
             >&2 echo "WARNING: failed to rebuild the conntrackd internal cache from the kernel table"
         fi
         rounds=$((rounds + 1))
+        request_resync=false
         if [ "$rounds" -eq 2 ] || { [ "$ROUTED" = true ] && [ "$rounds" -eq 1 ]; }; then
-            if ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
-                >&2 echo "WARNING: failed to request a resync from the peers"
-            fi
+            request_resync=true
         fi
         if [ "$ROUTED" = true ]; then
-            # conntrackd sends keepalives on quiet channels and disables
-            # multicast loopback, so increasing RX indicates peer traffic.
+            # Keepalives also advance the receive counter on a quiet channel.
             if received=$(conntrackd -C "$CONNTRACKD_CONF" -s network |
-                awk '$5 == "Pckts" && $6 == "recv" {print $4}'); then
-                if [[ "$received" =~ ^[0-9]+$ ]] && [ "$received" -gt "$previous" ]; then
+                awk '$5 == "Pckts" && $6 == "recv" {print $4}') &&
+                [[ "$received" =~ ^[0-9]+$ ]]; then
+                if [ "$received" -gt "$previous" ]; then
+                    if [ ! -f "$PEER_READY_FILE" ]; then
+                        request_resync=true
+                    fi
                     touch "$PEER_READY_FILE"
                 else
                     rm -f "$PEER_READY_FILE"
                 fi
-                previous=${received:-0}
+                previous=$received
             else
                 rm -f "$PEER_READY_FILE"
             fi
+        fi
+        if [ "$request_resync" = true ] && ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
+            >&2 echo "WARNING: failed to request a resync from the peers"
         fi
     done
 }

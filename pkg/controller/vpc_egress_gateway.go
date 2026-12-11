@@ -351,7 +351,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkloadState(ctx *vpcEgressGatewa
 	}
 
 	nodeNexthopIPv4, nodeNexthopIPv6, notReadyMessages := collectVpcEgressGatewayWorkloadStatus(gw, pods, attachmentNetworkName)
-	c.reconcileVpcEgressGatewayConntrackStatus(gw, pods)
+	c.reconcileVpcEgressGatewayConntrackStatus(gw, pods, deploymentReady)
 	workloadReady := len(notReadyMessages) == 0
 	if !workloadReady {
 		if deploymentReady {
@@ -661,11 +661,14 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	}
 
 	syncEnabled := util.VpcEgressGatewayConntrackEnabled(gw)
+	var syncChannel gatewayConntrackChannel
 	if syncEnabled {
 		if err := util.ValidateVpcEgressGatewayConntrack(gw, intSubnet); err != nil {
 			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 		}
-		if err := c.validateVpcEgressGatewayConntrackChannel(gw, internalSubnet); err != nil {
+		group, port := util.VpcEgressGatewayConntrackChannel(gw)
+		syncChannel = gatewayConntrackChannel{internalSubnet, group, port}
+		if err := c.validateGatewayConntrackChannel(syncChannel, gw); err != nil {
 			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 		}
 	}
@@ -708,6 +711,10 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 				err = fmt.Errorf("subnet %s is not validated", subnet.Name)
 				klog.Error(err)
 				return attachmentNetworkName, nil, nil, nil, err
+			}
+			if syncEnabled && cmp.Or(subnet.Spec.Vpc, c.config.ClusterRouter) != vpc.Name {
+				err := fmt.Errorf("conntrackSync policy subnet %q is outside VPC %q", subnet.Name, vpc.Name)
+				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 			}
 			// TODO: check subnet's vpc and vlan
 			ipv4, ipv6 := util.SplitStringIP(subnet.Spec.CIDRBlock)
@@ -982,6 +989,9 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 			}
 			configureVpcEgressGatewayBGPReturnPrefixes(&frrInitContainer, v4, v6)
 			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, gw))
+			// Keep an old replica available while its replacement requests state.
+			deploy.Spec.MinReadySeconds = 30
+			syncChannel.markDeployment(deploy, gw)
 		}
 		deploy.Spec.Template.Spec.InitContainers = append(deploy.Spec.Template.Spec.InitContainers, frrInitContainer)
 
@@ -1007,7 +1017,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	hash = hash[:12]
 	// replicas and the hash annotation should be excluded from hash calculation
 	deploy.Spec.Replicas = new(gw.Spec.Replicas)
-	deploy.Annotations = map[string]string{util.GenerateHashAnnotation: hash}
+	metav1.SetMetaDataAnnotation(&deploy.ObjectMeta, util.GenerateHashAnnotation, hash)
 	var currentDeploy *appsv1.Deployment
 	if c.deploymentsLister != nil {
 		if currentDeploy, err = c.deploymentsLister.Deployments(gw.Namespace).Get(deploy.Name); err != nil && !k8serrors.IsNotFound(err) {

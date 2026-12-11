@@ -82,23 +82,12 @@ func renderFRRConfig() error {
 
 	config.EnableEVPN = config.VNI != ""
 
-	for _, af := range []struct {
-		name     string
-		prefixes *[]string
-		ipv4     bool
-	}{
-		{"BGP_RETURN_PREFIXES_IPV4", &config.ReturnPrefixesIPv4, true},
-		{"BGP_RETURN_PREFIXES_IPV6", &config.ReturnPrefixesIPv6, false},
-	} {
-		if value := os.Getenv(af.name); value != "" {
-			for raw := range strings.SplitSeq(value, ",") {
-				prefix, err := netip.ParsePrefix(raw)
-				if err != nil || prefix.Addr().Is4() != af.ipv4 || prefix.Bits() == 0 {
-					return fmt.Errorf("invalid return prefix %q in %s", raw, af.name)
-				}
-				*af.prefixes = append(*af.prefixes, prefix.Masked().String())
-			}
-		}
+	var err error
+	if config.ReturnPrefixesIPv4, err = readReturnPrefixes("BGP_RETURN_PREFIXES_IPV4", true); err != nil {
+		return err
+	}
+	if config.ReturnPrefixesIPv6, err = readReturnPrefixes("BGP_RETURN_PREFIXES_IPV6", false); err != nil {
+		return err
 	}
 
 	config.Password = os.Getenv("BGP_PASSWORD")
@@ -158,6 +147,22 @@ func renderFRRConfig() error {
 	f.Close()
 
 	return nil
+}
+
+func readReturnPrefixes(name string, ipv4 bool) ([]string, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return nil, nil
+	}
+	var prefixes []string
+	for raw := range strings.SplitSeq(value, ",") {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || prefix.Addr().Is4In6() || prefix.Addr().Is4() != ipv4 || prefix.Bits() == 0 {
+			return nil, fmt.Errorf("invalid return prefix %q in %s", raw, name)
+		}
+		prefixes = append(prefixes, prefix.Masked().String())
+	}
+	return prefixes, nil
 }
 
 func validateConfig(config *Config) error {

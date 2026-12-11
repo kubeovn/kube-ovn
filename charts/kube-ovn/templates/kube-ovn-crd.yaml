@@ -4920,18 +4920,19 @@ spec:
                 == 0) && !has(self.bandwidth) && !has(self.observability))'
             - fieldPath: .replicas
               message: conntrackSync requires at least two replicas
-              rule: '!has(self.conntrackSync) || !self.conntrackSync.enabled || self.replicas
-                > 1'
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || self.replicas > 1'
             - fieldPath: .conntrackSync
               message: conntrackSync requires L3 BGP
-              rule: '!has(self.conntrackSync) || !self.conntrackSync.enabled || (has(self.bgpConf)
-                && size(self.bgpConf) > 0 && (!has(self.evpnConf) || size(self.evpnConf)
-                == 0))'
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf)
+                > 0 && (!has(self.evpnConf) || size(self.evpnConf) == 0))'
             - fieldPath: .selectors
               message: conntrackSync requires explicit non-SNAT policies and does
                 not support selectors
-              rule: '!has(self.conntrackSync) || !self.conntrackSync.enabled || !has(self.selectors)
-                || size(self.selectors) == 0'
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors)
+                == 0'
           status:
             properties:
               conditions:
