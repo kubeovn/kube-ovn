@@ -10,6 +10,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	appslisters "k8s.io/client-go/listers/apps/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 
@@ -22,6 +24,7 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	c, internal, external := newVpcEgressGatewayWorkloadTestController(t, nil)
 	gw := newVpcEgressGatewayForWorkloadTest(internal, external)
 	gw.Spec.Replicas = 2
+	gw.UID = "first-gateway"
 	gw.Spec.BgpConf = "bgp"
 	gw.Spec.ConntrackSync = &kubeovnv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true, MulticastGroup: "239.1.2.3", Port: 3781}
 	gw.Spec.Policies = []kubeovnv1.VpcEgressGatewayPolicy{{IPBlocks: []string{internal.Spec.CIDRBlock}}}
@@ -30,7 +33,7 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	bgpIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, bgpIndex.Add(&kubeovnv1.BgpConf{
 		Name: gw.Spec.BgpConf,
-		Spec: kubeovnv1.BgpConfSpec{LocalASN: 65000, PeerASN: 65001, Neighbours: []string{"172.20.0.2"}},
+		Spec: kubeovnv1.BgpConfSpec{LocalASN: 65000, PeerASN: 65001, Neighbours: []string{" 172.20.0.2 "}},
 	}))
 	c.bgpConfLister.Store(new(kubeovnlister.NewBgpConfLister(bgpIndex)))
 
@@ -39,6 +42,8 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.True(t, ipv4.Contains(internal.Spec.CIDRBlock))
 	spec := deployment.Spec.Template.Spec
 	require.Equal(t, gw.Spec.Replicas, *deployment.Spec.Replicas)
+	require.EqualValues(t, 30, deployment.Spec.MinReadySeconds)
+	require.NotContains(t, deployment.Spec.Selector.MatchLabels, gatewayConntrackChannelLabel)
 	require.Len(t, spec.Containers, 3)
 	require.Equal(t, gatewayConntrackdContainerName, spec.Containers[1].Name)
 	require.Equal(t, gw.Spec.Image, spec.Containers[1].Image)
@@ -47,12 +52,42 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.Contains(t, spec.InitContainers[1].Env, corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: internal.Spec.CIDRBlock})
 
 	conflict := gw.DeepCopy()
-	conflict.Name = "other"
+	conflict.Name, conflict.UID = "other", "second-gateway"
 	require.NoError(t, gatewayIndex.Add(conflict))
-	_, _, _, _, err = c.reconcileVpcEgressGatewayWorkload(gw, &kubeovnv1.Vpc{Name: "vpc"}, "", "", "")
-	require.ErrorContains(t, err, "uses conntrack sync channel 239.1.2.3:3781")
+	deploymentIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, deploymentIndex.Add(deployment))
+	c.deploymentsLister = appslisters.NewDeploymentLister(deploymentIndex)
+	pod := &corev1.Pod{
+		ObjectMeta: *deployment.Spec.Template.ObjectMeta.DeepCopy(),
+		Spec:       *deployment.Spec.Template.Spec.DeepCopy(),
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	pod.Namespace, pod.Name = gw.Namespace, "existing-replica"
+	pod.OwnerReferences = []metav1.OwnerReference{controllerOwnerReference("apps/v1", "ReplicaSet", "veg-old", "old-replicaset")}
+	podIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, podIndex.Add(pod))
+	c.podsLister = corelisters.NewPodLister(podIndex)
+
+	channel := gatewayConntrackChannel{internal.Name, "239.1.2.3", 3781}
+	require.NoError(t, c.validateGatewayConntrackChannel(channel, gw))
+	// Reserve the old channel while the Deployment still requests it.
+	gw.Spec.ConntrackSync.Port++
+	require.NoError(t, gatewayIndex.Add(gw))
+	require.ErrorContains(t, c.validateGatewayConntrackChannel(channel, conflict), "default/veg uses conntrack sync channel 239.1.2.3:3781")
+
+	// After the Deployment moves to the new channel, its terminating replica
+	// still owns the old channel until the rollout removes it.
+	replacement := deployment.DeepCopy()
+	newChannel := gatewayConntrackChannel{internal.Name, "239.1.2.3", gw.Spec.ConntrackSync.Port}
+	newChannel.markDeployment(replacement, gw)
+	require.NoError(t, deploymentIndex.Update(replacement))
+	terminating := pod.DeepCopy()
+	terminating.DeletionTimestamp = new(metav1.Now())
+	require.NoError(t, podIndex.Update(terminating))
+	require.ErrorContains(t, c.validateGatewayConntrackChannel(channel, conflict), "existing-replica uses conntrack sync channel 239.1.2.3:3781")
 
 	natGW := &kubeovnv1.VpcNatGateway{
+		Name: "nat",
 		Spec: kubeovnv1.VpcNatGatewaySpec{
 			Subnet:        internal.Name,
 			Replicas:      2,
@@ -60,7 +95,12 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 		},
 	}
 	_, err = c.genNatGwDeployment(natGW)
-	require.ErrorContains(t, err, "other uses conntrack sync channel 239.1.2.3:3781")
+	require.ErrorContains(t, err, "existing-replica uses conntrack sync channel 239.1.2.3:3781")
+	require.NoError(t, podIndex.Delete(pod))
+	unrelated := pod.DeepCopy()
+	unrelated.Name, unrelated.OwnerReferences = "unrelated", nil
+	require.NoError(t, podIndex.Add(unrelated))
+	require.NoError(t, c.validateGatewayConntrackChannel(channel, conflict))
 }
 
 func TestVpcEgressGatewayBGPReturnPrefixes(t *testing.T) {

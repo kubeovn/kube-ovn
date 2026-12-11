@@ -136,6 +136,25 @@ func TestGenNatGwDeploymentConntrackSync(t *testing.T) {
 	})
 }
 
+func TestDisableNatGwConntrackSyncReleasesDeploymentChannel(t *testing.T) {
+	c := newConntrackSyncTestController(t)
+	gw := newConntrackSyncTestGateway(2, kubeovnv1.VpcNatGatewayConntrackSyncConfig{Enabled: true})
+	deployment, err := c.genNatGwDeployment(gw)
+	require.NoError(t, err)
+	require.NotEmpty(t, deployment.Labels[gatewayConntrackChannelLabel])
+	metav1.SetMetaDataAnnotation(&deployment.ObjectMeta, "example.com/managed-by", "gitops")
+
+	gw.Spec.ConntrackSync.Enabled = false
+	disabled, err := c.genNatGwDeployment(gw)
+	require.NoError(t, err)
+	updated := mergeNatGwDeployment(deployment, disabled)
+	require.NotContains(t, updated.Labels, gatewayConntrackChannelLabel)
+	require.NotContains(t, updated.Annotations, gatewayConntrackSubnetAnnotation)
+	require.NotContains(t, updated.Annotations, gatewayConntrackOwnerAnnotation)
+	require.NotContains(t, updated.Spec.Template.Labels, gatewayConntrackChannelLabel)
+	require.Equal(t, "gitops", updated.Annotations["example.com/managed-by"])
+}
+
 func TestNatGwConntrackSyncStatus(t *testing.T) {
 	readyPod := func(name string, ready bool) *corev1.Pod {
 		return &corev1.Pod{

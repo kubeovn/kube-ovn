@@ -3,14 +3,17 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/exp/collection/set"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -19,34 +22,109 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-func (c *Controller) validateVpcEgressGatewayConntrackChannel(gw *kubeovnv1.VpcEgressGateway, subnet string) error {
-	group, port := util.VpcEgressGatewayConntrackChannel(gw)
-	if err := c.checkEgressGatewayConntrackChannel(subnet, group, port, gw); err != nil {
-		return err
-	}
-	natGateways, err := c.vpcNatGatewayLister.List(labels.Everything())
-	if err != nil {
-		return err
-	}
-	for _, other := range natGateways {
-		if other.Spec.Subnet == subnet && util.IsNatGwConntrackSyncEnabled(other) &&
-			util.NatGwConntrackSyncGroup(other) == group && util.NatGwConntrackSyncPort(other) == port {
-			return fmt.Errorf("VpcNatGateway %s uses conntrack sync channel %s:%d on subnet %q", other.Name, group, port, subnet)
-		}
-	}
-	return nil
+const (
+	gatewayConntrackChannelLabel     = "kubeovn.io/conntrack-sync-channel"
+	gatewayConntrackSubnetAnnotation = "kubeovn.io/conntrack-sync-subnet"
+	gatewayConntrackOwnerAnnotation  = "kubeovn.io/conntrack-sync-owner"
+)
+
+type gatewayConntrackChannel struct {
+	subnet, group string
+	port          int32
 }
 
-func (c *Controller) checkEgressGatewayConntrackChannel(subnet, group string, port int32, gw *kubeovnv1.VpcEgressGateway) error {
+func (channel gatewayConntrackChannel) labelValue() string {
+	return fmt.Sprintf("%s-%d", channel.group, channel.port)
+}
+
+func gatewayConntrackOwnerKey(owner metav1.Object) string {
+	if owner.GetUID() != "" {
+		return string(owner.GetUID())
+	}
+	return cache.MetaObjectToName(owner).String()
+}
+
+func gatewayConntrackOwnerPrecedes(a, b metav1.Object) bool {
+	first, second := a.GetCreationTimestamp().Time, b.GetCreationTimestamp().Time
+	if first.Equal(second) {
+		return gatewayConntrackOwnerKey(a) < gatewayConntrackOwnerKey(b)
+	}
+	return first.Before(second)
+}
+
+func (channel gatewayConntrackChannel) markDeployment(deploy *appsv1.Deployment, owner metav1.Object) {
+	// The workload labels originally share the Deployment selector's map.
+	deploy.Labels = maps.Clone(deploy.Labels)
+	deploy.Spec.Template.Labels = maps.Clone(deploy.Spec.Template.Labels)
+	for _, meta := range []*metav1.ObjectMeta{&deploy.ObjectMeta, &deploy.Spec.Template.ObjectMeta} {
+		metav1.SetMetaDataLabel(meta, gatewayConntrackChannelLabel, channel.labelValue())
+		metav1.SetMetaDataAnnotation(meta, gatewayConntrackSubnetAnnotation, channel.subnet)
+		metav1.SetMetaDataAnnotation(meta, gatewayConntrackOwnerAnnotation, gatewayConntrackOwnerKey(owner))
+	}
+}
+
+// A deployed channel remains reserved while its old Pods are terminating or
+// the Deployment still needs to create its first Pod.
+func (c *Controller) deployedGatewayConntrackChannel(channel gatewayConntrackChannel, owner metav1.Object) (bool, error) {
+	selector := labels.SelectorFromSet(labels.Set{gatewayConntrackChannelLabel: channel.labelValue()})
+	deployments, err := c.deploymentsLister.List(selector)
+	if err != nil {
+		return false, err
+	}
+	pods, err := c.podsLister.List(selector)
+	if err != nil {
+		return false, err
+	}
+	objects := make([]metav1.Object, 0, len(deployments)+len(pods))
+	for _, deploy := range deployments {
+		if slices.ContainsFunc(deploy.OwnerReferences, func(ref metav1.OwnerReference) bool {
+			return ref.APIVersion == kubeovnv1.SchemeGroupVersion.String() &&
+				(ref.Kind == util.KindVpcEgressGateway || ref.Kind == util.KindVpcNatGateway) &&
+				string(ref.UID) == deploy.Annotations[gatewayConntrackOwnerAnnotation]
+		}) {
+			objects = append(objects, deploy)
+		}
+	}
+	for _, pod := range pods {
+		ref := metav1.GetControllerOfNoCopy(pod)
+		if ref != nil && ref.APIVersion == appsv1.SchemeGroupVersion.String() && ref.Kind == "ReplicaSet" &&
+			pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded &&
+			slices.ContainsFunc(pod.Spec.Containers, func(container corev1.Container) bool {
+				return container.Name == gatewayConntrackdContainerName
+			}) {
+			objects = append(objects, pod)
+		}
+	}
+	ownerKey := gatewayConntrackOwnerKey(owner)
+	reserved := false
+	for _, obj := range objects {
+		annotations := obj.GetAnnotations()
+		if annotations[gatewayConntrackSubnetAnnotation] != channel.subnet {
+			continue
+		}
+		if annotations[gatewayConntrackOwnerAnnotation] != ownerKey {
+			return false, fmt.Errorf("workload %s uses conntrack sync channel %s:%d on subnet %q",
+				cache.MetaObjectToName(obj), channel.group, channel.port, channel.subnet)
+		}
+		reserved = true
+	}
+	return reserved, nil
+}
+
+func (c *Controller) validateGatewayConntrackChannel(channel gatewayConntrackChannel, owner metav1.Object) error {
+	reserved, err := c.deployedGatewayConntrackChannel(channel, owner)
+	if err != nil || reserved {
+		return err
+	}
 	gateways, err := c.vpcEgressGatewayLister.List(labels.Everything())
 	if err != nil {
 		return err
 	}
 	for _, other := range gateways {
-		if (gw != nil && other.Namespace == gw.Namespace && other.Name == gw.Name) || !util.VpcEgressGatewayConntrackEnabled(other) {
+		if !util.VpcEgressGatewayConntrackEnabled(other) || !gatewayConntrackOwnerPrecedes(other, owner) {
 			continue
 		}
-		if otherGroup, otherPort := util.VpcEgressGatewayConntrackChannel(other); group != otherGroup || port != otherPort {
+		if group, port := util.VpcEgressGatewayConntrackChannel(other); group != channel.group || port != channel.port {
 			continue
 		}
 		otherSubnet := other.Spec.InternalSubnet
@@ -60,9 +138,20 @@ func (c *Controller) checkEgressGatewayConntrackChannel(subnet, group string, po
 			}
 			otherSubnet = vpc.Status.DefaultLogicalSwitch
 		}
-		if subnet == otherSubnet {
-			return fmt.Errorf("VpcEgressGateway %s/%s uses conntrack sync channel %s:%d on subnet %q",
-				other.Namespace, other.Name, group, port, subnet)
+		if channel.subnet == otherSubnet {
+			return fmt.Errorf("VpcEgressGateway %s uses conntrack sync channel %s:%d on subnet %q",
+				cache.MetaObjectToName(other), channel.group, channel.port, channel.subnet)
+		}
+	}
+	natGateways, err := c.vpcNatGatewayLister.List(labels.Everything())
+	if err != nil {
+		return err
+	}
+	for _, other := range natGateways {
+		if other.Spec.Subnet == channel.subnet && util.IsNatGwConntrackSyncEnabled(other) &&
+			util.NatGwConntrackSyncGroup(other) == channel.group && util.NatGwConntrackSyncPort(other) == channel.port &&
+			gatewayConntrackOwnerPrecedes(other, owner) {
+			return fmt.Errorf("VpcNatGateway %s uses conntrack sync channel %s:%d on subnet %q", other.Name, channel.group, channel.port, channel.subnet)
 		}
 	}
 	return nil
@@ -77,7 +166,7 @@ func vpcEgressGatewayBGPReturnPrefixes(sources set.Set[string], internalGateway,
 		return nil, fmt.Errorf("IPv%d policies require IPv%d internal and external gateways", family, family)
 	}
 	hasPeer := slices.ContainsFunc(peers, func(peer string) bool {
-		ip, err := netip.ParseAddr(peer)
+		ip, err := netip.ParseAddr(strings.TrimSpace(peer))
 		return err == nil && (ip.Is4() == (family == 4))
 	})
 	if !hasPeer {
@@ -111,7 +200,7 @@ func genVpcEgressGatewayConntrackdContainer(image string, gw *kubeovnv1.VpcEgres
 	return container
 }
 
-func (c *Controller) reconcileVpcEgressGatewayConntrackStatus(gw *kubeovnv1.VpcEgressGateway, pods []*corev1.Pod) {
+func (c *Controller) reconcileVpcEgressGatewayConntrackStatus(gw *kubeovnv1.VpcEgressGateway, pods []*corev1.Pod, deploymentReady bool) {
 	if !util.VpcEgressGatewayConntrackEnabled(gw) {
 		gw.Status.Conditions.RemoveCondition(kubeovnv1.ConntrackSyncReady)
 		return
@@ -120,6 +209,12 @@ func (c *Controller) reconcileVpcEgressGatewayConntrackStatus(gw *kubeovnv1.VpcE
 	// Check the channel separately from container readiness so a multicast outage cannot
 	// block Deployment rollouts or prevent gateways from continuing to forward new flows.
 	c.addOrUpdateVpcEgressGatewayQueue.AddAfter(cache.MetaObjectToName(gw).String(), 30*time.Second)
+	if !deploymentReady {
+		gw.Status.Conditions.SetCondition(kubeovnv1.ConntrackSyncReady, corev1.ConditionFalse,
+			"WaitingForRollout", "Waiting for all replicas of the current Deployment revision", gw.Generation)
+		return
+	}
+
 	status, reason, message := vpcEgressGatewayConntrackStatus(gw.Spec.Replicas, pods, c.vpcEgressGatewayConntrackPeerReady)
 	gw.Status.Conditions.SetCondition(kubeovnv1.ConntrackSyncReady, status, reason, message, gw.Generation)
 }
@@ -170,7 +265,8 @@ func (c *Controller) vpcEgressGatewayConntrackPeerReady(pod *corev1.Pod) bool {
 }
 
 func configureVpcEgressGatewayBGPReturnPrefixes(container *corev1.Container, v4, v6 []string) {
-	container.Env = append(container.Env,
+	container.Env = append(
+		container.Env,
 		corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: strings.Join(v4, ",")},
 		corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV6", Value: strings.Join(v6, ",")},
 		corev1.EnvVar{Name: "POD_IPS", ValueFrom: &corev1.EnvVarSource{

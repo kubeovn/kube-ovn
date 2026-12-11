@@ -240,6 +240,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		pods, err := deployClient.GetPods(deploy)
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(pods.Items, 2)
+		verifyForwardedFlowTracking(f, peer.Name, internalSubnet, current.Status.ExternalIPs[0], peerIPs, pods.Items)
 
 		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
 		flows := []conntrackTestFlow{{"ipv4", "198.51.100.1", "198.51.100.2"}}
@@ -249,7 +250,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		for _, flow := range flows {
 			flow.insert(f, pods.Items[0].Name)
 			framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
-				return flow.present(f, pods.Items[1].Name), nil
+				return flow.present(f, pods.Items[1].Name)
 			}, "the surviving replica receives the "+flow.family+" entry")
 		}
 
@@ -262,9 +263,18 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 			}
 			for _, pod := range currentPods.Items {
 				if pod.UID != pods.Items[0].UID && pod.UID != pods.Items[1].UID {
-					return !slices.ContainsFunc(flows, func(flow conntrackTestFlow) bool {
-						return !flow.present(f, pod.Name)
-					}), nil
+					if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+						return status.Name == "conntrackd" && status.Ready
+					}) {
+						return false, nil
+					}
+					for _, flow := range flows {
+						present, err := flow.present(f, pod.Name)
+						if err != nil || !present {
+							return present, err
+						}
+					}
+					return true, nil
 				}
 			}
 			return false, nil

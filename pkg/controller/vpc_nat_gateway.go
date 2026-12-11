@@ -332,6 +332,25 @@ func natGwWorkloadLabelsChanged(current, desired map[string]string) bool {
 	return false
 }
 
+// Reconcile the spec and the controller's metadata while preserving metadata
+// set by other clients.
+func mergeNatGwDeployment(current, desired *v1.Deployment) *v1.Deployment {
+	updated := current.DeepCopy()
+	updated.Spec = desired.Spec
+	delete(updated.Labels, gatewayConntrackChannelLabel)
+	delete(updated.Annotations, gatewayConntrackSubnetAnnotation)
+	delete(updated.Annotations, gatewayConntrackOwnerAnnotation)
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string, len(desired.Annotations))
+	}
+	maps.Copy(updated.Annotations, desired.Annotations)
+	if updated.Labels == nil {
+		updated.Labels = make(map[string]string, len(desired.Labels))
+	}
+	maps.Copy(updated.Labels, desired.Labels)
+	return updated
+}
+
 func natGwLayer2ForwardAnnotationChanged(current, desired map[string]string) bool {
 	const suffix = ".kubernetes.io/layer2_forward"
 	for key, value := range current {
@@ -456,23 +475,12 @@ func (c *Controller) handleAddOrUpdateVpcNatGw(key string) (retErr error) {
 
 		hashChanged := oldDeploy.Annotations[util.GenerateHashAnnotation] != newDeploy.Annotations[util.GenerateHashAnnotation]
 		parametersChanged := isVpcNatGwChanged(gw)
-		labelsChanged := natGwWorkloadLabelsChanged(oldDeploy.Labels, newDeploy.Labels)
+		labelsChanged := natGwWorkloadLabelsChanged(oldDeploy.Labels, newDeploy.Labels) ||
+			oldDeploy.Labels[gatewayConntrackChannelLabel] != newDeploy.Labels[gatewayConntrackChannelLabel]
 
 		if hashChanged || parametersChanged || labelsChanged {
-			// Update the stored workload in place: this controller owns the spec and its own
-			// annotations, while owner references and metadata set by third parties are kept.
-			updatedDeploy := oldDeploy.DeepCopy()
-			updatedDeploy.Spec = newDeploy.Spec
-			if updatedDeploy.Annotations == nil {
-				updatedDeploy.Annotations = make(map[string]string, len(newDeploy.Annotations))
-			}
-			maps.Copy(updatedDeploy.Annotations, newDeploy.Annotations)
-			if updatedDeploy.Labels == nil {
-				updatedDeploy.Labels = make(map[string]string, len(newDeploy.Labels))
-			}
-			maps.Copy(updatedDeploy.Labels, newDeploy.Labels)
 			if _, err := c.config.KubeClient.AppsV1().Deployments(c.natGwNamespace(gw)).
-				Update(context.Background(), updatedDeploy, metav1.UpdateOptions{}); err != nil {
+				Update(context.Background(), mergeNatGwDeployment(oldDeploy, newDeploy), metav1.UpdateOptions{}); err != nil {
 				err := fmt.Errorf("failed to update deployment '%s', err: %w", newDeploy.Name, err)
 				klog.Error(err)
 				return err
@@ -1648,8 +1656,11 @@ func (c *Controller) genNatGwStatefulSet(gw *kubeovnv1.VpcNatGateway) (*v1.State
 // genNatGwDeployment generates a Deployment for HA mode NAT gateway (replicas > 1).
 // It reuses most of the logic from genNatGwStatefulSet but creates a Deployment instead.
 func (c *Controller) genNatGwDeployment(gw *kubeovnv1.VpcNatGateway) (*v1.Deployment, error) {
-	if util.IsNatGwConntrackSyncEnabled(gw) {
-		if err := c.checkEgressGatewayConntrackChannel(gw.Spec.Subnet, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw), nil); err != nil {
+	syncEnabled := util.IsNatGwConntrackSyncEnabled(gw)
+	var syncChannel gatewayConntrackChannel
+	if syncEnabled {
+		syncChannel = gatewayConntrackChannel{gw.Spec.Subnet, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw)}
+		if err := c.validateGatewayConntrackChannel(syncChannel, gw); err != nil {
 			return nil, err
 		}
 	}
@@ -1820,9 +1831,10 @@ func (c *Controller) genNatGwDeployment(gw *kubeovnv1.VpcNatGateway) (*v1.Deploy
 	// Synchronize the conntrack entries between the replicas so that a flow NATed by one of them
 	// can be translated back by any other one. Unlike bfdd, conntrackd ships in the NAT gateway
 	// image, so the sidecar runs from the same image as the gateway container.
-	if util.IsNatGwConntrackSyncEnabled(gw) {
-		conntrackdContainer := genGatewayConntrackdContainer(vpcNatImage, util.NatGwConntrackSyncGroup(gw), util.NatGwConntrackSyncPort(gw))
-		deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, conntrackdContainer)
+	if syncEnabled {
+		syncChannel.markDeployment(deploy, gw)
+		deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers,
+			genGatewayConntrackdContainer(vpcNatImage, syncChannel.group, syncChannel.port))
 	}
 
 	// BGP speaker is enabled on this instance

@@ -881,7 +881,7 @@ func TestConntrackdStartScript(t *testing.T) {
 	assert.Contains(t, content, "net.netfilter.nf_conntrack_tcp_loose")
 	// The synchronization traffic must not be tracked, nor marked for the external network.
 	assert.Contains(t, content, "-j CT --notrack")
-	assert.Contains(t, content, "ensure_rule mangle PREROUTING")
+	assert.Contains(t, content, `ensure_rule "$iptables_cmd" mangle PREROUTING`)
 
 	// The gateway NATs IPv4 TCP, UDP and ICMP: everything else stays local to its replica.
 	assert.Contains(t, content, "Filter From Kernelspace")

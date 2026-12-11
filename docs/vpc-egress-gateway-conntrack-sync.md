@@ -26,7 +26,10 @@ spec:
 ```
 
 Use two or more replicas with an IPv4 or dual-stack internal gateway subnet. The
-internal network must carry IPv4 multicast between gateway Pods, including across
+standard Kube-OVN image supplies conntrackd and its startup script. A custom
+workload image must supply both.
+
+The internal network must carry IPv4 multicast between gateway Pods, including across
 nodes. Allow the group and UDP port on that network, and enable multicast
 forwarding or snooping on the CNI and underlay where required. Restrict access to
 the internal gateway network to trusted workloads because conntrackd multicast is
@@ -40,8 +43,12 @@ and the CIDRs of referenced subnets. SNAT policies, selectors, and EVPN are
 unsupported with this option.
 
 The sidecar replicates IPv4 and IPv6 TCP, UDP, and ICMP conntrack entries. New
-replicas request a copy of the peers' state after startup. Replication is
+replicas request a copy of the peers' state after startup and after multicast
+traffic returns. During rolling updates, Kubernetes keeps an old replica
+available while the replacement has time to request state. Replication is
 best-effort, so a route can converge before the replica receives a flow entry.
+An outage that lasts through a rolling update can leave a flow without a
+surviving copy.
 The `ConntrackSyncReady` condition reports whether conntrackd is running and each
 replica has recently received multicast traffic from a peer. It does not attest
 to a complete conntrack table or probe BGP convergence. A multicast outage
