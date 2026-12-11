@@ -33,14 +33,20 @@ var errNetworkManagerUnavailable = errors.New("the NetworkManager helper is enab
 
 type networkManagerSyncer struct {
 	enabled bool
-	// connectLock serializes connect. manager is set once under it and never
-	// cleared, so read it only after connect returns nil.
+	// connectLock serializes connect and the reset that follows a closed system
+	// bus. Read manager only under it, or use the one connect returns.
 	connectLock sync.Mutex
 	manager     gonetworkmanager.NetworkManager
 	workqueue   workqueue.TypedInterface[string]
 	devices     set.Set[string]
 	bridgeMap   map[string]string
 	lock        sync.Mutex
+
+	// reconnectMin and reconnectMax bound the backoff between the attempts to
+	// connect again after the system bus closed. done stops those attempts.
+	reconnectMin time.Duration
+	reconnectMax time.Duration
+	done         chan struct{}
 }
 
 // newNetworkManagerSyncer returns a syncer that does nothing unless the
@@ -55,24 +61,61 @@ func newNetworkManagerSyncer(enableHelper bool) *networkManagerSyncer {
 		workqueue: workqueue.NewTypedWithConfig(workqueue.TypedQueueConfig[string]{Name: "NetworkManagerSyncer"}),
 		devices:   set.Of[string](),
 		bridgeMap: make(map[string]string),
+
+		reconnectMin: time.Second,
+		reconnectMax: 30 * time.Second,
+		done:         make(chan struct{}),
 	}
 }
 
 // connect connects to NetworkManager unless it already has. SetManaged calls it
-// every time until it works, because NetworkManager may start after cni-server.
-func (n *networkManagerSyncer) connect() error {
+// every time until it works, because NetworkManager may start after cni-server,
+// and again after the system bus closes and watch gives the connection up.
+func (n *networkManagerSyncer) connect() (gonetworkmanager.NetworkManager, error) {
 	n.connectLock.Lock()
 	defer n.connectLock.Unlock()
 	if n.manager != nil {
-		return nil
+		return n.manager, nil
 	}
 	manager, err := connectNetworkManager()
 	if err != nil {
-		return fmt.Errorf("%w: %w; start NetworkManager or disable the helper", errNetworkManagerUnavailable, err)
+		return nil, fmt.Errorf("%w: %w; start NetworkManager or disable the helper", errNetworkManagerUnavailable, err)
 	}
 	n.manager = manager
-	n.watch()
-	return nil
+	n.watch(manager)
+	return manager, nil
+}
+
+// disconnect forgets manager after its signal channel closed, so that the next
+// connect builds a new connection and a new watch.
+func (n *networkManagerSyncer) disconnect(manager gonetworkmanager.NetworkManager) {
+	n.connectLock.Lock()
+	defer n.connectLock.Unlock()
+	if n.manager == manager {
+		n.manager = nil
+	}
+}
+
+// reconnect connects to NetworkManager again after the system bus closed, with
+// an exponential backoff, so that the watch comes back once the bus and
+// NetworkManager do, even if no ProviderNetwork setup calls SetManaged. It
+// stops once a connection (its own or one made by SetManaged) is up.
+func (n *networkManagerSyncer) reconnect() {
+	delay := n.reconnectMin
+	for {
+		select {
+		case <-n.done:
+			return
+		case <-time.After(delay):
+		}
+		_, err := n.connect()
+		if err == nil {
+			klog.Info("connected to NetworkManager again; watching IP configuration changes")
+			return
+		}
+		delay = min(2*delay, n.reconnectMax)
+		klog.V(3).Infof("connecting to NetworkManager again failed, retrying in %v: %v", delay, err)
+	}
 }
 
 func connectNetworkManager() (gonetworkmanager.NetworkManager, error) {
@@ -111,19 +154,26 @@ func (n *networkManagerSyncer) Run(handler func(nic, bridge string, delNonExiste
 		}
 	}()
 
-	if err := n.connect(); err != nil {
+	if _, err := n.connect(); err != nil {
 		klog.Warningf("%v; ProviderNetwork setup on this node retries the connection", err)
 	}
 }
 
 // watch queues the devices whose IP configuration NetworkManager changes.
-func (n *networkManagerSyncer) watch() {
+func (n *networkManagerSyncer) watch(manager gonetworkmanager.NetworkManager) {
 	go func() {
-		ch := n.manager.Subscribe()
-		defer n.manager.Unsubscribe()
+		ch := manager.Subscribe()
+		defer manager.Unsubscribe()
 
 		for {
-			event := <-ch
+			event, ok := <-ch
+			if !ok {
+				// The system bus connection dropped and closed the channel.
+				klog.Warning("the system bus closed the NetworkManager signal channel; connecting to NetworkManager again")
+				n.disconnect(manager)
+				go n.reconnect()
+				return
+			}
 			if event.Name != nmIP4ConfigInterfacePropertiesChanged &&
 				event.Name != nmIP6ConfigInterfacePropertiesChanged {
 				continue
@@ -134,7 +184,7 @@ func (n *networkManagerSyncer) watch() {
 				continue
 			}
 
-			devices, err := n.manager.GetDevices()
+			devices, err := manager.GetDevices()
 			if err != nil {
 				klog.Errorf("failed to get NetworkManager devices: %v", err)
 				continue
@@ -241,7 +291,8 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 	if !n.enabled {
 		return nil
 	}
-	if err := n.connect(); err != nil {
+	manager, err := n.connect()
+	if err != nil {
 		return err
 	}
 
@@ -251,7 +302,7 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 		return err
 	}
 
-	device, err := n.manager.GetDeviceByIpIface(name)
+	device, err := manager.GetDeviceByIpIface(name)
 	if err != nil {
 		klog.Errorf("failed to get device by IP iface %q: %v", name, err)
 		return err
@@ -277,7 +328,7 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 				continue
 			}
 
-			d, err := n.manager.GetDeviceByIpIface(l.Attrs().Name)
+			d, err := manager.GetDeviceByIpIface(l.Attrs().Name)
 			if err != nil {
 				klog.Errorf("failed to get device by IP iface %q: %v", l.Attrs().Name, err)
 				return err
@@ -294,7 +345,7 @@ func (n *networkManagerSyncer) SetManaged(name string, managed bool) error {
 			}
 		}
 
-		version, err := n.manager.GetPropertyVersion()
+		version, err := manager.GetPropertyVersion()
 		if err != nil {
 			klog.Errorf("failed to get NetworkManager version: %v", err)
 			return err
