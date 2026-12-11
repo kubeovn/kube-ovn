@@ -15,6 +15,7 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
@@ -82,6 +83,10 @@ func TestVpcEgressGatewayConntrackStatus(t *testing.T) {
 	terminating := first.DeepCopy()
 	terminating.DeletionTimestamp = new(metav1.Now())
 	pods := []*corev1.Pod{first, second, terminating}
+	for _, pod := range pods {
+		_, err := util.TrimPodForController(pod)
+		require.NoError(t, err)
+	}
 
 	peerReady := func(pod *corev1.Pod) bool { return pod.Name == "first" }
 	status, reason, _ := vpcEgressGatewayConntrackStatus(2, pods, peerReady)
