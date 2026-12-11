@@ -8,10 +8,19 @@ vrf vrf-vpn
 exit-vrf
 {{- end }}
 
+{{- if .HasReturnPrefixes }}
+{{- range .ReturnPrefixesIPv4 }}
+ip prefix-list VEG-RETURN-V4 permit {{ . }}
+{{- end }}
+{{- range .ReturnPrefixesIPv6 }}
+ipv6 prefix-list VEG-RETURN-V6 permit {{ . }}
+{{- end }}
+{{- end }}
+
 router bgp {{ .LocalASN }}
   no bgp ebgp-requires-policy
   no bgp network import-check
-{{- if .EnableEVPN }}
+{{- if or .EnableEVPN .HasReturnPrefixes }}
   no bgp default ipv4-unicast
 {{- end }}
   bgp router-id {{ .RouterID }}
@@ -47,6 +56,31 @@ router bgp {{ .LocalASN }}
     advertise-all-vni
     advertise-svi-ip
   exit-address-family
+{{- else if .HasReturnPrefixes }}
+{{- if .ReturnPrefixesIPv4 }}
+
+  address-family ipv4 unicast
+{{- range .ReturnPrefixesIPv4 }}
+    network {{ . }}
+{{- end }}
+{{- range .NeighboursForFamily 4 }}
+    neighbor {{ . }} activate
+    neighbor {{ . }} prefix-list VEG-RETURN-V4 out
+{{- end }}
+  exit-address-family
+{{- end }}
+{{- if .ReturnPrefixesIPv6 }}
+
+  address-family ipv6 unicast
+{{- range .ReturnPrefixesIPv6 }}
+    network {{ . }}
+{{- end }}
+{{- range .NeighboursForFamily 6 }}
+    neighbor {{ . }} activate
+    neighbor {{ . }} prefix-list VEG-RETURN-V6 out
+{{- end }}
+  exit-address-family
+{{- end }}
 {{- else }}
 
   address-family ipv4 unicast

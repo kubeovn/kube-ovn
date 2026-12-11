@@ -823,7 +823,7 @@ func TestReconcileNatGatewayPolicies(t *testing.T) {
 func TestGenNatGwConntrackdContainer(t *testing.T) {
 	image := "kubeovn/vpc-nat-gateway:v1.12.0"
 
-	container := genNatGwConntrackdContainer(image, "239.1.2.3", 3780)
+	container := genGatewayConntrackdContainer(image, "239.1.2.3", 3780)
 
 	assert.Equal(t, "conntrackd", container.Name)
 	assert.Equal(t, image, container.Image, "conntrackd ships in the NAT gateway image")

@@ -33,31 +33,17 @@ var (
 	gwResourceEphemeralStorage = resource.MustParse("1Gi")
 )
 
-// natGwConntrackSyncInterface is the NAT gateway interface attached to the gateway subnet, the
+// gatewayConntrackSyncInterface is the gateway interface attached to the gateway subnet, the
 // only network every replica of a gateway shares. Conntrack entries are synchronized over it.
-const natGwConntrackSyncInterface = "eth0"
+const (
+	gatewayConntrackSyncInterface  = "eth0"
+	gatewayConntrackdContainerName = "conntrackd"
+)
 
-// genNatGwConntrackdContainer creates a conntrackd container for HA NAT gateways. The daemon
-// multicasts the conntrack entries of its own Pod to the other replicas and writes the entries it
-// receives straight into the kernel table, so that any replica can translate a flow NATed by
-// another one.
-//
-// Only the IPv4 TCP, UDP and ICMP entries are synchronized, over an IPv4 channel: these are the
-// flows the gateway translates.
-//
-// The container shares the Pod network namespace, and therefore the conntrack table, with the
-// vpc-nat-gw container. It runs from the NAT gateway image, which is the one shipping
-// conntrack-tools.
-//
-// Parameters:
-//   - image: NAT gateway container image
-//   - group: IPv4 multicast group used to synchronize entries
-//   - port: UDP port used to synchronize entries
-//
-// Returns a container specification ready to be added to a pod template.
-func genNatGwConntrackdContainer(image, group string, port int32) corev1.Container {
+// genGatewayConntrackdContainer runs conntrackd in the gateway Pod network namespace.
+func genGatewayConntrackdContainer(image, group string, port int32) corev1.Container {
 	return corev1.Container{
-		Name:            "conntrackd",
+		Name:            gatewayConntrackdContainerName,
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Command:         []string{"bash", "/kube-ovn/start-conntrackd.sh"},
@@ -76,7 +62,7 @@ func genNatGwConntrackdContainer(image, group string, port int32) corev1.Contain
 			},
 			{
 				Name:  "CONNTRACK_SYNC_INTERFACE",
-				Value: natGwConntrackSyncInterface,
+				Value: gatewayConntrackSyncInterface,
 			},
 			{
 				Name:  "CONNTRACK_SYNC_GROUP",
@@ -766,4 +752,18 @@ func (c *Controller) reconcileNatGatewayStandbyPolicies(
 		return fmt.Errorf("OVN NB table provider is nil for NAT gateway %q", gwName)
 	}
 	return reconcileNatGatewayStandbyPolicies(gatewayTableClient{c}, gwName, lrName, af, bfdIDs, internalCIDRs, standbyNextHops, externalIDs)
+}
+
+// gatewayContainerReady returns true if the named container of a gateway Pod passes its
+// readiness probe.
+func gatewayContainerReady(pod *corev1.Pod, name string) bool {
+	if pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == name {
+			return status.Ready
+		}
+	}
+	return false
 }

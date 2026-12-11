@@ -216,6 +216,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kubeovnv1.VpcEgressGatewayConntrackLogRateLimitApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VpcEgressGatewayConntrackObservability"):
 		return &kubeovnv1.VpcEgressGatewayConntrackObservabilityApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("VpcEgressGatewayConntrackSyncConfig"):
+		return &kubeovnv1.VpcEgressGatewayConntrackSyncConfigApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VpcEgressGatewayConntrackTupleFilter"):
 		return &kubeovnv1.VpcEgressGatewayConntrackTupleFilterApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VpcEgressGatewayNodeSelector"):

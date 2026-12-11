@@ -1,0 +1,48 @@
+# ActiveActive conntrack synchronization for VPC Egress Gateway
+
+Set `spec.conntrackSync.enabled` to replicate forwarding state across replicas of an
+L3 BGP VPC Egress Gateway. Each active replica has its own internal and external
+addresses. OVN continues to select egress next hops, and every replica advertises
+the configured non-SNAT source prefixes as return routes. Configure multipath on
+the upstream router if it should use more than one return next hop.
+
+```yaml
+apiVersion: kubeovn.io/v1
+kind: VpcEgressGateway
+metadata:
+  name: routed-egress
+  namespace: tenant-a
+spec:
+  replicas: 2
+  internalSubnet: tenant-a-gateway
+  externalSubnet: underlay
+  bgpConf: upstream-routers
+  policies:
+    - snat: false
+      subnets:
+        - tenant-a-workloads
+  conntrackSync:
+    enabled: true
+```
+
+Use two or more replicas with an IPv4 or dual-stack internal gateway subnet. The
+internal network must carry IPv4 multicast between gateway Pods, including across
+nodes. Allow the group and UDP port on that network, and enable multicast
+forwarding or snooping on the CNI and underlay where required. Restrict access to
+the internal gateway network to trusted workloads because conntrackd multicast is
+unauthenticated. The default group is derived from the gateway UID, and the
+default UDP port is 3780. When setting `multicastGroup` or `port` explicitly,
+choose a pair that is unique among all gateways on the internal network.
+
+Each source address family requires an internal and external gateway and an
+upstream BGP neighbour of the same family. FRR exports the CIDRs from the policies
+and the CIDRs of referenced subnets. SNAT policies, selectors, and EVPN are
+unsupported with this option.
+
+The sidecar replicates IPv4 and IPv6 TCP, UDP, and ICMP conntrack entries. New
+replicas request a copy of the peers' state after startup. Replication is
+best-effort, so a route can converge before the replica receives a flow entry.
+The `ConntrackSyncReady` condition reports whether conntrackd is running and each
+replica has recently received multicast traffic from a peer. It does not attest
+to a complete conntrack table or probe BGP convergence. A multicast outage
+degrades state synchronization while the gateway continues forwarding traffic.

@@ -34,6 +34,8 @@ type VpcEgressGatewaySpecApplyConfiguration struct {
 	// optional EVPN configuration name
 	// it references a cluster-scoped EvpnConf resource
 	EvpnConf *string `json:"evpnConf,omitempty"`
+	// Optional best-effort conntrack synchronization for ActiveActive L3 BGP gateways.
+	ConntrackSync *VpcEgressGatewayConntrackSyncConfigApplyConfiguration `json:"conntrackSync,omitempty"`
 	// workload replicas
 	Replicas *int32 `json:"replicas,omitempty"`
 	// optional name prefix used to generate the workload
@@ -123,6 +125,14 @@ func (b *VpcEgressGatewaySpecApplyConfiguration) WithBgpConf(value string) *VpcE
 // If called multiple times, the EvpnConf field is set to the value of the last call.
 func (b *VpcEgressGatewaySpecApplyConfiguration) WithEvpnConf(value string) *VpcEgressGatewaySpecApplyConfiguration {
 	b.EvpnConf = &value
+	return b
+}
+
+// WithConntrackSync sets the ConntrackSync field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ConntrackSync field is set to the value of the last call.
+func (b *VpcEgressGatewaySpecApplyConfiguration) WithConntrackSync(value *VpcEgressGatewayConntrackSyncConfigApplyConfiguration) *VpcEgressGatewaySpecApplyConfiguration {
+	b.ConntrackSync = value
 	return b
 }
 
