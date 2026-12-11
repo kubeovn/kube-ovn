@@ -34,7 +34,7 @@ def neighborSolicitation(target, source="2001:db8:1::1", port="localnet.ext",
 
 def createTopology(nb, sb):
     sb("chassis-add", "gw", "geneve", "192.0.2.10", "--",
-       "set", "Chassis", "gw", "other_config:vip-request-localnet=true")
+       "set", "Chassis", "gw", "other_config:vip-request-localnet-v2=true")
     nb("ls-add", "ext", "--", "lsp-add", "ext", "localnet.ext", "--",
        "lsp-set-type", "localnet.ext", "localnet", "--",
        "lsp-set-addresses", "localnet.ext", "unknown", "--",
@@ -218,11 +218,10 @@ def checkVirtualChassisCompatibility(nb, sb, trace):
     packet = arp(address, "192.0.2.40", "requester", "00:00:00:00:04:04")
     addVirtualPort(nb, "compat", address, "parent")
 
-    for supported in (True, False, True):
-        if supported:
-            sb("set", "Chassis", "gw", "other_config:vip-request-localnet=true")
-        else:
-            sb("remove", "Chassis", "gw", "other_config", "vip-request-localnet")
+    for feature in ("vip-request-localnet-v2", "vip-request-localnet", "vip-request-localnet-v2"):
+        sb("clear", "Chassis", "gw", "other_config")
+        sb("set", "Chassis", "gw", f"other_config:{feature}=true")
+        supported = feature == "vip-request-localnet-v2"
         nb("--wait=sb", "sync")
         output = trace(packet)
         usesUnknownGroup = 'outport = "_MC_unknown";' in output

@@ -13,10 +13,10 @@ Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
 
 diff --git a/controller/chassis.c b/controller/chassis.c
-index 426b99b..8dd37f1 100644
+index b82683064..67c110590 100644
 --- a/controller/chassis.c
 +++ b/controller/chassis.c
-@@ -428,6 +428,7 @@ chassis_build_other_config(const struct ovs_chassis_cfg *ovs_cfg,
+@@ -424,6 +424,7 @@ chassis_build_other_config(const struct ovs_chassis_cfg *ovs_cfg,
      smap_replace(config, OVN_FEATURE_CT_LABEL_FLUSH,
                   ovs_cfg->ct_label_flush ? "true" :"false");
      smap_replace(config, OVN_FEATURE_CT_STATE_SAVE, "true");
@@ -24,7 +24,7 @@ index 426b99b..8dd37f1 100644
  }
 
  /*
-@@ -613,6 +614,11 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
+@@ -592,6 +593,11 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
          return true;
      }
 
@@ -36,7 +36,7 @@ index 426b99b..8dd37f1 100644
      if (!smap_get_bool(&chassis_rec->other_config, OVN_FEATURE_CT_STATE_SAVE,
                         false)) {
          return true;
-@@ -803,6 +809,7 @@ update_supported_sset(struct sset *supported)
+@@ -779,6 +785,7 @@ update_supported_sset(struct sset *supported)
      sset_add(supported, OVN_FEATURE_CT_NEXT_ZONE);
      sset_add(supported, OVN_FEATURE_CT_LABEL_FLUSH);
      sset_add(supported, OVN_FEATURE_CT_STATE_SAVE);
@@ -45,31 +45,35 @@ index 426b99b..8dd37f1 100644
 
  static void
 diff --git a/controller/physical.c b/controller/physical.c
-index 7975515..76ae6a3 100644
+index 75ab1c4ec..f8a10618c 100644
 --- a/controller/physical.c
 +++ b/controller/physical.c
-@@ -2566,6 +2566,35 @@ consider_port_binding(const struct physical_ctx *ctx,
-         if (type == LP_LOCALNET) {
-             put_replace_router_port_mac_flows(ctx, binding, ofpacts_p,
-                                               ofport, flow_table);
+@@ -2441,6 +2441,42 @@ consider_port_binding(const struct physical_ctx *ctx,
+
+     bool is_nf = smap_get_bool(&binding->options, "is-nf", false);
+
++    if (type == LP_LOCALNET) {
++        /* A discovery copy addressed to localnet must use this patch port.
++         * Match it before the broader rule for copies addressed to parents. */
++        match_outport_dp_and_port_keys(&match, dp_key, port_key);
++        match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
++                             MLF_VIP_REQUEST, MLF_VIP_REQUEST);
++        ofpbuf_clear(ofpacts_p);
++        if (ofport && !ctx->always_tunnel) {
++            put_resubmit(OFTABLE_LOCAL_OUTPUT, ofpacts_p);
++        } else {
++            put_drop(&ctx->debug, OFTABLE_REMOTE_OUTPUT, ofpacts_p);
++        }
++        ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 152,
++                        binding->header_.uuid.parts[0],
++                        &match, ofpacts_p, &binding->header_.uuid);
 +
-+            /* Use the explicit localnet copy to reach remote parents
-+             * unless always_tunnel is set.  A physical ingress copy has
-+             * already been flooded on the wire, so keep it local. */
-+            uint32_t flags = MLF_LOCAL_ONLY_IF_LOCALNET;
++        if (ofport) {
++            /* With an uplink, the localnet copy reaches remote parents.
++             * In always-tunnel mode only copies from the wire stay local. */
++            uint32_t flags = MLF_VIP_REQUEST;
 +            if (ctx->always_tunnel) {
 +                flags |= MLF_LOCALNET;
-+
-+                /* The parent copies use tunnels instead of this uplink. */
-+                match_outport_dp_and_port_keys(&match, dp_key, port_key);
-+                match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
-+                                     MLF_REQUIRE_LOCALNET,
-+                                     MLF_REQUIRE_LOCALNET);
-+                ofpbuf_clear(ofpacts_p);
-+                put_drop(&ctx->debug, OFTABLE_REMOTE_OUTPUT, ofpacts_p);
-+                ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 151,
-+                                binding->header_.uuid.parts[0],
-+                                &match, ofpacts_p, &binding->header_.uuid);
 +            }
 +            match_init_catchall(&match);
 +            match_set_metadata(&match, htonll(dp_key));
@@ -79,65 +83,45 @@ index 7975515..76ae6a3 100644
 +            put_load(1, MFF_LOG_FLAGS, MLF_LOCAL_ONLY_BIT, 1, ofpacts_p);
 +            put_resubmit(OFTABLE_LOCAL_OUTPUT, ofpacts_p);
 +            ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 151,
-+                            binding->header_.uuid.parts[0], &match,
-+                            ofpacts_p, &binding->header_.uuid);
-         }
-
-         /* Table 46, priority 160.
-@@ -2699,6 +2728,19 @@ consider_port_binding(const struct physical_ctx *ctx,
-                         binding->header_.uuid.parts[0],
-                         &match, ofpacts_p, &binding->header_.uuid);
-
-+        if (type == LP_LOCALNET) {
-+            /* This localnet has no patch port.  Its discovery copy must
-+             * not be redirected to a different localnet on the switch. */
-+            ofpbuf_clear(ofpacts_p);
-+            match_outport_dp_and_port_keys(&match, dp_key, port_key);
-+            match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
-+                                 MLF_REQUIRE_LOCALNET, MLF_REQUIRE_LOCALNET);
-+            put_drop(&ctx->debug, OFTABLE_LOCAL_OUTPUT, ofpacts_p);
-+            ofctrl_add_flow(flow_table, OFTABLE_LOCAL_OUTPUT, 110,
 +                            binding->header_.uuid.parts[0],
 +                            &match, ofpacts_p, &binding->header_.uuid);
 +        }
++    }
 +
-         enforce_tunneling_for_multichassis_ports(ld, binding, type,
-                                                  ctx, flow_table);
-
+     /* Determine how the port is accessed. */
+     enum access_type access_type = PORT_LOCAL;
+     if (!ofport) {
 diff --git a/include/ovn/features.h b/include/ovn/features.h
-index 3caeaea..c7a4c10 100644
+index 7207da67f..3bbee2080 100644
 --- a/include/ovn/features.h
 +++ b/include/ovn/features.h
-@@ -30,6 +30,7 @@
+@@ -27,6 +27,8 @@
  #define OVN_FEATURE_CT_NEXT_ZONE "ct-next-zone"
  #define OVN_FEATURE_CT_LABEL_FLUSH "ct-label-flush"
  #define OVN_FEATURE_CT_STATE_SAVE "ct-state-save"
-+#define OVN_FEATURE_VIP_REQUEST_LOCALNET "vip-request-localnet"
++/* The 26.03 implementation uses different logical flag bits. */
++#define OVN_FEATURE_VIP_REQUEST_LOCALNET "vip-request-localnet-v2"
 
- /* DEPRACATED: The following features can be removed
+ /* DEPRECATED: The following features can be removed
   * after the next LTS version release. */
 diff --git a/include/ovn/logical-fields.h b/include/ovn/logical-fields.h
-index 3c0fb22..17c19b0 100644
+index e95dee316..10dbd11b2 100644
 --- a/include/ovn/logical-fields.h
 +++ b/include/ovn/logical-fields.h
-@@ -149,6 +149,8 @@ enum mff_log_flags_bits {
-     MLF_IGMP_IGMP_SNOOP_INJECT_BIT = 22,
-     MLF_PKT_SAMPLED_BIT = 23,
+@@ -141,6 +141,7 @@ enum mff_log_flags_bits {
      MLF_RECIRC_BIT = 24,
-+    MLF_LOCAL_ONLY_IF_LOCALNET_BIT = 25,
-+    MLF_REQUIRE_LOCALNET_BIT = 26,
+     MLF_EVPN_LOOKUP_BIT = 25,
+     MLF_POST_NF_LOOP_BACK_BIT = 26,
++    MLF_VIP_REQUEST_BIT = 27,
      MLF_NETWORK_ID_START_BIT = 28,
      MLF_NETWORK_ID_END_BIT = 31,
  };
-@@ -225,6 +227,12 @@ enum mff_log_flags {
-     /* Indicate the packet has been processed by LOCAL table once before. */
-     MLF_RECIRC = (1 << MLF_RECIRC_BIT),
+@@ -223,6 +224,9 @@ enum mff_log_flags {
+     /* Set on a post-NF packet going back to the original ingress port. */
+     MLF_POST_NF_LOOP_BACK = (1 << MLF_POST_NF_LOOP_BACK_BIT),
 
-+    /* An explicit localnet copy carries this packet to remote chassis. */
-+    MLF_LOCAL_ONLY_IF_LOCALNET = (1 << MLF_LOCAL_ONLY_IF_LOCALNET_BIT),
-+
-+    /* This output must use the requested localnet port. */
-+    MLF_REQUIRE_LOCALNET = (1 << MLF_REQUIRE_LOCALNET_BIT),
++    /* Neighbor discovery copy to a VIP parent or a specific localnet. */
++    MLF_VIP_REQUEST = (1 << MLF_VIP_REQUEST_BIT),
 +
      /* Assign network ID to packet to choose correct network for snat when
       * lb_force_snat_ip=router_ip. */

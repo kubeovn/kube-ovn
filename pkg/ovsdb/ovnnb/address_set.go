@@ -11,4 +11,5 @@ type AddressSet struct {
 	Addresses   []string          `ovsdb:"addresses"`
 	ExternalIDs map[string]string `ovsdb:"external_ids"`
 	Name        string            `ovsdb:"name"`
+	Options     map[string]string `ovsdb:"options"`
 }
