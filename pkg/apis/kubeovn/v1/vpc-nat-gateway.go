@@ -76,8 +76,14 @@ type VpcBgpSpeaker struct {
 	// Whether to enable BGP speaker
 	Enabled bool `json:"enabled"`
 	// BGP ASN
+	// +kubebuilder:validation:Format=int64
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=4294967295
 	ASN uint32 `json:"asn"`
 	// BGP remote ASN
+	// +kubebuilder:validation:Format=int64
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=4294967295
 	RemoteASN uint32 `json:"remoteAsn"`
 	// BGP neighbors
 	Neighbors []string `json:"neighbors"`
@@ -106,7 +112,7 @@ type VpcNatGatewayStatus struct {
 }
 
 type Route struct {
-	// Route CIDR
+	// Route CIDR or a single IP address for a host route
 	CIDR string `json:"cidr"`
 	// Next hop IP
 	NextHopIP string `json:"nextHopIP"`

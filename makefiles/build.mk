@@ -31,7 +31,7 @@ gen-crd:
 
 .PHONY: verify-crd
 verify-crd: gen-crd
-	@if ! git diff --exit-code charts/kube-ovn/templates/kube-ovn-crd.yaml dist/images/install.sh >/dev/null; then echo "Error: CRDs are out of sync. Please run 'make gen-crd' and commit the changes."; exit 1; fi
+	@if ! git diff --exit-code charts/kube-ovn/templates/kube-ovn-crd.yaml charts/kube-ovn-v2/crds/kube-ovn-crd.yaml dist/images/install.sh >/dev/null; then echo "Error: CRDs are out of sync. Please run 'make gen-crd' and commit the changes."; exit 1; fi
 	@echo "CRDs are up to date."
 
 .PHONY: build-go
