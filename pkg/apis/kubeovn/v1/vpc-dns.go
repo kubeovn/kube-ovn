@@ -31,8 +31,8 @@ type VpcDns struct {
 }
 
 type VpcDNSSpec struct {
-	// Number of DNS server replicas (1-3)
-	// +kubebuilder:validation:Minimum=1
+	// Number of DNS server replicas (1-3). Zero uses the deployment template default.
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=3
 	Replicas int32 `json:"replicas,omitempty"`
 	// VPC name for the DNS service. This field is immutable after creation.

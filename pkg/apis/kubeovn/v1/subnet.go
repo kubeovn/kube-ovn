@@ -68,8 +68,8 @@ type SubnetSpec struct {
 	Default bool `json:"default"`
 	// VPC name for the subnet. Immutable after creation.
 	Vpc string `json:"vpc,omitempty"`
-	// Network protocol (IPv4, IPv6, Dual, or Mac). Immutable after creation.
-	// +kubebuilder:validation:Enum=IPv4;IPv6;Dual;Mac
+	// Network protocol (IPv4, IPv6, Dual, or Mac). When unset, the controller derives it from the subnet.
+	// +kubebuilder:validation:Enum="";IPv4;IPv6;Dual;Mac
 	Protocol string `json:"protocol,omitempty"`
 	// List of namespaces associated with this subnet.
 	Namespaces []string `json:"namespaces,omitempty"`
@@ -186,7 +186,7 @@ type ACL struct {
 	// +kubebuilder:validation:Maximum=32767
 	Priority int    `json:"priority,omitempty"`
 	Match    string `json:"match,omitempty"`
-	// +kubebuilder:validation:Enum=allow-related;allow-stateless;allow;drop;reject
+	// +kubebuilder:validation:Enum=allow-related;allow-stateless;allow;drop;reject;pass
 	Action string `json:"action,omitempty"`
 }
 

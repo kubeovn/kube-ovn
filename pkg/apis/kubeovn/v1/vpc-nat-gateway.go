@@ -273,8 +273,7 @@ type VpcNatWorkload struct {
 }
 
 type Route struct {
-	// Route CIDR
-	// +kubebuilder:validation:Format=cidr
+	// Route CIDR or a single IP address for a host route
 	CIDR string `json:"cidr"`
 	// Next hop IP
 	NextHopIP string `json:"nextHopIP"`

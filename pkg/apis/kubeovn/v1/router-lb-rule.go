@@ -31,14 +31,17 @@ type RouterLBRule struct {
 	Status RouterLBRuleStatus `json:"status"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.endpoints) || size(self.endpoints) == 0 || !has(self.ports) || self.ports.all(p, has(p.targetPort) && p.targetPort > 0)",message="targetPort must be specified for all ports when using static endpoints"
 type RouterLBRuleSpec struct {
-	OvnEip          string             `json:"ovnEip"`
-	Vpc             string             `json:"vpc"`
-	Namespace       string             `json:"namespace"`
-	Selector        []string           `json:"selector"`
-	Endpoints       []string           `json:"endpoints"`
-	SessionAffinity string             `json:"sessionAffinity,omitempty"`
-	Ports           []RouterLBRulePort `json:"ports"`
+	OvnEip          string   `json:"ovnEip"`
+	Vpc             string   `json:"vpc"`
+	Namespace       string   `json:"namespace"`
+	Selector        []string `json:"selector"`
+	Endpoints       []string `json:"endpoints"`
+	SessionAffinity string   `json:"sessionAffinity,omitempty"`
+	// Bounded for the static endpoint CEL rule.
+	// +kubebuilder:validation:MaxItems=200000
+	Ports []RouterLBRulePort `json:"ports"`
 }
 
 type RouterLBRulePort struct {
@@ -47,7 +50,8 @@ type RouterLBRulePort struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port"`
-	// +kubebuilder:validation:Minimum=1
+	// Target port number (1-65535). Zero uses the service port for selector-based backends.
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=65535
 	TargetPort int32  `json:"targetPort,omitempty"`
 	Protocol   string `json:"protocol"`

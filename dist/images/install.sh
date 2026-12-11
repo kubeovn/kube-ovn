@@ -2767,6 +2767,7 @@ spec:
               ovnEip:
                 type: string
               ports:
+                description: Bounded for the static endpoint CEL rule.
                 items:
                   properties:
                     name:
@@ -2779,13 +2780,16 @@ spec:
                     protocol:
                       type: string
                     targetPort:
+                      description: Target port number (1-65535). Zero uses the service
+                        port for selector-based backends.
                       format: int32
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                   required:
                   - port
                   type: object
+                maxItems: 200000
                 type: array
               selector:
                 items:
@@ -2796,6 +2800,11 @@ spec:
               vpc:
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: targetPort must be specified for all ports when using static
+                endpoints
+              rule: '!has(self.endpoints) || size(self.endpoints) == 0 || !has(self.ports)
+                || self.ports.all(p, has(p.targetPort) && p.targetPort > 0)'
           status:
             properties:
               conditions:
@@ -2890,7 +2899,9 @@ spec:
                 description: Allow traffic between pods in the same security group
                 type: boolean
               egressRules:
-                description: Egress traffic rules for the security group
+                description: |-
+                  Egress traffic rules for the security group
+                  Bounded for the per-rule CEL cost estimate.
                 items:
                   properties:
                     ipVersion:
@@ -2945,10 +2956,27 @@ spec:
                       maximum: 65535
                       minimum: 1
                       type: integer
+                  required:
+                  - priority
                   type: object
+                  x-kubernetes-validations:
+                  - message: TCP and UDP rules require an ordered portRangeMin and
+                      portRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
+                      <= self.portRangeMax)'
+                  - message: TCP and UDP rules with a localAddress require an ordered
+                      sourcePortRangeMin and sourcePortRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || !has(self.localAddress) || size(self.localAddress) == 0 ||
+                      (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
+                      && self.sourcePortRangeMin <= self.sourcePortRangeMax)'
+                maxItems: 65535
                 type: array
               ingressRules:
-                description: Ingress traffic rules for the security group
+                description: |-
+                  Ingress traffic rules for the security group
+                  Bounded for the per-rule CEL cost estimate.
                 items:
                   properties:
                     ipVersion:
@@ -3003,7 +3031,22 @@ spec:
                       maximum: 65535
                       minimum: 1
                       type: integer
+                  required:
+                  - priority
                   type: object
+                  x-kubernetes-validations:
+                  - message: TCP and UDP rules require an ordered portRangeMin and
+                      portRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
+                      <= self.portRangeMax)'
+                  - message: TCP and UDP rules with a localAddress require an ordered
+                      sourcePortRangeMin and sourcePortRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || !has(self.localAddress) || size(self.localAddress) == 0 ||
+                      (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
+                      && self.sourcePortRangeMin <= self.sourcePortRangeMax)'
+                maxItems: 65535
                 type: array
               tier:
                 description: ACL tier to which the rules are added
@@ -3140,6 +3183,7 @@ spec:
                       - allow
                       - drop
                       - reject
+                      - pass
                       type: string
                     direction:
                       enum:
@@ -3382,9 +3426,10 @@ spec:
                 description: Whether the subnet is private.
                 type: boolean
               protocol:
-                description: Network protocol (IPv4, IPv6, Dual, or Mac). Immutable
-                  after creation.
+                description: Network protocol (IPv4, IPv6, Dual, or Mac). When unset,
+                  the controller derives it from the subnet.
                 enum:
+                - ""
                 - IPv4
                 - IPv6
                 - Dual
@@ -3596,6 +3641,7 @@ spec:
               namespace:
                 type: string
               ports:
+                description: Bounded for the static endpoint CEL rule.
                 items:
                   properties:
                     name:
@@ -3611,14 +3657,16 @@ spec:
                       description: Protocol (TCP or UDP)
                       type: string
                     targetPort:
-                      description: Target port number (1-65535)
+                      description: Target port number (1-65535). Zero uses the service
+                        port for selector-based backends.
                       format: int32
                       maximum: 65535
-                      minimum: 1
+                      minimum: 0
                       type: integer
                   required:
                   - port
                   type: object
+                maxItems: 200000
                 type: array
               selector:
                 items:
@@ -3629,6 +3677,11 @@ spec:
               vip:
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: targetPort must be specified for all ports when using static
+                endpoints
+              rule: '!has(self.endpoints) || size(self.endpoints) == 0 || !has(self.ports)
+                || self.ports.all(p, has(p.targetPort) && p.targetPort > 0)'
           status:
             properties:
               conditions:
@@ -4020,10 +4073,11 @@ spec:
                 description: CoreDNS corefile configuration
                 type: string
               replicas:
-                description: Number of DNS server replicas (1-3)
+                description: Number of DNS server replicas (1-3). Zero uses the deployment
+                  template default.
                 format: int32
                 maximum: 3
-                minimum: 1
+                minimum: 0
                 type: integer
               subnet:
                 description: Subnet name for the DNS service. This field is immutable
@@ -6491,8 +6545,11 @@ spec:
                 items:
                   properties:
                     cidr:
-                      description: Route CIDR
-                      format: cidr
+                      anyOf:
+                      - format: ipv4
+                      - format: ipv6
+                      - format: cidr
+                      description: Route CIDR or a single IP address for a host route
                       type: string
                     nextHopIP:
                       description: Next hop IP
@@ -7696,13 +7753,8 @@ spec:
                     description: Enable BFD port
                     type: boolean
                   ip:
-                    anyOf:
-                    - pattern: ^$
-                    - pattern: ^(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])$
-                    - pattern: ^((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))$
-                    - pattern: ^(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]),((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))$
-                    - pattern: ^((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:))),(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])$
                     description: ip address(es) of the BFD port
+                    pattern: ^$|^\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*(?:,\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|((([0-9A-Fa-f]{1,4}:){7}([0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){6}(:[0-9A-Fa-f]{1,4}|:))|(([0-9A-Fa-f]{1,4}:){5}(((:[0-9A-Fa-f]{1,4}){1,2})|:))|(([0-9A-Fa-f]{1,4}:){4}(((:[0-9A-Fa-f]{1,4}){1,3})|:))|(([0-9A-Fa-f]{1,4}:){3}(((:[0-9A-Fa-f]{1,4}){1,4})|:))|(([0-9A-Fa-f]{1,4}:){2}(((:[0-9A-Fa-f]{1,4}){1,5})|:))|(([0-9A-Fa-f]{1,4}:){1}(((:[0-9A-Fa-f]{1,4}){1,6})|:))|(:(((:[0-9A-Fa-f]{1,4}){1,7})|:)))(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*)*$
                     type: string
                   nodeSelector:
                     description: |-

@@ -70,8 +70,12 @@ type SecurityGroup struct {
 
 type SecurityGroupSpec struct {
 	// Ingress traffic rules for the security group
+	// Bounded for the per-rule CEL cost estimate.
+	// +kubebuilder:validation:MaxItems=65535
 	IngressRules []SecurityGroupRule `json:"ingressRules,omitempty"`
 	// Egress traffic rules for the security group
+	// Bounded for the per-rule CEL cost estimate.
+	// +kubebuilder:validation:MaxItems=65535
 	EgressRules []SecurityGroupRule `json:"egressRules,omitempty"`
 	// Allow traffic between pods in the same security group
 	AllowSameGroupTraffic bool `json:"allowSameGroupTraffic,omitempty"`
@@ -81,6 +85,8 @@ type SecurityGroupSpec struct {
 	Tier int `json:"tier,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin <= self.portRangeMax)",message="TCP and UDP rules require an ordered portRangeMin and portRangeMax"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || !has(self.localAddress) || size(self.localAddress) == 0 || (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax) && self.sourcePortRangeMin <= self.sourcePortRangeMax)",message="TCP and UDP rules with a localAddress require an ordered sourcePortRangeMin and sourcePortRangeMax"
 type SecurityGroupRule struct {
 	// IP version (IPv4 or IPv6)
 	IPVersion string `json:"ipVersion"`
@@ -88,6 +94,7 @@ type SecurityGroupRule struct {
 	// +kubebuilder:validation:Enum="";all;icmp;tcp;udp
 	Protocol SgProtocol `json:"protocol,omitempty"`
 	// Rule priority (1-16384)
+	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=16384
 	Priority int `json:"priority,omitempty"`
