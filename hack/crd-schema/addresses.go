@@ -33,6 +33,15 @@ func ipv6Pattern() string {
 	return "(?:" + strings.Join(patterns, "|") + ")"
 }
 
+func ipv4MappedPattern() string {
+	const zeroGroup = `(?:0{1,4}:)`
+	prefixes := []string{zeroGroup + "{5}", "::" + zeroGroup + "{0,4}"}
+	for left := 1; left <= 4; left++ {
+		prefixes = append(prefixes, fmt.Sprintf("%s{%d}:%s{0,%d}", zeroGroup, left, zeroGroup, 4-left))
+	}
+	return "(?:" + strings.Join(prefixes, "|") + `)[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|` + ipv4Pattern + ")"
+}
+
 // Use OpenAPI alternatives so the composite formats also work on Kubernetes
 // versions without the CEL IP and CIDR libraries.
 func addAddressValidations(validations map[string]map[string]map[string]any) {
@@ -45,16 +54,24 @@ func addAddressValidations(validations map[string]map[string]map[string]any) {
 	)
 	validations["ippools"] = map[string]map[string]any{"spec.ips[]": {"anyOf": ranges}}
 
-	dualStack := append(singleIP,
-		map[string]string{"pattern": "^" + ipv4Pattern + "," + ipv6 + "$"},
-		map[string]string{"pattern": "^" + ipv6 + "," + ipv4Pattern + "$"},
-	)
-	validations["vpc-egress-gateways"]["spec.externalIPs[]"] = map[string]any{"anyOf": dualStack}
-	validations["vpc-egress-gateways"]["spec.internalIPs[]"] = map[string]any{"anyOf": dualStack}
+	// IPAM classifies IPv4-mapped addresses as IPv4 when checking dual-stack pairs.
+	ipv4 := "(?:" + ipv4Pattern + "|" + ipv4MappedPattern() + ")"
+	dualStack := map[string]any{
+		"anyOf": append(singleIP,
+			map[string]string{"pattern": "^" + ipv4 + "," + ipv6 + "$"},
+			map[string]string{"pattern": "^" + ipv6 + "," + ipv4 + "$"},
+		),
+		"not": map[string]string{"pattern": "^" + ipv4 + "," + ipv4 + "$"},
+	}
+	validations["vpc-egress-gateways"]["spec.externalIPs[]"] = dualStack
+	validations["vpc-egress-gateways"]["spec.internalIPs[]"] = dualStack
 
 	withPrefix := `\s*(?:` + ipv4Pattern + `(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|` +
 		ipv6 + `(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*`
 	validations["vpcs"]["spec.bfdPort.ip"] = map[string]any{
-		"pattern": "^(?:" + withPrefix + "(?:," + withPrefix + ")*)?$",
+		"anyOf": []map[string]string{
+			{"format": "cidr"},
+			{"pattern": "^(?:" + withPrefix + "(?:," + withPrefix + ")*)?$"},
+		},
 	}
 }

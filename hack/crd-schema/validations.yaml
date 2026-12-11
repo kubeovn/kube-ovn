@@ -40,6 +40,8 @@ vpc-egress-gateways:
         values:
           minItems: 1
           maxItems: 1
+          items:
+            pattern: '^[+-]?[0-9]+$'
       required: [values]
   spec.nodeSelector[].matchFields[]:
     required: [key, operator, values]
