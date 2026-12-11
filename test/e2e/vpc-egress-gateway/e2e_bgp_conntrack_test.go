@@ -74,7 +74,7 @@ type conntrackTestFlow struct {
 func (flow conntrackTestFlow) insert(f *framework.Framework, podName string) {
 	ginkgo.GinkgoHelper()
 	_, _, err := framework.ExecCommandInContainer(f, f.Namespace.Name, podName, "conntrackd",
-		"conntrack", "-I", "-f", flow.family, "-p", "udp", "-s", flow.source, "-d", flow.destination,
+		"conntrack", "-I", "-p", "udp", "-s", flow.source, "-d", flow.destination,
 		"--sport", "45123", "--dport", "45124", "--reply-src", flow.destination, "--reply-dst", flow.source,
 		"--reply-port-src", "45124", "--reply-port-dst", "45123", "--timeout", "300")
 	framework.ExpectNoError(err)
