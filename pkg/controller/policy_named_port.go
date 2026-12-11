@@ -434,7 +434,7 @@ func (c *Controller) fetchNamedPortLSPs(namespace string, selector labels.Select
 			return nil, fmt.Errorf("failed to get pod networks: %w", err)
 		}
 		for _, podNet := range podNets {
-			if !isOvnSubnet(podNet.Subnet) || !netpolAppliesToProvider(podNet.ProviderName, providers) {
+			if !isOvnSubnet(podNet.Subnet) || !netpolAppliesToPodNet(podNet, providers) {
 				continue
 			}
 			if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {

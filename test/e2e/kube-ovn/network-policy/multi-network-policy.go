@@ -27,7 +27,7 @@ func isMultusInstalled(f *framework.Framework) bool {
 	return err == nil
 }
 
-var _ = framework.SerialDescribe("[group:network-policy]", func() {
+var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 	f := framework.NewDefaultFramework("multi-network-policy")
 
 	var podClient *framework.PodClient
@@ -130,20 +130,6 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		clientPod := framework.MakePod(namespaceName, clientPodName, clientLabels, annotations, f.KubeOVNImage, clientCmd, nil)
 		clientPod = podClient.CreateSync(clientPod)
 
-		ginkgo.By("Creating network policy " + netpolName)
-		netpol := &netv1.NetworkPolicy{
-			Name: netpolName,
-			Annotations: map[string]string{
-				util.NetworkPolicyForAnnotation: fmt.Sprintf(policyFor, namespaceName, nadName),
-			},
-			Spec: netv1.NetworkPolicySpec{
-				PodSelector: metav1.LabelSelector{MatchLabels: serverLabels},
-				PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress},
-				Ingress:     []netv1.NetworkPolicyIngressRule{},
-			},
-		}
-		_ = netpolClient.Create(netpol)
-
 		secondaryIPs := splitIPsByProtocol(serverPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
 		primaryIPs := podIPsByProtocol(serverPod)
 		clientPrimaryIPs := podIPsByProtocol(clientPod)
@@ -158,19 +144,43 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 			ginkgo.Skip("no secondary IP matching client provider protocol")
 		}
 
-		cmd := "curl -q -s --connect-timeout 2 --max-time 2 " + net.JoinHostPort(primaryIP, port)
-		ginkgo.By(fmt.Sprintf("Checking primary IP reachable=%v from client pod via %s", primaryReachable, primaryProtocol))
-		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			_, _, err := framework.ExecShellInPod(context.Background(), f, namespaceName, clientPod.Name, cmd)
-			return (err == nil) == primaryReachable, nil
-		}, "")
+		checks := []struct {
+			name, ip, protocol string
+			reachable          bool
+		}{
+			{"primary", primaryIP, primaryProtocol, primaryReachable},
+			{"secondary", secondaryIP, secondaryProtocol, secondaryReachable},
+		}
+		for _, c := range checks {
+			ginkgo.By(fmt.Sprintf("Establishing %s IP connectivity from client pod via %s before applying the policy", c.name, c.protocol))
+			waitForCurlResult(f, namespaceName, clientPod.Name, c.ip, port, true)
+		}
 
-		cmd = "curl -q -s --connect-timeout 2 --max-time 2 " + net.JoinHostPort(secondaryIP, port)
-		ginkgo.By(fmt.Sprintf("Checking secondary IP reachable=%v from client pod via %s", secondaryReachable, secondaryProtocol))
-		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			_, _, err := framework.ExecShellInPod(context.Background(), f, namespaceName, clientPod.Name, cmd)
-			return (err == nil) == secondaryReachable, nil
-		}, "")
+		ginkgo.By("Creating network policy " + netpolName)
+		netpol := &netv1.NetworkPolicy{
+			Name: netpolName,
+			Annotations: map[string]string{
+				util.NetworkPolicyForAnnotation: fmt.Sprintf(policyFor, namespaceName, nadName),
+			},
+			Spec: netv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: serverLabels},
+				PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress},
+				Ingress:     []netv1.NetworkPolicyIngressRule{},
+			},
+		}
+		_ = netpolClient.Create(netpol)
+
+		// Check isolated paths first: they only pass once the policy is
+		// enforced, so the reachable paths are then verified under the policy.
+		for _, reachable := range []bool{false, true} {
+			for _, c := range checks {
+				if c.reachable != reachable {
+					continue
+				}
+				ginkgo.By(fmt.Sprintf("Checking %s IP reachable=%v from client pod via %s", c.name, c.reachable, c.protocol))
+				waitForCurlResult(f, namespaceName, clientPod.Name, c.ip, port, c.reachable)
+			}
+		}
 	}
 
 	framework.ConformanceIt("should scope network policy to selected provider", func() {
@@ -492,4 +502,43 @@ func getAddressSetAddresses(asName string) ([]string, error) {
 		}
 	}
 	return addresses, nil
+}
+
+// curlExitTimeout is the curl exit code for "operation timed out", which is
+// what a client observes when an ACL silently drops its packets.
+const curlExitTimeout = 28
+
+// curlExitCode runs curl against ip:port from the given pod and returns curl's
+// exit code. The shell always exits 0, so a returned error means the command
+// could not be executed in the pod, never that the target was unreachable.
+func curlExitCode(f *framework.Framework, namespace, pod, ip, port string) (int, error) {
+	cmd := fmt.Sprintf("curl -q -s -o /dev/null --connect-timeout 2 --max-time 2 %s; echo $?", net.JoinHostPort(ip, port))
+	stdout, _, err := framework.ExecShellInPod(context.Background(), f, namespace, pod, cmd)
+	if err != nil {
+		return -1, err
+	}
+	return strconv.Atoi(strings.TrimSpace(stdout))
+}
+
+// waitForCurlResult waits until ip:port is reachable from the pod (curl exits
+// 0) or, when reachable is false, until the connection times out. Exec
+// failures and other curl errors such as "connection refused" are retried and
+// never counted as isolation.
+func waitForCurlResult(f *framework.Framework, namespace, pod, ip, port string, reachable bool) {
+	ginkgo.GinkgoHelper()
+	want := 0
+	if !reachable {
+		want = curlExitTimeout
+	}
+	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+		code, err := curlExitCode(f, namespace, pod, ip, port)
+		if err != nil {
+			framework.Logf("exec curl in pod %s/%s failed, retrying: %v", namespace, pod, err)
+			return false, nil
+		}
+		if code != want {
+			framework.Logf("curl %s from pod %s/%s exited with %d, want %d", net.JoinHostPort(ip, port), namespace, pod, code, want)
+		}
+		return code == want, nil
+	}, fmt.Sprintf("curl %s to exit with %d", net.JoinHostPort(ip, port), want))
 }

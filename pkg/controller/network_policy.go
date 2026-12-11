@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -889,32 +890,40 @@ type policyProviders struct {
 	deny set.Set[string]
 }
 
-// cacheKey returns a stable string identifying the provider selection.
+// Provider selection modes encoded in policyProviders.cacheKey.
+const (
+	policyProvidersAll       = "all"        // no annotation: every network
+	policyProvidersAllExcept = "all-except" // only exclusions: every network not denied
+	policyProvidersOnly      = "only"       // inclusions: allowed networks not denied
+)
+
+// cacheKey returns a key identifying the provider selection. The selection
+// mode, the allow set and the deny set are encoded as separate fields, and
+// every provider name is quoted, so two different selections never share a
+// key whatever characters the provider names contain.
 func (p *policyProviders) cacheKey() string {
-	if p == nil {
-		return "all"
+	mode := policyProvidersAll
+	var allow, deny []string
+	if p != nil {
+		mode = policyProvidersOnly
+		if p.allow == nil {
+			mode = policyProvidersAllExcept
+		}
+		allow = slices.Sorted(p.allow.All())
+		deny = slices.Sorted(p.deny.All())
 	}
-	keys := make([]string, 0, p.allow.Len()+p.deny.Len())
-	for provider := range p.allow.All() {
-		keys = append(keys, provider)
-	}
-	for provider := range p.deny.All() {
-		keys = append(keys, "!"+provider)
-	}
-	if p.allow == nil {
-		keys = append(keys, "*")
-	}
-	slices.Sort(keys)
-	return strings.Join(keys, ",")
+	return fmt.Sprintf("mode=%s allow=%q deny=%q", mode, allow, deny)
 }
 
 // parsePolicyForToken converts "ovn" or "<namespace>/<net-attach-def>" to a provider name.
+// The namespace must be a valid Namespace name (DNS-1123 label) and the
+// net-attach-def name a valid object name (DNS-1123 subdomain).
 func parsePolicyForToken(t string) (string, bool) {
 	if strings.EqualFold(t, "ovn") {
 		return util.OvnProvider, true
 	}
 	namespace, name, found := strings.Cut(t, "/")
-	if !found || namespace == "" || name == "" {
+	if !found || len(validation.IsDNS1123Label(namespace)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 {
 		return "", false
 	}
 	return fmt.Sprintf("%s.%s.%s", name, namespace, util.OvnProvider), true
@@ -960,6 +969,23 @@ func parsePolicyFor(np *netv1.NetworkPolicy) *policyProviders {
 	return &policyProviders{allow: allow, deny: deny}
 }
 
+// policyProviderKey returns the provider name that network_policy_for entries
+// are matched against. When a pod attaches the same NAD several times with
+// explicit interface names, each attachment gets its own provider
+// (<nad>.<namespace>.ovn.<interface>); all of them map back to the NAD's
+// <nad>.<namespace>.ovn so that an entry for the NAD covers every interface.
+func policyProviderKey(podNet *kubeovnNet) string {
+	if podNet.Type == providerTypeOriginal && podNet.NadName != "" && podNet.NadNamespace != "" {
+		return fmt.Sprintf("%s.%s.%s", podNet.NadName, podNet.NadNamespace, util.OvnProvider)
+	}
+	return podNet.ProviderName
+}
+
+// netpolAppliesToPodNet reports whether the policy applies to the pod network.
+func netpolAppliesToPodNet(podNet *kubeovnNet, providers *policyProviders) bool {
+	return netpolAppliesToProvider(policyProviderKey(podNet), providers)
+}
+
 func netpolAppliesToProvider(provider string, providers *policyProviders) bool {
 	if providers == nil {
 		return true
@@ -997,7 +1023,7 @@ func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.Label
 			if !isOvnSubnet(podNet.Subnet) {
 				continue
 			}
-			if !netpolAppliesToProvider(podNet.ProviderName, providers) {
+			if !netpolAppliesToPodNet(podNet, providers) {
 				continue
 			}
 			matchedProvider = true
@@ -1038,7 +1064,7 @@ func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *meta
 		}
 
 		for _, podNet := range podNets {
-			if !isOvnSubnet(podNet.Subnet) || !netpolAppliesToProvider(podNet.ProviderName, providers) {
+			if !isOvnSubnet(podNet.Subnet) || !netpolAppliesToPodNet(podNet, providers) {
 				continue
 			}
 			if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
@@ -1228,8 +1254,7 @@ func (c *Controller) fetchPolicySelectedAddressesOnce(namespace, protocol string
 			}
 			matchedProvider := false
 			for _, podNet := range podNets {
-				provider := podNet.ProviderName
-				if !netpolAppliesToProvider(provider, providers) {
+				if !netpolAppliesToPodNet(podNet, providers) {
 					continue
 				}
 				matchedProvider = true
@@ -1299,7 +1324,7 @@ func (c *Controller) fetchPolicySelectedNamedPortAddresses(namespace, ipProtocol
 					continue
 				}
 				for _, podNet := range podNets {
-					if !netpolAppliesToProvider(podNet.ProviderName, providers) {
+					if !netpolAppliesToPodNet(podNet, providers) {
 						continue
 					}
 					podIPAnnotation := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
