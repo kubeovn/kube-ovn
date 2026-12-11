@@ -1,12 +1,16 @@
 package controller
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -91,4 +95,31 @@ func TestVpcEgressGatewayConntrackStatus(t *testing.T) {
 	status, reason, _ = vpcEgressGatewayConntrackStatus(2, pods[1:], peerReady)
 	require.Equal(t, corev1.ConditionFalse, status)
 	require.Equal(t, "WaitingForReplicas", reason)
+}
+
+func TestVpcEgressGatewayConntrackPeerProbeRequestsOutputStreams(t *testing.T) {
+	requests := make(chan *http.Request, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r
+		http.Error(w, "no exec server in this test", http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	cfg := &rest.Config{Host: server.URL}
+	client, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+	controller := &Controller{config: &Configuration{KubeClient: client, KubeRestConfig: cfg}}
+	controller.vpcEgressGatewayConntrackPeerReady(&corev1.Pod{Name: "gw", Namespace: "ns"})
+
+	select {
+	case req := <-requests:
+		require.Equal(t, "/api/v1/namespaces/ns/pods/gw/exec", req.URL.Path)
+		query := req.URL.Query()
+		require.Equal(t, []string{"bash", "/kube-ovn/start-conntrackd.sh", "peer-ready"}, query["command"])
+		// Kubernetes requires an I/O stream. The SPDY client opens both output streams.
+		require.Equal(t, "true", query.Get("stdout"))
+		require.Equal(t, "true", query.Get("stderr"))
+	default:
+		t.Fatal("the controller did not send the peer-probe exec request")
+	}
 }

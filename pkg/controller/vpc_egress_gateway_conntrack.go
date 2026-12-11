@@ -160,6 +160,8 @@ func (c *Controller) vpcEgressGatewayConntrackPeerReady(pod *corev1.Pod) bool {
 		PodName:       pod.Name,
 		ContainerName: gatewayConntrackdContainerName,
 		Command:       []string{"bash", "/kube-ovn/start-conntrackd.sh", "peer-ready"},
+		CaptureStdout: true,
+		CaptureStderr: true,
 	})
 	if err != nil {
 		klog.V(4).Infof("conntrackd peer check for Pod %s/%s: %v", pod.Namespace, pod.Name, err)
