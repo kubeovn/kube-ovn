@@ -46,20 +46,27 @@ func ipv4MappedPattern() string {
 // versions without the CEL IP and CIDR libraries.
 func addAddressValidations(validations map[string]map[string]map[string]any) {
 	ipv6 := ipv6Pattern()
-	singleIP := []map[string]string{{"format": "ipv4"}, {"format": "ipv6"}}
-	ranges := append(singleIP,
-		map[string]string{"format": "cidr"},
-		map[string]string{"pattern": "^" + ipv4Pattern + `\.\.` + ipv4Pattern + "$"},
-		map[string]string{"pattern": "^" + ipv6 + `\.\.` + ipv6 + "$"},
-	)
-	validations["ippools"] = map[string]map[string]any{"spec.ips[]": {"anyOf": ranges}}
+	// IPAM classifies IPv4-mapped addresses as IPv4.
+	mapped := ipv4MappedPattern()
+	ipv4 := "(?:" + ipv4Pattern + "|" + mapped + ")"
+	const rangeSeparator = `\.\.`
+	singleIP := []map[string]any{{"format": "ipv4"}, {"format": "ipv6"}}
+	poolAddress := map[string]any{
+		"anyOf": append(singleIP,
+			map[string]any{"format": "cidr"},
+			map[string]any{"pattern": "^" + ipv4 + rangeSeparator + ipv4 + "$"},
+			map[string]any{
+				"pattern": "^" + ipv6 + rangeSeparator + ipv6 + "$",
+				"not":     map[string]string{"pattern": "^" + mapped + rangeSeparator + "|" + rangeSeparator + mapped + "$"},
+			},
+		),
+	}
+	validations["ippools"] = map[string]map[string]any{"spec.ips[]": poolAddress}
 
-	// IPAM classifies IPv4-mapped addresses as IPv4 when checking dual-stack pairs.
-	ipv4 := "(?:" + ipv4Pattern + "|" + ipv4MappedPattern() + ")"
 	dualStack := map[string]any{
 		"anyOf": append(singleIP,
-			map[string]string{"pattern": "^" + ipv4 + "," + ipv6 + "$"},
-			map[string]string{"pattern": "^" + ipv6 + "," + ipv4 + "$"},
+			map[string]any{"pattern": "^" + ipv4 + "," + ipv6 + "$"},
+			map[string]any{"pattern": "^" + ipv6 + "," + ipv4 + "$"},
 		),
 		"not": map[string]string{"pattern": "^" + ipv4 + "," + ipv4 + "$"},
 	}

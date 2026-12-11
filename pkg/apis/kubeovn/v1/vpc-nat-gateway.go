@@ -58,6 +58,7 @@ type VpcNatGateway struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.haMode) || self.haMode != 'ActiveBackup' || (has(self.replicas) && self.replicas > 1)",message="ActiveBackup requires replicas greater than 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.replicas) && self.replicas > 1)",message="Conntrack synchronization requires replicas greater than 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.haMode) || self.haMode != 'ActiveBackup' || !has(self.bgpSpeaker) || !has(self.bgpSpeaker.enabled) || !self.bgpSpeaker.enabled || !has(self.bgpSpeaker.enableGracefulRestart) || !self.bgpSpeaker.enableGracefulRestart",message="ActiveBackup cannot be used with BGP graceful restart"
+// +kubebuilder:validation:XValidation:rule="!has(self.haMode) || self.haMode != 'ActiveBackup' || !has(self.bgpSpeaker) || !has(self.bgpSpeaker.enabled) || !self.bgpSpeaker.enabled || !has(self.bgpSpeaker.extraArgs) || [self.bgpSpeaker.extraArgs.filter(a, a == '--graceful-restart' || a.startsWith('--graceful-restart='))].all(flags, size(flags) == 0 || flags[size(flags) - 1] in ['--graceful-restart=0', '--graceful-restart=f', '--graceful-restart=F', '--graceful-restart=false', '--graceful-restart=False', '--graceful-restart=FALSE'])",message="ActiveBackup cannot be used with --graceful-restart in BGP extraArgs"
 type VpcNatGatewaySpec struct {
 	// Namespace where the NAT gateway StatefulSet/Pod will be created.
 	// If empty, defaults to the kube-ovn controller's own namespace (typically kube-system).
@@ -152,6 +153,8 @@ type VpcBgpSpeaker struct {
 	// Enable graceful restart
 	EnableGracefulRestart bool `json:"enableGracefulRestart"`
 	// Extra arguments for BGP speaker
+	// Bounded for the ActiveBackup CEL rule that inspects the argument list.
+	// +kubebuilder:validation:MaxItems=65535
 	ExtraArgs []string `json:"extraArgs"`
 }
 
