@@ -71,6 +71,7 @@ spec:
             - -xec
             - |
               chmod +t /usr/local/sbin
+              chown nobody: /run/kube-ovn-ovs-startup
               chown -R nobody: /var/run/ovn /var/log/ovn /etc/openvswitch /var/run/openvswitch /var/log/openvswitch
               chown 0:65534 /run/kube-ovn-ipsec-protection
               chmod 0750 /run/kube-ovn-ipsec-protection
@@ -90,6 +91,8 @@ spec:
             privileged: true
             runAsUser: 0
           volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
             - mountPath: /lib/modules
               name: host-modules
               readOnly: true
@@ -108,29 +111,24 @@ spec:
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
       containers:
-        - name: openvswitch
+        {{- range $component := list "ovs-vswitchd" "ovsdb-server" "ovn-controller" }}
+        - name: {{ $component }}
           image: {{ $ovsOvnImage.prefix }}{{ $ovsOvnImage.repository }}:{{ $ovsOvnImage.tag }}
           imagePullPolicy: {{ $ovsOvnImage.pullPolicy }}
-          command: ["/kube-ovn/start-ovs.sh"]
+          command: ["/kube-ovn/start-ovs.sh", "{{ $component }}"]
           securityContext:
-            runAsUser: {{ include "kubeovn.runAsUser" . }}
+            runAsUser: {{ include "kubeovn.runAsUser" $ }}
             runAsGroup: 65534
             privileged: false
             capabilities:
               add:
+                {{- if ne $component "ovsdb-server" }}
                 - NET_ADMIN
-                - NET_BIND_SERVICE
                 - NET_RAW
+                {{- end }}
+                - NET_BIND_SERVICE
                 - SYS_NICE
           env:
-            - name: ENABLE_OVN_IPSEC
-              value: "{{ .Values.features.enableOvnIpsec }}"
-            - name: ENABLE_SSL
-              value: "{{ .Values.networking.enableSsl }}"
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -139,29 +137,50 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- if eq $component "ovs-vswitchd" }}
+            - name: ENABLE_OVN_IPSEC
+              value: "{{ $.Values.features.enableOvnIpsec }}"
             - name: HW_OFFLOAD
-              value: "{{- .Values.features.enableHardwareOffload }}"
+              value: "{{- $.Values.features.enableHardwareOffload }}"
             - name: TUNNEL_TYPE
-              value: "{{- .Values.networking.tunnelType }}"
+              value: "{{- $.Values.networking.tunnelType }}"
+            {{- else if eq $component "ovn-controller" }}
+            - name: ENABLE_SSL
+              value: "{{ $.Values.networking.enableSsl }}"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: TUNNEL_TYPE
+              value: "{{- $.Values.networking.tunnelType }}"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            {{- if .Values.central.hcp.enabled }}
+            {{- if $.Values.central.hcp.enabled }}
             - name: OVN_SB_ADDR
-              value: "{{ include "kubeovn.ovnSbAddress" . }}"
+              value: "{{ include "kubeovn.ovnSbAddress" $ }}"
             {{- else }}
             - name: OVN_DB_IPS
-              value: "{{ include "kubeovn.ovnDbAddresses" . }}"
+              value: "{{ include "kubeovn.ovnDbAddresses" $ }}"
             {{- end }}
             - name: OVN_REMOTE_PROBE_INTERVAL
-              value: "{{ .Values.ovsOvn.ovnRemoteProbeInterval }}"
+              value: "{{ $.Values.ovsOvn.ovnRemoteProbeInterval }}"
             - name: OVN_REMOTE_OPENFLOW_INTERVAL
-              value: "{{ .Values.ovsOvn.ovnRemoteOpenflowInterval }}"
-            {{- with .Values.ovsOvn.extraEnv }}
+              value: "{{ $.Values.ovsOvn.ovnRemoteOpenflowInterval }}"
+            {{- end }}
+            {{- with $.Values.ovsOvn.extraEnv }}
               {{- toYaml . | nindent 12 }}
             {{- end }}
           volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            {{- if eq $component "ovs-vswitchd" }}
             - mountPath: /usr/local/sbin
               name: usr-local-sbin
             - mountPath: /lib/modules
@@ -170,50 +189,59 @@ spec:
             - mountPath: /run/kube-ovn-ipsec-protection
               name: ipsec-protection
               readOnly: true
-            - mountPath: /var/run/openvswitch
-              name: host-run-ovs
+            - mountPath: /var/log/openvswitch
+              name: host-log-ovs
             - mountPath: /var/run/ovn
               name: host-run-ovn
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
+            - mountPath: /var/run/containerd
+              name: cruntime
+              readOnly: true
+            {{- else if eq $component "ovsdb-server" }}
             - mountPath: /etc/openvswitch
               name: host-config-openvswitch
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
+            {{- else }}
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
             - mountPath: /var/run/tls
               name: kube-ovn-tls
-            - mountPath: /var/run/containerd
-              name: cruntime
-              readOnly: true
+            {{- end }}
+          startupProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "{{ $component }}"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
           readinessProbe:
             exec:
-              command:
-                - bash
-                - /kube-ovn/ovs-healthcheck.sh
-            initialDelaySeconds: 10
+              command: ["/kube-ovn/ovs-healthcheck.sh", "{{ $component }}", "readiness"]
             periodSeconds: 5
-            timeoutSeconds: 45
+            timeoutSeconds: 10
           livenessProbe:
             exec:
-              command:
-                - bash
-                - /kube-ovn/ovs-healthcheck.sh
-            initialDelaySeconds: 60
+              command: ["/kube-ovn/ovs-healthcheck.sh", "{{ $component }}"]
             periodSeconds: 5
+            timeoutSeconds: 10
             failureThreshold: 5
-            timeoutSeconds: 45
-          {{- with .Values.ovsOvn.resources }}
+          {{- if eq $component "ovs-vswitchd" }}
+          {{- with $.Values.ovsOvn.resources }}
           resources:
             {{- toYaml . | trim | nindent 12 }}
           {{- end }}
+          {{- end }}
+        {{- end }}
       {{- with .Values.ovsOvn.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
+        - name: ovs-startup
+          emptyDir: {}
         - name: ipsec-protection
           hostPath:
             path: /run/kube-ovn-ipsec-protection

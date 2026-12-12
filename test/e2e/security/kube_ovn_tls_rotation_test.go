@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -515,7 +516,7 @@ func podListTLSHashFilesMatch(pods *corev1.PodList, hashFile, name string) (bool
 	framework.ExpectNotEmpty(pods.Items, "no %s pod found", name)
 	for _, pod := range pods.Items {
 		expected := podTLSHash(pod)
-		actual, err := podFileContent(pod, hashFile)
+		actual, err := runTLSCommand(pod, "cat "+hashFile)
 		if err != nil || actual != expected {
 			return false, nil
 		}
@@ -523,14 +524,13 @@ func podListTLSHashFilesMatch(pods *corev1.PodList, hashFile, name string) (bool
 	return true, nil
 }
 
-func podFileContent(pod corev1.Pod, path string) (string, error) {
-	ginkgo.GinkgoHelper()
-
-	output, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, fmt.Sprintf("cat %s", path))
-	if err != nil {
-		return "", err
+func runTLSCommand(pod corev1.Pod, command string) (string, error) {
+	if slices.ContainsFunc(pod.Spec.Containers, func(container corev1.Container) bool {
+		return container.Name == "ovn-controller"
+	}) {
+		return e2ekubectl.RunKubectl(pod.Namespace, "exec", pod.Name, "-c", "ovn-controller", "--", "/bin/sh", "-c", command)
 	}
-	return strings.TrimSpace(output), nil
+	return e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, command)
 }
 
 func ovsOVNPods(f *framework.Framework) []corev1.Pod {
@@ -548,7 +548,7 @@ func seedOVSTLSHashes(pods []corev1.Pod) {
 	ginkgo.GinkgoHelper()
 
 	for _, pod := range pods {
-		_, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, "bash /kube-ovn/kube-ovn-tls-reload.sh ovs once")
+		_, err := runTLSCommand(pod, "bash /kube-ovn/kube-ovn-tls-reload.sh ovs once")
 		framework.ExpectNoError(err)
 	}
 }
@@ -556,9 +556,8 @@ func seedOVSTLSHashes(pods []corev1.Pod) {
 func podTLSHash(pod corev1.Pod) string {
 	ginkgo.GinkgoHelper()
 
-	output, err := e2epodoutput.RunHostCmd(
-		pod.Namespace,
-		pod.Name,
+	output, err := runTLSCommand(
+		pod,
 		"sha256sum /var/run/tls/cacert /var/run/tls/cert /var/run/tls/key | sha256sum | awk '{print $1}'",
 	)
 	framework.ExpectNoError(err)
@@ -570,7 +569,7 @@ func ovnControllerPIDs(pods []corev1.Pod) map[string]string {
 
 	pids := make(map[string]string, len(pods))
 	for _, pod := range pods {
-		output, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, "cat /var/run/ovn/ovn-controller.pid")
+		output, err := runTLSCommand(pod, "cat /var/run/ovn/ovn-controller.pid")
 		framework.ExpectNoError(err)
 		pids[pod.Name] = strings.TrimSpace(output)
 	}
@@ -582,11 +581,7 @@ func waitOVNControllersRestarted(pods []corev1.Pod, initialPIDs map[string]strin
 
 	framework.WaitUntil(5*time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		for _, pod := range pods {
-			output, err := e2epodoutput.RunHostCmd(
-				pod.Namespace,
-				pod.Name,
-				"/kube-ovn/ovs-healthcheck.sh >/dev/null && cat /var/run/ovn/ovn-controller.pid",
-			)
+			output, err := runTLSCommand(pod, "/usr/share/ovn/scripts/ovn-ctl status_controller >/dev/null && cat /var/run/ovn/ovn-controller.pid")
 			if err != nil {
 				return false, nil
 			}
@@ -615,7 +610,7 @@ func assertPodListOVNDBSSLConnectivity(pods *corev1.PodList, name string) {
 
 	framework.ExpectNotEmpty(pods.Items, "no %s pod found", name)
 	for _, pod := range pods.Items {
-		output, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, ovnDBSSLConnectivityCommand(false))
+		output, err := runTLSCommand(pod, ovnDBSSLConnectivityCommand(false))
 		framework.ExpectNoError(err, "failed to connect to OVN SB DB over SSL from pod %s/%s: %s", pod.Namespace, pod.Name, output)
 	}
 }

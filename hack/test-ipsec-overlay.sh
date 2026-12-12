@@ -369,7 +369,7 @@ if [[ "$overlay_protection" == true ]]; then
   central_id=$(docker exec "$overlay_control_plane" crictl ps --name '^ovn-central$' -q)
   [[ -n "$central_id" && "$central_id" != *$'\n'* ]]
   docker exec "$overlay_control_plane" crictl exec "$central_id" ovn-nbctl set NB_Global . ipsec=false
-  ovs_id=$(docker exec "$overlay_control_plane" crictl ps --name '^openvswitch$' -q)
+  ovs_id=$(docker exec "$overlay_control_plane" crictl ps --name '^(ovs-vswitchd|openvswitch)$' -q)
   [[ -n "$ovs_id" && "$ovs_id" != *$'\n'* ]]
   for attempt in {1..60}; do
     sb_ipsec=$(docker exec "$overlay_control_plane" crictl exec "$central_id" \
@@ -400,7 +400,7 @@ if [[ "$overlay_protection" == true ]]; then
   # These upstream paths have no per-peer IKE identity. They are unsupported
   # encryption modes and must retain the output guard, including existing ports.
   for node in "$overlay_control_plane" "$overlay_worker"; do
-    node_ovs_id=$(docker exec "$node" crictl ps --name '^openvswitch$' -q)
+    node_ovs_id=$(docker exec "$node" crictl ps --name '^(ovs-vswitchd|openvswitch)$' -q)
     [[ -n "$node_ovs_id" && "$node_ovs_id" != *$'\n'* ]]
     docker exec "$node" crictl exec "$node_ovs_id" ovs-vsctl set Open_vSwitch . \
       external_ids:ovn-enable-flow-based-tunnels=true \

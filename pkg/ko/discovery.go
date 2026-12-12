@@ -29,7 +29,7 @@ func podTarget(pod *corev1.Pod, container string, ready bool) (Target, bool) {
 	return Target{}, false
 }
 
-func (c *Client) targets(ctx context.Context, selector, node, container string, ready bool) ([]Target, error) {
+func (c *Client) targets(ctx context.Context, selector, node, container string, ready bool, fallback ...string) ([]Target, error) {
 	options := metav1.ListOptions{LabelSelector: selector}
 	if node != "" {
 		options.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", node).String()
@@ -43,7 +43,14 @@ func (c *Client) targets(ctx context.Context, selector, node, container string, 
 		if node != "" && pods.Items[i].Spec.NodeName != node {
 			continue
 		}
-		if target, ok := podTarget(&pods.Items[i], container, ready); ok {
+		pod := &pods.Items[i]
+		name := container
+		if len(fallback) != 0 && !slices.ContainsFunc(pod.Spec.Containers, func(candidate corev1.Container) bool {
+			return candidate.Name == container
+		}) {
+			name = fallback[0]
+		}
+		if target, ok := podTarget(pod, name, ready); ok {
 			result = append(result, target)
 		}
 	}
@@ -51,13 +58,13 @@ func (c *Client) targets(ctx context.Context, selector, node, container string, 
 	return result, nil
 }
 
-func (c *Client) uniqueTarget(ctx context.Context, selector, node, container string) (Target, error) {
+func (c *Client) uniqueTarget(ctx context.Context, selector, node, container string, fallback ...string) (Target, error) {
 	var result Target
 	var candidates []Target
 	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, c.DiscoveryTimeout, true,
 		func(ctx context.Context) (bool, error) {
 			var err error
-			candidates, err = c.targets(ctx, selector, node, container, true)
+			candidates, err = c.targets(ctx, selector, node, container, true, fallback...)
 			if err != nil {
 				return false, err
 			}
@@ -96,11 +103,10 @@ func (c *Client) nodeTarget(ctx context.Context, node, component string) (Target
 	if c.ComponentFree {
 		return c.agentTarget(ctx, node)
 	}
-	container := "openvswitch"
 	if component == "kube-ovn-cni" {
-		container = "cni-server"
+		return c.uniqueTarget(ctx, "app="+component, node, "cni-server")
 	}
-	return c.uniqueTarget(ctx, "app="+component, node, container)
+	return c.uniqueTarget(ctx, "app="+component, node, "ovs-vswitchd", "openvswitch")
 }
 
 func (c *Client) agentTarget(ctx context.Context, node string) (Target, error) {

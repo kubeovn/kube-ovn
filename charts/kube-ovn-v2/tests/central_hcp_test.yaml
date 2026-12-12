@@ -328,7 +328,7 @@ tests:
       central.hcp.sbAddress: tcp:ovn-sb.example.com:6642
     asserts:
       - contains:
-          path: spec.template.spec.containers[0].env
+          path: spec.template.spec.containers[?(@.name == "ovn-controller")].env
           content:
             name: OVN_SB_ADDR
             value: tcp:ovn-sb.example.com:6642

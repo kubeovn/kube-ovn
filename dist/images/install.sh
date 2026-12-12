@@ -9142,6 +9142,7 @@ spec:
             - -xec
             - |
               chmod +t /usr/local/sbin
+              chown nobody: /run/kube-ovn-ovs-startup
               chown -R nobody: /var/run/ovn /var/log/ovn /etc/openvswitch /var/run/openvswitch /var/log/openvswitch
               chown 0:${RUN_AS_USER} /run/kube-ovn-ipsec-protection
               chmod 0750 /run/kube-ovn-ipsec-protection
@@ -9155,6 +9156,8 @@ spec:
             privileged: true
             runAsUser: 0
           volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
             - mountPath: /lib/modules
               name: host-modules
               readOnly: true
@@ -9173,11 +9176,10 @@ spec:
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
       containers:
-        - name: openvswitch
+        - name: ovs-vswitchd
           image: "$REGISTRY/kube-ovn:$VERSION"
           imagePullPolicy: $IMAGE_PULL_POLICY
-          command:
-          - /kube-ovn/start-ovs.sh
+          command: ["/kube-ovn/start-ovs.sh", "ovs-vswitchd"]
           securityContext:
             runAsUser: ${RUN_AS_USER}
             runAsGroup: ${RUN_AS_USER}
@@ -9189,14 +9191,6 @@ spec:
                 - NET_RAW
                 - SYS_NICE
           env:
-            - name: ENABLE_OVN_IPSEC
-              value: "$ENABLE_OVN_IPSEC"
-            - name: ENABLE_SSL
-              value: "$ENABLE_SSL"
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -9205,23 +9199,22 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+            - name: ENABLE_OVN_IPSEC
+              value: "$ENABLE_OVN_IPSEC"
             - name: HW_OFFLOAD
               value: "$HW_OFFLOAD"
             - name: TUNNEL_TYPE
               value: "$TUNNEL_TYPE"
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            - name: OVN_DB_IPS
-              value: "$addresses"
-            - name: DEBUG_WRAPPER
-              value: "$DEBUG_WRAPPER"
-            - name: OVN_REMOTE_PROBE_INTERVAL
-              value: "10000"
-            - name: OVN_REMOTE_OPENFLOW_INTERVAL
-              value: "180"
           volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
             - mountPath: /usr/local/sbin
               name: usr-local-sbin
             - mountPath: /lib/modules
@@ -9230,41 +9223,32 @@ spec:
             - mountPath: /run/kube-ovn-ipsec-protection
               name: ipsec-protection
               readOnly: true
-            - mountPath: /var/run/openvswitch
-              name: host-run-ovs
-            - mountPath: /var/run/ovn
-              name: host-run-ovn
-            - mountPath: /etc/openvswitch
-              name: host-config-openvswitch
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
-            - mountPath: /var/run/tls
-              name: kube-ovn-tls
             - mountPath: /var/run/containerd
               name: cruntime
               readOnly: true
+          startupProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovs-vswitchd"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
           readinessProbe:
             exec:
-              command:
-                - bash
-                - /kube-ovn/ovs-healthcheck.sh
-            initialDelaySeconds: 10
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovs-vswitchd", "readiness"]
             periodSeconds: 5
-            timeoutSeconds: 45
+            timeoutSeconds: 10
           livenessProbe:
             exec:
-              command:
-                - bash
-                - /kube-ovn/ovs-healthcheck.sh
-            initialDelaySeconds: 60
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovs-vswitchd"]
             periodSeconds: 5
+            timeoutSeconds: 10
             failureThreshold: 5
-            timeoutSeconds: 45
           resources:
             requests:
               cpu: 200m
@@ -9273,9 +9257,137 @@ spec:
               cpu: "2"
               memory: 1000Mi
               ephemeral-storage: 1Gi
+        - name: ovsdb-server
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command: ["/kube-ovn/start-ovs.sh", "ovsdb-server"]
+          securityContext:
+            runAsUser: ${RUN_AS_USER}
+            runAsGroup: ${RUN_AS_USER}
+            privileged: false
+            capabilities:
+              add:
+                - NET_BIND_SERVICE
+                - SYS_NICE
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+          volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            - mountPath: /etc/openvswitch
+              name: host-config-openvswitch
+            - mountPath: /var/log/openvswitch
+              name: host-log-ovs
+          startupProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server", "readiness"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 5
+        - name: ovn-controller
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command: ["/kube-ovn/start-ovs.sh", "ovn-controller"]
+          securityContext:
+            runAsUser: ${RUN_AS_USER}
+            runAsGroup: ${RUN_AS_USER}
+            privileged: false
+            capabilities:
+              add:
+                - NET_ADMIN
+                - NET_BIND_SERVICE
+                - NET_RAW
+                - SYS_NICE
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+            - name: ENABLE_SSL
+              value: "$ENABLE_SSL"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: TUNNEL_TYPE
+              value: "$TUNNEL_TYPE"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: OVN_DB_IPS
+              value: "$addresses"
+            - name: OVN_REMOTE_PROBE_INTERVAL
+              value: "10000"
+            - name: OVN_REMOTE_OPENFLOW_INTERVAL
+              value: "180"
+          volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
+          startupProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller", "readiness"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 5
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
+        - name: ovs-startup
+          emptyDir: {}
         - name: ipsec-protection
           hostPath:
             path: /run/kube-ovn-ipsec-protection

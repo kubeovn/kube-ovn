@@ -61,15 +61,26 @@ function write_tls_hash {
   mv -f "$tmp_file" "$TLS_HASH_FILE"
 }
 
-function reload_ovs_tls {
+function reload_ovs_tls (
+  # During a surge update, a newer Pod may already own the controller on
+  # the shared host socket. Leave its TLS configuration to its own watcher.
+  if [[ "${KUBE_OVN_SPLIT_OVS:-false}" == true ]]; then
+    exec 9>/var/run/ovn/ovn-controller.kube-ovn.lock
+    flock --timeout 20 9 || return 1
+    local pid
+    pid=$(cat /var/run/ovn/ovn-controller.pid) || return 1
+    if ! cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
+      return 1
+    fi
+  fi
   echo "kube-ovn TLS files changed, restarting ovn-controller"
   /usr/share/ovn/scripts/ovn-ctl \
     --ovn-controller-ssl-key="${TLS_DIR}/key" \
     --ovn-controller-ssl-cert="${TLS_DIR}/cert" \
     --ovn-controller-ssl-ca-cert="${TLS_DIR}/cacert" \
     --ovn-controller-wrapper="${DEBUG_WRAPPER:-}" \
-    restart_controller
-}
+    restart_controller 9>&-
+)
 
 function ovn_central_conn_addr {
   local ip=$1

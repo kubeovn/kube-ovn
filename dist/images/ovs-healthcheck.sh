@@ -1,52 +1,53 @@
 #!/bin/bash
 set -euo pipefail
-shopt -s expand_aliases
 
-OVN_DB_IPS=${OVN_DB_IPS:-}
-ENABLE_SSL=${ENABLE_SSL:-false}
-
-function gen_conn_str {
-  if [[ -z "${OVN_DB_IPS}" ]]; then
-    if [[ "$ENABLE_SSL" == "false" ]]; then
-      x="tcp:[${OVN_SB_SERVICE_HOST}]:${OVN_SB_SERVICE_PORT}"
+function recover_stale_sb_connection {
+  # check if ovn-controller can write to ovn sb db
+  file="/var/log/ovn/ovn-controller.log"
+  if [ -e "$file" ]
+  then
+    result=$(tail -6 "$file" 2>/dev/null || true)
+    if [[ "$result" =~ "clustered database server has stale data" ]]
+    then
+      echo "check write to ovn sb db, clustered database server has stale data, run sb-cluster-state-reset command to restore"
+      pid=$(cat /var/run/ovn/ovn-controller.pid)
+      ovn-appctl -T 5 -t "/var/run/ovn/ovn-controller.$pid.ctl" sb-cluster-state-reset
+      echo "finish exec cmd sb-cluster-state-reset"
     else
-      x="ssl:[${OVN_SB_SERVICE_HOST}]:${OVN_SB_SERVICE_PORT}"
-    fi
-  else
-    t=$(echo -n "${OVN_DB_IPS}" | sed 's/[[:space:]]//g' | sed 's/,/ /g')
-    if [[ "$ENABLE_SSL" == "false" ]]; then
-      x=$(for i in ${t}; do echo -n "tcp:[$i]:$1",; done| sed 's/,$//')
-    else
-      x=$(for i in ${t}; do echo -n "ssl:[$i]:$1",; done| sed 's/,$//')
+      echo "check write to ovn sb db success"
     fi
   fi
-  echo "$x"
 }
 
-# echo Connecting OVN SB "$(gen_conn_str 6642)"
-if [[ "$ENABLE_SSL" == "false" ]]; then
+if [[ $# -gt 0 ]]; then
+  test -f "/run/kube-ovn-ovs-startup/$1"
+  case "$1" in
+    ovsdb-server)
+      ovsdb-client --timeout=5 list-dbs
+      ;;
+    ovs-vswitchd)
+      ovs-appctl -T 5 -t ovs-vswitchd version
+      ;;
+    ovn-controller)
+      /usr/share/ovn/scripts/ovn-ctl status_controller
+      if [[ "${2:-}" == readiness ]]; then
+        pid=$(cat /var/run/ovn/ovn-controller.pid)
+        if cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
+          recover_stale_sb_connection
+        fi
+      fi
+      ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
+
+# The DPDK DaemonSet uses a single container for all three daemons.
+if [[ "${ENABLE_SSL:-false}" == "false" ]]; then
   ovsdb-client list-dbs
 else
   ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert list-dbs
 fi
-alias ovs-ctl='/usr/share/openvswitch/scripts/ovs-ctl'
-alias ovn-ctl='/usr/share/ovn/scripts/ovn-ctl'
-
-ovs-ctl status
-ovn-ctl status_controller
-
-# check if ovn-controller can write to ovn sb db
-file="/var/log/ovn/ovn-controller.log"
-if [ -e $file ]
-then
-  result=$(tail -6 $file 2>/dev/null || true)
-  if [[ "$result" =~ "clustered database server has stale data" ]]
-  then
-    echo "check write to ovn sb db, clustered database server has stale data, run sb-cluster-state-reset command to restore"
-    pid=$(cat /var/run/ovn/ovn-controller.pid)
-    ovn-appctl -t /var/run/ovn/ovn-controller.$pid.ctl sb-cluster-state-reset
-    echo "finish exec cmd sb-cluster-state-reset"
-  else
-    echo "check write to ovn sb db success"
-  fi
-fi
+/usr/share/openvswitch/scripts/ovs-ctl status
+/usr/share/ovn/scripts/ovn-ctl status_controller
+recover_stale_sb_connection

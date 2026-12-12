@@ -320,6 +320,7 @@ ovn-central:
 ovs-ovn:
   updateStrategy:
     type: ""  # Override the DaemonSet update strategy. Leave empty to auto-detect based on the deployed version.
+  # Resource requests and limits for the ovs-vswitchd container.
   requests:
     cpu: "200m"
     memory: "200Mi"
