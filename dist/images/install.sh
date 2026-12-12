@@ -478,7 +478,9 @@ spec:
               keepaliveTime:
                 type: string
               localASN:
-                format: int32
+                format: int64
+                maximum: 4294967295
+                minimum: 0
                 type: integer
               neighbours:
                 items:
@@ -487,7 +489,9 @@ spec:
               password:
                 type: string
               peerASN:
-                format: int32
+                format: int64
+                maximum: 4294967295
+                minimum: 0
                 type: integer
               routerId:
                 type: string
@@ -832,16 +836,31 @@ spec:
                 description: IP addresses or ranges in the pool (IPv4/IPv6 addresses
                   or CIDR ranges)
                 items:
+                  anyOf:
+                  - format: ipv4
+                  - format: ipv6
+                  - format: cidr
+                  - pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))\.\.(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  - not:
+                      pattern: ^(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))\.\.|\.\.(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))$
+                    pattern: ^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)\.\.(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)$
                   type: string
+                minItems: 1
                 type: array
+                x-kubernetes-list-type: set
               namespaces:
                 description: Namespaces that can use this IP pool
                 items:
                   type: string
                 type: array
+                x-kubernetes-list-type: set
               subnet:
                 description: Subnet name for the IP pool. This field is immutable.
+                minLength: 1
                 type: string
+                x-kubernetes-validations:
+                - message: This field is immutable.
+                  rule: size(oldSelf) == 0 || self == oldSelf
             required:
             - ips
             - subnet
@@ -910,6 +929,8 @@ spec:
                 description: Number of using IPv6 addresses
                 type: number
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true
@@ -2250,6 +2271,13 @@ spec:
               More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
             type: string
           metadata:
+            properties:
+              name:
+                maxLength: 12
+                not:
+                  enum:
+                  - int
+                type: string
             type: object
           spec:
             properties:
@@ -2458,9 +2486,14 @@ spec:
                   properties:
                     burstMax:
                       description: Maximum burst in MB (e.g., 10 or 0.5 for 500KB)
+                      pattern: ^([0-9]+(\.[0-9]+)?)?$
                       type: string
                     direction:
                       description: Traffic direction (ingress/egress)
+                      enum:
+                      - ""
+                      - ingress
+                      - egress
                       type: string
                     interface:
                       description: Interface name
@@ -2476,16 +2509,26 @@ spec:
                       type: string
                     priority:
                       description: Rule priority
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     rateMax:
                       description: Maximum rate in Mbps (e.g., 100 or 0.5 for 500Kbps)
+                      pattern: ^([0-9]+(\.[0-9]+)?)?$
                       type: string
                   required:
                   - name
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               bindingType:
-                description: Binding type (e.g., pod, namespace)
+                description: Binding type (EIP or NATGW)
+                enum:
+                - ""
+                - EIP
+                - NATGW
                 type: string
               shared:
                 description: Whether the QoS policy is shared across multiple pods
@@ -2501,9 +2544,14 @@ spec:
                   properties:
                     burstMax:
                       description: Maximum burst in MB (e.g., 10 or 0.5 for 500KB)
+                      pattern: ^([0-9]+(\.[0-9]+)?)?$
                       type: string
                     direction:
                       description: Traffic direction (ingress/egress)
+                      enum:
+                      - ""
+                      - ingress
+                      - egress
                       type: string
                     interface:
                       description: Interface name
@@ -2519,9 +2567,12 @@ spec:
                       type: string
                     priority:
                       description: Rule priority
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     rateMax:
                       description: Maximum rate in Mbps (e.g., 100 or 0.5 for 500Kbps)
+                      pattern: ^([0-9]+(\.[0-9]+)?)?$
                       type: string
                   required:
                   - name
@@ -2622,11 +2673,16 @@ spec:
                 description: Allow traffic between pods in the same security group
                 type: boolean
               egressRules:
-                description: Egress traffic rules for the security group
+                description: |-
+                  Egress traffic rules for the security group
+                  Bounded for the per-rule CEL cost estimate.
                 items:
                   properties:
                     ipVersion:
                       description: IP version (IPv4 or IPv6)
+                      enum:
+                      - ipv4
+                      - ipv6
                       type: string
                     localAddress:
                       description: Local address or CIDR
@@ -2636,12 +2692,18 @@ spec:
                       type: string
                     portRangeMax:
                       description: End of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     portRangeMin:
                       description: Start of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     priority:
                       description: Rule priority (1-16384)
+                      maximum: 16384
+                      minimum: 1
                       type: integer
                     protocol:
                       description: Protocol (tcp, udp, icmp, or all)
@@ -2659,22 +2721,52 @@ spec:
                       description: Remote security group name
                       type: string
                     remoteType:
-                      description: Type of remote (address, cidr, or securityGroup)
+                      description: Type of remote (address for an IP or CIDR, or securityGroup)
+                      enum:
+                      - address
+                      - securityGroup
                       type: string
                     sourcePortRangeMax:
                       description: End of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     sourcePortRangeMin:
                       description: Start of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
+                  required:
+                  - ipVersion
+                  - priority
+                  - remoteType
                   type: object
+                  x-kubernetes-validations:
+                  - message: TCP and UDP rules require an ordered portRangeMin and
+                      portRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
+                      > 0 && self.portRangeMin <= self.portRangeMax)'
+                  - message: TCP and UDP rules with a localAddress require an ordered
+                      sourcePortRangeMin and sourcePortRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || !has(self.localAddress) || size(self.localAddress) == 0 ||
+                      (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
+                      && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <=
+                      self.sourcePortRangeMax)'
+                maxItems: 65535
                 type: array
               ingressRules:
-                description: Ingress traffic rules for the security group
+                description: |-
+                  Ingress traffic rules for the security group
+                  Bounded for the per-rule CEL cost estimate.
                 items:
                   properties:
                     ipVersion:
                       description: IP version (IPv4 or IPv6)
+                      enum:
+                      - ipv4
+                      - ipv6
                       type: string
                     localAddress:
                       description: Local address or CIDR
@@ -2684,12 +2776,18 @@ spec:
                       type: string
                     portRangeMax:
                       description: End of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     portRangeMin:
                       description: Start of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     priority:
                       description: Rule priority (1-16384)
+                      maximum: 16384
+                      minimum: 1
                       type: integer
                     protocol:
                       description: Protocol (tcp, udp, icmp, or all)
@@ -2707,20 +2805,53 @@ spec:
                       description: Remote security group name
                       type: string
                     remoteType:
-                      description: Type of remote (address, cidr, or securityGroup)
+                      description: Type of remote (address for an IP or CIDR, or securityGroup)
+                      enum:
+                      - address
+                      - securityGroup
                       type: string
                     sourcePortRangeMax:
                       description: End of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
                     sourcePortRangeMin:
                       description: Start of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
                       type: integer
+                  required:
+                  - ipVersion
+                  - priority
+                  - remoteType
                   type: object
+                  x-kubernetes-validations:
+                  - message: TCP and UDP rules require an ordered portRangeMin and
+                      portRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
+                      > 0 && self.portRangeMin <= self.portRangeMax)'
+                  - message: TCP and UDP rules with a localAddress require an ordered
+                      sourcePortRangeMin and sourcePortRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || !has(self.localAddress) || size(self.localAddress) == 0 ||
+                      (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
+                      && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <=
+                      self.sourcePortRangeMax)'
+                maxItems: 65535
                 type: array
               tier:
                 description: ACL tier to which the rules are added
+                maximum: 1
+                minimum: 0
                 type: integer
             type: object
+            x-kubernetes-validations:
+            - message: Policy pass requires a subsequent tier
+              rule: '!has(self.tier) || self.tier == 0 || ((!has(self.ingressRules)
+                || self.ingressRules.all(r, !has(r.policy) || r.policy != ''pass''))
+                && (!has(self.egressRules) || self.egressRules.all(r, !has(r.policy)
+                || r.policy != ''pass'')))'
           status:
             properties:
               allowSameGroupTraffic:
@@ -2832,6 +2963,10 @@ spec:
               More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
             type: string
           metadata:
+            properties:
+              name:
+                pattern: ^[^0-9]
+                type: string
             type: object
           spec:
             properties:
@@ -2840,12 +2975,24 @@ spec:
                 items:
                   properties:
                     action:
+                      enum:
+                      - allow-related
+                      - allow-stateless
+                      - allow
+                      - drop
+                      - reject
+                      - pass
                       type: string
                     direction:
+                      enum:
+                      - from-lport
+                      - to-lport
                       type: string
                     match:
                       type: string
                     priority:
+                      maximum: 32767
+                      minimum: 0
                       type: integer
                   type: object
                 type: array
@@ -2969,9 +3116,14 @@ spec:
                 description: Enable logical gateway.
                 type: boolean
               mtu:
-                description: MTU for pods in this subnet.
+                description: MTU for pods in this subnet. Zero uses the default.
                 format: int32
+                maximum: 65535
+                minimum: 0
                 type: integer
+                x-kubernetes-validations:
+                - message: MTU must be 0 or at least 68
+                  rule: self == 0 || self >= 68
               namespaceSelectors:
                 description: Namespace label selectors to associate with this subnet.
                 items:
@@ -3037,6 +3189,9 @@ spec:
                 items:
                   properties:
                     action:
+                      enum:
+                      - nat
+                      - forward
                       type: string
                     match:
                       properties:
@@ -3053,17 +3208,29 @@ spec:
               policyRoutingPriority:
                 description: Policy routing priority.
                 format: int32
+                maximum: 32765
+                minimum: 1
                 type: integer
               policyRoutingTableID:
                 description: Policy routing table ID.
                 format: int32
+                maximum: 2147483647
+                minimum: 1
                 type: integer
+                x-kubernetes-validations:
+                - message: Policy routing table IDs 252 through 255 are reserved
+                  rule: '!(self in [252, 253, 254, 255])'
               private:
                 description: Whether the subnet is private.
                 type: boolean
               protocol:
-                description: Network protocol (IPv4, IPv6, or Dual). Immutable after
-                  creation.
+                description: Network protocol (IPv4, IPv6, or Dual). When unset, the
+                  controller derives it from the subnet.
+                enum:
+                - ""
+                - IPv4
+                - IPv6
+                - Dual
                 type: string
               provider:
                 description: Provider network name.
@@ -3154,6 +3321,9 @@ spec:
                 items:
                   properties:
                     action:
+                      enum:
+                      - nat
+                      - forward
                       type: string
                     match:
                       properties:
@@ -3257,6 +3427,7 @@ spec:
               namespace:
                 type: string
               ports:
+                description: Bounded for the static endpoint CEL rule.
                 items:
                   properties:
                     name:
@@ -3265,15 +3436,29 @@ spec:
                     port:
                       description: Service port number (1-65535)
                       format: int32
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     protocol:
-                      description: Protocol (TCP or UDP)
+                      description: Protocol (TCP, UDP or SCTP). Empty defaults to
+                        TCP.
+                      enum:
+                      - ""
+                      - TCP
+                      - UDP
+                      - SCTP
                       type: string
                     targetPort:
-                      description: Target port number (1-65535)
+                      description: Target port number (1-65535). Zero uses the service
+                        port for selector-based backends.
                       format: int32
+                      maximum: 65535
+                      minimum: 0
                       type: integer
+                  required:
+                  - port
                   type: object
+                maxItems: 200000
                 type: array
               selector:
                 items:
@@ -3284,6 +3469,11 @@ spec:
               vip:
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: targetPort must be specified for all ports when using static
+                endpoints
+              rule: '!has(self.endpoints) || size(self.endpoints) == 0 || !has(self.ports)
+                || self.ports.all(p, has(p.targetPort) && p.targetPort > 0)'
           status:
             properties:
               conditions:
@@ -3671,8 +3861,11 @@ spec:
                 description: CoreDNS corefile configuration
                 type: string
               replicas:
-                description: Number of DNS server replicas (1-3)
+                description: Number of DNS server replicas (1-3). Zero uses the deployment
+                  template default.
                 format: int32
+                maximum: 3
+                minimum: 0
                 type: integer
               subnet:
                 description: Subnet name for the DNS service. This field is immutable
@@ -3887,6 +4080,13 @@ spec:
               externalIPs:
                 description: External IP addresses for the egress gateway
                 items:
+                  anyOf:
+                  - format: ipv4
+                  - format: ipv6
+                  - pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)$
+                  - pattern: ^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  not:
+                    pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
                   type: string
                 type: array
                 x-kubernetes-list-type: set
@@ -3910,6 +4110,13 @@ spec:
                   these IPs must be in the internal/external subnet
                   when specified, the IPs count must NOT be less than the replicas count
                 items:
+                  anyOf:
+                  - format: ipv4
+                  - format: ipv6
+                  - pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)$
+                  - pattern: ^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  not:
+                    pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
                   type: string
                 type: array
                 x-kubernetes-list-type: set
@@ -3925,6 +4132,35 @@ spec:
                   properties:
                     matchExpressions:
                       items:
+                        anyOf:
+                        - properties:
+                            operator:
+                              enum:
+                              - In
+                              - NotIn
+                            values:
+                              minItems: 1
+                          required:
+                          - values
+                        - properties:
+                            operator:
+                              enum:
+                              - Exists
+                              - DoesNotExist
+                            values:
+                              maxItems: 0
+                        - properties:
+                            operator:
+                              enum:
+                              - Gt
+                              - Lt
+                            values:
+                              items:
+                                pattern: ^[+-]?[0-9]+$
+                              maxItems: 1
+                              minItems: 1
+                          required:
+                          - values
                         description: |-
                           A node selector requirement is a selector that contains values, a key, and an operator
                           that relates the key and values.
@@ -3961,11 +4197,16 @@ spec:
                         properties:
                           key:
                             description: The label key that the selector applies to.
+                            enum:
+                            - metadata.name
                             type: string
                           operator:
                             description: |-
                               Represents a key's relationship to a set of values.
                               Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
+                            enum:
+                            - In
+                            - NotIn
                             type: string
                           values:
                             description: |-
@@ -3975,12 +4216,17 @@ spec:
                               array must have a single element, which will be interpreted as an integer.
                               This array is replaced during a strategic merge patch.
                             items:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                               type: string
+                            maxItems: 1
+                            minItems: 1
                             type: array
                             x-kubernetes-list-type: atomic
                         required:
                         - key
                         - operator
+                        - values
                         type: object
                       type: array
                     matchLabels:
@@ -4451,11 +4697,16 @@ spec:
                 description: |-
                   egress policies
                   at least one policy or selector must be specified
+                  The bound keeps the CEL cost below the API server limit.
                 items:
                   properties:
                     ipBlocks:
                       description: CIDRs/subnets targeted by the egress traffic policy
                       items:
+                        anyOf:
+                        - format: ipv4
+                        - format: ipv6
+                        - format: cidr
                         type: string
                       type: array
                       x-kubernetes-list-type: set
@@ -4466,13 +4717,16 @@ spec:
                       type: boolean
                     subnets:
                       items:
+                        minLength: 1
                         type: string
                       type: array
                       x-kubernetes-list-type: set
                   type: object
                   x-kubernetes-validations:
                   - message: Each policy MUST have at least one ipBlocks or subnets
-                    rule: has(self.ipBlocks) || has(self.subnets)
+                    rule: (has(self.ipBlocks) && size(self.ipBlocks) > 0) || (has(self.subnets)
+                      && size(self.subnets) > 0)
+                maxItems: 1000000
                 type: array
               prefix:
                 description: |-
@@ -4552,7 +4806,9 @@ spec:
                     type: object
                 type: object
               selectors:
-                description: namespace/pod selectors
+                description: |-
+                  namespace/pod selectors
+                  The bound keeps the CEL cost below the API server limit.
                 items:
                   properties:
                     namespaceSelector:
@@ -4607,7 +4863,9 @@ spec:
                       x-kubernetes-validations:
                       - message: Each namespace selector MUST have at least one matchLabels
                           or matchExpressions
-                        rule: has(self.matchLabels) || has(self.matchExpressions)
+                        rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
+                          || (has(self.matchExpressions) && size(self.matchExpressions)
+                          > 0)
                     podSelector:
                       description: |-
                         A label selector is a label query over a set of resources. The result of matchLabels and
@@ -4660,8 +4918,11 @@ spec:
                       x-kubernetes-validations:
                       - message: Each pod selector MUST have at least one matchLabels
                           or matchExpressions
-                        rule: has(self.matchLabels) || has(self.matchExpressions)
+                        rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
+                          || (has(self.matchExpressions) && size(self.matchExpressions)
+                          > 0)
                   type: object
+                maxItems: 1000000
                 type: array
               tolerations:
                 description: optional tolerations applied to the workload pods
@@ -4674,6 +4935,11 @@ spec:
                       description: |-
                         Effect indicates the taint effect to match. Empty means match all taint effects.
                         When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      enum:
+                      - ""
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
                       type: string
                     key:
                       description: |-
@@ -4687,6 +4953,12 @@ spec:
                         Exists is equivalent to wildcard for value, so that a pod can
                         tolerate all taints of a particular category.
                         Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      enum:
+                      - ""
+                      - Equal
+                      - Exists
+                      - Lt
+                      - Gt
                       type: string
                     tolerationSeconds:
                       description: |-
@@ -4763,6 +5035,7 @@ spec:
                     message:
                       description: A human readable message indicating details about
                         the transition.
+                      maxLength: 32768
                       type: string
                     observedGeneration:
                       description: |-
@@ -4770,18 +5043,33 @@ spec:
                         For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
                         the condition is out of date with respect to the current state of the instance.
                       format: int64
+                      minimum: 0
                       type: integer
                     reason:
                       description: The reason for the condition's last transition.
+                      maxLength: 1024
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                       type: string
                     status:
                       description: Status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
                       type: string
                     type:
                       description: Type of condition.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                       type: string
+                  required:
+                  - status
+                  - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               externalIPs:
                 description: External IP addresses assigned to the egress gateway
                 items:
@@ -4833,6 +5121,8 @@ spec:
             - conditions
             - phase
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true
@@ -5007,6 +5297,8 @@ spec:
                               description: Weight associated with matching the corresponding
                                 nodeSelectorTerm, in the range 1-100.
                               format: int32
+                              maximum: 100
+                              minimum: 1
                               type: integer
                           required:
                           - preference
@@ -5286,6 +5578,8 @@ spec:
                                 weight associated with matching the corresponding podAffinityTerm,
                                 in the range 1-100.
                               format: int32
+                              maximum: 100
+                              minimum: 1
                               type: integer
                           required:
                           - podAffinityTerm
@@ -5641,6 +5935,8 @@ spec:
                                 weight associated with matching the corresponding podAffinityTerm,
                                 in the range 1-100.
                               format: int32
+                              maximum: 100
+                              minimum: 1
                               type: integer
                           required:
                           - podAffinityTerm
@@ -5830,7 +6126,9 @@ spec:
                 properties:
                   asn:
                     description: BGP ASN
-                    format: int32
+                    format: int64
+                    maximum: 4294967295
+                    minimum: 0
                     type: integer
                   enableGracefulRestart:
                     description: Enable graceful restart
@@ -5856,7 +6154,9 @@ spec:
                     type: string
                   remoteAsn:
                     description: BGP remote ASN
-                    format: int32
+                    format: int64
+                    maximum: 4294967295
+                    minimum: 0
                     type: integer
                   routerId:
                     description: BGP router ID
@@ -5882,7 +6182,11 @@ spec:
                 items:
                   properties:
                     cidr:
-                      description: Route CIDR
+                      anyOf:
+                      - format: ipv4
+                      - format: ipv6
+                      - format: cidr
+                      description: Route CIDR or a single IP address for a host route
                       type: string
                     nextHopIP:
                       description: Next hop IP
@@ -5908,6 +6212,11 @@ spec:
                       description: |-
                         Effect indicates the taint effect to match. Empty means match all taint effects.
                         When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      enum:
+                      - ""
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
                       type: string
                     key:
                       description: |-
@@ -5921,6 +6230,12 @@ spec:
                         Exists is equivalent to wildcard for value, so that a pod can
                         tolerate all taints of a particular category.
                         Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      enum:
+                      - ""
+                      - Equal
+                      - Exists
+                      - Lt
+                      - Gt
                       type: string
                     tolerationSeconds:
                       description: |-
@@ -6045,6 +6360,8 @@ spec:
                               description: Weight associated with matching the corresponding
                                 nodeSelectorTerm, in the range 1-100.
                               format: int32
+                              maximum: 100
+                              minimum: 1
                               type: integer
                           required:
                           - preference
@@ -6324,6 +6641,8 @@ spec:
                                 weight associated with matching the corresponding podAffinityTerm,
                                 in the range 1-100.
                               format: int32
+                              maximum: 100
+                              minimum: 1
                               type: integer
                           required:
                           - podAffinityTerm
@@ -6679,6 +6998,8 @@ spec:
                                 weight associated with matching the corresponding podAffinityTerm,
                                 in the range 1-100.
                               format: int32
+                              maximum: 100
+                              minimum: 1
                               type: integer
                           required:
                           - podAffinityTerm
@@ -6879,6 +7200,11 @@ spec:
                       description: |-
                         Effect indicates the taint effect to match. Empty means match all taint effects.
                         When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      enum:
+                      - ""
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
                       type: string
                     key:
                       description: |-
@@ -6892,6 +7218,12 @@ spec:
                         Exists is equivalent to wildcard for value, so that a pod can
                         tolerate all taints of a particular category.
                         Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      enum:
+                      - ""
+                      - Equal
+                      - Exists
+                      - Lt
+                      - Gt
                       type: string
                     tolerationSeconds:
                       description: |-
@@ -6988,6 +7320,9 @@ spec:
                     description: Enable BFD port
                     type: boolean
                   ip:
+                    anyOf:
+                    - format: cidr
+                    - pattern: ^(?:\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*(?:,\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*)*)?$
                     description: ip address(es) of the BFD port
                     type: string
                   nodeSelector:
@@ -7011,6 +7346,11 @@ spec:
                               description: |-
                                 operator represents a key's relationship to a set of values.
                                 Valid operators are In, NotIn, Exists and DoesNotExist.
+                              enum:
+                              - In
+                              - NotIn
+                              - Exists
+                              - DoesNotExist
                               type: string
                             values:
                               description: |-
@@ -7039,6 +7379,9 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                 type: object
+                x-kubernetes-validations:
+                - message: Port IP must be set when BFD Port is enabled
+                  rule: '!self.enabled || (has(self.ip) && size(self.ip) > 0)'
               defaultSubnet:
                 description: The default subnet name for the VPC
                 type: string
@@ -7076,6 +7419,8 @@ spec:
                       type: string
                     priority:
                       description: Priority of the policy route (0-32767)
+                      maximum: 32767
+                      minimum: 0
                       type: integer
                   type: object
                 type: array

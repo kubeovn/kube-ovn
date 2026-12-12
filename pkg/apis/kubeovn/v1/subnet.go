@@ -64,7 +64,8 @@ type SubnetSpec struct {
 	Default bool `json:"default"`
 	// VPC name for the subnet. Immutable after creation.
 	Vpc string `json:"vpc,omitempty"`
-	// Network protocol (IPv4, IPv6, or Dual). Immutable after creation.
+	// Network protocol (IPv4, IPv6, or Dual). When unset, the controller derives it from the subnet.
+	// +kubebuilder:validation:Enum="";IPv4;IPv6;Dual
 	Protocol string `json:"protocol,omitempty"`
 	// List of namespaces associated with this subnet.
 	Namespaces []string `json:"namespaces,omitempty"`
@@ -89,10 +90,18 @@ type SubnetSpec struct {
 	// External egress gateway IPs.
 	ExternalEgressGateway string `json:"externalEgressGateway,omitempty"`
 	// Policy routing priority.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=32765
 	PolicyRoutingPriority uint32 `json:"policyRoutingPriority,omitempty"`
 	// Policy routing table ID.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
+	// +kubebuilder:validation:XValidation:rule="!(self in [252, 253, 254, 255])",message="Policy routing table IDs 252 through 255 are reserved"
 	PolicyRoutingTableID uint32 `json:"policyRoutingTableID,omitempty"`
-	// MTU for pods in this subnet.
+	// MTU for pods in this subnet. Zero uses the default.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
+	// +kubebuilder:validation:XValidation:rule="self == 0 || self >= 68",message="MTU must be 0 or at least 68"
 	Mtu uint32 `json:"mtu,omitempty"`
 
 	// Whether the subnet is private.
@@ -159,15 +168,20 @@ type U2OFeatures struct {
 }
 
 type ACL struct {
+	// +kubebuilder:validation:Enum=from-lport;to-lport
 	Direction string `json:"direction,omitempty"`
-	Priority  int    `json:"priority,omitempty"`
-	Match     string `json:"match,omitempty"`
-	Action    string `json:"action,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=32767
+	Priority int    `json:"priority,omitempty"`
+	Match    string `json:"match,omitempty"`
+	// +kubebuilder:validation:Enum=allow-related;allow-stateless;allow;drop;reject;pass
+	Action string `json:"action,omitempty"`
 }
 
 type NatOutgoingPolicyRule struct {
-	Match  NatOutGoingPolicyMatch `json:"match"`
-	Action string                 `json:"action"`
+	Match NatOutGoingPolicyMatch `json:"match"`
+	// +kubebuilder:validation:Enum=nat;forward
+	Action string `json:"action"`
 }
 
 type NatOutGoingPolicyMatch struct {
