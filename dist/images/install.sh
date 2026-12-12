@@ -4274,6 +4274,21 @@ spec:
           metadata:
             type: object
           spec:
+            anyOf:
+            - properties:
+                conntrackSync:
+                  properties:
+                    enabled:
+                      enum:
+                      - false
+            - properties:
+                policies:
+                  items:
+                    properties:
+                      ipBlocks:
+                        items:
+                          not:
+                            pattern: /0+$
             properties:
               bandwidth:
                 description: |-
@@ -4343,10 +4358,18 @@ spec:
                   L3 BGP gateways.
                 properties:
                   enabled:
+                    default: false
                     description: Enable conntrack synchronization for non-SNAT L3
                       BGP forwarding policies.
                     type: boolean
                   multicastGroup:
+                    anyOf:
+                    - enum:
+                      - ""
+                    - format: ipv4
+                      not:
+                        pattern: ^224\.0\.0\.
+                      pattern: ^(22[4-9]|23[0-9])(\.(0|[1-9][0-9]{0,2})){3}$
                     description: IPv4 multicast group. Defaults to an administratively
                       scoped group derived from the gateway UID.
                     type: string
@@ -5358,11 +5381,15 @@ spec:
                 || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf)
                 > 0 && (!has(self.evpnConf) || size(self.evpnConf) == 0))'
             - fieldPath: .selectors
-              message: conntrackSync requires explicit non-SNAT policies and does
-                not support selectors
+              message: conntrackSync does not support selectors
               rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
                 || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors)
                 == 0'
+            - fieldPath: .policies
+              message: conntrackSync requires non-SNAT policies
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.policies) && self.policies.all(policy,
+                !policy.snat))'
           status:
             properties:
               conditions:

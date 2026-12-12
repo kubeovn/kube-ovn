@@ -21,6 +21,29 @@ subnets:
         type: string
         pattern: '^[^0-9]'
 vpc-egress-gateways:
+  # Reject default routes as BGP return prefixes only when explicitly enabled.
+  spec:
+    anyOf:
+    - properties:
+        conntrackSync:
+          properties:
+            enabled:
+              enum: [false]
+    - properties:
+        policies:
+          items:
+            properties:
+              ipBlocks:
+                items:
+                  not:
+                    pattern: '/0+$'
+  spec.conntrackSync.multicastGroup:
+    anyOf:
+    - enum: ['']
+    - format: ipv4
+      pattern: '^(22[4-9]|23[0-9])(\.(0|[1-9][0-9]{0,2})){3}$'
+      not:
+        pattern: '^224\.0\.0\.'
   spec.nodeSelector[].matchExpressions[]:
     anyOf:
     - properties:

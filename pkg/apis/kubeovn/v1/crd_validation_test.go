@@ -131,6 +131,36 @@ func TestGeneratedCRDValidationRules(t *testing.T) {
 	})
 }
 
+func TestGeneratedVpcEgressGatewayConntrackValidation(t *testing.T) {
+	const resource = "vpc-egress-gateways"
+	const gateway = `{"spec":{"externalSubnet":"external","replicas":2,"bgpConf":"router"`
+	const nonSNATPolicy = `,"policies":[{"subnets":["source"]}]`
+	const enabled = `,"conntrackSync":{"enabled":true}`
+	const end = `}}`
+
+	runCRDValidationTests(t, []crdValidationTest{
+		{name: "default group and port", resource: resource, object: gateway + nonSNATPolicy + enabled + end},
+		{name: "explicit empty group uses default", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":""}` + end},
+		{name: "usable multicast group and upper port bound", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"224.0.1.255","port":65535}` + end},
+		{name: "reject link-local multicast", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"224.0.0.10"}` + end, wantError: "multicastGroup"},
+		{name: "reject IPv6 multicast", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"ff02::1"}` + end, wantError: "multicastGroup"},
+		{name: "reject unicast group", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"192.0.2.1"}` + end, wantError: "multicastGroup"},
+		{name: "reject invalid multicast octet", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"239.0.0.256"}` + end, wantError: "multicastGroup"},
+		{name: "reject noncanonical multicast octet", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"239.0.0.01"}` + end, wantError: "multicastGroup"},
+		{name: "reject zero port", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"port":0}` + end, wantError: "conntrackSync.port"},
+		{name: "reject port above 65535", resource: resource, object: gateway + nonSNATPolicy + `,"conntrackSync":{"enabled":true,"port":65536}` + end, wantError: "conntrackSync.port"},
+		{name: "reject SNAT with synchronization", resource: resource, object: gateway + `,"policies":[{"subnets":["source"]},{"subnets":["other"],"snat":true}]` + enabled + end, wantError: "conntrackSync requires non-SNAT policies"},
+		{name: "reject selectors with synchronization", resource: resource, object: gateway + `,"selectors":[{"podSelector":{"matchLabels":{"app":"example"}}}]` + enabled + end, wantError: "conntrackSync does not support selectors"},
+		{name: "reject EVPN with synchronization", resource: resource, object: gateway + nonSNATPolicy + `,"evpnConf":"evpn"` + enabled + end, wantError: "conntrackSync requires L3 BGP"},
+		{name: "reject missing BGP", resource: resource, object: `{"spec":{"externalSubnet":"external","replicas":2` + nonSNATPolicy + enabled + end, wantError: "conntrackSync requires L3 BGP"},
+		{name: "reject one replica with synchronization", resource: resource, object: `{"spec":{"externalSubnet":"external","replicas":1,"bgpConf":"router"` + nonSNATPolicy + enabled + end, wantError: "conntrackSync requires at least two replicas"},
+		{name: "reject default route with synchronization", resource: resource, object: gateway + `,"policies":[{"ipBlocks":["::/0"]}]` + enabled + end, wantError: "spec.policies"},
+		{name: "allow host addresses and CIDRs with synchronization", resource: resource, object: gateway + `,"policies":[{"ipBlocks":["192.0.2.10","2001:db8::/64"]}]` + enabled + end},
+		{name: "allow default route and SNAT with omitted switch", resource: resource, object: gateway + `,"policies":[{"ipBlocks":["0.0.0.0/0"],"snat":true}],"conntrackSync":{}` + end},
+		{name: "allow legacy default route with no sync config", resource: resource, object: gateway + `,"policies":[{"ipBlocks":["0.0.0.0/0"]}]` + end},
+	})
+}
+
 func TestGeneratedQoSPolicyValidation(t *testing.T) {
 	runCRDValidationTests(t, []crdValidationTest{
 		{name: "decimal rates", resource: "qos-policies", object: `{"spec":{"bindingType":"EIP","bandwidthLimitRules":[{"name":"rule","rateMax":"0.5","burstMax":"0.05","direction":"ingress"}]}}`},
