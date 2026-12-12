@@ -76,7 +76,7 @@ func prepareNodePortDiagnosticsSnapshot(t *testing.T, timeoutTarget string) stri
 set -euo pipefail
 case " $* " in
   *" get pods -l app=ovs "*) printf 'ovs-fixture\n' ;;
-  *" exec ovs-fixture -c openvswitch "*)
+  *" exec ovs-fixture "*)
     while [[ $# -gt 0 && $1 != -- ]]; do shift; done
     shift
     exec "$@"

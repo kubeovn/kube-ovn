@@ -3126,7 +3126,7 @@ false
 }
 </pre>
 </td>
-			<td>ovs-ovn resource limits & requests. ref: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</td>
+			<td>Resource limits & requests for the ovs-vswitchd container. ref: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</td>
 		</tr>
 		<tr>
 			<td>ovsOvn.updateStrategy</td>

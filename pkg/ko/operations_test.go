@@ -554,6 +554,28 @@ func TestMulticastCleansUpLostAddResponseAndPreservesExistingMembership(t *testi
 	require.Equal(t, map[string]bool{"a": true}, membership)
 }
 
+func TestSplitOVSPodTargets(t *testing.T) {
+	pod := readyPod("ovs-worker", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ovn-controller"})
+	controller := readyPod("unused", "worker", "ovn-controller", nil)
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, controller.Status.ContainerStatuses[0])
+	app, _, _, _ := testApplication(t, &corev1.Node{Name: "worker"}, pod)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	target, err := client.nodeTarget(t.Context(), "worker", "ovs")
+	require.NoError(t, err)
+	require.Equal(t, "ovs-vswitchd", target.Container)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{})
+	// No central Pod is installed in this fixture.
+	require.ErrorContains(t, err, "no running containers for app=ovn-central")
+	require.Len(t, tasks, 2)
+	for _, task := range tasks {
+		require.Equal(t, "ovn-controller", task.Target.Container)
+	}
+}
+
 func TestMulticastPodNamespaceUsesCNIContainer(t *testing.T) {
 	app, executor, _, _ := testApplication(t,
 		&corev1.Node{Name: "worker"},

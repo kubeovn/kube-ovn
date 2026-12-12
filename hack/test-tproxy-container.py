@@ -53,7 +53,7 @@ def validate(manifest, enabled, recompute_enabled=False):
         ovs_pod = item["spec"]["template"]["spec"]
         assert all(volume["name"] != "host-netns" for volume in ovs_pod["volumes"])
         for container in ovs_pod["containers"]:
-            if container["name"] == "openvswitch":
+            if container["name"] in ("openvswitch", "ovs-vswitchd", "ovsdb-server", "ovn-controller"):
                 capabilities = container.get("securityContext", {}).get("capabilities", {})
                 assert "SYS_ADMIN" not in capabilities.get("add", [])
             assert all(mount["mountPath"] != "/var/run/netns" for mount in container.get("volumeMounts", []))

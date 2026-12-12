@@ -610,7 +610,7 @@ ovsOvn:
   #  - name: CUSTOM_ENV_VAR
   #    value: "custom-value"
 
-  # -- ovs-ovn resource limits & requests.
+  # -- Resource limits & requests for the ovs-vswitchd container.
   # ref: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
   # @section -- OVS/OVN daemons configuration
   resources:
