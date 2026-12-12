@@ -191,9 +191,6 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 
 	framework.ConformanceIt("should synchronize ActiveActive L3 BGP gateway state across replica replacement", func() {
 		f.SkipVersionPriorTo(1, 18, "VpcEgressGateway conntrack synchronization requires v1.18+")
-		if !f.HasIPv4() {
-			ginkgo.Skip("conntrack synchronization requires an IPv4 transport")
-		}
 		if len(schedulableNodes) < 2 {
 			ginkgo.Skip("test requires two schedulable nodes")
 		}
@@ -209,8 +206,11 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		peerIPs, err := util.PodAttachmentIPs(peer, namespaceName+"/"+nadName)
 		framework.ExpectNoError(err)
 		peerIPv4, _ := util.SplitStringIP(strings.Join(peerIPs, ","))
-		framework.ExpectNotEmpty(peerIPv4)
-		startConntrackBGPPeer(f, peer.Name, external.Spec.CIDRBlock, peerIPv4)
+		routerID := peerIPv4
+		if routerID == "" {
+			routerID = "192.0.2.254"
+		}
+		startConntrackBGPPeer(f, peer.Name, external.Spec.CIDRBlock, routerID)
 
 		bgpClient := f.BgpConfClient()
 		bgp := framework.MakeBgpConf("bgp-"+framework.RandomSuffix(), evpnLocalASN, evpnPeerASN, peerIPs,
@@ -221,6 +221,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		gwClient := f.VpcEgressGatewayClient()
 		gw := framework.MakeVpcEgressGateway(namespaceName, "veg-"+framework.RandomSuffix(), vpc.Name, 2, internalSubnet, externalSubnetName)
 		gw.Spec.BgpConf = bgp.Name
+		gw.Spec.PodAntiAffinity = apiv1.PodAntiAffinityRequired
 		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{Subnets: []string{internalSubnet}}}
 		gw.Spec.ConntrackSync = &apiv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true}
 		gw = gwClient.CreateSync(gw)
@@ -243,7 +244,10 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		verifyForwardedFlowTracking(f, peer.Name, internalSubnet, current.Status.ExternalIPs[0], peerIPs, pods.Items)
 
 		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
-		flows := []conntrackTestFlow{{"ipv4", "198.51.100.1", "198.51.100.2"}}
+		var flows []conntrackTestFlow
+		if f.HasIPv4() {
+			flows = append(flows, conntrackTestFlow{"ipv4", "198.51.100.1", "198.51.100.2"})
+		}
 		if f.HasIPv6() {
 			flows = append(flows, conntrackTestFlow{"ipv6", "2001:db8::1", "2001:db8::2"})
 		}

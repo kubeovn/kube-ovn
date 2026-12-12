@@ -3940,8 +3940,11 @@ spec:
                       not:
                         pattern: ^224\.0\.0\.
                       pattern: ^(22[4-9]|23[0-9])(\.(0|[1-9][0-9]{0,2})){3}$
-                    description: IPv4 multicast group. Defaults to an administratively
-                      scoped group derived from the gateway UID.
+                    - format: ipv6
+                      pattern: ^[fF]{2}1[3458eE]:[0-9a-fA-F:.]+$
+                    description: |-
+                      IPv4 or non-link-local transient IPv6 multicast group on the internal subnet.
+                      When omitted, a group is derived from the gateway UID, using IPv4 if available.
                     type: string
                   port:
                     default: 3780

@@ -33,6 +33,8 @@ func TestVpcEgressGatewayConntrackAdmission(t *testing.T) {
 	}
 	peer := gateway.DeepCopy()
 	peer.Name, peer.Namespace = "peer", "other"
+	peerIPv6 := peer.DeepCopy()
+	peerIPv6.Spec.ConntrackSync.MulticastGroup = "FF15:0::42"
 	nat := &ovnv1.VpcNatGateway{
 		Name: "nat",
 		Spec: ovnv1.VpcNatGatewaySpec{
@@ -43,18 +45,23 @@ func TestVpcEgressGatewayConntrackAdmission(t *testing.T) {
 			},
 		},
 	}
-	raw, err := json.Marshal(gateway)
-	require.NoError(t, err)
 	for _, tc := range []struct {
-		name, cidr, message string
-		other               client.Object
+		name, cidr, group, message string
+		other                      client.Object
 	}{
 		{name: "default dual-stack", cidr: "10.0.0.0/24,fd00::/64"},
-		{name: "default IPv6-only", cidr: "fd00::/64", message: "requires IPv4 on internal subnet"},
-		{name: "egress gateway channel conflict", cidr: "10.0.0.0/24", message: "VpcEgressGateway other/peer uses conntrack sync channel", other: peer},
-		{name: "NAT gateway channel conflict", cidr: "10.0.0.0/24", message: "VpcNatGateway nat uses conntrack sync channel", other: nat},
+		{name: "default IPv6-only", cidr: "fd00::/64"},
+		{name: "IPv4 channel on IPv6-only subnet", cidr: "fd00::/64", group: "239.33.0.1", message: "requires IPv4 on internal subnet"},
+		{name: "IPv6 channel on IPv4-only subnet", cidr: "10.0.0.0/24", group: "ff15::42", message: "requires IPv6 on internal subnet"},
+		{name: "egress gateway channel conflict", cidr: "10.0.0.0/24", group: "239.33.0.1", message: "VpcEgressGateway other/peer uses conntrack sync channel", other: peer},
+		{name: "equivalent IPv6 channel conflict", cidr: "fd00::/64", group: "ff15::42", message: "VpcEgressGateway other/peer uses conntrack sync channel [ff15::42]:3780", other: peerIPv6},
+		{name: "NAT gateway channel conflict", cidr: "10.0.0.0/24", group: "239.33.0.1", message: "VpcNatGateway nat uses conntrack sync channel", other: nat},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			candidate := gateway.DeepCopy()
+			candidate.Spec.ConntrackSync.MulticastGroup = tc.group
+			raw, err := json.Marshal(candidate)
+			require.NoError(t, err)
 			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(defaultVPC, &ovnv1.Subnet{
 				Name: "default-internal", Spec: ovnv1.SubnetSpec{CIDRBlock: tc.cidr},
 			})

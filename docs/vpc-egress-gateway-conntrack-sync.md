@@ -25,17 +25,20 @@ spec:
     enabled: true
 ```
 
-Use two or more replicas with an IPv4 or dual-stack internal gateway subnet. The
-standard Kube-OVN image supplies conntrackd and its startup script. A custom
-workload image must supply both.
+Use two or more replicas. The standard Kube-OVN image supplies conntrackd and
+its startup script. A custom workload image must supply both.
 
-The internal network must carry IPv4 multicast between gateway Pods, including across
-nodes. Allow the group and UDP port on that network, and enable multicast
+The internal network must carry multicast between gateway Pods, including across
+nodes. The default transport is IPv4 when available and IPv6 on an IPv6-only
+subnet. Allow the group and UDP port on that network, and enable multicast
 forwarding or snooping on the CNI and underlay where required. Restrict access to
 the internal gateway network to trusted workloads because conntrackd multicast is
-unauthenticated. The default group is derived from the gateway UID, and the
-default UDP port is 3780. When setting `multicastGroup` or `port` explicitly,
-choose a pair that is unique among all gateways on the internal network.
+unauthenticated. The default group is derived from the gateway UID, using the
+`239.0.0.0/8` range for IPv4 or transient site-scoped multicast (`ff15::/16`)
+for IPv6. The default UDP port is 3780. An explicit `multicastGroup` chooses
+the transport family and must match an address family of the internal subnet.
+Use a transient IPv6 group with scope larger than link-local.
+Choose a group and port that are unique among gateways on that network.
 
 Each source address family requires an internal and external gateway and an
 upstream BGP neighbour of the same family. FRR exports the CIDRs from the policies

@@ -9,6 +9,7 @@ import (
 	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -101,6 +102,13 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	unrelated.Name, unrelated.OwnerReferences = "unrelated", nil
 	require.NoError(t, podIndex.Add(unrelated))
 	require.NoError(t, c.validateGatewayConntrackChannel(channel, conflict))
+}
+
+func TestIPv6GatewayConntrackChannelLabel(t *testing.T) {
+	channel := gatewayConntrackChannel{"internal", "ff15::42", 3780}
+	require.Empty(t, validation.IsValidLabelValue(channel.labelValue()))
+	equivalent := gatewayConntrackChannel{"internal", "FF15:0::42", 3780}
+	require.Equal(t, channel.labelValue(), equivalent.labelValue())
 }
 
 func TestVpcEgressGatewayBGPReturnPrefixes(t *testing.T) {
