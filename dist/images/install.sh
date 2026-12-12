@@ -9267,6 +9267,8 @@ spec:
             privileged: false
             capabilities:
               add:
+                # ovs-ctl reads ovs-vswitchd --version when initializing OVSDB.
+                - NET_ADMIN
                 - NET_BIND_SERVICE
                 - SYS_NICE
           env:

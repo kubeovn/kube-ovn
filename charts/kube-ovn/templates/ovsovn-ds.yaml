@@ -104,8 +104,9 @@ spec:
             privileged: false
             capabilities:
               add:
-                {{- if ne $component "ovsdb-server" }}
+                # ovs-ctl reads ovs-vswitchd --version when initializing OVSDB.
                 - NET_ADMIN
+                {{- if ne $component "ovsdb-server" }}
                 - NET_RAW
                 {{- end }}
                 - NET_BIND_SERVICE
