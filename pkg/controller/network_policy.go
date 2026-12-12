@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -163,7 +164,7 @@ type networkPolicyReconcileContext struct {
 	ingressExceptAsNamePrefix string
 	egressAllowAsNamePrefix   string
 	egressExceptAsNamePrefix  string
-	providers                 set.Set[string]
+	providers                 *policyProviders
 	protocolSet               set.Set[string]
 	namedPortMap              map[string]*util.NamedPortInfo
 	namedVariantsByRef        map[string][]networkPolicyNamedPortVariant
@@ -241,7 +242,7 @@ func (c *Controller) reconcileNetworkPolicy(key string, np *netv1.NetworkPolicy)
 	return nil
 }
 
-func (c *Controller) prepareNetworkPolicyContext(key string, np *netv1.NetworkPolicy, providers set.Set[string]) (*networkPolicyReconcileContext, error) {
+func (c *Controller) prepareNetworkPolicyContext(key string, np *netv1.NetworkPolicy, providers *policyProviders) (*networkPolicyReconcileContext, error) {
 	npName := networkPolicyResourceName(np.Name)
 	ctx := &networkPolicyReconcileContext{
 		key: key, npName: npName, providers: providers,
@@ -457,7 +458,7 @@ func (c *Controller) networkPolicyIngressRule(ctx *networkPolicyReconcileContext
 	return ops, nil
 }
 
-func (c *Controller) networkPolicyIngressPeers(namespace, protocol string, peers []netv1.NetworkPolicyPeer, providers set.Set[string]) ([]string, []netv1.IPBlock, error) {
+func (c *Controller) networkPolicyIngressPeers(namespace, protocol string, peers []netv1.NetworkPolicyPeer, providers *policyProviders) ([]string, []netv1.IPBlock, error) {
 	if len(peers) == 0 {
 		if protocol == kubeovnv1.ProtocolIPv4 {
 			return []string{"0.0.0.0/0"}, nil, nil
@@ -632,7 +633,7 @@ func (c *Controller) networkPolicyEgressRule(ctx *networkPolicyReconcileContext,
 	return ops, nil
 }
 
-func (c *Controller) networkPolicyEgressPeers(namespace, protocol string, peers []netv1.NetworkPolicyPeer, providers set.Set[string]) ([]string, []netv1.IPBlock, error) {
+func (c *Controller) networkPolicyEgressPeers(namespace, protocol string, peers []netv1.NetworkPolicyPeer, providers *policyProviders) ([]string, []netv1.IPBlock, error) {
 	if len(peers) == 0 {
 		if protocol == kubeovnv1.ProtocolIPv4 {
 			return []string{"0.0.0.0/0"}, nil, nil
@@ -879,14 +880,66 @@ func (c *Controller) handleDeleteNp(request networkPolicyDeleteRequest) error {
 	return firstErr
 }
 
-func parsePolicyFor(np *netv1.NetworkPolicy) set.Set[string] {
+// policyProviders restricts a NetworkPolicy to a subset of pod networks.
+// A nil *policyProviders applies the policy to every network.
+type policyProviders struct {
+	// allow holds the providers the policy applies to; nil means every
+	// provider that is not denied.
+	allow set.Set[string]
+	// deny holds providers the policy never applies to. It wins over allow.
+	deny set.Set[string]
+}
+
+// Provider selection modes encoded in policyProviders.cacheKey.
+const (
+	policyProvidersAll       = "all"        // no annotation: every network
+	policyProvidersAllExcept = "all-except" // only exclusions: every network not denied
+	policyProvidersOnly      = "only"       // inclusions: allowed networks not denied
+)
+
+// cacheKey returns a key identifying the provider selection. The selection
+// mode, the allow set and the deny set are encoded as separate fields, and
+// every provider name is quoted, so two different selections never share a
+// key whatever characters the provider names contain.
+func (p *policyProviders) cacheKey() string {
+	mode := policyProvidersAll
+	var allow, deny []string
+	if p != nil {
+		mode = policyProvidersOnly
+		if p.allow == nil {
+			mode = policyProvidersAllExcept
+		}
+		allow = slices.Sorted(p.allow.All())
+		deny = slices.Sorted(p.deny.All())
+	}
+	return fmt.Sprintf("mode=%s allow=%q deny=%q", mode, allow, deny)
+}
+
+// parsePolicyForToken converts "ovn" or "<namespace>/<net-attach-def>" to a provider name.
+// The namespace must be a valid Namespace name (DNS-1123 label) and the
+// net-attach-def name a valid object name (DNS-1123 subdomain).
+func parsePolicyForToken(t string) (string, bool) {
+	if strings.EqualFold(t, "ovn") {
+		return util.OvnProvider, true
+	}
+	namespace, name, found := strings.Cut(t, "/")
+	if !found || len(validation.IsDNS1123Label(namespace)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%s.%s.%s", name, namespace, util.OvnProvider), true
+}
+
+// parsePolicyFor parses the network_policy_for annotation. Entries prefixed
+// with "!" exclude a network; when only exclusions are given, the policy
+// applies to every other network.
+func parsePolicyFor(np *netv1.NetworkPolicy) *policyProviders {
 	raw := strings.TrimSpace(np.Annotations[util.NetworkPolicyForAnnotation])
 	if raw == "" {
 		return nil
 	}
 
-	providers := set.Of[string]()
-	invalidMsg := `ignore invalid network_policy_for annotation %q for netpol %s/%s, expect "ovn" or "<namespace>/<net-attach-def>"`
+	allow, deny := set.Of[string](), set.Of[string]()
+	invalidMsg := `ignore invalid network_policy_for annotation %q for netpol %s/%s, expect "[!]ovn" or "[!]<namespace>/<net-attach-def>"`
 
 	for token := range strings.SplitSeq(raw, ",") {
 		t := strings.TrimSpace(token)
@@ -894,38 +947,56 @@ func parsePolicyFor(np *netv1.NetworkPolicy) set.Set[string] {
 			continue
 		}
 
-		if strings.EqualFold(t, "ovn") {
-			providers.Insert(util.OvnProvider)
+		target := allow
+		if rest, negated := strings.CutPrefix(t, "!"); negated {
+			target, t = deny, strings.TrimSpace(rest)
+		}
+		provider, ok := parsePolicyForToken(t)
+		if !ok {
+			klog.Warningf(invalidMsg, token, np.Namespace, np.Name)
 			continue
 		}
-		if strings.Contains(t, "/") {
-			parts := strings.SplitN(t, "/", 2)
-			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-				klog.Warningf(invalidMsg, t, np.Namespace, np.Name)
-				continue
-			}
-			provider := fmt.Sprintf("%s.%s.%s", parts[1], parts[0], util.OvnProvider)
-			providers.Insert(provider)
-			continue
-		}
-		klog.Warningf(invalidMsg, t, np.Namespace, np.Name)
+		target.Insert(provider)
 	}
 
-	if providers.Len() == 0 {
+	switch {
+	case allow.Len() == 0 && deny.Len() == 0:
 		klog.Warningf("network_policy_for annotation has no valid entries; policy %s/%s selects no pods", np.Namespace, np.Name)
-		return providers
+	case allow.Len() == 0:
+		// only exclusions: apply to every network that is not denied
+		allow = nil
 	}
-	return providers
+	return &policyProviders{allow: allow, deny: deny}
 }
 
-func netpolAppliesToProvider(provider string, providers set.Set[string]) bool {
+// policyProviderKey returns the provider name that network_policy_for entries
+// are matched against. When a pod attaches the same NAD several times with
+// explicit interface names, each attachment gets its own provider
+// (<nad>.<namespace>.ovn.<interface>); all of them map back to the NAD's
+// <nad>.<namespace>.ovn so that an entry for the NAD covers every interface.
+func policyProviderKey(podNet *kubeovnNet) string {
+	if podNet.Type == providerTypeOriginal && podNet.NadName != "" && podNet.NadNamespace != "" {
+		return fmt.Sprintf("%s.%s.%s", podNet.NadName, podNet.NadNamespace, util.OvnProvider)
+	}
+	return podNet.ProviderName
+}
+
+// netpolAppliesToPodNet reports whether the policy applies to the pod network.
+func netpolAppliesToPodNet(podNet *kubeovnNet, providers *policyProviders) bool {
+	return netpolAppliesToProvider(policyProviderKey(podNet), providers)
+}
+
+func netpolAppliesToProvider(provider string, providers *policyProviders) bool {
 	if providers == nil {
 		return true
 	}
-	return providers.Contains(provider)
+	if providers.deny.Contains(provider) {
+		return false
+	}
+	return providers.allow == nil || providers.allow.Contains(provider)
 }
 
-func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.LabelSelector, providers set.Set[string]) ([]string, []string, error) {
+func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.LabelSelector, providers *policyProviders) ([]string, []string, error) {
 	var subnets []string
 	sel, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
@@ -952,7 +1023,7 @@ func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.Label
 			if !isOvnSubnet(podNet.Subnet) {
 				continue
 			}
-			if !netpolAppliesToProvider(podNet.ProviderName, providers) {
+			if !netpolAppliesToPodNet(podNet, providers) {
 				continue
 			}
 			matchedProvider = true
@@ -971,7 +1042,7 @@ func (c *Controller) fetchSelectedPorts(namespace string, selector *metav1.Label
 	return ports, subnets, nil
 }
 
-func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *metav1.LabelSelector, providers, podNames set.Set[string]) ([]string, error) {
+func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *metav1.LabelSelector, providers *policyProviders, podNames set.Set[string]) ([]string, error) {
 	sel, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return nil, fmt.Errorf("error creating label selector, %w", err)
@@ -993,7 +1064,7 @@ func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *meta
 		}
 
 		for _, podNet := range podNets {
-			if !isOvnSubnet(podNet.Subnet) || !netpolAppliesToProvider(podNet.ProviderName, providers) {
+			if !isOvnSubnet(podNet.Subnet) || !netpolAppliesToPodNet(podNet, providers) {
 				continue
 			}
 			if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
@@ -1004,7 +1075,7 @@ func (c *Controller) fetchSelectedNamedPortLSPs(namespace string, selector *meta
 	return ports, nil
 }
 
-func (c *Controller) networkPolicyNamedPortVariants(np *netv1.NetworkPolicy, providers set.Set[string]) ([]networkPolicyNamedPortVariant, error) {
+func (c *Controller) networkPolicyNamedPortVariants(np *netv1.NetworkPolicy, providers *policyProviders) ([]networkPolicyNamedPortVariant, error) {
 	indexed := c.namedPort.getNamedPortVariantsByNs(np.Namespace)
 	if len(indexed) == 0 {
 		return nil, nil
@@ -1104,7 +1175,7 @@ func policyNetworkPolicyPeerCacheKey(peer netv1.NetworkPolicyPeer) (string, erro
 
 const policySelectorCacheScanAttempts = 2
 
-func (c *Controller) fetchPolicySelectedAddresses(namespace, protocol string, npp netv1.NetworkPolicyPeer, providers set.Set[string]) ([]string, []string, error) {
+func (c *Controller) fetchPolicySelectedAddresses(namespace, protocol string, npp netv1.NetworkPolicyPeer, providers *policyProviders) ([]string, []string, error) {
 	for range policySelectorCacheScanAttempts {
 		generation := c.policySelectorCacheGeneration()
 		selectedAddresses, exceptAddresses, err := c.fetchPolicySelectedAddressesOnce(namespace, protocol, npp, providers, generation)
@@ -1118,11 +1189,8 @@ func (c *Controller) fetchPolicySelectedAddresses(namespace, protocol string, np
 	return nil, nil, errors.New("policy selector cache invalidated during address scan")
 }
 
-func (c *Controller) fetchPolicySelectedAddressesOnce(namespace, protocol string, npp netv1.NetworkPolicyPeer, providers set.Set[string], generation uint64) ([]string, []string, error) {
-	providerKey := "all"
-	if providers != nil {
-		providerKey = strings.Join(slices.Sorted(providers.All()), ",")
-	}
+func (c *Controller) fetchPolicySelectedAddressesOnce(namespace, protocol string, npp netv1.NetworkPolicyPeer, providers *policyProviders, generation uint64) ([]string, []string, error) {
+	providerKey := providers.cacheKey()
 	peerKey, err := policyNetworkPolicyPeerCacheKey(npp)
 	if err != nil {
 		return nil, nil, err
@@ -1186,8 +1254,7 @@ func (c *Controller) fetchPolicySelectedAddressesOnce(namespace, protocol string
 			}
 			matchedProvider := false
 			for _, podNet := range podNets {
-				provider := podNet.ProviderName
-				if !netpolAppliesToProvider(provider, providers) {
+				if !netpolAppliesToPodNet(podNet, providers) {
 					continue
 				}
 				matchedProvider = true
@@ -1214,7 +1281,7 @@ func (c *Controller) fetchPolicySelectedAddressesOnce(namespace, protocol string
 // ports are resolved on the destination side of an egress rule, so the lookup
 // must retain namespace boundaries and cannot use the policy namespace's
 // namespace-wide named-port map.
-func (c *Controller) fetchPolicySelectedNamedPortAddresses(namespace, ipProtocol string, transportProtocol corev1.Protocol, npp netv1.NetworkPolicyPeer, providers set.Set[string], name string) (map[namedPortKey][]string, error) {
+func (c *Controller) fetchPolicySelectedNamedPortAddresses(namespace, ipProtocol string, transportProtocol corev1.Protocol, npp netv1.NetworkPolicyPeer, providers *policyProviders, name string) (map[namedPortKey][]string, error) {
 	if npp.IPBlock != nil {
 		return nil, nil
 	}
@@ -1257,7 +1324,7 @@ func (c *Controller) fetchPolicySelectedNamedPortAddresses(namespace, ipProtocol
 					continue
 				}
 				for _, podNet := range podNets {
-					if !netpolAppliesToProvider(podNet.ProviderName, providers) {
+					if !netpolAppliesToPodNet(podNet, providers) {
 						continue
 					}
 					podIPAnnotation := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
@@ -1273,7 +1340,7 @@ func (c *Controller) fetchPolicySelectedNamedPortAddresses(namespace, ipProtocol
 	return addresses, nil
 }
 
-func (c *Controller) fetchPolicySelectedNamedPortAddressesForPeers(namespace, ipProtocol string, transportProtocol corev1.Protocol, peers []netv1.NetworkPolicyPeer, providers set.Set[string], name string) (map[namedPortKey][]string, error) {
+func (c *Controller) fetchPolicySelectedNamedPortAddressesForPeers(namespace, ipProtocol string, transportProtocol corev1.Protocol, peers []netv1.NetworkPolicyPeer, providers *policyProviders, name string) (map[namedPortKey][]string, error) {
 	if len(peers) == 0 {
 		peers = []netv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{}}}
 	}
