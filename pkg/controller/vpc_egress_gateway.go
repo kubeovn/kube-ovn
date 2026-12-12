@@ -663,11 +663,14 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	syncEnabled := util.VpcEgressGatewayConntrackEnabled(gw)
 	var syncChannel gatewayConntrackChannel
 	if syncEnabled {
-		if err := util.ValidateVpcEgressGatewayConntrack(gw, intSubnet); err != nil {
+		if err := util.ValidateVpcEgressGatewayConntrack(gw); err != nil {
 			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 		}
-		group, port := util.VpcEgressGatewayConntrackChannel(gw)
-		syncChannel = gatewayConntrackChannel{internalSubnet, group, port}
+		channel, err := util.VpcEgressGatewayConntrackChannel(gw, intSubnet)
+		if err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+		syncChannel = gatewayConntrackChannel{internalSubnet, channel.Addr().String(), int32(channel.Port())}
 		if err := c.validateGatewayConntrackChannel(syncChannel, gw); err != nil {
 			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 		}
@@ -988,7 +991,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 			}
 			configureVpcEgressGatewayBGPReturnPrefixes(&frrInitContainer, v4, v6)
-			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, gw))
+			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, syncChannel))
 			// Keep an old replica available while its replacement requests state.
 			deploy.Spec.MinReadySeconds = 30
 			syncChannel.markDeployment(deploy, gw)

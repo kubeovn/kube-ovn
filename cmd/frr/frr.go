@@ -1,6 +1,7 @@
 package frr
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -117,11 +118,10 @@ func renderFRRConfig() error {
 	}
 
 	if config.RouterID == "" {
-		podIP := getFirstPodIP()
-		if podIP == "" {
+		config.RouterID = routerIDForPodIP(getFirstPodIP())
+		if config.RouterID == "" {
 			return errors.New("ROUTER_ID not set and unable to determine pod IP")
 		}
-		config.RouterID = podIP
 	}
 
 	if err := validateConfig(&config); err != nil {
@@ -183,8 +183,8 @@ func validateConfig(config *Config) error {
 	if config.RouterID == "" {
 		return errors.New("ROUTER_ID is required")
 	}
-	if net.ParseIP(config.RouterID) == nil {
-		return errors.New("ROUTER_ID must be a valid IP address")
+	if routerID, err := netip.ParseAddr(config.RouterID); err != nil || !routerID.Is4() {
+		return errors.New("ROUTER_ID must be a valid IPv4 address")
 	}
 
 	if len(config.Neighbours) == 0 {
@@ -228,13 +228,24 @@ func renderTemplateToFile(templateContent, outputPath string, data any) error {
 }
 
 func getFirstPodIP() string {
+	var ipv6 string
 	for candidate := range strings.SplitSeq(os.Getenv("POD_IPS"), ",") {
-		if addr, err := netip.ParseAddr(candidate); err == nil && addr.Is4() {
+		addr, err := netip.ParseAddr(candidate)
+		if err != nil {
+			continue
+		}
+		if addr.Is4() {
 			return addr.String()
+		}
+		if ipv6 == "" {
+			ipv6 = addr.String()
 		}
 	}
 	if podIP := os.Getenv("POD_IP"); podIP != "" {
 		return podIP
+	}
+	if ipv6 != "" {
+		return ipv6
 	}
 
 	addrs, err := net.InterfaceAddrs()
@@ -252,6 +263,19 @@ func getFirstPodIP() string {
 	}
 
 	return ""
+}
+
+func routerIDForPodIP(podIP string) string {
+	addr, err := netip.ParseAddr(podIP)
+	if err != nil {
+		return ""
+	}
+	if addr.Unmap().Is4() {
+		return addr.Unmap().String()
+	}
+	// BGP uses a 32-bit identifier even with an IPv6 transport.
+	sum := sha256.Sum256(addr.AsSlice())
+	return netip.AddrFrom4([4]byte{1 + sum[0]%223, sum[1], sum[2], sum[3]}).String()
 }
 
 func parseDurationToSeconds(durationStr string) (string, error) {

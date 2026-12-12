@@ -2,6 +2,7 @@ package frr
 
 import (
 	"bytes"
+	"net/netip"
 	"testing"
 	"text/template"
 
@@ -32,5 +33,14 @@ func TestVpcEgressGatewayBGPConfig(t *testing.T) {
 
 func TestVpcEgressGatewayBGPRouterIDUsesIPv4PodIP(t *testing.T) {
 	t.Setenv("POD_IPS", "fd00::2,10.0.0.2")
-	require.Equal(t, "10.0.0.2", getFirstPodIP())
+	require.Equal(t, "10.0.0.2", routerIDForPodIP(getFirstPodIP()))
+}
+
+func TestVpcEgressGatewayBGPRouterIDWithIPv6PodIP(t *testing.T) {
+	t.Setenv("POD_IPS", "fd00::2")
+	t.Setenv("POD_IP", "")
+	routerID := routerIDForPodIP(getFirstPodIP())
+	require.True(t, netip.MustParseAddr(routerID).Is4())
+	require.Equal(t, routerID, routerIDForPodIP("fd00:0::2"))
+	require.NotEqual(t, routerID, routerIDForPodIP("fd00::3"))
 }

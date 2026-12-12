@@ -373,13 +373,14 @@ type VpcEgressGatewaySpec struct {
 	Observability *VpcEgressGatewayObservability `json:"observability,omitempty"`
 }
 
-// VpcEgressGatewayConntrackSyncConfig configures the IPv4 multicast channel used
+// VpcEgressGatewayConntrackSyncConfig configures the multicast channel used
 // to replicate IPv4 and IPv6 forwarding state between active replicas.
 type VpcEgressGatewayConntrackSyncConfig struct {
 	// Enable conntrack synchronization for non-SNAT L3 BGP forwarding policies.
 	// +kubebuilder:default=false
 	Enabled bool `json:"enabled"`
-	// IPv4 multicast group. Defaults to an administratively scoped group derived from the gateway UID.
+	// IPv4 or non-link-local transient IPv6 multicast group on the internal subnet.
+	// When omitted, a group is derived from the gateway UID, using IPv4 if available.
 	MulticastGroup string `json:"multicastGroup,omitempty"`
 	// UDP port used for conntrack synchronization.
 	// +kubebuilder:default=3780

@@ -34,6 +34,10 @@ type gatewayConntrackChannel struct {
 }
 
 func (channel gatewayConntrackChannel) labelValue() string {
+	if addr, err := netip.ParseAddr(channel.group); err == nil && addr.Is6() {
+		// Kubernetes label values cannot contain the colons in an IPv6 address.
+		return fmt.Sprintf("%x-%d", addr.As16(), channel.port)
+	}
 	return fmt.Sprintf("%s-%d", channel.group, channel.port)
 }
 
@@ -116,15 +120,16 @@ func (c *Controller) validateGatewayConntrackChannel(channel gatewayConntrackCha
 	if err != nil || reserved {
 		return err
 	}
+	subnet, err := c.subnetsLister.Get(channel.subnet)
+	if err != nil {
+		return err
+	}
 	gateways, err := c.vpcEgressGatewayLister.List(labels.Everything())
 	if err != nil {
 		return err
 	}
 	for _, other := range gateways {
 		if !util.VpcEgressGatewayConntrackEnabled(other) || !gatewayConntrackOwnerPrecedes(other, owner) {
-			continue
-		}
-		if group, port := util.VpcEgressGatewayConntrackChannel(other); group != channel.group || port != channel.port {
 			continue
 		}
 		otherSubnet := other.Spec.InternalSubnet
@@ -138,7 +143,11 @@ func (c *Controller) validateGatewayConntrackChannel(channel gatewayConntrackCha
 			}
 			otherSubnet = vpc.Status.DefaultLogicalSwitch
 		}
-		if channel.subnet == otherSubnet {
+		if channel.subnet != otherSubnet {
+			continue
+		}
+		peerChannel, err := util.VpcEgressGatewayConntrackChannel(other, subnet)
+		if err == nil && peerChannel.Addr().String() == channel.group && int32(peerChannel.Port()) == channel.port {
 			return fmt.Errorf("VpcEgressGateway %s uses conntrack sync channel %s:%d on subnet %q",
 				cache.MetaObjectToName(other), channel.group, channel.port, channel.subnet)
 		}
@@ -193,9 +202,8 @@ func vpcEgressGatewayBGPReturnPrefixes(sources set.Set[string], internalGateway,
 	return slices.Sorted(prefixes.All()), nil
 }
 
-func genVpcEgressGatewayConntrackdContainer(image string, gw *kubeovnv1.VpcEgressGateway) corev1.Container {
-	group, port := util.VpcEgressGatewayConntrackChannel(gw)
-	container := genGatewayConntrackdContainer(image, group, port)
+func genVpcEgressGatewayConntrackdContainer(image string, channel gatewayConntrackChannel) corev1.Container {
+	container := genGatewayConntrackdContainer(image, channel.group, channel.port)
 	container.Env = append(container.Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"})
 	return container
 }

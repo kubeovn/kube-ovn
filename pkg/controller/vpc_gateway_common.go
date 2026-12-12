@@ -49,10 +49,8 @@ func genGatewayConntrackdContainer(image, group string, port int32) corev1.Conta
 		Command:         []string{"bash", "/kube-ovn/start-conntrackd.sh"},
 		Env: []corev1.EnvVar{
 			{
-				// Addresses conntrackd picks the source of the multicast socket from. They are
-				// the ones of the gateway subnet interface, never an EIP: EIPs move between
-				// replicas. The script keeps the IPv4 one, which a dual-stack subnet does not
-				// necessarily list first.
+				// Use the IPv4 address of the gateway subnet interface for IPv4
+				// multicast. IPv6 multicast binds directly to the interface.
 				Name: "POD_IPS",
 				ValueFrom: &corev1.EnvVarSource{
 					FieldRef: &corev1.ObjectFieldSelector{
