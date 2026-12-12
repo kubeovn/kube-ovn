@@ -272,7 +272,8 @@ func (b *BandwidthLimit) Mbps() (int64, int64, error) {
 // +kubebuilder:validation:XValidation:rule="!has(self.externalNetworkMode) || self.externalNetworkMode != 'PrimaryCNI' || ((!has(self.externalIPs) || size(self.externalIPs) == 0) && (!has(self.externalIPPool) || size(self.externalIPPool) == 0) && (!has(self.bgpConf) || size(self.bgpConf) == 0) && (!has(self.evpnConf) || size(self.evpnConf) == 0) && (!has(self.selectors) || size(self.selectors) == 0) && !has(self.bandwidth) && !has(self.observability))",message="PrimaryCNI mode does not support external IP allocation, BGP, EVPN, selectors, bandwidth or observability"
 // +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || self.replicas > 1",message="conntrackSync requires at least two replicas",fieldPath=".replicas"
 // +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf) > 0 && (!has(self.evpnConf) || size(self.evpnConf) == 0))",message="conntrackSync requires L3 BGP",fieldPath=".conntrackSync"
-// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors) == 0",message="conntrackSync requires explicit non-SNAT policies and does not support selectors",fieldPath=".selectors"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors) == 0",message="conntrackSync does not support selectors",fieldPath=".selectors"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.policies) && self.policies.all(policy, !policy.snat))",message="conntrackSync requires non-SNAT policies",fieldPath=".policies"
 type VpcEgressGatewaySpec struct {
 	// optional VPC name
 	// if not specified, the default VPC will be used
@@ -376,6 +377,7 @@ type VpcEgressGatewaySpec struct {
 // to replicate IPv4 and IPv6 forwarding state between active replicas.
 type VpcEgressGatewayConntrackSyncConfig struct {
 	// Enable conntrack synchronization for non-SNAT L3 BGP forwarding policies.
+	// +kubebuilder:default=false
 	Enabled bool `json:"enabled"`
 	// IPv4 multicast group. Defaults to an administratively scoped group derived from the gateway UID.
 	MulticastGroup string `json:"multicastGroup,omitempty"`

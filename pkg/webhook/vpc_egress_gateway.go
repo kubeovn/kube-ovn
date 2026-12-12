@@ -44,7 +44,7 @@ func (v *ValidatingHook) VpcEgressGatewayCreateOrUpdateHook(ctx context.Context,
 	if err := v.apiReader.Get(ctx, client.ObjectKey{Name: subnetName}, subnet); err != nil {
 		return ctrlwebhook.Denied(err.Error())
 	}
-	if err := util.ValidateVpcEgressGatewayConntrack(gw, subnet); err != nil {
+	if err := util.ValidateVpcEgressGatewayConntrackSubnet(subnet); err != nil {
 		return ctrlwebhook.Denied(err.Error())
 	}
 	if err := v.validateEgressGatewayConntrackChannel(ctx, gw, old, subnetName); err != nil {

@@ -44,8 +44,8 @@ func ValidateVpcEgressGatewayConntrack(gw *kubeovnv1.VpcEgressGateway, subnet *k
 		}
 	}
 	if subnet != nil {
-		if ipv4, _ := SplitStringIP(subnet.Spec.CIDRBlock); ipv4 == "" {
-			return fmt.Errorf("conntrackSync requires IPv4 on internal subnet %q", subnet.Name)
+		if err := ValidateVpcEgressGatewayConntrackSubnet(subnet); err != nil {
+			return err
 		}
 	}
 	group, port := VpcEgressGatewayConntrackChannel(gw)
@@ -55,6 +55,14 @@ func ValidateVpcEgressGatewayConntrack(gw *kubeovnv1.VpcEgressGateway, subnet *k
 	}
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("conntrackSync.port %d must be between 1 and 65535", port)
+	}
+	return nil
+}
+
+// ValidateVpcEgressGatewayConntrackSubnet checks whether the internal subnet supports IPv4 multicast transport.
+func ValidateVpcEgressGatewayConntrackSubnet(subnet *kubeovnv1.Subnet) error {
+	if ipv4, _ := SplitStringIP(subnet.Spec.CIDRBlock); ipv4 == "" {
+		return fmt.Errorf("conntrackSync requires IPv4 on internal subnet %q", subnet.Name)
 	}
 	return nil
 }
