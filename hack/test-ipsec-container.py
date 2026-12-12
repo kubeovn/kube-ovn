@@ -23,6 +23,9 @@ def validate(text, enabled, debug=False):
     for name, container in ovs_components.items():
         security = container["securityContext"]
         assert security["runAsUser"] == security["runAsGroup"] == (0 if debug else 65534)
+        if name == "ovsdb-server":
+            # ovs-ctl executes the file-capability-enabled ovs-vswitchd to get its version.
+            assert {"NET_ADMIN", "NET_BIND_SERVICE"}.issubset(security["capabilities"]["add"])
         assert container["command"] == ["/kube-ovn/start-ovs.sh", name]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
             assert container[probe]["exec"]["command"][:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
