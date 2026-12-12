@@ -138,12 +138,12 @@ func (a *Application) collectLogs(ctx context.Context, client *Client, component
 func (c *Client) collectionTasks(ctx context.Context, component string, options collectionOptions) ([]collectionTask, error) {
 	var tasks []collectionTask
 	var failures []error
-	groups := []struct{ component, selector, container, directory string }{
-		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "kube-ovn"},
-		{"ovn", "app=ovs", "openvswitch", "ovn"},
-		{"ovn", "app=ovn-central", "ovn-central", "ovn"},
-		{"ovs", "app=ovs", "openvswitch", "openvswitch"},
-		{"linux", "app=kube-ovn-cni", "cni-server", "linux"},
+	groups := []struct{ component, selector, container, fallback, directory string }{
+		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "", "kube-ovn"},
+		{"ovn", "app=ovs", "ovn-controller", "openvswitch", "ovn"},
+		{"ovn", "app=ovn-central", "ovn-central", "", "ovn"},
+		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", "openvswitch"},
+		{"linux", "app=kube-ovn-cni", "cni-server", "", "linux"},
 	}
 	for _, group := range groups {
 		if component != "all" && component != group.component {
@@ -157,7 +157,7 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			}
 			continue
 		}
-		targets, err := c.targets(ctx, group.selector, "", group.container, false)
+		targets, err := c.targets(ctx, group.selector, "", group.container, false, group.fallback)
 		if err != nil {
 			failures = append(failures, err)
 			continue

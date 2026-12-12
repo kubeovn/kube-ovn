@@ -13,6 +13,6 @@ fi
 
 for pod in "${ovs_pods[@]}"; do
     echo "setting ovn-match-northd-version=true in pod ${pod}"
-    kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c openvswitch -- \
+    kubectl -n "${POD_NAMESPACE}" exec "${pod}" -- \
         ovs-vsctl --timeout=10 set open . external-ids:ovn-match-northd-version=true
 done

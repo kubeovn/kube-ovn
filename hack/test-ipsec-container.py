@@ -17,10 +17,20 @@ def validate(text, enabled, debug=False):
     daemonset = next(item for item in documents if item.get("kind") == "DaemonSet" and item["metadata"]["name"] == "kube-ovn-cni")
     assert daemonset["spec"]["updateStrategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
     ovs = next(item for item in documents if item.get("kind") == "DaemonSet" and item["metadata"]["name"] == "ovs-ovn")
-    ovs_security = ovs["spec"]["template"]["spec"]["containers"][0]["securityContext"]
-    assert ovs_security["runAsUser"] == ovs_security["runAsGroup"] == (0 if debug else 65534)
     ovs_pod = ovs["spec"]["template"]["spec"]
-    ovs_container = ovs_pod["containers"][0]
+    ovs_components = {container["name"]: container for container in ovs_pod["containers"]}
+    assert set(ovs_components) == {"ovsdb-server", "ovs-vswitchd", "ovn-controller"}
+    for name, container in ovs_components.items():
+        security = container["securityContext"]
+        assert security["runAsUser"] == security["runAsGroup"] == (0 if debug else 65534)
+        assert container["command"] == ["/kube-ovn/start-ovs.sh", name]
+        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+            assert container[probe]["exec"]["command"][:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
+        mounts = {item["name"] for item in container["volumeMounts"]}
+        assert {"ovs-startup", "host-run-ovs"}.issubset(mounts)
+        assert ("host-config-openvswitch" in mounts) == (name == "ovsdb-server")
+        assert ("kube-ovn-tls" in mounts) == (name == "ovn-controller")
+    ovs_container = ovs_components["ovs-vswitchd"]
     ovs_env = {item["name"]: item for item in ovs_container["env"]}
     assert ovs_env["ENABLE_OVN_IPSEC"]["value"] == str(enabled).lower()
     ovs_mounts = {item["name"]: item for item in ovs_container["volumeMounts"]}
