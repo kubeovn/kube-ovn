@@ -29,6 +29,17 @@ MODERNIZE_EXCLUDE := github.com/kubeovn/kube-ovn/mocks|github.com/kubeovn/kube-o
 gen-crd:
 	hack/gen-crd.sh
 
+.PHONY: gen-crd-v2alpha1
+gen-crd-v2alpha1:
+	hack/gen-crd-v2alpha1.sh
+
+.PHONY: verify-crd-v2alpha1
+verify-crd-v2alpha1: gen-crd-v2alpha1
+	@if ! git diff --exit-code -- charts/kube-ovn-v2/crds/kubeovn.io_networkfabrics.yaml charts/kube-ovn-v2/crds/kubeovn.io_networksegments.yaml charts/kube-ovn-v2/crds/kubeovn.io_ovnzones.yaml charts/kube-ovn-v2/crds/kubeovn.io_routingdomains.yaml charts/kube-ovn-v2/crds/kubeovn.io_segmentslices.yaml pkg/apis/kubeovn/v2alpha1/zz_generated.deepcopy.go >/dev/null; then \
+		echo "Error: v2alpha1 CRDs are out of sync. Please run 'make gen-crd-v2alpha1' and commit the changes."; exit 1; \
+	fi
+	@echo "v2alpha1 CRDs are up to date."
+
 .PHONY: verify-crd
 verify-crd: gen-crd
 	@if ! git diff --exit-code -- charts/kube-ovn/templates/kube-ovn-crd.yaml charts/kube-ovn/templates/crds charts/kube-ovn-v2/crds dist/images/install.sh >/dev/null || \
