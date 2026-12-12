@@ -5,21 +5,45 @@ Subject: [PATCH] modify src route priority
 
 Signed-off-by: clyi <clyi@alauda.io>
 ---
- northd/northd.c | 10 +++++++++-
- 1 file changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/northd/northd.c b/northd/northd.c
-index 1ca8dedaf..e6fc96b8b 100644
+index 654c7dd5e..90ba1ef10 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
-@@ -12433 +12433,9 @@ build_route_match(const struct ovn_port *op_inport, uint32_t rtb_id,
--    *priority = (plen * ROUTE_PRIO_OFFSET_MULTIPLIER) + ofs;
-+
+@@ -13218,11 +13218,15 @@ calc_priority(int plen,
+               enum route_source source,
+               bool override_connected,
+               bool is_src_route,
++              bool is_ipv4_prefix,
+               bool has_protocol_match)
+ {
+-    int priority = is_src_route ? 0 :
+-                   get_route_offset(source, override_connected);
 +    if (is_src_route) {
-+        *priority = 1;
-+        if ((is_ipv4 && plen == 32) || (plen == 128)) {
-+            *priority = 2;
-+        }
-+    } else {
-+        *priority = (plen * ROUTE_PRIO_OFFSET_MULTIPLIER) + ofs;
++        return ((is_ipv4_prefix && plen == 32)
++                || (!is_ipv4_prefix && plen == 128)) ? 2 : 1;
 +    }
+
++    int priority = get_route_offset(source, override_connected);
+     priority += (plen * ROUTE_PRIO_OFFSET_MULTIPLIER) + has_protocol_match;
+
+     return priority + ROUTE_PRIO_BASE_SHIFT;
+@@ -13434,7 +13438,8 @@ build_ecmp_route_flow(struct lflow_table *lflows,
+                   prefix_s, eg->plen);
+
+     priority = calc_priority(eg->plen, eg->source, false,
+-                             eg->is_src_route, protocol != NULL);
++                             eg->is_src_route, is_ipv4_prefix,
++                             protocol != NULL);
+     free(prefix_s);
+
+     struct ds actions = DS_EMPTY_INITIALIZER;
+@@ -13568,7 +13573,7 @@ add_route(struct lflow_table *lflows, const struct ovn_datapath *od,
+ {
+     struct ds match = DS_EMPTY_INITIALIZER;
+     uint16_t priority = calc_priority(plen, source, override_connected,
+-                                      is_src_route, false);
++                                      is_src_route, is_ipv4_prefix, false);
+     const struct ovn_port *op_inport = NULL;
+
+     /* IPv6 link-local addresses must be scoped to the local router port. */

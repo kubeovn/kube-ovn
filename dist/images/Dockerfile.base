@@ -45,7 +45,6 @@ ADD patches/fdb-fix-mac-learning-in-environments-with-hairpin-enabled.patch $SRC
 ADD patches/ovsdb-tool-add-optional-server-id-parameter-for-join-cluster-command.patch $SRC_DIR
 ADD patches/ovsdb-tool-add-optional-cluster-id-parameter-for-create-cluster-command.patch $SRC_DIR
 ADD patches/fix-memory-leak-in-qos.patch $SRC_DIR
-ADD patches/ovsdb-tool-add-command-fix-cluster.patch $SRC_DIR
 ADD patches/ovsdb-tool-add-commands-db-raft-header-rejoin-cluster.patch $SRC_DIR
 ADD patches/ovsdb-raft-delay-join-completion.patch $SRC_DIR
 ADD patches/increase-the-default-probe-to-60s.patch $SRC_DIR
@@ -69,7 +68,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt update && apt install -y git curl
 
 RUN cd /usr/src/ && \
-    git clone -b branch-3.7 --depth=1 https://github.com/openvswitch/ovs.git && \
+    git clone -b branch-4.0 --depth=1 https://github.com/openvswitch/ovs.git && \
     cd ovs && \
     # fix memory leak by ofport_usage and trim memory periodically
     git apply --unidiff-zero $SRC_DIR/fix-memory-leak-by-ofport-usage-and-trim-memory-periodically.patch && \
@@ -85,8 +84,6 @@ RUN cd /usr/src/ && \
     git apply --unidiff-zero $SRC_DIR/ovsdb-tool-add-optional-cluster-id-parameter-for-create-cluster-command.patch && \
     # fix memory leak in qos
     git apply --unidiff-zero $SRC_DIR/fix-memory-leak-in-qos.patch && \
-    # ovsdb-tool: add command fix-cluster
-    git apply --unidiff-zero $SRC_DIR/ovsdb-tool-add-command-fix-cluster.patch && \
     # ovsdb-tool: add commands db-raft-header/rejoin-cluster
     git apply --unidiff-zero $SRC_DIR/ovsdb-tool-add-commands-db-raft-header-rejoin-cluster.patch && \
     # keep a rejoining server from electing itself with a singleton view
@@ -100,7 +97,7 @@ RUN cd /usr/src/ && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
-RUN cd /usr/src/ && git clone -b branch-26.03 --depth=1 https://github.com/ovn-org/ovn.git && \
+RUN cd /usr/src/ && git clone -b branch-26.09 --depth=1 https://github.com/ovn-org/ovn.git && \
     cd ovn && \
     # modify src route priority
     git apply --unidiff-zero $SRC_DIR/modify-src-route-priority.patch && \

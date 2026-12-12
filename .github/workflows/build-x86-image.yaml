@@ -81,29 +81,26 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-base: ${{ steps.check.outputs.build-base }}
+      images: ${{ steps.check.outputs.images }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: env.BUILDKIT_STEP_LOG_MAX_SIZE=50000000
+
       - id: check
         run: |
-          if [ ${{ github.event_name }} != 'pull_request' ]; then
-            exit
+          tag=$(cat VERSION)
+          if images=$(bash hack/ci-base-image-matches.sh regular amd64 \
+              "kubeovn/kube-ovn-base:$tag" "kubeovn/kube-ovn-base:$tag-debug" \
+              "kubeovn/kube-ovn-base:$tag-amd64-legacy"); then
+            echo "images=$images" >> "$GITHUB_OUTPUT"
+          else
+            echo "build-base=1" >> "$GITHUB_OUTPUT"
           fi
-          tmp_dir=`mktemp -d`
-          cat > "$tmp_dir/on_changes.txt" <<EOF
-          dist/images/Dockerfile.base
-          dist/images/OpenBFDD-compile.patch
-          dist/images/patches/
-          dist/images/tests/
-          dist/images/go-deps/download-go-deps.sh
-          dist/images/go-deps/rebuild-go-deps.sh
-          EOF
-          if git diff --name-only HEAD^ HEAD | grep -Ff "$tmp_dir/on_changes.txt"; then
-            echo build-base=1 >> "$GITHUB_OUTPUT"
-          fi
-          rm -frv "$tmp_dir"
 
       - uses: jlumbroso/free-disk-space@v2.0.0
         if: steps.check.outputs.build-base == 1
@@ -115,11 +112,6 @@ jobs:
           large-packages: false
           tool-cache: false
           swap-storage: false
-
-      - uses: docker/setup-buildx-action@v4
-        if: steps.check.outputs.build-base == 1
-        with:
-          driver-opts: env.BUILDKIT_STEP_LOG_MAX_SIZE=50000000
 
       - uses: actions/setup-go@v7
         if: steps.check.outputs.build-base == 1
@@ -168,26 +160,21 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-dpdk-base: ${{ steps.check.outputs.build-dpdk-base }}
+      images: ${{ steps.check.outputs.images }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
 
+      - uses: docker/setup-buildx-action@v4
+
       - id: check
         run: |
-          if [ ${{ github.event_name }} != 'pull_request' ]; then
-            exit
+          if images=$(bash hack/ci-base-image-matches.sh dpdk amd64 "kubeovn/kube-ovn-base:$(cat VERSION)-dpdk"); then
+            echo "images=$images" >> "$GITHUB_OUTPUT"
+          else
+            echo "build-dpdk-base=1" >> "$GITHUB_OUTPUT"
           fi
-          tmp_dir=`mktemp -d`
-          cat > "$tmp_dir/on_changes.txt" <<EOF
-          dist/images/Dockerfile.base-dpdk
-          dist/images/patches/
-          dist/images/tests/ovsdb-raft-rejoin.py
-          EOF
-          if git diff --name-only HEAD^ HEAD | grep -Ff "$tmp_dir/on_changes.txt"; then
-            echo build-dpdk-base=1 >> "$GITHUB_OUTPUT"
-          fi
-          rm -frv "$tmp_dir"
 
       - uses: jlumbroso/free-disk-space@v2.0.0
         if: steps.check.outputs.build-dpdk-base == 1
@@ -199,9 +186,6 @@ jobs:
           large-packages: false
           tool-cache: false
           swap-storage: false
-
-      - uses: docker/setup-buildx-action@v4
-        if: steps.check.outputs.build-dpdk-base == 1
 
       - name: Build kube-ovn-dpdk-base image
         id: build
@@ -323,6 +307,18 @@ jobs:
           docker tag kubeovn/kube-ovn-base:$TAG-amd64 kubeovn/kube-ovn-base:$TAG
           docker tag kubeovn/kube-ovn-base:$TAG-debug-amd64 kubeovn/kube-ovn-base:$TAG-debug
 
+      - name: Load verified published base images
+        if: needs.build-kube-ovn-base.outputs.images != '' || needs.build-kube-ovn-dpdk-base.outputs.images != ''
+        env:
+          REGULAR_BASE_IMAGES: ${{ needs.build-kube-ovn-base.outputs.images }}
+          DPDK_BASE_IMAGES: ${{ needs.build-kube-ovn-dpdk-base.outputs.images }}
+        run: |
+          images=$(jq -r -s 'add[]' <<< "${REGULAR_BASE_IMAGES:-[]} ${DPDK_BASE_IMAGES:-[]}")
+          while IFS= read -r image; do
+            docker pull --platform linux/amd64 "$image"
+            docker tag "$image" "${image%@*}"
+          done <<< "$images"
+
       - name: Test static NodePort logical flows
         run: |
           go test -c -o /tmp/nodeport-lb.test ./pkg/controller
@@ -422,6 +418,9 @@ jobs:
           done
 
       - name: Build
+        env:
+          # The Docker driver can resolve the locally tagged base images.
+          BUILDX_BUILDER: default
         run: |
           go mod tidy
           go mod verify
@@ -443,6 +442,8 @@ jobs:
             "kubeovn/kube-ovn:$TAG" python3 /tmp/test-ipsec-monitor.py /usr/share/openvswitch/scripts/ovs-monitor-ipsec
 
       - name: Build dpdk
+        env:
+          BUILDX_BUILDER: default
         run: |
           if [ ${{ needs.build-kube-ovn-dpdk-base.outputs.build-dpdk-base || 0 }} = 1 ]; then
             make build-kube-ovn-dpdk
