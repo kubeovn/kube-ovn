@@ -1,0 +1,90 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: ips.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: IP
+    listKind: IPList
+    plural: ips
+    shortNames:
+    - ip
+    singular: ip
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.v4IpAddress
+      name: V4IP
+      type: string
+    - jsonPath: .spec.v6IpAddress
+      name: V6IP
+      type: string
+    - jsonPath: .spec.macAddress
+      name: Mac
+      type: string
+    - jsonPath: .spec.nodeName
+      name: Node
+      type: string
+    - jsonPath: .spec.subnet
+      name: Subnet
+      type: string
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              ipAddress:
+                description: IP address (deprecated, use v4IpAddress or v6IpAddress)
+                type: string
+              macAddress:
+                description: MAC address for the primary IP
+                type: string
+              namespace:
+                description: Namespace of the pod
+                type: string
+              nodeName:
+                description: Node name where the pod resides
+                type: string
+              podName:
+                description: Pod name that this IP belongs to
+                type: string
+              podType:
+                description: Pod type (e.g., pod, vm)
+                type: string
+              subnet:
+                description: Primary subnet name for the IP. This field is immutable
+                  after creation.
+                type: string
+              v4IpAddress:
+                description: IPv4 address
+                type: string
+              v6IpAddress:
+                description: IPv6 address
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources: {}
