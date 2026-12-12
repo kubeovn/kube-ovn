@@ -3114,6 +3114,25 @@ func (mr *MockLogicalRouterStaticRouteMockRecorder) ClearLogicalRouterStaticRout
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearLogicalRouterStaticRoute", reflect.TypeOf((*MockLogicalRouterStaticRoute)(nil).ClearLogicalRouterStaticRoute), lrName)
 }
 
+// CreateLogicalRouterStaticRoutes mocks base method.
+func (m *MockLogicalRouterStaticRoute) CreateLogicalRouterStaticRoutes(lrName string, routes ...*ovnnb.LogicalRouterStaticRoute) error {
+	m.ctrl.T.Helper()
+	varargs := []any{lrName}
+	for _, a := range routes {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "CreateLogicalRouterStaticRoutes", varargs...)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CreateLogicalRouterStaticRoutes indicates an expected call of CreateLogicalRouterStaticRoutes.
+func (mr *MockLogicalRouterStaticRouteMockRecorder) CreateLogicalRouterStaticRoutes(lrName any, routes ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{lrName}, routes...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouterStaticRoutes", reflect.TypeOf((*MockLogicalRouterStaticRoute)(nil).CreateLogicalRouterStaticRoutes), varargs...)
+}
+
 // DeleteLogicalRouterStaticRoute mocks base method.
 func (m *MockLogicalRouterStaticRoute) DeleteLogicalRouterStaticRoute(lrName string, routeTable, policy *string, ipPrefix, nextHop string) error {
 	m.ctrl.T.Helper()
@@ -4267,6 +4286,25 @@ func (m *MockNbClient) CreateLogicalRouterPort(lrName, lrpName, mac string, netw
 func (mr *MockNbClientMockRecorder) CreateLogicalRouterPort(lrName, lrpName, mac, networks any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouterPort", reflect.TypeOf((*MockNbClient)(nil).CreateLogicalRouterPort), lrName, lrpName, mac, networks)
+}
+
+// CreateLogicalRouterStaticRoutes mocks base method.
+func (m *MockNbClient) CreateLogicalRouterStaticRoutes(lrName string, routes ...*ovnnb.LogicalRouterStaticRoute) error {
+	m.ctrl.T.Helper()
+	varargs := []any{lrName}
+	for _, a := range routes {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "CreateLogicalRouterStaticRoutes", varargs...)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CreateLogicalRouterStaticRoutes indicates an expected call of CreateLogicalRouterStaticRoutes.
+func (mr *MockNbClientMockRecorder) CreateLogicalRouterStaticRoutes(lrName any, routes ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{lrName}, routes...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouterStaticRoutes", reflect.TypeOf((*MockNbClient)(nil).CreateLogicalRouterStaticRoutes), varargs...)
 }
 
 // CreateLogicalRouterWithOptions mocks base method.
