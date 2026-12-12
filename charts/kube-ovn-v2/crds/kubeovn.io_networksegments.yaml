@@ -1,0 +1,248 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: networksegments.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: NetworkSegment
+    listKind: NetworkSegmentList
+    plural: networksegments
+    shortNames:
+    - ns
+    singular: networksegment
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.routingDomainRef
+      name: Domain
+      type: string
+    - jsonPath: .spec.topology
+      name: Topology
+      type: string
+    - jsonPath: .spec.podInterface
+      name: PodInterface
+      type: string
+    - jsonPath: .status.phase
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v2alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              addressPools:
+                description: |-
+                  AddressPools is the allocation source. NodePartitioned segments derive one
+                  disjoint child prefix per admitted zone from these pools.
+                properties:
+                  ipv4CIDR:
+                    format: cidr
+                    type: string
+                  ipv6CIDR:
+                    format: cidr
+                    type: string
+                type: object
+              childPrefixLengths:
+                description: ChildPrefixLengths is required for NodePartitioned and
+                  must be empty for Shared.
+                properties:
+                  ipv4:
+                    format: int32
+                    maximum: 32
+                    minimum: 1
+                    type: integer
+                  ipv6:
+                    format: int32
+                    maximum: 128
+                    minimum: 1
+                    type: integer
+                required:
+                - ipv4
+                - ipv6
+                type: object
+              gatewayPolicy:
+                description: GatewayPolicy gives each admitted zone an independent
+                  LRP address and MAC.
+                properties:
+                  mode:
+                    enum:
+                    - PerZone
+                    type: string
+                required:
+                - mode
+                type: object
+              nodeSelector:
+                description: NodeSelector limits which zones may receive a slice for
+                  this segment.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              podInterface:
+                description: |-
+                  PodInterfaceMode selects the address length and default routing contract in a
+                  segment. HostRoute uses /32 and /128 on the workload interface.
+                enum:
+                - OnLink
+                - HostRoute
+                type: string
+              routingDomainRef:
+                type: string
+              topology:
+                description: |-
+                  SegmentTopology selects whether a segment has one address domain or a
+                  disjoint child prefix per participating zone.
+                enum:
+                - Shared
+                - NodePartitioned
+                type: string
+            required:
+            - addressPools
+            - gatewayPolicy
+            - podInterface
+            - routingDomainRef
+            - topology
+            type: object
+          status:
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                type: string
+              readySliceCount:
+                format: int32
+                type: integer
+              sliceCount:
+                format: int32
+                type: integer
+            type: object
+        required:
+        - metadata
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
