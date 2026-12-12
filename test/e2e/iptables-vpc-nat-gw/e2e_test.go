@@ -3,6 +3,7 @@ package ovn_eip
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -4246,9 +4247,8 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 
 		// activeInstance returns the active replica once the gateway has converged: both replicas
 		// run, the active one alone holds the EIP and is the next hop of the internal subnet.
-		activeInstance := func(eipIP string) string {
+		activeInstance := func(eipIP string, instances map[string]string) string {
 			active := vpcNatGwClient.Get(abVpcNatGwName).Status.ActiveInstance
-			instances := natGwInstances(f, abVpcNatGwName)
 			activeIP, ok := instances[active]
 			if len(instances) != 2 || !ok {
 				framework.Logf("Waiting for 2 ready replicas including the active one %q, got %v", active, instances)
@@ -4306,26 +4306,43 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		_ = iptablesEIPClient.CreateSync(eip)
 		eipIP := iptablesEIPClient.Get(eipName).Status.IP
 
-		ginkgo.By("3. Verifying a single active replica holds the EIP and receives the traffic")
-		var firstActive string
-		gomega.Eventually(func() string {
-			firstActive = activeInstance(eipIP)
-			return firstActive
-		}, 4*time.Minute, 5*time.Second).ShouldNot(gomega.BeEmpty(),
-			"One replica should be elected active, hold the EIP and be the only next hop")
-		var standby string
-		for name := range natGwInstances(f, abVpcNatGwName) {
-			if name != firstActive {
-				standby = name
+		ginkgo.By("3. Verifying the active replica holds the EIP and the standby BFD session is up")
+		var firstActive, standby string
+		gomega.Eventually(func() error {
+			instances := natGwInstances(f, abVpcNatGwName)
+			firstActive = activeInstance(eipIP, instances)
+			if firstActive == "" {
+				return errors.New("waiting for the active replica to hold the EIP and be the only next hop")
 			}
-		}
+			var standbyIP string
+			for name, ip := range instances {
+				if name != firstActive {
+					standby, standbyIP = name, ip
+					break
+				}
+			}
+
+			// The controller requires the standby's BFD session to be up even when its Pod is Ready.
+			cmd := fmt.Sprintf("ovn-nbctl --format=csv --data=bare --no-heading --columns=status find BFD logical_port=bfd@%s dst_ip=%s external_ids:vpc-nat-gateway=%s",
+				abVpcName, standbyIP, abVpcNatGwName)
+			stdout, _, err := framework.NBExec(cmd)
+			if err != nil {
+				return fmt.Errorf("querying OVN BFD status for standby %s (%s): %w", standby, standbyIP, err)
+			}
+			status := strings.TrimSpace(string(stdout))
+			if status != "up" {
+				return fmt.Errorf("OVN BFD status for standby %s (%s) is %q, want up", standby, standbyIP, status)
+			}
+			framework.Logf("OVN BFD is up for standby %s (%s)", standby, standbyIP)
+			return nil
+		}, 4*time.Minute, 5*time.Second).Should(gomega.Succeed(), "The gateway should be ready for failover")
 
 		ginkgo.By("4. Deleting the active replica " + firstActive)
 		natGwPodClient.DeleteSync(firstActive)
 
 		ginkgo.By("5. Verifying the standby replica " + standby + " takes over and keeps the role")
 		gomega.Eventually(func() string {
-			return activeInstance(eipIP)
+			return activeInstance(eipIP, natGwInstances(f, abVpcNatGwName))
 		}, 4*time.Minute, 5*time.Second).Should(gomega.Equal(standby),
 			"The standby replica should take the EIP and the traffic, and keep them once the replacement replica is ready")
 	})
