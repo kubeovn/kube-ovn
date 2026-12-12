@@ -231,7 +231,8 @@ esac
 			}
 
 			cmd := exec.Command(bash, healthcheckPath) // #nosec G204 -- path is derived from the test source location
-			cmd.Env = append(os.Environ(),
+			cmd.Env = append(
+				os.Environ(),
 				"PATH="+binDir+":"+os.Getenv("PATH"),
 				"STATUS_OUTPUT="+tt.statusOutput,
 				"STATUS_EXIT_CODE="+tt.statusExitCode,
@@ -823,7 +824,7 @@ func TestReconcileNatGatewayPolicies(t *testing.T) {
 func TestGenNatGwConntrackdContainer(t *testing.T) {
 	image := "kubeovn/vpc-nat-gateway:v1.12.0"
 
-	container := genNatGwConntrackdContainer(image, "239.1.2.3", 3780)
+	container := genGatewayConntrackdContainer(image, "239.1.2.3", 3780)
 
 	assert.Equal(t, "conntrackd", container.Name)
 	assert.Equal(t, image, container.Image, "conntrackd ships in the NAT gateway image")
@@ -881,7 +882,7 @@ func TestConntrackdStartScript(t *testing.T) {
 	assert.Contains(t, content, "net.netfilter.nf_conntrack_tcp_loose")
 	// The synchronization traffic must not be tracked, nor marked for the external network.
 	assert.Contains(t, content, "-j CT --notrack")
-	assert.Contains(t, content, "ensure_rule mangle PREROUTING")
+	assert.Contains(t, content, `ensure_rule "$sync_firewall" mangle PREROUTING`)
 
 	// The gateway NATs IPv4 TCP, UDP and ICMP: everything else stays local to its replica.
 	assert.Contains(t, content, "Filter From Kernelspace")
@@ -894,8 +895,9 @@ func TestConntrackdStartScript(t *testing.T) {
 	assert.Contains(t, content, `conntrackd -C "$CONNTRACKD_CONF" -R`)
 	assert.Contains(t, content, `conntrackd -C "$CONNTRACKD_CONF" -n`)
 	assert.Contains(t, content, `trap 'kill -TERM "$conntrackd_pid"`, "the stop signal must reach conntrackd")
-	// The channel is bound to the IPv4 address even on a dual-stack gateway subnet.
-	assert.Contains(t, content, `grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'`)
+	assert.Contains(t, content, `sync_source_setting="IPv4_interface $SYNC_IP"`)
+	assert.Contains(t, content, `sync_group_setting="IPv6_address $SYNC_GROUP"`)
+	assert.Contains(t, content, `sync_firewall=ip6tables`)
 
 	dockerfile, err := os.ReadFile(filepath.Join(gwDir, "Dockerfile"))
 	require.NoError(t, err)

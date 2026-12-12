@@ -4274,6 +4274,21 @@ spec:
           metadata:
             type: object
           spec:
+            anyOf:
+            - properties:
+                conntrackSync:
+                  properties:
+                    enabled:
+                      enum:
+                      - false
+            - properties:
+                policies:
+                  items:
+                    properties:
+                      ipBlocks:
+                        items:
+                          not:
+                            pattern: /0+$
             properties:
               bandwidth:
                 description: |-
@@ -4338,6 +4353,37 @@ spec:
                   optional BGP configuration name
                   it references a cluster-scoped BgpConf resource
                 type: string
+              conntrackSync:
+                description: Optional best-effort conntrack synchronization for ActiveActive
+                  L3 BGP gateways.
+                properties:
+                  enabled:
+                    default: false
+                    description: Enable conntrack synchronization for non-SNAT L3
+                      BGP forwarding policies.
+                    type: boolean
+                  multicastGroup:
+                    anyOf:
+                    - enum:
+                      - ""
+                    - format: ipv4
+                      not:
+                        pattern: ^224\.0\.0\.
+                      pattern: ^(22[4-9]|23[0-9])(\.(0|[1-9][0-9]{0,2})){3}$
+                    - format: ipv6
+                      pattern: ^[fF]{2}1[3458eE]:[0-9a-fA-F:.]+$
+                    description: |-
+                      IPv4 or non-link-local transient IPv6 multicast group on the internal subnet.
+                      When omitted, a group is derived from the gateway UID, using IPv4 if available.
+                    type: string
+                  port:
+                    default: 3780
+                    description: UDP port used for conntrack synchronization.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                type: object
               evpnConf:
                 description: |-
                   optional EVPN configuration name
@@ -5328,6 +5374,25 @@ spec:
                 0) && (!has(self.bgpConf) || size(self.bgpConf) == 0) && (!has(self.evpnConf)
                 || size(self.evpnConf) == 0) && (!has(self.selectors) || size(self.selectors)
                 == 0) && !has(self.bandwidth) && !has(self.observability))'
+            - fieldPath: .replicas
+              message: conntrackSync requires at least two replicas
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || self.replicas > 1'
+            - fieldPath: .conntrackSync
+              message: conntrackSync requires L3 BGP
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf)
+                > 0 && (!has(self.evpnConf) || size(self.evpnConf) == 0))'
+            - fieldPath: .selectors
+              message: conntrackSync does not support selectors
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors)
+                == 0'
+            - fieldPath: .policies
+              message: conntrackSync requires non-SNAT policies
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.policies) && self.policies.all(policy,
+                !policy.snat))'
           status:
             properties:
               conditions:

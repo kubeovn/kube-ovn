@@ -64,6 +64,7 @@ webhooks:
           - vpcs
           - vips
           - vpc-nat-gateways
+          - vpc-egress-gateways
           - iptables-eips
           - iptables-dnat-rules
           - iptables-snat-rules

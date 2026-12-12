@@ -27,6 +27,7 @@ const (
 	PodAntiAffinityPreferred = "Preferred"
 
 	ObservabilityConfigured ConditionType = "ObservabilityConfigured"
+	ConntrackSyncReady      ConditionType = "ConntrackSyncReady"
 	// ServiceMonitorReady identifies the legacy condition cleared by the controller.
 	ServiceMonitorReady ConditionType = "ServiceMonitorReady"
 
@@ -269,6 +270,10 @@ func (b *BandwidthLimit) Mbps() (int64, int64, error) {
 // +kubebuilder:validation:XValidation:rule="(has(self.policies) && size(self.policies) != 0) || (has(self.selectors) && size(self.selectors) != 0)",message="Each VPC Egress Gateway MUST have at least one policy or selector"
 // +kubebuilder:validation:XValidation:rule="has(self.externalNetworkMode) && self.externalNetworkMode == 'PrimaryCNI' ? !has(self.externalSubnet) || size(self.externalSubnet) == 0 : has(self.externalSubnet) && size(self.externalSubnet) > 0",message="externalSubnet is required in Attachment mode and forbidden in PrimaryCNI mode"
 // +kubebuilder:validation:XValidation:rule="!has(self.externalNetworkMode) || self.externalNetworkMode != 'PrimaryCNI' || ((!has(self.externalIPs) || size(self.externalIPs) == 0) && (!has(self.externalIPPool) || size(self.externalIPPool) == 0) && (!has(self.bgpConf) || size(self.bgpConf) == 0) && (!has(self.evpnConf) || size(self.evpnConf) == 0) && (!has(self.selectors) || size(self.selectors) == 0) && !has(self.bandwidth) && !has(self.observability))",message="PrimaryCNI mode does not support external IP allocation, BGP, EVPN, selectors, bandwidth or observability"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || self.replicas > 1",message="conntrackSync requires at least two replicas",fieldPath=".replicas"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf) > 0 && (!has(self.evpnConf) || size(self.evpnConf) == 0))",message="conntrackSync requires L3 BGP",fieldPath=".conntrackSync"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors) == 0",message="conntrackSync does not support selectors",fieldPath=".selectors"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.policies) && self.policies.all(policy, !policy.snat))",message="conntrackSync requires non-SNAT policies",fieldPath=".policies"
 type VpcEgressGatewaySpec struct {
 	// optional VPC name
 	// if not specified, the default VPC will be used
@@ -279,6 +284,8 @@ type VpcEgressGatewaySpec struct {
 	// optional EVPN configuration name
 	// it references a cluster-scoped EvpnConf resource
 	EvpnConf string `json:"evpnConf,omitempty"`
+	// Optional best-effort conntrack synchronization for ActiveActive L3 BGP gateways.
+	ConntrackSync *VpcEgressGatewayConntrackSyncConfig `json:"conntrackSync,omitempty"`
 	// workload replicas
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0
@@ -364,6 +371,22 @@ type VpcEgressGatewaySpec struct {
 
 	// Optional observability configuration for the gateway workload.
 	Observability *VpcEgressGatewayObservability `json:"observability,omitempty"`
+}
+
+// VpcEgressGatewayConntrackSyncConfig configures the multicast channel used
+// to replicate IPv4 and IPv6 forwarding state between active replicas.
+type VpcEgressGatewayConntrackSyncConfig struct {
+	// Enable conntrack synchronization for non-SNAT L3 BGP forwarding policies.
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled"`
+	// IPv4 or non-link-local transient IPv6 multicast group on the internal subnet.
+	// When omitted, a group is derived from the gateway UID, using IPv4 if available.
+	MulticastGroup string `json:"multicastGroup,omitempty"`
+	// UDP port used for conntrack synchronization.
+	// +kubebuilder:default=3780
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
 }
 
 // VpcEgressGatewayObservability configures the native observability sidecar.

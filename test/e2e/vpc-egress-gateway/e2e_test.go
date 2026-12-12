@@ -189,6 +189,102 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		return provider, vpc, internalSubnetName
 	}
 
+	framework.ConformanceIt("should synchronize ActiveActive L3 BGP gateway state across replica replacement", func() {
+		f.SkipVersionPriorTo(1, 18, "VpcEgressGateway conntrack synchronization requires v1.18+")
+		if len(schedulableNodes) < 2 {
+			ginkgo.Skip("test requires two schedulable nodes")
+		}
+
+		_, vpc, internalSubnet := createMacvlanVpc()
+		external := subnetClient.Get(externalSubnetName)
+		peer := framework.MakePrivilegedPod(namespaceName, "bgp-peer-"+framework.RandomSuffix(), nil,
+			map[string]string{nadv1.NetworkAttachmentAnnot: namespaceName + "/" + nadName},
+			frrImage, []string{"sleep", "infinity"}, nil)
+		peer = f.PodClient().CreateSync(peer)
+		ginkgo.DeferCleanup(f.PodClient().DeleteSync, peer.Name)
+
+		peerIPs, err := util.PodAttachmentIPs(peer, namespaceName+"/"+nadName)
+		framework.ExpectNoError(err)
+		peerIPv4, _ := util.SplitStringIP(strings.Join(peerIPs, ","))
+		routerID := peerIPv4
+		if routerID == "" {
+			routerID = "192.0.2.254"
+		}
+		startConntrackBGPPeer(f, peer.Name, external.Spec.CIDRBlock, routerID)
+
+		bgpClient := f.BgpConfClient()
+		bgp := framework.MakeBgpConf("bgp-"+framework.RandomSuffix(), evpnLocalASN, evpnPeerASN, peerIPs,
+			9*time.Second, 3*time.Second, 2*time.Second, false)
+		bgpClient.Create(bgp)
+		ginkgo.DeferCleanup(bgpClient.DeleteSync, bgp.Name)
+
+		gwClient := f.VpcEgressGatewayClient()
+		gw := framework.MakeVpcEgressGateway(namespaceName, "veg-"+framework.RandomSuffix(), vpc.Name, 2, internalSubnet, externalSubnetName)
+		gw.Spec.BgpConf = bgp.Name
+		gw.Spec.PodAntiAffinity = apiv1.PodAntiAffinityRequired
+		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{Subnets: []string{internalSubnet}}}
+		gw.Spec.ConntrackSync = &apiv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true}
+		gw = gwClient.CreateSync(gw)
+		ginkgo.DeferCleanup(gwClient.DeleteSync, gw.Name)
+
+		ginkgo.By("Waiting for multicast traffic and BGP routes from both gateways")
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			current := gwClient.Get(gw.Name)
+			return current.Status.Conditions.IsConditionTrue(apiv1.ConntrackSyncReady, current.Generation), nil
+		}, "conntrack synchronization ready")
+		current := gwClient.Get(gw.Name)
+		internalCIDRs := strings.Split(subnetClient.Get(internalSubnet).Spec.CIDRBlock, ",")
+		verifyBGPReturnPaths(f, peer.Name, internalCIDRs, strings.Split(strings.Join(current.Status.ExternalIPs, ","), ","))
+
+		deployClient := f.DeploymentClient()
+		deploy := deployClient.Get(gw.Status.Workload.Name)
+		pods, err := deployClient.GetPods(deploy)
+		framework.ExpectNoError(err)
+		framework.ExpectHaveLen(pods.Items, 2)
+		verifyForwardedFlowTracking(f, peer.Name, internalSubnet, current.Status.ExternalIPs[0], peerIPs, pods.Items)
+
+		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
+		var flows []conntrackTestFlow
+		if f.HasIPv4() {
+			flows = append(flows, conntrackTestFlow{"ipv4", "198.51.100.1", "198.51.100.2"})
+		}
+		if f.HasIPv6() {
+			flows = append(flows, conntrackTestFlow{"ipv6", "2001:db8::1", "2001:db8::2"})
+		}
+		for _, flow := range flows {
+			flow.insert(f, pods.Items[0].Name)
+			framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+				return flow.present(f, pods.Items[1].Name)
+			}, "the surviving replica receives the "+flow.family+" entry")
+		}
+
+		ginkgo.By("Replacing the original replica and checking that it recovers the entry")
+		f.PodClient().DeleteSync(pods.Items[0].Name)
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			currentPods, err := deployClient.GetPods(deploy)
+			if err != nil {
+				return false, err
+			}
+			for _, pod := range currentPods.Items {
+				if pod.UID != pods.Items[0].UID && pod.UID != pods.Items[1].UID {
+					if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+						return status.Name == "conntrackd" && status.Ready
+					}) {
+						return false, nil
+					}
+					for _, flow := range flows {
+						present, err := flow.present(f, pod.Name)
+						if err != nil || !present {
+							return present, err
+						}
+					}
+					return true, nil
+				}
+			}
+			return false, nil
+		}, "a replacement Pod recovers the synchronized state")
+	})
+
 	framework.ConformanceIt("should be able to specify tolerations", func() {
 		provider := fmt.Sprintf("%s.%s", nadName, namespaceName)
 

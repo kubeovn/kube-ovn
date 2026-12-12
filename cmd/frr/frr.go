@@ -1,11 +1,14 @@
 package frr
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -21,18 +24,32 @@ var frrConfigTemplate string
 var frrDaemonsConfig string
 
 type Config struct {
-	LocalASN      string
-	PeerASN       string
-	RouterID      string
-	Neighbours    []string
-	VNI           string
-	RouteTargets  []string
-	EnableEVPN    bool
-	Password      string //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
-	HoldTime      string
-	KeepaliveTime string
-	ConnectTime   string
-	EbgpMultiHop  bool
+	LocalASN           string
+	PeerASN            string
+	RouterID           string
+	Neighbours         []string
+	VNI                string
+	RouteTargets       []string
+	EnableEVPN         bool
+	Password           string //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
+	HoldTime           string
+	KeepaliveTime      string
+	ConnectTime        string
+	EbgpMultiHop       bool
+	ReturnPrefixesIPv4 []string
+	ReturnPrefixesIPv6 []string
+}
+
+func (c Config) HasReturnPrefixes() bool {
+	return len(c.ReturnPrefixesIPv4)+len(c.ReturnPrefixesIPv6) != 0
+}
+
+func (c Config) NeighboursForFamily(family int) []string {
+	peers := slices.Clone(c.Neighbours)
+	return slices.DeleteFunc(peers, func(peer string) bool {
+		ip, err := netip.ParseAddr(peer)
+		return err != nil || ip.Is4() != (family == 4)
+	})
 }
 
 func CmdMain() {
@@ -66,6 +83,14 @@ func renderFRRConfig() error {
 
 	config.EnableEVPN = config.VNI != ""
 
+	var err error
+	if config.ReturnPrefixesIPv4, err = readReturnPrefixes("BGP_RETURN_PREFIXES_IPV4", true); err != nil {
+		return err
+	}
+	if config.ReturnPrefixesIPv6, err = readReturnPrefixes("BGP_RETURN_PREFIXES_IPV6", false); err != nil {
+		return err
+	}
+
 	config.Password = os.Getenv("BGP_PASSWORD")
 	if holdTime := os.Getenv("BGP_HOLD_TIME"); holdTime != "" {
 		seconds, err := parseDurationToSeconds(holdTime)
@@ -93,11 +118,10 @@ func renderFRRConfig() error {
 	}
 
 	if config.RouterID == "" {
-		podIP := getFirstPodIP()
-		if podIP == "" {
+		config.RouterID = routerIDForPodIP(getFirstPodIP())
+		if config.RouterID == "" {
 			return errors.New("ROUTER_ID not set and unable to determine pod IP")
 		}
-		config.RouterID = podIP
 	}
 
 	if err := validateConfig(&config); err != nil {
@@ -125,6 +149,22 @@ func renderFRRConfig() error {
 	return nil
 }
 
+func readReturnPrefixes(name string, ipv4 bool) ([]string, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return nil, nil
+	}
+	var prefixes []string
+	for raw := range strings.SplitSeq(value, ",") {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || prefix.Addr().Is4In6() || prefix.Addr().Is4() != ipv4 || prefix.Bits() == 0 {
+			return nil, fmt.Errorf("invalid return prefix %q in %s", raw, name)
+		}
+		prefixes = append(prefixes, prefix.Masked().String())
+	}
+	return prefixes, nil
+}
+
 func validateConfig(config *Config) error {
 	if config.LocalASN == "" {
 		return errors.New("LOCAL_ASN is required")
@@ -143,8 +183,8 @@ func validateConfig(config *Config) error {
 	if config.RouterID == "" {
 		return errors.New("ROUTER_ID is required")
 	}
-	if net.ParseIP(config.RouterID) == nil {
-		return errors.New("ROUTER_ID must be a valid IP address")
+	if routerID, err := netip.ParseAddr(config.RouterID); err != nil || !routerID.Is4() {
+		return errors.New("ROUTER_ID must be a valid IPv4 address")
 	}
 
 	if len(config.Neighbours) == 0 {
@@ -188,8 +228,24 @@ func renderTemplateToFile(templateContent, outputPath string, data any) error {
 }
 
 func getFirstPodIP() string {
+	var ipv6 string
+	for candidate := range strings.SplitSeq(os.Getenv("POD_IPS"), ",") {
+		addr, err := netip.ParseAddr(candidate)
+		if err != nil {
+			continue
+		}
+		if addr.Is4() {
+			return addr.String()
+		}
+		if ipv6 == "" {
+			ipv6 = addr.String()
+		}
+	}
 	if podIP := os.Getenv("POD_IP"); podIP != "" {
 		return podIP
+	}
+	if ipv6 != "" {
+		return ipv6
 	}
 
 	addrs, err := net.InterfaceAddrs()
@@ -207,6 +263,19 @@ func getFirstPodIP() string {
 	}
 
 	return ""
+}
+
+func routerIDForPodIP(podIP string) string {
+	addr, err := netip.ParseAddr(podIP)
+	if err != nil {
+		return ""
+	}
+	if addr.Unmap().Is4() {
+		return addr.Unmap().String()
+	}
+	// BGP uses a 32-bit identifier even with an IPv6 transport.
+	sum := sha256.Sum256(addr.AsSlice())
+	return netip.AddrFrom4([4]byte{1 + sum[0]%223, sum[1], sum[2], sum[3]}).String()
 }
 
 func parseDurationToSeconds(durationStr string) (string, error) {

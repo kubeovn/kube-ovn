@@ -1,50 +1,40 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-# conntrackd sidecar of an HA VPC NAT gateway.
-#
-# Every replica of an HA gateway NATs the traffic of the same VPC, but each one keeps its own
-# conntrack table. A reply coming back through another replica than the one that NATed the request,
-# or a replica replacing a dead one, then has no entry to translate the packet with and drops it.
-# conntrackd multicasts the entries of this Pod to the other replicas and writes the entries it
-# receives straight into the kernel table (DisableExternalCache), so any replica can handle any
-# flow. A starting daemon asks its peers for a full dump (StartupResync), which is what a
-# replacement Pod relies on to get the table back.
-#
-# This container shares the network namespace, and therefore the conntrack table and the iptables
-# rules, with the vpc-nat-gw container.
-#
-# Only IPv4 entries are synchronized: the gateway NATs IPv4 only (nat-gateway.sh writes no
-# ip6tables rule), so an IPv6 flow crossing it is routed, not translated, and survives a failover
-# without any state. The channel itself is IPv4 too, bound to the IPv4 address of the gateway
-# subnet interface even when that subnet is dual-stack.
+# Replicate conntrack entries directly into the gateway Pod's kernel table.
+# NAT gateways use IPv4 FTFW. Routed gateways use best-effort NOTRACK, which
+# does not drop updates based on a shared sequence number across senders.
+# Routed gateways can also use IPv6 multicast.
 #
 # Environment:
 #   POD_IPS                   - addresses of the gateway subnet interface, comma-separated; the
 #                               IPv4 one is used as the source of the synchronization messages.
 #                               Never an EIP: EIPs move between replicas.
 #   CONNTRACK_SYNC_INTERFACE  - interface the entries are synchronized over (default: eth0)
-#   CONNTRACK_SYNC_GROUP      - IPv4 multicast group the replicas synchronize over
+#   CONNTRACK_SYNC_GROUP      - multicast group the replicas synchronize over
 #   CONNTRACK_SYNC_PORT       - UDP port the replicas synchronize over (default: 3780)
+#   CONNTRACK_SYNC_ROUTED     - use dual-stack forwarding mode (default: false)
 #   CONNTRACK_RESYNC_INTERVAL - seconds between two rebuilds of the internal cache from the kernel
 #                               table (default: 10), see resync_loop
 
 SYNC_INTERFACE=${CONNTRACK_SYNC_INTERFACE:-eth0}
-SYNC_GROUP=${CONNTRACK_SYNC_GROUP}
+SYNC_GROUP=${CONNTRACK_SYNC_GROUP:-}
 SYNC_PORT=${CONNTRACK_SYNC_PORT:-3780}
 # conntrackd -s, which the readiness probe runs, reads the default path, so the rendered
 # configuration has to land there. CONNTRACKD_CONF only exists so that tests can write elsewhere.
 CONNTRACKD_CONF=${CONNTRACKD_CONF:-/etc/conntrackd/conntrackd.conf}
+ROUTED=${CONNTRACK_SYNC_ROUTED:-false}
+PEER_READY_FILE=/run/conntrackd-peer-ready
+
+if [ "${1:-}" = peer-ready ]; then
+    # The receive counter is sampled every 10 seconds by the sidecar.
+    updated=$(stat -c %Y "$PEER_READY_FILE" 2>/dev/null) || exit 1
+    [ "$(( $(date +%s) - updated ))" -lt 25 ]
+    exit $?
+fi
 
 if [ -z "$SYNC_GROUP" ]; then
     >&2 echo "Error: CONNTRACK_SYNC_GROUP is not set"
-    exit 1
-fi
-
-# 224.0.0.0/4, with 224.0.0.0/24 excluded: it carries the link-local control groups.
-if ! echo "$SYNC_GROUP" | grep -qE '^(22[4-9]|23[0-9])\.[0-9]+\.[0-9]+\.[0-9]+$' || \
-   echo "$SYNC_GROUP" | grep -qE '^224\.0\.0\.[0-9]+$'; then
-    >&2 echo "Error: CONNTRACK_SYNC_GROUP $SYNC_GROUP is not a usable IPv4 multicast address"
     exit 1
 fi
 
@@ -53,33 +43,54 @@ if ! ip link show "$SYNC_INTERFACE" >/dev/null 2>&1; then
     exit 1
 fi
 
-# The downward API gives the addresses of the primary interface, which is the gateway subnet one.
-# On a dual-stack subnet it lists both families, in an order that depends on the cluster: pick the
-# IPv4 one rather than the first one. Read the interface itself when the Pod IPs are not
-# published, e.g. in tests.
-SYNC_IP=$(echo "${POD_IPS}" | tr ',' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-if [ -z "$SYNC_IP" ]; then
-    SYNC_IP=$(ip -4 -o addr show dev "$SYNC_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | head -n1)
-fi
-if [ -z "$SYNC_IP" ]; then
-    >&2 echo "Error: no IPv4 address on sync interface '$SYNC_INTERFACE', conntrack synchronization needs an IPv4 gateway subnet"
-    exit 1
-fi
-
-echo "synchronizing conntrack entries from $SYNC_IP over $SYNC_GROUP:$SYNC_PORT on $SYNC_INTERFACE"
-
-# Pick the same iptables backend as nat-gateway.sh so that both write to the same rule set.
+# Pick the same iptables backend as nat-gateway.sh.
 iptables_cmd=$(which iptables)
-if iptables-legacy -t nat -S INPUT 1 2>/dev/null >/dev/null; then
+if [ "$ROUTED" != true ] && iptables-legacy -t nat -S INPUT 1 2>/dev/null >/dev/null; then
     iptables_cmd=$(which iptables-legacy)
 fi
 
+SYNC_IP=
+sync_group_setting="IPv4_address $SYNC_GROUP"
+sync_source_setting=
+sync_firewall=$iptables_cmd
+if [ "$ROUTED" = true ] && [[ "$SYNC_GROUP" == *:* ]]; then
+    if ! [[ "${SYNC_GROUP,,}" =~ ^ff1[3458e]:[0-9a-f:]+$ ]]; then
+        >&2 echo "Error: CONNTRACK_SYNC_GROUP $SYNC_GROUP is not a non-link-local transient IPv6 multicast address"
+        exit 1
+    fi
+    if [ -z "$(ip -6 -o addr show dev "$SYNC_INTERFACE" scope global)" ]; then
+        >&2 echo "Error: no IPv6 address on sync interface '$SYNC_INTERFACE'"
+        exit 1
+    fi
+    sync_group_setting="IPv6_address $SYNC_GROUP"
+    sync_firewall=ip6tables
+else
+    # Exclude 224.0.0.0/24, which carries the IPv4 link-local control groups.
+    if ! grep -qE '^(22[4-9]|23[0-9])\.[0-9]+\.[0-9]+\.[0-9]+$' <<< "$SYNC_GROUP" ||
+       grep -qE '^224\.0\.0\.[0-9]+$' <<< "$SYNC_GROUP"; then
+        >&2 echo "Error: CONNTRACK_SYNC_GROUP $SYNC_GROUP is not a usable IPv4 multicast address"
+        exit 1
+    fi
+    # Select the IPv4 address even if the downward API lists IPv6 first.
+    SYNC_IP=$(echo "${POD_IPS:-}" | tr ',' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+    if [ -z "$SYNC_IP" ]; then
+        SYNC_IP=$(ip -4 -o addr show dev "$SYNC_INTERFACE" | awk '{print $4}' | cut -d/ -f1 | head -n1)
+    fi
+    if [ -z "$SYNC_IP" ]; then
+        >&2 echo "Error: no IPv4 address on sync interface '$SYNC_INTERFACE'"
+        exit 1
+    fi
+    sync_source_setting="IPv4_interface $SYNC_IP"
+fi
+
+echo "synchronizing conntrack entries to $SYNC_GROUP (UDP port $SYNC_PORT) on $SYNC_INTERFACE"
+
 # Insert a rule once, at the head of its chain.
 function ensure_rule() {
-    local table=$1 chain=$2
-    shift 2
-    if ! $iptables_cmd -t "$table" -C "$chain" "$@" 2>/dev/null; then
-        $iptables_cmd -t "$table" -I "$chain" "$@"
+    local command=$1 table=$2 chain=$3
+    shift 3
+    if ! "$command" -t "$table" -C "$chain" "$@" 2>/dev/null; then
+        "$command" -t "$table" -I "$chain" "$@"
     fi
 }
 
@@ -87,11 +98,22 @@ function ensure_rule() {
 # traffic: accept it explicitly, keep it out of the conntrack table (the entries would be
 # replicated back to the peers), and out of the mangle PREROUTING chain, whose mark sends the
 # traffic received on the VPC interface to the policy routing table of the external network.
-ensure_rule filter INPUT -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
-ensure_rule filter OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
-ensure_rule raw PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
-ensure_rule raw OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
-ensure_rule mangle PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+ensure_rule "$sync_firewall" filter INPUT -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+ensure_rule "$sync_firewall" filter OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+ensure_rule "$sync_firewall" raw PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
+ensure_rule "$sync_firewall" raw OUTPUT -o "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j CT --notrack
+ensure_rule "$sync_firewall" mangle PREROUTING -i "$SYNC_INTERFACE" -p udp -d "$SYNC_GROUP" --dport "$SYNC_PORT" -j ACCEPT
+
+if [ "$ROUTED" = true ]; then
+    # Routed gateways do not install NAT rules. A conntrack match registers the
+    # hooks in this namespace. Omitting a target preserves the forwarding verdict.
+    if [ -n "$SYNC_IP" ] || [ -n "$(ip -4 -o addr show dev "$SYNC_INTERFACE" scope global)" ]; then
+        ensure_rule "$iptables_cmd" filter FORWARD -m conntrack --ctstate ESTABLISHED
+    fi
+    if [ -n "$(ip -6 -o addr show dev "$SYNC_INTERFACE" scope global)" ]; then
+        ensure_rule ip6tables filter FORWARD -m conntrack --ctstate ESTABLISHED
+    fi
+fi
 
 # A synchronized entry carries the TCP window state of the replica that created it, which does not
 # match what this replica observes: without a liberal tracker the kernel marks the packets of a
@@ -102,25 +124,40 @@ for sysctl in net.netfilter.nf_conntrack_tcp_be_liberal net.netfilter.nf_conntra
     fi
 done
 
+sync_mode='Mode FTFW {
+        DisableExternalCache on
+        StartupResync on
+    }'
+extra_protocols=
+ignored_addresses="IPv6_address ::/0
+            IPv4_address $SYNC_IP"
+if [ "$ROUTED" = true ]; then
+    sync_mode='Mode NOTRACK {
+        DisableExternalCache on
+    }'
+    extra_protocols='IPv6-ICMP'
+    # Keep replica-local conntrack state, including BGP and BFD sessions, out
+    # of the replication channel. Collect addresses from both interfaces.
+    ignored_addresses=$(ip -o address show | awk '
+        $3 == "inet" || $3 == "inet6" {
+            split($4, address, "/")
+            family = ($3 == "inet" ? "IPv4_address" : "IPv6_address")
+            print family, address[1]
+        }')
+    rm -f "$PEER_READY_FILE"
+fi
+
 mkdir -p "$(dirname "$CONNTRACKD_CONF")"
 cat > "$CONNTRACKD_CONF" <<EOF
 # Generated by start-conntrackd.sh, do not edit.
 Sync {
-    # FTFW resends the updates a peer has not acknowledged, so an entry is not lost when a
-    # synchronization message is dropped on the gateway subnet.
-    Mode FTFW {
-        # Commit the entries received from the peers to the kernel table immediately instead of
-        # holding them in the external cache until a failover: every replica is active.
-        DisableExternalCache on
-        # Ask the peers for their table at startup, so a replacement Pod recovers the flows.
-        StartupResync on
-    }
+    $sync_mode
 
     Multicast {
-        IPv4_address $SYNC_GROUP
+        $sync_group_setting
         # conntrackd calls the UDP port of the multicast channel its group.
         Group $SYNC_PORT
-        IPv4_interface $SYNC_IP
+        $sync_source_setting
         Interface $SYNC_INTERFACE
         SndSocketBuffer 1249280
         RcvSocketBuffer 1249280
@@ -151,16 +188,14 @@ General {
             tcp
             udp
             icmp
+            $extra_protocols
         }
 
-        # Flows this replica must not export: the ones of another address family, since the
-        # gateway only NATs IPv4, and the ones that belong to this replica alone, its own BFD
-        # sessions and API connections and the synchronization traffic itself.
+        # Exclude replica-local connections and synchronization traffic.
         Address Ignore {
-            IPv6_address ::/0
+            $ignored_addresses
             IPv4_address 127.0.0.1
-            IPv4_address $SYNC_IP
-            IPv4_address $SYNC_GROUP
+            $sync_group_setting
         }
     }
 }
@@ -176,13 +211,35 @@ EOF
 RESYNC_INTERVAL=${CONNTRACK_RESYNC_INTERVAL:-10}
 
 function resync_loop() {
-    local rounds=0
+    local rounds=0 received previous=0 request_resync
     while sleep "$RESYNC_INTERVAL"; do
         if ! conntrackd -C "$CONNTRACKD_CONF" -R >/dev/null 2>&1; then
             >&2 echo "WARNING: failed to rebuild the conntrackd internal cache from the kernel table"
         fi
         rounds=$((rounds + 1))
-        if [ "$rounds" -eq 2 ] && ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
+        request_resync=false
+        if [ "$rounds" -eq 2 ] || { [ "$ROUTED" = true ] && [ "$rounds" -eq 1 ]; }; then
+            request_resync=true
+        fi
+        if [ "$ROUTED" = true ]; then
+            # Keepalives also advance the receive counter on a quiet channel.
+            if received=$(conntrackd -C "$CONNTRACKD_CONF" -s network |
+                awk '$5 == "Pckts" && $6 == "recv" {print $4}') &&
+                [[ "$received" =~ ^[0-9]+$ ]]; then
+                if [ "$received" -gt "$previous" ]; then
+                    if [ ! -f "$PEER_READY_FILE" ]; then
+                        request_resync=true
+                    fi
+                    touch "$PEER_READY_FILE"
+                else
+                    rm -f "$PEER_READY_FILE"
+                fi
+                previous=$received
+            else
+                rm -f "$PEER_READY_FILE"
+            fi
+        fi
+        if [ "$request_resync" = true ] && ! conntrackd -C "$CONNTRACKD_CONF" -n >/dev/null 2>&1; then
             >&2 echo "WARNING: failed to request a resync from the peers"
         fi
     done
