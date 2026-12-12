@@ -1,0 +1,204 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: iptables-dnat-rules.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: IptablesDnatRule
+    listKind: IptablesDnatRuleList
+    plural: iptables-dnat-rules
+    shortNames:
+    - dnat
+    singular: iptables-dnat-rule
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.eip
+      name: Eip
+      type: string
+    - jsonPath: .spec.protocol
+      name: Protocol
+      type: string
+    - jsonPath: .status.v4ip
+      name: V4ip
+      type: string
+    - jsonPath: .status.v6ip
+      name: V6ip
+      type: string
+    - jsonPath: .spec.internalIp
+      name: InternalIp
+      type: string
+    - jsonPath: .spec.externalPort
+      name: ExternalPort
+      type: string
+    - jsonPath: .spec.internalPort
+      name: InternalPort
+      type: string
+    - jsonPath: .spec.type
+      name: Type
+      type: string
+    - jsonPath: .status.natGwDp
+      name: NatGwDp
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              clusterIP:
+                description: Kubernetes Service ClusterIP served by this rule for
+                  traffic from within the VPC.
+                type: string
+              eip:
+                description: Name of the EIP used as the rule's external address.
+                  Optional when ClusterIP is set.
+                type: string
+              externalPort:
+                description: External port number
+                type: string
+              internalIp:
+                description: Internal IP address to forward traffic to
+                type: string
+              internalPort:
+                description: Internal port number to forward traffic to
+                type: string
+              protocol:
+                description: Protocol type (TCP or UDP)
+                type: string
+              sessionAffinity:
+                description: |-
+                  SessionAffinity controls client-IP session affinity for share type DNAT. Only "" (none,
+                  default) and "ClientIP" are supported, and it is rejected for exclusive type. It is
+                  immutable after creation because it applies to the whole share DNAT identity; change it
+                  by deleting and recreating the rule (the nftable LB service controller does this when a
+                  Service's session affinity changes). When set to "ClientIP", connections from the same
+                  client IP are pinned to the same backend for SessionAffinityTimeoutSeconds, implemented
+                  with per-backend nftables affinity sets (kube-proxy nftables pattern).
+                enum:
+                - ""
+                - ClientIP
+                type: string
+              sessionAffinityTimeoutSeconds:
+                description: |-
+                  SessionAffinityTimeoutSeconds is the sticky window, in seconds, for ClientIP affinity.
+                  It is only used when SessionAffinity is "ClientIP"; when unset (0) the controller applies
+                  the default of 10800 (3h). Non-zero values must be in the range 1-86400.
+                format: int32
+                maximum: 86400
+                minimum: 0
+                type: integer
+              type:
+                default: exclusive
+                description: |-
+                  Type of the DNAT rule, controls whether the EIP:Port identity can be shared
+                  by multiple internal backends:
+                  - "exclusive" (default): The EIP:Port is exclusively owned by this single DNAT rule.
+                    Uses iptables DNAT for 1:1 port forwarding. This was the only mode before the
+                    nft LB feature was introduced; any duplicate identity is rejected.
+                  - "share": Multiple DNAT rules may share the same EIP:Port identity, each
+                    contributing a different internal IP:Port as a backend. Traffic is distributed
+                    across backends using nftables numgen random map-based DNAT: each new connection
+                    picks a backend at random and is then pinned by conntrack (connection-level
+                    balancing, no client-IP affinity).
+                enum:
+                - exclusive
+                - share
+                type: string
+            type: object
+          status:
+            properties:
+              conditions:
+                description: Conditions represents the latest state of the object
+                items:
+                  description: Condition describes the state of an object at a certain
+                    point.
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: Type of condition.
+                      type: string
+                  type: object
+                type: array
+              externalPort:
+                description: External port configured in the DNAT rule
+                type: string
+              internalIp:
+                description: Internal IP address configured in the DNAT rule
+                type: string
+              internalPort:
+                description: Internal port configured in the DNAT rule
+                type: string
+              natGwDp:
+                description: NatGwDp is the NAT gateway data path
+                type: string
+              protocol:
+                description: Protocol type of the DNAT rule
+                type: string
+              ready:
+                description: Indicates whether the DNAT rule is ready
+                type: boolean
+              redo:
+                description: Redo operation status
+                type: string
+              v4ip:
+                description: V4ip is the IPv4 address of the DNAT rule
+                type: string
+              v6ip:
+                description: V6ip is the IPv6 address of the DNAT rule
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

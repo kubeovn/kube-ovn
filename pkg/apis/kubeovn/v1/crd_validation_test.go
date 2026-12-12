@@ -2,9 +2,10 @@ package v1
 
 import (
 	"bufio"
-	"errors"
+	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -219,21 +220,23 @@ func decodeGeneratedCRFixture(t *testing.T, fixture string, kind runtimeschema.G
 
 func loadGeneratedCRDs(t *testing.T) map[string]*apiextensions.CustomResourceDefinition {
 	t.Helper()
-	file, err := os.Open("../../../../charts/kube-ovn-v2/crds/kube-ovn-crd.yaml")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, file.Close()) })
 
-	reader := utilyaml.NewYAMLReader(bufio.NewReader(file))
-	crds := make(map[string]*apiextensions.CustomResourceDefinition)
-	for {
-		document, err := reader.Read()
-		if errors.Is(err, io.EOF) {
-			require.NotEmpty(t, crds)
-			return crds
-		}
+	files, err := filepath.Glob("../../../../charts/kube-ovn-v2/crds/*.yaml")
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+
+	crds := make(map[string]*apiextensions.CustomResourceDefinition, len(files))
+	for _, file := range files {
+		data, err := os.ReadFile(file)
 		require.NoError(t, err)
+		reader := utilyaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(data)))
+		document, err := reader.Read()
+		require.NoError(t, err, "%s", file)
+		_, err = reader.Read()
+		require.ErrorIs(t, err, io.EOF, "expected exactly one CRD in %s", file)
+
 		var crd apiextensionsv1.CustomResourceDefinition
-		require.NoError(t, yaml.UnmarshalStrict(document, &crd))
+		require.NoError(t, yaml.UnmarshalStrict(document, &crd), "%s", file)
 		require.NotEmpty(t, crd.Name)
 		require.NotContains(t, crds, crd.Name, "duplicate CRD")
 		apiextensionsv1.SetDefaults_CustomResourceDefinition(&crd)
@@ -241,4 +244,5 @@ func loadGeneratedCRDs(t *testing.T) map[string]*apiextensions.CustomResourceDef
 		require.NoError(t, apiextensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&crd, &internal, nil))
 		crds[crd.Name] = &internal
 	}
+	return crds
 }

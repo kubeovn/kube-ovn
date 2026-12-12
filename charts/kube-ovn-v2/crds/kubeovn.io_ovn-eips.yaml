@@ -1,0 +1,142 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: ovn-eips.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: OvnEip
+    listKind: OvnEipList
+    plural: ovn-eips
+    shortNames:
+    - oeip
+    singular: ovn-eip
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.v4Ip
+      name: V4IP
+      type: string
+    - jsonPath: .status.v6Ip
+      name: V6IP
+      type: string
+    - jsonPath: .status.macAddress
+      name: Mac
+      type: string
+    - jsonPath: .status.type
+      name: Type
+      type: string
+    - jsonPath: .status.nat
+      name: Nat
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .spec.externalSubnet
+      name: ExternalSubnet
+      type: string
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              externalSubnet:
+                description: External subnet name. This field is immutable after creation.
+                type: string
+              macAddress:
+                description: MAC address for the EIP
+                type: string
+              type:
+                description: Type of the OVN EIP (e.g., normal, distributed)
+                type: string
+              v4Ip:
+                description: IPv4 address for the EIP
+                type: string
+              v6Ip:
+                description: IPv6 address for the EIP
+                type: string
+            type: object
+          status:
+            properties:
+              conditions:
+                description: Conditions represents the latest state of the object
+                items:
+                  description: Condition describes the state of an object at a certain
+                    point.
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: Type of condition.
+                      type: string
+                  type: object
+                type: array
+              macAddress:
+                description: MAC address assigned to the EIP
+                type: string
+              nat:
+                description: NAT configuration status
+                type: string
+              ready:
+                description: Indicates whether the EIP is ready
+                type: boolean
+              type:
+                description: Type of the OVN EIP
+                type: string
+              v4Ip:
+                description: IPv4 address assigned to the EIP
+                type: string
+              v6Ip:
+                description: IPv6 address assigned to the EIP
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

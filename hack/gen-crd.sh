@@ -18,15 +18,16 @@ go run ./hack/crd-schema ./yamls/gen
 
 GEN_DIR="yamls/gen"
 BUNDLE_FILE="yamls/gen/kube-ovn-crd.yaml"
+CHART_V2_CRD_DIR="charts/kube-ovn-v2/crds"
 
-rm -f "$BUNDLE_FILE"
+# The v2 chart ships the individual generated CRDs.
+mkdir -p "$CHART_V2_CRD_DIR"
+rm -f "$CHART_V2_CRD_DIR"/*.yaml
+cp "$GEN_DIR"/*.yaml "$CHART_V2_CRD_DIR/"
 
 # Extract metadata.name and sort
 sorted_files=$(
     for file in "$GEN_DIR"/*.yaml; do
-        if [ ! -f "$file" ] || [[ "$file" == "$BUNDLE_FILE" ]]; then
-            continue
-        fi
         # Use grep to safely extract metadata.name
         name=$(grep -E "^  name: " "$file" | head -n1 | awk '{print $2}' | tr -d '"'"'")
         echo "$name $file"
@@ -34,7 +35,7 @@ sorted_files=$(
 )
 
 # Concatenate files with '---' separator
-> "$BUNDLE_FILE"
+: > "$BUNDLE_FILE"
 first=1
 while read -r file; do
     if [ "$first" -eq 1 ]; then
@@ -48,7 +49,6 @@ done <<< "$sorted_files"
 
 # Sync to other locations
 CHART_V1_CRD_PATH="charts/kube-ovn/templates/kube-ovn-crd.yaml"
-CHART_V2_CRD_PATH="charts/kube-ovn-v2/crds/kube-ovn-crd.yaml"
 INSTALL_PATH="dist/images/install.sh"
 
 # The v1 chart bundles CRDs as a template so they can be gated by
@@ -80,7 +80,6 @@ INSTALL_PATH="dist/images/install.sh"
   ' "$BUNDLE_FILE"
   echo '{{- end }}'
 } > "$CHART_V1_CRD_PATH"
-cp "$BUNDLE_FILE" "$CHART_V2_CRD_PATH"
 
 START_ANCHOR="# BEGIN GENERATED KUBE-OVN CRD BUNDLE"
 END_ANCHOR="# END GENERATED KUBE-OVN CRD BUNDLE"

@@ -1,0 +1,1249 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: vpc-egress-gateways.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: VpcEgressGateway
+    listKind: VpcEgressGatewayList
+    plural: vpc-egress-gateways
+    shortNames:
+    - vpc-egress-gw
+    - veg
+    singular: vpc-egress-gateway
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.vpc
+      name: Vpc
+      type: string
+    - jsonPath: .spec.replicas
+      name: Replicas
+      type: integer
+    - jsonPath: .spec.bfd.enabled
+      name: bfd
+      type: boolean
+    - jsonPath: .spec.externalSubnet
+      name: External Subnet
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .status.internalIPs
+      name: Internal IPs
+      priority: 1
+      type: string
+    - jsonPath: .status.externalIPs
+      name: External IPs
+      priority: 1
+      type: string
+    - jsonPath: .status.workload.nodes
+      name: Working Nodes
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: vpc egress gateway is used to forward the egress traffic from
+          the VPC to the external network
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              bandwidth:
+                description: |-
+                  Optional bandwidth limit for each egress gateway instance in both ingress and egress directions.
+                  If not specified, there will be no bandwidth limit.
+                properties:
+                  egress:
+                    description: egress bandwidth limit, specified as an integer in
+                      Mbps or a Kubernetes quantity such as 100M or 1Gi in bits per
+                      second
+                    pattern: ^([0-9]+|([0-9]+(\.[0-9]+)?|\.[0-9]+)(M|Mi|G|Gi))$
+                    x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: integer bandwidth must be between 0 and 9223372036854
+                        Mbps
+                      rule: 'type(self) == int ? self >= 0 && self <= 9223372036854
+                        : true'
+                  ingress:
+                    description: ingress bandwidth limit, specified as an integer
+                      in Mbps or a Kubernetes quantity such as 100M or 1Gi in bits
+                      per second
+                    pattern: ^([0-9]+|([0-9]+(\.[0-9]+)?|\.[0-9]+)(M|Mi|G|Gi))$
+                    x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: integer bandwidth must be between 0 and 9223372036854
+                        Mbps
+                      rule: 'type(self) == int ? self >= 0 && self <= 9223372036854
+                        : true'
+                type: object
+              bfd:
+                description: BFD configuration
+                properties:
+                  enabled:
+                    default: false
+                    description: |-
+                      whether to enable BFD
+                      if set to true, the egress gateway will establish BFD session(s) with the VPC BFD LRP
+                      the VPC's .spec.bfd.enabled must be set to true to enable BFD
+                    type: boolean
+                  minRX:
+                    default: 1000
+                    description: optional BFD minRX/minTX/multiplier
+                    format: int32
+                    maximum: 3600000
+                    minimum: 1
+                    type: integer
+                  minTX:
+                    default: 1000
+                    format: int32
+                    maximum: 3600000
+                    minimum: 1
+                    type: integer
+                  multiplier:
+                    default: 3
+                    format: int32
+                    maximum: 3600000
+                    minimum: 1
+                    type: integer
+                type: object
+              bgpConf:
+                description: |-
+                  optional BGP configuration name
+                  it references a cluster-scoped BgpConf resource
+                type: string
+              evpnConf:
+                description: |-
+                  optional EVPN configuration name
+                  it references a cluster-scoped EvpnConf resource
+                type: string
+              externalIPPool:
+                description: |-
+                  optional name of an IPPool resource used to allocate the external IP for the workload
+                  the referenced IPPool's subnet must match the external subnet
+                  mutually exclusive with externalIPs
+                type: string
+              externalIPs:
+                description: |-
+                  External IP addresses for the egress gateway
+                  mutually exclusive with externalIPPool
+                items:
+                  anyOf:
+                  - format: ipv4
+                  - format: ipv6
+                  - pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)$
+                  - pattern: ^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  not:
+                    pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              externalNetworkMode:
+                default: Attachment
+                description: External network mode. Attachment uses externalSubnet;
+                  PrimaryCNI uses the pod's primary network.
+                enum:
+                - Attachment
+                - PrimaryCNI
+                type: string
+                x-kubernetes-validations:
+                - message: This field is immutable.
+                  rule: self == oldSelf
+              externalSubnet:
+                description: External subnet used to create the workload in Attachment
+                  mode.
+                type: string
+              image:
+                description: |-
+                  optional image used by the workload
+                  if not specified, the default image passed in by kube-ovn-controller will be used
+                type: string
+              internalIPPool:
+                description: |-
+                  optional name of an IPPool resource used to allocate the internal IP for the workload
+                  the referenced IPPool's subnet must match the internal subnet
+                  mutually exclusive with internalIPs
+                type: string
+              internalIPs:
+                description: |-
+                  optional internal/external IPs used to create the workload
+                  these IPs must be in the internal/external subnet
+                  when specified, the IPs count must NOT be less than the replicas count
+                  mutually exclusive with internalIPPool
+                items:
+                  anyOf:
+                  - format: ipv4
+                  - format: ipv6
+                  - pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)$
+                  - pattern: ^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  not:
+                    pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))),(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              internalSubnet:
+                description: |-
+                  optional internal subnet used to create the workload
+                  if not specified, the workload will be created in the default subnet of the VPC
+                type: string
+              nodeSelector:
+                description: optional node selector used to select the nodes where
+                  the workload will be running
+                items:
+                  properties:
+                    matchExpressions:
+                      items:
+                        anyOf:
+                        - properties:
+                            operator:
+                              enum:
+                              - In
+                              - NotIn
+                            values:
+                              minItems: 1
+                          required:
+                          - values
+                        - properties:
+                            operator:
+                              enum:
+                              - Exists
+                              - DoesNotExist
+                            values:
+                              maxItems: 0
+                        - properties:
+                            operator:
+                              enum:
+                              - Gt
+                              - Lt
+                            values:
+                              items:
+                                pattern: ^[+-]?[0-9]+$
+                              maxItems: 1
+                              minItems: 1
+                          required:
+                          - values
+                        description: |-
+                          A node selector requirement is a selector that contains values, a key, and an operator
+                          that relates the key and values.
+                        properties:
+                          key:
+                            description: The label key that the selector applies to.
+                            type: string
+                          operator:
+                            description: |-
+                              Represents a key's relationship to a set of values.
+                              Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
+                            type: string
+                          values:
+                            description: |-
+                              An array of string values. If the operator is In or NotIn,
+                              the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                              the values array must be empty. If the operator is Gt or Lt, the values
+                              array must have a single element, which will be interpreted as an integer.
+                              This array is replaced during a strategic merge patch.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                        - key
+                        - operator
+                        type: object
+                      type: array
+                    matchFields:
+                      items:
+                        description: |-
+                          A node selector requirement is a selector that contains values, a key, and an operator
+                          that relates the key and values.
+                        properties:
+                          key:
+                            description: The label key that the selector applies to.
+                            enum:
+                            - metadata.name
+                            type: string
+                          operator:
+                            description: |-
+                              Represents a key's relationship to a set of values.
+                              Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
+                            enum:
+                            - In
+                            - NotIn
+                            type: string
+                          values:
+                            description: |-
+                              An array of string values. If the operator is In or NotIn,
+                              the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                              the values array must be empty. If the operator is Gt or Lt, the values
+                              array must have a single element, which will be interpreted as an integer.
+                              This array is replaced during a strategic merge patch.
+                            items:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                            maxItems: 1
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                        - key
+                        - operator
+                        - values
+                        type: object
+                      type: array
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      type: object
+                  type: object
+                type: array
+              observability:
+                description: Optional observability configuration for the gateway
+                  workload.
+                properties:
+                  conntrack:
+                    description: VpcEgressGatewayConntrackObservability configures
+                      conntrack metrics and flow logs.
+                    properties:
+                      log:
+                        description: VpcEgressGatewayConntrackLog configures JSON
+                          Lines flow logging to stdout.
+                        properties:
+                          enabled:
+                            type: boolean
+                          events:
+                            description: flow lifecycle events to log; start and end
+                              are used when omitted
+                            items:
+                              enum:
+                              - start
+                              - end
+                              type: string
+                            maxItems: 2
+                            type: array
+                            x-kubernetes-list-type: set
+                          filters:
+                            description: VpcEgressGatewayConntrackLogFilters selects
+                              flow records. Exclude rules take precedence.
+                            properties:
+                              exclude:
+                                items:
+                                  description: VpcEgressGatewayConntrackLogFilter
+                                    matches all configured fields in a rule.
+                                  properties:
+                                    addressFamilies:
+                                      items:
+                                        enum:
+                                        - ipv4
+                                        - ipv6
+                                        type: string
+                                      maxItems: 2
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    natTypes:
+                                      items:
+                                        enum:
+                                        - snat
+                                        - dnat
+                                        - snat_dnat
+                                        type: string
+                                      maxItems: 3
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    original:
+                                      description: VpcEgressGatewayConntrackTupleFilter
+                                        matches tuple addresses and ports.
+                                      properties:
+                                        destinationCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        destinationPorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                        sourceCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        sourcePorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                      type: object
+                                    protocols:
+                                      items:
+                                        enum:
+                                        - tcp
+                                        - udp
+                                        - sctp
+                                        - icmp
+                                        - icmpv6
+                                        - other
+                                        type: string
+                                      maxItems: 6
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    translated:
+                                      description: VpcEgressGatewayConntrackTupleFilter
+                                        matches tuple addresses and ports.
+                                      properties:
+                                        destinationCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        destinationPorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                        sourceCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        sourcePorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                      type: object
+                                  type: object
+                                maxItems: 64
+                                type: array
+                              include:
+                                items:
+                                  description: VpcEgressGatewayConntrackLogFilter
+                                    matches all configured fields in a rule.
+                                  properties:
+                                    addressFamilies:
+                                      items:
+                                        enum:
+                                        - ipv4
+                                        - ipv6
+                                        type: string
+                                      maxItems: 2
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    natTypes:
+                                      items:
+                                        enum:
+                                        - snat
+                                        - dnat
+                                        - snat_dnat
+                                        type: string
+                                      maxItems: 3
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    original:
+                                      description: VpcEgressGatewayConntrackTupleFilter
+                                        matches tuple addresses and ports.
+                                      properties:
+                                        destinationCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        destinationPorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                        sourceCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        sourcePorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                      type: object
+                                    protocols:
+                                      items:
+                                        enum:
+                                        - tcp
+                                        - udp
+                                        - sctp
+                                        - icmp
+                                        - icmpv6
+                                        - other
+                                        type: string
+                                      maxItems: 6
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    translated:
+                                      description: VpcEgressGatewayConntrackTupleFilter
+                                        matches tuple addresses and ports.
+                                      properties:
+                                        destinationCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        destinationPorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                        sourceCIDRs:
+                                          items:
+                                            type: string
+                                          maxItems: 64
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        sourcePorts:
+                                          items:
+                                            description: VpcEgressGatewayPortRange
+                                              is an inclusive transport port range.
+                                            properties:
+                                              end:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                              start:
+                                                format: int32
+                                                maximum: 65535
+                                                minimum: 0
+                                                type: integer
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: start must not be greater than
+                                                end
+                                              rule: self.start <= self.end
+                                          maxItems: 64
+                                          type: array
+                                      type: object
+                                  type: object
+                                maxItems: 64
+                                type: array
+                            type: object
+                          rateLimit:
+                            description: VpcEgressGatewayConntrackLogRateLimit limits
+                              flow log records per gateway pod.
+                            properties:
+                              burst:
+                                format: int32
+                                maximum: 1000000
+                                minimum: 1
+                                type: integer
+                              recordsPerSecond:
+                                format: int32
+                                maximum: 100000
+                                minimum: 1
+                                type: integer
+                            type: object
+                        type: object
+                      metrics:
+                        description: VpcEgressGatewayObservabilityFeature enables
+                          an observability collector.
+                        properties:
+                          enabled:
+                            type: boolean
+                        type: object
+                    type: object
+                  interfaceMetrics:
+                    description: VpcEgressGatewayObservabilityFeature enables an observability
+                      collector.
+                    properties:
+                      enabled:
+                        type: boolean
+                    type: object
+                  resources:
+                    description: Compute resources required by the observability sidecar.
+                    properties:
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This field depends on the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                  serviceMonitor:
+                    description: 'Deprecated: This field is ignored. Configure a PodMonitor
+                      or ServiceMonitor separately.'
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      labels:
+                        additionalProperties:
+                          type: string
+                        type: object
+                    type: object
+                type: object
+              podAntiAffinity:
+                default: Required
+                description: |-
+                  Pod anti-affinity mode for gateway workload replicas.
+                  Required spreads replicas across nodes and is the default. Preferred allows
+                  co-located replicas but does not provide node-level HA. Changing from
+                  Preferred to Required only takes effect when pods are recreated.
+                enum:
+                - Required
+                - Preferred
+                type: string
+              policies:
+                description: |-
+                  egress policies
+                  at least one policy or selector must be specified
+                  The bound keeps the CEL cost below the API server limit.
+                items:
+                  properties:
+                    ipBlocks:
+                      description: CIDRs/subnets targeted by the egress traffic policy
+                      items:
+                        anyOf:
+                        - format: ipv4
+                        - format: ipv6
+                        - format: cidr
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
+                    snat:
+                      default: false
+                      description: whether to enable SNAT/MASQUERADE for the egress
+                        traffic
+                      type: boolean
+                    subnets:
+                      items:
+                        minLength: 1
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
+                  type: object
+                  x-kubernetes-validations:
+                  - message: Each policy MUST have at least one ipBlocks or subnets
+                    rule: (has(self.ipBlocks) && size(self.ipBlocks) > 0) || (has(self.subnets)
+                      && size(self.subnets) > 0)
+                maxItems: 1000000
+                type: array
+              prefix:
+                description: |-
+                  optional name prefix used to generate the workload
+                  the workload name will be generated as <prefix><vpc-egress-gateway-name>
+                pattern: ^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*[-\.]?$
+                type: string
+                x-kubernetes-validations:
+                - message: This field is immutable.
+                  rule: self == oldSelf
+              priorityClassName:
+                description: |-
+                  Optional PriorityClass name applied to the workload pods.
+                  If not specified, the cluster's default Pod priority applies.
+                type: string
+              replicas:
+                default: 1
+                description: workload replicas
+                format: int32
+                maximum: 10
+                minimum: 0
+                type: integer
+              resources:
+                description: |-
+                  Compute Resources required for the container. If not specified, the controller will set a default value.
+                  If specified, the controller will not set any default value and use the specified value directly.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
+              selectors:
+                description: |-
+                  namespace/pod selectors
+                  The bound keeps the CEL cost below the API server limit.
+                items:
+                  properties:
+                    namespaceSelector:
+                      description: |-
+                        A label selector is a label query over a set of resources. The result of matchLabels and
+                        matchExpressions are ANDed. An empty label selector matches all objects. A null
+                        label selector matches no objects.
+                      properties:
+                        matchExpressions:
+                          description: matchExpressions is a list of label selector
+                            requirements. The requirements are ANDed.
+                          items:
+                            description: |-
+                              A label selector requirement is a selector that contains values, a key, and an operator that
+                              relates the key and values.
+                            properties:
+                              key:
+                                description: key is the label key that the selector
+                                  applies to.
+                                type: string
+                              operator:
+                                description: |-
+                                  operator represents a key's relationship to a set of values.
+                                  Valid operators are In, NotIn, Exists and DoesNotExist.
+                                type: string
+                              values:
+                                description: |-
+                                  values is an array of string values. If the operator is In or NotIn,
+                                  the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                  the values array must be empty. This array is replaced during a strategic
+                                  merge patch.
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: atomic
+                            required:
+                            - key
+                            - operator
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        matchLabels:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                            map is equivalent to an element of matchExpressions, whose key field is "key", the
+                            operator is "In", and the values array contains only "value". The requirements are ANDed.
+                          type: object
+                      type: object
+                      x-kubernetes-map-type: atomic
+                      x-kubernetes-validations:
+                      - message: Each namespace selector MUST have at least one matchLabels
+                          or matchExpressions
+                        rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
+                          || (has(self.matchExpressions) && size(self.matchExpressions)
+                          > 0)
+                    podSelector:
+                      description: |-
+                        A label selector is a label query over a set of resources. The result of matchLabels and
+                        matchExpressions are ANDed. An empty label selector matches all objects. A null
+                        label selector matches no objects.
+                      properties:
+                        matchExpressions:
+                          description: matchExpressions is a list of label selector
+                            requirements. The requirements are ANDed.
+                          items:
+                            description: |-
+                              A label selector requirement is a selector that contains values, a key, and an operator that
+                              relates the key and values.
+                            properties:
+                              key:
+                                description: key is the label key that the selector
+                                  applies to.
+                                type: string
+                              operator:
+                                description: |-
+                                  operator represents a key's relationship to a set of values.
+                                  Valid operators are In, NotIn, Exists and DoesNotExist.
+                                type: string
+                              values:
+                                description: |-
+                                  values is an array of string values. If the operator is In or NotIn,
+                                  the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                  the values array must be empty. This array is replaced during a strategic
+                                  merge patch.
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: atomic
+                            required:
+                            - key
+                            - operator
+                            type: object
+                          type: array
+                          x-kubernetes-list-type: atomic
+                        matchLabels:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                            map is equivalent to an element of matchExpressions, whose key field is "key", the
+                            operator is "In", and the values array contains only "value". The requirements are ANDed.
+                          type: object
+                      type: object
+                      x-kubernetes-map-type: atomic
+                      x-kubernetes-validations:
+                      - message: Each pod selector MUST have at least one matchLabels
+                          or matchExpressions
+                        rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
+                          || (has(self.matchExpressions) && size(self.matchExpressions)
+                          > 0)
+                  type: object
+                maxItems: 1000000
+                type: array
+              tolerations:
+                description: optional tolerations applied to the workload pods
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      enum:
+                      - ""
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                        Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      enum:
+                      - ""
+                      - Equal
+                      - Exists
+                      - Lt
+                      - Gt
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
+              trafficPolicy:
+                default: Cluster
+                description: |-
+                  optional traffic policy used to control the traffic routing
+                  if not specified, the default traffic policy "Cluster" will be used
+                  if set to "Local", traffic will be routed to the gateway pod/instance on the same node when available
+                  currently it works only for the default vpc
+                enum:
+                - Local
+                - Cluster
+                type: string
+              vpc:
+                description: |-
+                  optional VPC name
+                  if not specified, the default VPC will be used
+                type: string
+            type: object
+            x-kubernetes-validations:
+            - fieldPath: .internalIPs
+              message: Size of Internal IPs MUST be equal to or greater than Replicas
+              rule: '!has(self.internalIPs) || size(self.internalIPs) == 0 || size(self.internalIPs)
+                >= self.replicas'
+            - fieldPath: .externalIPs
+              message: Size of External IPs MUST be equal to or greater than Replicas
+              rule: '!has(self.externalIPs) || size(self.externalIPs) == 0 || size(self.externalIPs)
+                >= self.replicas'
+            - fieldPath: .internalIPPool
+              message: internalIPs and internalIPPool are mutually exclusive
+              rule: '!(has(self.internalIPs) && size(self.internalIPs) != 0 && has(self.internalIPPool)
+                && size(self.internalIPPool) > 0)'
+            - fieldPath: .externalIPPool
+              message: externalIPs and externalIPPool are mutually exclusive
+              rule: '!(has(self.externalIPs) && size(self.externalIPs) != 0 && has(self.externalIPPool)
+                && size(self.externalIPPool) > 0)'
+            - message: Each VPC Egress Gateway MUST have at least one policy or selector
+              rule: (has(self.policies) && size(self.policies) != 0) || (has(self.selectors)
+                && size(self.selectors) != 0)
+            - message: externalSubnet is required in Attachment mode and forbidden
+                in PrimaryCNI mode
+              rule: 'has(self.externalNetworkMode) && self.externalNetworkMode ==
+                ''PrimaryCNI'' ? !has(self.externalSubnet) || size(self.externalSubnet)
+                == 0 : has(self.externalSubnet) && size(self.externalSubnet) > 0'
+            - message: PrimaryCNI mode does not support external IP allocation, BGP,
+                EVPN, selectors, bandwidth or observability
+              rule: '!has(self.externalNetworkMode) || self.externalNetworkMode !=
+                ''PrimaryCNI'' || ((!has(self.externalIPs) || size(self.externalIPs)
+                == 0) && (!has(self.externalIPPool) || size(self.externalIPPool) ==
+                0) && (!has(self.bgpConf) || size(self.bgpConf) == 0) && (!has(self.evpnConf)
+                || size(self.evpnConf) == 0) && (!has(self.selectors) || size(self.selectors)
+                == 0) && !has(self.bandwidth) && !has(self.observability))'
+          status:
+            properties:
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the egress gateway's current state
+                items:
+                  description: Condition describes the state of an object at a certain
+                    point.
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      maxLength: 1024
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: Type of condition.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              externalIPs:
+                description: External IP addresses assigned to the egress gateway
+                items:
+                  type: string
+                type: array
+              internalIPs:
+                description: internal/external IPs used by the workload
+                items:
+                  type: string
+                type: array
+              labelSelector:
+                description: Label selector for the egress gateway
+                type: string
+              phase:
+                default: Pending
+                description: Current phase of the egress gateway (Pending, Processing,
+                  or Completed)
+                enum:
+                - Pending
+                - Processing
+                - Completed
+                type: string
+              ready:
+                default: false
+                description: whether the egress gateway is ready
+                type: boolean
+              replicas:
+                description: used by the scale subresource
+                format: int32
+                maximum: 10
+                minimum: 0
+                type: integer
+              workload:
+                description: workload information
+                properties:
+                  apiVersion:
+                    type: string
+                  kind:
+                    type: string
+                  name:
+                    type: string
+                  nodes:
+                    description: nodes where the workload is running
+                    items:
+                      type: string
+                    type: array
+                type: object
+            required:
+            - conditions
+            - phase
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      scale:
+        labelSelectorPath: .status.labelSelector
+        specReplicasPath: .spec.replicas
+        statusReplicasPath: .status.replicas
+      status: {}
