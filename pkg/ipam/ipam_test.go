@@ -553,6 +553,186 @@ func TestReleaseAddressByPod(t *testing.T) {
 	require.Equal(t, 0, dualSubnet.V6Using.Len())
 }
 
+func TestReleaseOwnedAddressByNicIfMatches(t *testing.T) {
+	ipam := NewIPAM()
+	const subnetName = "subnet"
+	require.NoError(t, ipam.AddOrUpdateSubnet(subnetName, "192.0.2.0/24", "192.0.2.1", nil))
+
+	podName := "default/vm"
+	nicName := "vm.default.nad-a.default.ovn.pod34a0261db67"
+	v4, _, mac, err := ipam.GetRandomAddress(podName, nicName, nil, subnetName, "", nil, true)
+	require.NoError(t, err)
+	require.NotEmpty(t, mac)
+
+	require.False(t, ipam.ReleaseOwnedAddressByNicIfMatches(podName, nicName, subnetName, "192.0.2.99", "", mac))
+	_, _, _, found := ipam.GetPodAddressByNic(podName, nicName, subnetName)
+	require.True(t, found)
+	require.False(t, ipam.ReleaseOwnedAddressByNicIfMatches(podName, nicName, "missing", v4, "", mac))
+	require.False(t, ipam.ReleaseOwnedAddressByNicIfMatches(podName, nicName, subnetName, "", "", ""))
+	require.True(t, ipam.ReleaseOwnedAddressByNicIfMatches(podName, nicName, subnetName, v4, "", mac))
+	_, _, _, found = ipam.GetPodAddressByNic(podName, nicName, subnetName)
+	require.False(t, found)
+}
+
+func TestReleaseOwnedAddressByNicMatchesBothFamilies(t *testing.T) {
+	ipam := NewIPAM()
+	const subnet, owner, nic = "subnet", "default/vm", "vm.default"
+	require.NoError(t, ipam.AddOrUpdateSubnet(subnet, "192.0.2.0/24,2001:db8::/64", "192.0.2.1,2001:db8::1", nil))
+	v4, v6, mac, err := ipam.GetStaticAddress(owner, nic, "192.0.2.2,2001:db8::2", nil, subnet, true)
+	require.NoError(t, err)
+
+	require.False(t, ipam.ReleaseOwnedAddressByNicIfMatches(owner, nic, subnet, v4, "", mac))
+	gotV4, gotV6, _, found := ipam.GetPodAddressByNic(owner, nic, subnet)
+	require.True(t, found)
+	require.Equal(t, v4, gotV4)
+	require.Equal(t, v6, gotV6)
+	require.True(t, ipam.ReleaseOwnedAddressByNicIfMatches(owner, nic, subnet, v4, "2001:0db8:0:0:0:0:0:2", mac))
+	_, _, _, found = ipam.GetPodAddressByNic(owner, nic, subnet)
+	require.False(t, found)
+}
+
+func TestReleaseOwnedAddressByNicPreservesSharedAllocation(t *testing.T) {
+	const subnet, address, mac = "subnet", "192.0.2.2", "02:00:00:00:00:02"
+	for _, tc := range []struct {
+		name, firstNIC, secondNIC string
+		firstToRelease            int
+	}{
+		{name: "source goes first", firstNIC: "source-port", secondNIC: "target-port"},
+		{name: "target goes first", firstNIC: "source-port", secondNIC: "target-port", firstToRelease: 1},
+		{name: "owners share the NIC", firstNIC: "shared-port", secondNIC: "shared-port", firstToRelease: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allocator := NewIPAM()
+			require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "192.0.2.0/24", "192.0.2.1", nil))
+			pods := [2]string{"default/source", "default/target"}
+			nics := [2]string{tc.firstNIC, tc.secondNIC}
+			for i, pod := range pods {
+				_, _, _, err := allocator.GetStaticAddress(pod, nics[i], address, new(mac), subnet, false)
+				require.NoError(t, err)
+			}
+			first, second := tc.firstToRelease, 1-tc.firstToRelease
+			require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(pods[first], nics[first], subnet, address, "", mac))
+			require.False(t, allocator.ReleaseOwnedAddressByNicIfMatches(pods[first], nics[first], subnet, address, "", mac))
+			_, _, _, found := allocator.GetPodAddressByNic(pods[first], nics[first], subnet)
+			require.False(t, found)
+			v4, _, gotMAC, found := allocator.GetPodAddressByNic(pods[second], nics[second], subnet)
+			require.True(t, found)
+			require.Equal(t, address, v4)
+			require.Equal(t, mac, gotMAC)
+			require.Equal(t, pods[second], allocator.Subnets[subnet].MacToPod[mac])
+			require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(pods[second], nics[second], subnet, address, "", mac))
+			_, _, _, err := allocator.GetStaticAddress("default/next", "next-port", address, new(mac), subnet, true)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestReleaseOwnedAddressByNicKeepsOtherFamilyOnSharedNIC(t *testing.T) {
+	const subnet, nic, v4, v6, mac = "subnet", "shared-port", "192.0.2.2", "2001:db8::2", "02:00:00:00:00:02"
+	allocator := NewIPAM()
+	require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "192.0.2.0/24,2001:db8::/64", "192.0.2.1,2001:db8::1", nil))
+	_, _, _, err := allocator.GetStaticAddress("default/source", nic, v4+","+v6, new(mac), subnet, true)
+	require.NoError(t, err)
+	_, _, _, err = allocator.GetStaticAddressWithFamily("default/target", nic, v4, new(mac), subnet, kubeovnv1.ProtocolIPv4, false)
+	require.NoError(t, err)
+
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("default/target", nic, subnet, v4, "", mac))
+	gotV4, gotV6, gotMAC, ok := allocator.GetPodAddressByNic("default/source", nic, subnet)
+	require.True(t, ok)
+	require.Equal(t, v4, gotV4)
+	require.Equal(t, v6, gotV6)
+	require.Equal(t, mac, gotMAC)
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("default/source", nic, subnet, v4, v6, mac))
+}
+
+func TestReleaseOwnedAddressByNicKeepsOtherNICsMAC(t *testing.T) {
+	const subnet, owner, mac = "subnet", "default/vm", "02:00:00:00:00:02"
+	allocator := NewIPAM()
+	require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := allocator.GetStaticAddress(owner, "old-port", "192.0.2.2", new(mac), subnet, true)
+	require.NoError(t, err)
+	_, _, _, err = allocator.GetStaticAddress(owner, "kept-port", "192.0.2.3", new(mac), subnet, true)
+	require.NoError(t, err)
+
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(owner, "old-port", subnet, "192.0.2.2", "", mac))
+	require.Equal(t, owner, allocator.Subnets[subnet].MacToPod[mac])
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(owner, "kept-port", subnet, "192.0.2.3", "", mac))
+	require.NotContains(t, allocator.Subnets[subnet].MacToPod, mac)
+}
+
+func TestReleaseOwnedAddressByNicKeepsMACUsedByDifferentIP(t *testing.T) {
+	const subnet, mac = "subnet", "02:00:00:00:00:11"
+	allocator := NewIPAM()
+	require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := allocator.GetStaticAddress("default/retained", "retained", "192.0.2.3", new(mac), subnet, false)
+	require.NoError(t, err)
+	_, _, _, err = allocator.GetStaticAddress("default/deleted", "deleted", "192.0.2.2", new(mac), subnet, false)
+	require.NoError(t, err)
+	_, _, _, err = allocator.GetStaticAddress("default/sharing-ip", "sharing-ip", "192.0.2.2", new("02:00:00:00:00:22"), subnet, false)
+	require.NoError(t, err)
+
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("default/deleted", "deleted", subnet, "192.0.2.2", "", mac))
+	_, _, _, err = allocator.GetStaticAddress("default/new", "new", "192.0.2.4", new(mac), subnet, true)
+	require.ErrorIs(t, err, ErrConflict)
+	require.Equal(t, "default/retained", allocator.Subnets[subnet].MacToPod[mac])
+}
+
+func TestReleaseOwnedAddressByNicKeepsMACWithoutSharedIP(t *testing.T) {
+	const subnet, mac = "subnet", "02:00:00:00:00:11"
+	allocator := NewIPAM()
+	require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := allocator.GetStaticAddress("retained", "retained", "192.0.2.2", new(mac), subnet, false)
+	require.NoError(t, err)
+	_, _, _, err = allocator.GetStaticAddress("deleted", "deleted", "192.0.2.3", new(mac), subnet, false)
+	require.NoError(t, err)
+
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("deleted", "deleted", subnet, "192.0.2.3", "", mac))
+	_, _, _, err = allocator.GetStaticAddress("new", "new", "192.0.2.4", new(mac), subnet, true)
+	require.ErrorIs(t, err, ErrConflict)
+	require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches("retained", "retained", subnet, "192.0.2.2", "", mac))
+	_, _, _, err = allocator.GetStaticAddress("new", "new", "192.0.2.4", new(mac), subnet, true)
+	require.NoError(t, err)
+}
+
+func TestReleaseOwnedMACOnlyNICPreservesRemainingOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstNIC, secondNIC string
+		deleteFirst               bool
+	}{
+		{name: "separate NICs first owner", firstNIC: "first", secondNIC: "second", deleteFirst: true},
+		{name: "separate NICs second owner", firstNIC: "first", secondNIC: "second"},
+		{name: "same NIC first owner", firstNIC: "shared", secondNIC: "shared", deleteFirst: true},
+		{name: "same NIC second owner", firstNIC: "shared", secondNIC: "shared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const subnet, mac = "subnet", "02:00:00:00:00:11"
+			allocator := NewIPAM()
+			require.NoError(t, allocator.AddOrUpdateSubnet(subnet, "", "", nil))
+			_, _, _, err := allocator.GetStaticAddress("first", tc.firstNIC, "", new(mac), subnet, false)
+			require.NoError(t, err)
+			_, _, _, err = allocator.GetStaticAddress("second", tc.secondNIC, "", new(mac), subnet, false)
+			require.NoError(t, err)
+			// A conflicting request for an existing NIC must not create a third owner.
+			_, _, _, err = allocator.GetStaticAddress("conflict", tc.secondNIC, "", new(mac), subnet, true)
+			require.ErrorIs(t, err, ErrConflict)
+			require.NotContains(t, allocator.Subnets[subnet].PodToNicList, "conflict")
+			deleted, retained := "second", "first"
+			deletedNIC, retainedNIC := tc.secondNIC, tc.firstNIC
+			if tc.deleteFirst {
+				deleted, retained = retained, deleted
+				deletedNIC, retainedNIC = retainedNIC, deletedNIC
+			}
+			require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(deleted, deletedNIC, subnet, "", "", mac))
+			_, _, gotMAC, found := allocator.GetPodAddressByNic(retained, retainedNIC, subnet)
+			require.True(t, found)
+			require.Equal(t, mac, gotMAC)
+			require.Equal(t, retained, allocator.Subnets[subnet].MacToPod[mac])
+			require.True(t, allocator.ReleaseOwnedAddressByNicIfMatches(retained, retainedNIC, subnet, "", "", mac))
+			require.NotContains(t, allocator.Subnets[subnet].MacToPod, mac)
+		})
+	}
+}
+
 func TestMacOnlySubnet(t *testing.T) {
 	ipam := NewIPAM()
 	macOnlySubnetName := "macOnlySubnet"

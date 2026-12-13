@@ -72,3 +72,47 @@ func TestGatewayReconciliationLegacyAndProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileNatGatewayStandbyPolicies(t *testing.T) {
+	client := newInMemoryOVNNbClient(t)
+	const router = "gateway-router"
+	externalIDs := map[string]string{"gateway": "test", "af": "4"}
+	require.NoError(t, client.CreateLogicalRouter(router))
+	bfdIDs := set.Of[string]() // the BFD references are checked by TestVpcNatGatewayOVNRoutesStandbyProbing
+
+	standbyPolicies := func() []*ovnnb.LogicalRouterPolicy {
+		policies, err := client.ListLogicalRouterPolicies(router, util.NatGatewayStandbyPolicyPriority, externalIDs, false)
+		require.NoError(t, err)
+		return policies
+	}
+
+	// Created with the standby next hops
+	require.NoError(t, reconcileNatGatewayStandbyPolicies(client, "test", router, 4, bfdIDs,
+		[]string{"10.0.0.0/24"}, map[string]string{"node-a": "10.0.0.5"}, externalIDs))
+	require.Eventually(t, func() bool {
+		policies := standbyPolicies()
+		return len(policies) == 1 && policies[0].Match == "ip4.src == 10.0.0.0/24" &&
+			policies[0].Action == ovnnb.LogicalRouterPolicyActionReroute &&
+			set.Of("10.0.0.5").Equal(set.Of(policies[0].Nexthops...)) && bfdIDs.Equal(set.Of(policies[0].BFDSessions...))
+	}, time.Second, time.Millisecond)
+
+	// Follows a failover and a change of the internal CIDRs
+	require.NoError(t, reconcileNatGatewayStandbyPolicies(client, "test", router, 4, bfdIDs,
+		[]string{"10.1.0.0/24"}, map[string]string{"node-b": "10.0.0.6"}, externalIDs))
+	require.Eventually(t, func() bool {
+		policies := standbyPolicies()
+		return len(policies) == 1 && policies[0].Match == "ip4.src == 10.1.0.0/24" &&
+			set.Of("10.0.0.6").Equal(set.Of(policies[0].Nexthops...))
+	}, time.Second, time.Millisecond)
+	require.NoError(t, reconcileNatGatewayStandbyPolicies(client, "test", router, 4, bfdIDs,
+		[]string{"10.1.0.0/24"}, map[string]string{"node-a": "10.0.0.5"}, externalIDs))
+	require.Eventually(t, func() bool {
+		policies := standbyPolicies()
+		return len(policies) == 1 && set.Of("10.0.0.5").Equal(set.Of(policies[0].Nexthops...))
+	}, time.Second, time.Millisecond)
+
+	// Removed without standby replica
+	require.NoError(t, reconcileNatGatewayStandbyPolicies(client, "test", router, 4, bfdIDs,
+		[]string{"10.1.0.0/24"}, nil, externalIDs))
+	require.Eventually(t, func() bool { return len(standbyPolicies()) == 0 }, time.Second, time.Millisecond)
+}

@@ -55,7 +55,9 @@ type QoSPolicySpec struct {
 	BandwidthLimitRules QoSPolicyBandwidthLimitRules `json:"bandwidthLimitRules"`
 	// Whether the QoS policy is shared across multiple pods
 	Shared bool `json:"shared"`
-	// Binding type (e.g., pod, namespace)
+	// Binding type (EIP or NATGW)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=EIP;NATGW
 	BindingType QoSPolicyBindingType `json:"bindingType"`
 }
 
@@ -67,12 +69,20 @@ type QoSPolicyBandwidthLimitRule struct {
 	// Interface name
 	Interface string `json:"interface,omitempty"`
 	// Maximum rate in Mbps (e.g., 100 or 0.5 for 500Kbps)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern=`^([0-9]*[1-9][0-9]*(\.[0-9]+)?|[0-9]+\.[0-9]*[1-9][0-9]*)$`
 	RateMax string `json:"rateMax,omitempty"`
 	// Maximum burst in MB (e.g., 10 or 0.5 for 500KB)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern=`^([0-9]*[1-9][0-9]*(\.[0-9]+)?|[0-9]+\.[0-9]*[1-9][0-9]*)$`
 	BurstMax string `json:"burstMax,omitempty"`
 	// Rule priority
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
 	Priority int `json:"priority,omitempty"`
 	// Traffic direction (ingress/egress)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=ingress;egress
 	Direction QoSPolicyRuleDirection `json:"direction,omitempty"`
 	// Match type
 	MatchType QoSPolicyRuleMatchType `json:"matchType,omitempty"`

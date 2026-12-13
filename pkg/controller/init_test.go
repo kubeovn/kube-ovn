@@ -10,9 +10,38 @@ import (
 	v1 "k8s.io/api/core/v1"
 
 	mockovs "github.com/kubeovn/kube-ovn/mocks/pkg/ovs"
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnsb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestInitIPAMRestoresSingleStackVMAllocation(t *testing.T) {
+	const name, owner, subnet, address, mac = "vm.default", "default/vm", "dual", "192.0.2.2", "02:00:00:00:00:02"
+	ip := &kubeovnv1.IP{
+		Name: name,
+		Spec: kubeovnv1.IPSpec{
+			PodName: "vm", PodType: util.KindVirtualMachine, Namespace: "default", Subnet: subnet,
+			IPAddress: address, MacAddress: mac,
+		},
+	}
+	ctrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		IPs: []*kubeovnv1.IP{ip},
+		Subnets: []*kubeovnv1.Subnet{{
+			Name: subnet,
+			Spec: kubeovnv1.SubnetSpec{CIDRBlock: "192.0.2.0/24,2001:db8::/64", Gateway: "192.0.2.1,2001:db8::1"},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.fakeController.InitIPAM())
+	v4, v6, gotMAC, found := ctrl.fakeController.ipam.GetPodAddressByNic(owner, name, subnet)
+	require.True(t, found)
+	require.Equal(t, address, v4)
+	require.Empty(t, v6)
+	require.Equal(t, mac, gotMAC)
+	ctrl.fakeController.releaseIPCRAllocation(owner, ip)
+	_, _, _, found = ctrl.fakeController.ipam.GetPodAddressByNic(owner, name, subnet)
+	require.False(t, found)
+}
 
 func TestHasAllocatedAnnotation(t *testing.T) {
 	tests := []struct {

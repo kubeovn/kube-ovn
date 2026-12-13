@@ -7,7 +7,8 @@ const AddressSetTable = "Address_Set"
 
 // AddressSet defines an object in Address_Set table
 type AddressSet struct {
-	UUID      string   `ovsdb:"_uuid"`
-	Addresses []string `ovsdb:"addresses"`
-	Name      string   `ovsdb:"name"`
+	UUID      string            `ovsdb:"_uuid"`
+	Addresses []string          `ovsdb:"addresses"`
+	Name      string            `ovsdb:"name"`
+	Options   map[string]string `ovsdb:"options"`
 }

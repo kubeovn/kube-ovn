@@ -23,6 +23,42 @@ import (
 
 const localExternalVIPKeyPrefix = "kube-ovn.io/local-external-vip/"
 
+const (
+	LoadBalancerOwnerUIDExternalID        = "kube-ovn.io/lb-owner-uid"
+	LoadBalancerOwnerKindExternalID       = "kube-ovn.io/lb-owner-kind"
+	LoadBalancerOwnerNamespaceExternalID  = "kube-ovn.io/lb-owner-namespace"
+	LoadBalancerOwnerNameExternalID       = "kube-ovn.io/lb-owner-name"
+	LoadBalancerVPCExternalID             = "kube-ovn.io/lb-vpc"
+	LoadBalancerAttachmentScopeExternalID = "kube-ovn.io/lb-attachment-scope"
+	LoadBalancerOwnerVersionExternalID    = "kube-ovn.io/service-lb-version"
+
+	LoadBalancerOwnerKindService      = "service"
+	LoadBalancerOwnerKindSwitchLBRule = "switchlbrule"
+	LoadBalancerOwnerKindRouterLBRule = "routerlbrule"
+)
+
+// LoadBalancerHasOwnerMetadata reports whether any part of ownership is recorded.
+func LoadBalancerHasOwnerMetadata(lb *ovnnb.LoadBalancer) bool {
+	return lb.ExternalIDs[LoadBalancerOwnerUIDExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerKindExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerNamespaceExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerNameExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerVPCExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerAttachmentScopeExternalID] != "" ||
+		lb.ExternalIDs[LoadBalancerOwnerVersionExternalID] != ""
+}
+
+// LoadBalancerMayBeLegacy reports whether the row lacks owner metadata and is not marked with a foreign vendor.
+func LoadBalancerMayBeLegacy(lb *ovnnb.LoadBalancer) bool {
+	return !LoadBalancerHasOwnerMetadata(lb) && !LoadBalancerHasForeignVendor(lb)
+}
+
+// LoadBalancerHasForeignVendor reports whether another system manages the row.
+func LoadBalancerHasForeignVendor(lb *ovnnb.LoadBalancer) bool {
+	vendor := lb.ExternalIDs["vendor"]
+	return vendor != "" && vendor != util.CniTypeName
+}
+
 // LoadBalancerAttachment describes a logical switch mutation for a load
 // balancer migration transaction.
 type LoadBalancerAttachment struct {
@@ -267,18 +303,23 @@ func (c *OVNNbClient) LoadBalancerAddVip(lbName, vip string, backends ...string)
 
 func (c *OVNNbClient) loadBalancerSetVIPOps(lbName, vip, value string) ([]ovsdb.Operation, error) {
 	return c.LoadBalancerOp(lbName, func(lb *ovnnb.LoadBalancer) []model.Mutation {
-		if oldValue, exists := lb.Vips[vip]; exists && oldValue == value {
-			return nil
-		}
-		mutations := make([]model.Mutation, 0, 2)
-		if oldValue, ok := lb.Vips[vip]; ok {
-			mutations = append(mutations, model.Mutation{
-				Field: &lb.Vips, Value: map[string]string{vip: oldValue}, Mutator: ovsdb.MutateOperationDelete,
-			})
-		}
-		return append(mutations, model.Mutation{
-			Field: &lb.Vips, Value: map[string]string{vip: value}, Mutator: ovsdb.MutateOperationInsert,
+		return loadBalancerSetVIPMutations(lb, vip, value)
+	})
+}
+
+func loadBalancerSetVIPMutations(lb *ovnnb.LoadBalancer, vip, value string) []model.Mutation {
+	oldValue, exists := lb.Vips[vip]
+	if exists && oldValue == value {
+		return nil
+	}
+	mutations := make([]model.Mutation, 0, 2)
+	if exists {
+		mutations = append(mutations, model.Mutation{
+			Field: &lb.Vips, Value: map[string]string{vip: oldValue}, Mutator: ovsdb.MutateOperationDelete,
 		})
+	}
+	return append(mutations, model.Mutation{
+		Field: &lb.Vips, Value: map[string]string{vip: value}, Mutator: ovsdb.MutateOperationInsert,
 	})
 }
 
@@ -292,78 +333,147 @@ func (c *OVNNbClient) LoadBalancerMigrateVIP(lbName, vip string, backends []stri
 // balancer, updates its logical-switch attachments, and removes its previous
 // representation from the supplied load balancers.
 func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachments(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []LoadBalancerAttachment) error {
-	ops, err := c.loadBalancerMigrateVIPOps(lbName, vip, backends, oldVIP, oldLBNames, attachments)
-	if err != nil {
+	var plan loadBalancerMigrationPlan
+	if err := c.planLoadBalancerVIPMigration(&plan, lbName, vip, backends, oldVIP, oldLBNames, attachments); err != nil {
 		return err
 	}
-	if len(ops) == 0 {
+	if len(plan.writes) == 0 {
 		return nil
 	}
-	if err := c.Transact("lb-vip-migrate", ops); err != nil {
+	if err := c.Transact("lb-vip-migrate", append(plan.guards, plan.writes...)); err != nil {
 		return fmt.Errorf("migrate vip %s to load balancer %s: %w", vip, lbName, err)
 	}
 	return nil
 }
 
-func (c *OVNNbClient) loadBalancerMigrateVIPOps(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []LoadBalancerAttachment) ([]ovsdb.Operation, error) {
-	desiredBackends := slices.Clone(backends)
-	sort.Strings(desiredBackends)
-	ops, err := c.loadBalancerSetVIPOps(lbName, vip, strings.Join(desiredBackends, ","))
-	if err != nil {
-		return nil, fmt.Errorf("generate operations for vip %s migration to load balancer %s: %w", vip, lbName, err)
-	}
-	if oldVIP != vip {
-		oldOps, err := c.loadBalancerDeleteVIPOps(lbName, oldVIP, true)
-		if err != nil {
-			return nil, fmt.Errorf("generate operations for deleting old vip %s from load balancer %s: %w", oldVIP, lbName, err)
-		}
-		ops = append(ops, oldOps...)
-	}
-	if len(attachments) != 0 {
-		attachmentOps, err := c.loadBalancerAttachmentOps(lbName, attachments)
-		if err != nil {
-			return nil, fmt.Errorf("generate operations for attaching load balancer %s during vip %s migration: %w", lbName, vip, err)
-		}
-		ops = append(ops, attachmentOps...)
-	}
-
-	seen := set.Set[string]{lbName: {}}
-	for _, oldLBName := range oldLBNames {
-		if oldLBName == "" {
-			continue
-		}
-		if _, ok := seen[oldLBName]; ok {
-			continue
-		}
-		seen[oldLBName] = struct{}{}
-		oldLB, err := c.GetLoadBalancer(oldLBName, true)
-		if err != nil {
-			return nil, fmt.Errorf("get old load balancer %s for vip %s migration: %w", oldLBName, oldVIP, err)
-		}
-		if oldLB == nil {
-			continue
-		}
-		oldOps, err := c.loadBalancerDeleteVIPOps(oldLBName, oldVIP, true)
-		if err != nil {
-			return nil, fmt.Errorf("generate operations for deleting vip %s from old load balancer %s: %w", oldVIP, oldLBName, err)
-		}
-		ops = append(ops, oldOps...)
-	}
-	if len(ops) == 0 {
-		return nil, nil
-	}
-	return ops, nil
+type loadBalancerVIPDeletions struct {
+	lb   *ovnnb.LoadBalancer
+	vips []string
 }
 
-func (c *OVNNbClient) loadBalancerAttachmentOps(lbName string, attachments []LoadBalancerAttachment) ([]ovsdb.Operation, error) {
-	lb, err := c.GetLoadBalancer(lbName, true)
+type loadBalancerMigrationPlan struct {
+	guards, writes []ovsdb.Operation
+	deletions      map[string]*loadBalancerVIPDeletions
+}
+
+func (c *OVNNbClient) planLoadBalancerVIPMigration(plan *loadBalancerMigrationPlan, lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []LoadBalancerAttachment) error {
+	current, err := c.GetLoadBalancer(lbName, false)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("get load balancer %s for VIP migration: %w", lbName, err)
 	}
-	if lb == nil {
-		return nil, nil
+	if !loadBalancerCanServeServiceVIPs(current) {
+		return fmt.Errorf("load balancer %s is outside Service VIP ownership", lbName)
+	}
+	guard, err := c.loadBalancerSnapshotWait(current)
+	if err != nil {
+		return err
+	}
+	plan.guards = append(plan.guards, guard...)
+
+	desiredBackends := slices.Clone(backends)
+	slices.Sort(desiredBackends)
+	if mutations := loadBalancerSetVIPMutations(current, vip, strings.Join(desiredBackends, ",")); len(mutations) != 0 {
+		setOps, err := c.Where(current).Mutate(current, mutations...)
+		if err != nil {
+			return fmt.Errorf("generate operations for VIP %s migration to load balancer %s: %w", vip, lbName, err)
+		}
+		plan.writes = append(plan.writes, setOps...)
+	}
+	if oldVIP != vip {
+		if err := c.planLoadBalancerVIPDeletion(plan, current, oldVIP); err != nil {
+			return err
+		}
+	}
+	if len(attachments) != 0 {
+		attachmentOps, err := c.loadBalancerAttachmentOps(current, attachments)
+		if err != nil {
+			return fmt.Errorf("generate operations for attaching load balancer %s during VIP %s migration: %w", lbName, vip, err)
+		}
+		plan.writes = append(plan.writes, attachmentOps...)
 	}
 
+	seen := set.Of(lbName, "")
+	for _, oldLBName := range oldLBNames {
+		if seen.Contains(oldLBName) {
+			continue
+		}
+		seen.Insert(oldLBName)
+		old, err := c.GetLoadBalancer(oldLBName, true)
+		if err != nil {
+			return fmt.Errorf("get old load balancer %s for VIP %s migration: %w", oldLBName, oldVIP, err)
+		}
+		if old == nil || !loadBalancerCanMigrateFrom(current, old) {
+			continue
+		}
+		if err := c.planLoadBalancerVIPDeletion(plan, old, oldVIP); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func loadBalancerCanServeServiceVIPs(lb *ovnnb.LoadBalancer) bool {
+	if LoadBalancerMayBeLegacy(lb) {
+		return true
+	}
+	if LoadBalancerHasForeignVendor(lb) || lb.ExternalIDs[LoadBalancerOwnerUIDExternalID] == "" {
+		return false
+	}
+	switch lb.ExternalIDs[LoadBalancerOwnerKindExternalID] {
+	case LoadBalancerOwnerKindService, LoadBalancerOwnerKindSwitchLBRule, LoadBalancerOwnerKindRouterLBRule:
+		return true
+	default:
+		return false
+	}
+}
+
+func loadBalancerCanMigrateFrom(current, old *ovnnb.LoadBalancer) bool {
+	if LoadBalancerMayBeLegacy(old) {
+		return true
+	}
+	if LoadBalancerHasForeignVendor(old) || old.ExternalIDs[LoadBalancerOwnerUIDExternalID] == "" {
+		return false
+	}
+	for _, key := range []string{LoadBalancerOwnerUIDExternalID, LoadBalancerOwnerKindExternalID, LoadBalancerOwnerNamespaceExternalID, LoadBalancerOwnerNameExternalID, LoadBalancerOwnerVersionExternalID} {
+		if old.ExternalIDs[key] != current.ExternalIDs[key] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *OVNNbClient) planLoadBalancerVIPDeletion(plan *loadBalancerMigrationPlan, lb *ovnnb.LoadBalancer, vip string) error {
+	lbhc, err := c.getLoadBalancerHealthCheck(lb, vip, true)
+	if err != nil {
+		return err
+	}
+	writes, err := c.loadBalancerDeleteObservedVIPOps(lb, lbhc, vip, true)
+	if err != nil || len(writes) == 0 {
+		return err
+	}
+	guard, err := c.loadBalancerSnapshotWait(lb)
+	if err != nil {
+		return err
+	}
+	plan.guards = append(plan.guards, guard...)
+	if lbhc != nil && len(lb.IPPortMappings) != 0 {
+		guard, err := c.Where(lbhc).Wait(ovsdb.WaitConditionEqual, new(0), lbhc, &lbhc.Vip)
+		if err != nil {
+			return err
+		}
+		plan.guards = append(plan.guards, guard...)
+	}
+	plan.writes = append(plan.writes, writes...)
+	if plan.deletions != nil {
+		if plan.deletions[lb.UUID] == nil {
+			plan.deletions[lb.UUID] = &loadBalancerVIPDeletions{lb: lb}
+		}
+		plan.deletions[lb.UUID].vips = append(plan.deletions[lb.UUID].vips, vip)
+	}
+	return nil
+}
+
+func (c *OVNNbClient) loadBalancerAttachmentOps(lb *ovnnb.LoadBalancer, attachments []LoadBalancerAttachment) ([]ovsdb.Operation, error) {
 	seen := make(set.Set[string], len(attachments))
 	var ops []ovsdb.Operation
 	for _, attachment := range attachments {
@@ -395,6 +505,11 @@ func (c *OVNNbClient) loadBalancerAttachmentOps(lbName string, attachments []Loa
 	return ops, nil
 }
 
+func (c *OVNNbClient) loadBalancerSnapshotWait(observed *ovnnb.LoadBalancer) ([]ovsdb.Operation, error) {
+	return c.Where(observed).Wait(ovsdb.WaitConditionEqual, new(0), observed,
+		&observed.Name, &observed.Protocol, &observed.ExternalIDs, &observed.Vips, &observed.IPPortMappings, &observed.HealthCheck)
+}
+
 // LoadBalancerDeleteVip deletes load balancer vip
 func (c *OVNNbClient) LoadBalancerDeleteVip(lbName, vipEndpoint string, ignoreHealthCheck bool) error {
 	ops, err := c.loadBalancerDeleteVIPOps(lbName, vipEndpoint, ignoreHealthCheck)
@@ -417,6 +532,10 @@ func (c *OVNNbClient) loadBalancerDeleteVIPOps(lbName, vipEndpoint string, ignor
 	if err != nil {
 		return nil, fmt.Errorf("get load balancer health check: %w", err)
 	}
+	return c.loadBalancerDeleteObservedVIPOps(lb, lbhc, vipEndpoint, ignoreHealthCheck)
+}
+
+func (c *OVNNbClient) loadBalancerDeleteObservedVIPOps(lb *ovnnb.LoadBalancer, lbhc *ovnnb.LoadBalancerHealthCheck, vipEndpoint string, ignoreHealthCheck bool) ([]ovsdb.Operation, error) {
 	if len(lb.IPPortMappings) != 0 {
 		ignoreHealthCheck = false
 	}
@@ -425,13 +544,14 @@ func (c *OVNNbClient) loadBalancerDeleteVIPOps(lbName, vipEndpoint string, ignor
 
 	var ops []ovsdb.Operation
 	if len(mutations) != 0 {
+		var err error
 		ops, err = c.Database.Where(lb).Mutate(lb, mutations...)
 		if err != nil {
-			return nil, fmt.Errorf("generate operations for deleting vip %s from load balancer %s: %w", vipEndpoint, lbName, err)
+			return nil, fmt.Errorf("generate operations for deleting vip %s from load balancer %s: %w", vipEndpoint, lb.Name, err)
 		}
 	}
 	if !ignoreHealthCheck && lbhc != nil {
-		healthCheckOps, err := c.DeleteLoadBalancerHealthCheckOp(lbName, vipEndpoint)
+		healthCheckOps, err := c.deleteObservedLoadBalancerHealthCheckOps(lb, lbhc)
 		if err != nil {
 			return nil, err
 		}
@@ -701,45 +821,32 @@ func (c *OVNNbClient) reconcileChassisTemplateVariablesOps(chassis, prefix strin
 // transaction. Keeping these changes together prevents a template VIP from
 // becoming active before its chassis-specific variables are available.
 func (c *OVNNbClient) ReconcileTemplateVIPAndChassisVariables(migrations []TemplateVIPMigration, staleVIPs []TemplateVIPDeletion, variables []ChassisTemplateVariableReconciliation) error {
-	var ops []ovsdb.Operation
-	deletedVIPs := make(map[string][]string)
+	plan := loadBalancerMigrationPlan{deletions: make(map[string]*loadBalancerVIPDeletions)}
 	for _, migration := range migrations {
-		migrationOps, err := c.loadBalancerMigrateVIPOps(
-			migration.LoadBalancer,
-			migration.VIP,
-			migration.Backends,
-			migration.OldVIP,
-			migration.OldLoadBalancers,
-			nil,
-		)
-		if err != nil {
+		if err := c.planLoadBalancerVIPMigration(&plan, migration.LoadBalancer, migration.VIP, migration.Backends, migration.OldVIP, migration.OldLoadBalancers, nil); err != nil {
 			return fmt.Errorf("generate template VIP migration for %s: %w", migration.LoadBalancer, err)
-		}
-		ops = append(ops, migrationOps...)
-		if migration.OldVIP != migration.VIP {
-			deletedVIPs[migration.LoadBalancer] = append(deletedVIPs[migration.LoadBalancer], migration.OldVIP)
-		}
-		for _, oldLB := range migration.OldLoadBalancers {
-			if oldLB != "" && oldLB != migration.LoadBalancer {
-				deletedVIPs[oldLB] = append(deletedVIPs[oldLB], migration.OldVIP)
-			}
 		}
 	}
 	for _, deletion := range staleVIPs {
-		deletionOps, err := c.loadBalancerDeleteVIPOps(deletion.LoadBalancer, deletion.VIP, true)
-		if err != nil {
-			return fmt.Errorf("generate stale template VIP deletion for %s: %w", deletion.LoadBalancer, err)
-		}
-		ops = append(ops, deletionOps...)
-		deletedVIPs[deletion.LoadBalancer] = append(deletedVIPs[deletion.LoadBalancer], deletion.VIP)
-	}
-	for lbName, vips := range deletedVIPs {
-		mappingOps, err := c.loadBalancerDeleteUnusedVIPMappingsOps(lbName, vips)
+		lb, err := c.GetLoadBalancer(deletion.LoadBalancer, false)
 		if err != nil {
 			return err
 		}
-		ops = append(ops, mappingOps...)
+		if !loadBalancerCanServeServiceVIPs(lb) {
+			continue
+		}
+		if err := c.planLoadBalancerVIPDeletion(&plan, lb, deletion.VIP); err != nil {
+			return err
+		}
 	}
+	for _, deletion := range plan.deletions {
+		mappingOps, err := c.loadBalancerDeleteUnusedVIPMappingsOps(deletion.lb, deletion.vips)
+		if err != nil {
+			return err
+		}
+		plan.writes = append(plan.writes, mappingOps...)
+	}
+	ops := plan.writes
 	for _, reconciliation := range variables {
 		variableOps, err := c.reconcileChassisTemplateVariablesOps(reconciliation.Chassis, reconciliation.Prefix, reconciliation.Variables)
 		if err != nil {
@@ -750,7 +857,7 @@ func (c *OVNNbClient) ReconcileTemplateVIPAndChassisVariables(migrations []Templ
 	if len(ops) == 0 {
 		return nil
 	}
-	if err := c.Transact("template-vip-chassis-vars-reconcile", ops); err != nil {
+	if err := c.Transact("template-vip-chassis-vars-reconcile", append(plan.guards, ops...)); err != nil {
 		return fmt.Errorf("reconcile template VIPs and chassis variables: %w", err)
 	}
 	return nil
@@ -759,12 +866,8 @@ func (c *OVNNbClient) ReconcileTemplateVIPAndChassisVariables(migrations []Templ
 // loadBalancerDeleteUnusedVIPMappingsOps accounts for all VIPs removed in a
 // transaction. Per-VIP deletion alone retains mappings shared by deleted VIPs
 // because each operation is generated from the same pre-transaction state.
-func (c *OVNNbClient) loadBalancerDeleteUnusedVIPMappingsOps(lbName string, deletedVIPs []string) ([]ovsdb.Operation, error) {
-	lb, err := c.GetLoadBalancer(lbName, true)
-	if err != nil {
-		return nil, err
-	}
-	if lb == nil || len(lb.IPPortMappings) == 0 {
+func (c *OVNNbClient) loadBalancerDeleteUnusedVIPMappingsOps(lb *ovnnb.LoadBalancer, deletedVIPs []string) ([]ovsdb.Operation, error) {
+	if len(lb.IPPortMappings) == 0 {
 		return nil, nil
 	}
 	remaining := *lb
@@ -788,7 +891,7 @@ func (c *OVNNbClient) loadBalancerDeleteUnusedVIPMappingsOps(lbName string, dele
 		Mutator: ovsdb.MutateOperationDelete,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("generate unused backend mapping deletion for load balancer %s: %w", lbName, err)
+		return nil, fmt.Errorf("generate unused backend mapping deletion for load balancer %s: %w", lb.Name, err)
 	}
 	return ops, nil
 }
@@ -951,39 +1054,30 @@ func (c *OVNNbClient) DeleteLoadBalancers(filter func(lb *ovnnb.LoadBalancer) bo
 }
 
 // DeleteLoadBalancerIfUnchanged deletes the observed load balancer only when
-// its external IDs are still unchanged. The check and delete share one
-// transaction, so a row re-owned after it was listed is left alone.
+// its name, external IDs, and VIPs are still unchanged.
 func (c *OVNNbClient) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBalancer) (bool, error) {
 	externalIDs, err := ovsdb.NewOvsMap(observed.ExternalIDs)
 	if err != nil {
-		klog.Error(err)
-		return false, fmt.Errorf("convert external IDs of load balancer %s: %w", observed.UUID, err)
+		return false, logFmt("convert external IDs of load balancer %s: %w", observed.UUID, err)
 	}
-	timeout := 0
-	byUUID := ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: observed.UUID})
-	wait := ovsdb.Operation{
-		Op:      ovsdb.OperationWait,
-		Table:   ovnnb.LoadBalancerTable,
-		Timeout: &timeout,
-		Where:   []ovsdb.Condition{byUUID},
-		Columns: []string{"external_ids"},
-		Until:   string(ovsdb.WaitConditionEqual),
-		Rows:    []ovsdb.Row{{"external_ids": externalIDs}},
+	vips, err := ovsdb.NewOvsMap(observed.Vips)
+	if err != nil {
+		return false, logFmt("convert VIPs of load balancer %s: %w", observed.UUID, err)
 	}
-	_, err = c.TransactResults(context.Background(), wait, ovsdb.Operation{
+	results, err := c.TransactResults(context.Background(), ovsdb.Operation{
 		Op:    ovsdb.OperationDelete,
 		Table: ovnnb.LoadBalancerTable,
-		Where: []ovsdb.Condition{byUUID},
+		Where: []ovsdb.Condition{
+			ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: observed.UUID}),
+			ovsdb.NewCondition("name", ovsdb.ConditionEqual, observed.Name),
+			ovsdb.NewCondition("external_ids", ovsdb.ConditionEqual, externalIDs),
+			ovsdb.NewCondition("vips", ovsdb.ConditionEqual, vips),
+		},
 	})
 	if err != nil {
-		if _, ok := errors.AsType[*ovsdb.TimedOut](err); ok {
-			klog.Infof("load balancer %s changed since it was listed, skip deleting it", observed.UUID)
-			return false, nil
-		}
-		klog.Error(err)
-		return false, fmt.Errorf("delete load balancer %s if unchanged: %w", observed.UUID, err)
+		return false, logFmt("delete load balancer %s if unchanged: %w", observed.UUID, err)
 	}
-	return true, nil
+	return results[0].Count != 0, nil
 }
 
 // DeleteLoadBalancer delete loadbalancer
@@ -1456,10 +1550,11 @@ func (c *OVNNbClient) loadBalancerUpdateIPPortMappingOps(lbName, vipEndpoint str
 // its attachments, backend mapping, and optional health check in one NB
 // transaction.
 func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error {
-	ops, err := c.loadBalancerMigrateVIPOps(lbName, vip, backends, oldVIP, oldLBNames, attachments)
-	if err != nil {
+	var plan loadBalancerMigrationPlan
+	if err := c.planLoadBalancerVIPMigration(&plan, lbName, vip, backends, oldVIP, oldLBNames, attachments); err != nil {
 		return err
 	}
+	ops := plan.writes
 	mappingOps, err := c.loadBalancerUpdateIPPortMappingOps(lbName, vip, ipPortMappings)
 	if err != nil {
 		return err
@@ -1492,7 +1587,7 @@ func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName
 	if len(ops) == 0 {
 		return nil
 	}
-	if err := c.Transact("lb-vip-reconcile", ops); err != nil {
+	if err := c.Transact("lb-vip-reconcile", append(plan.guards, ops...)); err != nil {
 		return fmt.Errorf("reconcile vip %s on load balancer %s: %w", vip, lbName, err)
 	}
 	return nil

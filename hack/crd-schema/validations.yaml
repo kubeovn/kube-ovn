@@ -1,0 +1,127 @@
+# Validation from the pre-generation CRDs that controller-gen cannot express
+# as field markers, or cannot emit for fields inside imported Kubernetes types.
+# Paths use [] to traverse array items.
+provider-networks:
+  metadata:
+    properties:
+      name:
+        type: string
+        maxLength: 12
+        not:
+          enum: [int]
+qos-policies:
+  spec.bandwidthLimitRules:
+    x-kubernetes-list-map-keys:
+    - name
+    x-kubernetes-list-type: map
+subnets:
+  metadata:
+    properties:
+      name:
+        type: string
+        pattern: '^[^0-9]'
+vpc-egress-gateways:
+  spec.nodeSelector[].matchExpressions[]:
+    anyOf:
+    - properties:
+        operator:
+          enum: [In, NotIn]
+        values:
+          minItems: 1
+      required: [values]
+    - properties:
+        operator:
+          enum: [Exists, DoesNotExist]
+        values:
+          maxItems: 0
+    - properties:
+        operator:
+          enum: [Gt, Lt]
+        values:
+          minItems: 1
+          maxItems: 1
+          items:
+            pattern: '^[+-]?[0-9]+$'
+      required: [values]
+  spec.nodeSelector[].matchFields[]:
+    required: [key, operator, values]
+  spec.nodeSelector[].matchFields[].key:
+    enum: [metadata.name]
+  spec.nodeSelector[].matchFields[].operator:
+    enum: [In, NotIn]
+  spec.nodeSelector[].matchFields[].values:
+    minItems: 1
+    maxItems: 1
+  spec.nodeSelector[].matchFields[].values[]:
+    maxLength: 253
+    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+  spec.policies[].ipBlocks[]:
+    anyOf:
+    - format: ipv4
+    - format: ipv6
+    - format: cidr
+  spec.tolerations[].effect:
+    enum: &tolerationEffects
+    - ''
+    - NoSchedule
+    - PreferNoSchedule
+    - NoExecute
+  spec.tolerations[].operator:
+    enum: &tolerationOperators
+    - ''
+    - Equal
+    - Exists
+    - Lt
+    - Gt
+  status.conditions:
+    x-kubernetes-list-map-keys:
+    - type
+    x-kubernetes-list-type: map
+  status.conditions[]:
+    required:
+    - status
+    - type
+  status.conditions[].message:
+    maxLength: 32768
+  status.conditions[].observedGeneration:
+    minimum: 0
+  status.conditions[].reason:
+    maxLength: 1024
+    pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+  status.conditions[].status:
+    enum:
+    - 'True'
+    - 'False'
+    - Unknown
+  status.conditions[].type:
+    maxLength: 316
+    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+vpc-nat-gateways:
+  spec.routes[].cidr:
+    anyOf:
+    - format: ipv4
+    - format: ipv6
+    - format: cidr
+  spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[].weight: &affinityWeight
+    maximum: 100
+    minimum: 1
+  spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution[].weight: *affinityWeight
+  spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[].weight: *affinityWeight
+  spec.tolerations[].effect:
+    enum: *tolerationEffects
+  spec.tolerations[].operator:
+    enum: *tolerationOperators
+  status.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[].weight: *affinityWeight
+  status.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution[].weight: *affinityWeight
+  status.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[].weight: *affinityWeight
+  status.tolerations[].effect:
+    enum: *tolerationEffects
+  status.tolerations[].operator:
+    enum: *tolerationOperators
+vpcs:
+  spec.bfdPort.nodeSelector.matchExpressions[].operator:
+    enum:
+    - In
+    - NotIn
+    - Exists
+    - DoesNotExist

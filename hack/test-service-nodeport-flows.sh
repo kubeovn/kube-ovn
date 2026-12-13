@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Run against an isolated OVN NB/SB database with a real northd.
 # Requires Go and OVN/OVS tools, including the ACL/LB state refresh fix
-# present in the current branch-26.03 used by kube-ovn-base.
+# present in the OVN branch used by kube-ovn-base.
 nodeport_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 nodeport_bin=${OVN_TEST_BIN_DIR:-/usr/bin}
 nodeport_schema=${OVN_TEST_SCHEMA_DIR:-/usr/share/ovn}

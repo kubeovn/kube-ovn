@@ -12,23 +12,48 @@ rm -f ./yamls/gen/*.yaml
 
 "${CONTROLLER_GEN_BIN}" crd:allowDangerousTypes=true paths=./pkg/apis/kubeovn/v1 output:crd:artifacts:config=./yamls/gen
 
+# Restore nested validation on Kubernetes types whose constraints are not
+# emitted by controller-gen.
+go run ./hack/crd-schema ./yamls/gen
+
 GEN_DIR="yamls/gen"
 BUNDLE_FILE="yamls/gen/kube-ovn-crd.yaml"
+CHART_V1_CRD_DIR="charts/kube-ovn/templates/crds"
+CHART_V2_CRD_DIR="charts/kube-ovn-v2/crds"
 
-rm -f "$BUNDLE_FILE"
+mkdir -p "$CHART_V1_CRD_DIR" "$CHART_V2_CRD_DIR"
+rm -f "$CHART_V1_CRD_DIR"/*.yaml "$CHART_V2_CRD_DIR"/*.yaml charts/kube-ovn/templates/kube-ovn-crd.yaml
+cp "$GEN_DIR"/*.yaml "$CHART_V2_CRD_DIR/"
+
+# The v1 chart renders CRDs in full and dataPlaneOnly mode. The keep
+# annotation preserves existing CRDs when switching to controlPlaneOnly.
+for file in "$GEN_DIR"/*.yaml; do
+    {
+        echo '{{- if include "kubeovn.renderDataPlane" . }}'
+        awk '
+            /^kind: CustomResourceDefinition$/ { in_crd = 1 }
+            in_crd && /^  annotations:$/ {
+                print
+                print "    helm.sh/resource-policy: keep"
+                next
+            }
+            { print }
+        ' "$file"
+        echo '{{- end }}'
+    } > "$CHART_V1_CRD_DIR/${file##*/}"
+done
 
 # Extract metadata.name and sort
-for file in "$GEN_DIR"/*.yaml; do
-    if [ ! -f "$file" ] || [[ "$file" == "$BUNDLE_FILE" ]]; then
-        continue
-    fi
-    # Use grep to safely extract metadata.name
-    name=$(grep -E "^  name: " "$file" | head -n1 | awk '{print $2}' | tr -d '"'"'")
-    echo "$name $file"
-done | sort | awk '{print $2}' > /tmp/crd_files_sorted.txt
+sorted_files=$(
+    for file in "$GEN_DIR"/*.yaml; do
+        # Use grep to safely extract metadata.name
+        name=$(grep -E "^  name: " "$file" | head -n1 | awk '{print $2}' | tr -d '"'"'")
+        echo "$name $file"
+    done | sort | awk '{print $2}'
+)
 
 # Concatenate files with '---' separator
-> "$BUNDLE_FILE"
+: > "$BUNDLE_FILE"
 first=1
 while read -r file; do
     if [ "$first" -eq 1 ]; then
@@ -38,43 +63,9 @@ while read -r file; do
         echo "---" >> "$BUNDLE_FILE"
         cat "$file" >> "$BUNDLE_FILE"
     fi
-done < /tmp/crd_files_sorted.txt
+done <<< "$sorted_files"
 
-# Sync to other locations
-CHART_V1_CRD_PATH="charts/kube-ovn/templates/kube-ovn-crd.yaml"
-CHART_V2_CRD_PATH="charts/kube-ovn-v2/crds/kube-ovn-crd.yaml"
 INSTALL_PATH="dist/images/install.sh"
-
-# The v1 chart bundles CRDs as a template so they can be gated by
-# installMode (see charts/kube-ovn/templates/_helpers.tpl). Wrap the generated
-# CRD bundle with the data-plane render gate so dataPlaneOnly installs ship the
-# CRDs and controlPlaneOnly installs skip them.
-#
-# We also inject `helm.sh/resource-policy: keep` onto each CRD so a release
-# that flips installMode (e.g. full -> controlPlaneOnly) does not delete the
-# CRDs and cascade-delete all custom resources. Helm normally treats missing
-# templates on upgrade as resources to remove; the annotation pins CRDs in
-# place. Operators who really want to drop CRDs can `kubectl delete crd ...`
-# explicitly.
-{
-  echo '{{- if include "kubeovn.renderDataPlane" . }}'
-  awk '
-    /^kind: CustomResourceDefinition$/ { in_crd = 1 }
-    # controller-gen always emits a `metadata.annotations:` block right after
-    # `metadata:`. Inject the keep annotation as an extra key inside that
-    # existing block so YAML does not collapse to a single annotations map
-    # and silently lose one set.
-    in_crd && /^  annotations:$/ {
-      print
-      print "    helm.sh/resource-policy: keep"
-      next
-    }
-    /^---$/ { in_crd = 0 }
-    { print }
-  ' "$BUNDLE_FILE"
-  echo '{{- end }}'
-} > "$CHART_V1_CRD_PATH"
-cp "$BUNDLE_FILE" "$CHART_V2_CRD_PATH"
 
 START_ANCHOR="# BEGIN GENERATED KUBE-OVN CRD BUNDLE"
 END_ANCHOR="# END GENERATED KUBE-OVN CRD BUNDLE"

@@ -123,28 +123,36 @@ func (c *OVNNbClient) GetLoadBalancerHealthCheck(lbName, vipEndpoint string, ign
 		return nil, nil, err
 	}
 
+	hc, err := c.getLoadBalancerHealthCheck(lb, vipEndpoint, ignoreNotFound)
+	if err != nil {
+		return nil, nil, err
+	}
+	return lb, hc, nil
+}
+
+func (c *OVNNbClient) getLoadBalancerHealthCheck(lb *ovnnb.LoadBalancer, vipEndpoint string, ignoreNotFound bool) (*ovnnb.LoadBalancerHealthCheck, error) {
 	if lb.HealthCheck == nil {
 		if ignoreNotFound {
-			return lb, nil, nil
+			return nil, nil
 		}
-		return nil, nil, logFmt("lb %s doesn't have health check", lbName)
+		return nil, logFmt("lb %s doesn't have health check", lb.Name)
 	}
 
 	healthCheckList, err := filterTimeout(c.Database, &ovnnb.LoadBalancerHealthCheck{}, func(healthCheck *ovnnb.LoadBalancerHealthCheck) bool {
 		return slices.Contains(lb.HealthCheck, healthCheck.UUID) && healthCheck.Vip == vipEndpoint
 	})
 	if err != nil {
-		return nil, nil, logFmt("failed to list lb health check lb health check by vip %q: %w", vipEndpoint, err)
+		return nil, logFmt("failed to list lb health check lb health check by vip %q: %w", vipEndpoint, err)
 	}
 
 	hc, err := table.Unique(healthCheckList, ignoreNotFound,
-		fmt.Errorf("lb %s doesn't have health check with vip %s", lbName, vipEndpoint),
-		fmt.Errorf("lb %s has more than one health check with the same vip %s", lbName, vipEndpoint),
+		fmt.Errorf("lb %s doesn't have health check with vip %s", lb.Name, vipEndpoint),
+		fmt.Errorf("lb %s has more than one health check with the same vip %s", lb.Name, vipEndpoint),
 	)
 	if err != nil {
-		return nil, nil, logErr(err)
+		return nil, logErr(err)
 	}
-	return lb, hc, nil
+	return hc, nil
 }
 
 // ListLoadBalancerHealthChecks list all lb health checks
@@ -177,6 +185,10 @@ func (c *OVNNbClient) DeleteLoadBalancerHealthCheckOp(lbName, vip string) ([]ovs
 		return nil, nil
 	}
 
+	return c.deleteObservedLoadBalancerHealthCheckOps(lb, lbhc)
+}
+
+func (c *OVNNbClient) deleteObservedLoadBalancerHealthCheckOps(lb *ovnnb.LoadBalancer, lbhc *ovnnb.LoadBalancerHealthCheck) ([]ovsdb.Operation, error) {
 	mutateOps, err := c.Database.Table(&ovnnb.LoadBalancer{}).MutateOps(lb, model.Mutation{
 		Field:   &lb.HealthCheck,
 		Value:   []string{lbhc.UUID},

@@ -239,6 +239,31 @@ func (ipam *IPAM) ReleaseAddressByNic(podName, nicName, subnetName string) {
 	releaseAddressByNic(ipam.Subnets, podName, nicName, subnetName)
 }
 
+// ReleaseOwnedAddressByNicIfMatches releases one owner's NIC allocation on a
+// subnet when its addresses and any recorded MAC still match.
+func (ipam *IPAM) ReleaseOwnedAddressByNicIfMatches(podName, nicName, subnetName, expectedV4, expectedV6, expectedMAC string) bool {
+	ipam.mutex.Lock()
+	defer ipam.mutex.Unlock()
+
+	subnet, ok := ipam.Subnets[subnetName]
+	return ok && subnet.releaseOwnedAddressByNicIfMatches(podName, nicName, expectedV4, expectedV6, expectedMAC)
+}
+
+// ReleasePodAddressByNicIfOwned releases the pod's exclusive NIC allocation and
+// returns the affected subnets. Allocation may have fallen back to another subnet.
+func (ipam *IPAM) ReleasePodAddressByNicIfOwned(podName, nicName string) []string {
+	ipam.mutex.Lock()
+	defer ipam.mutex.Unlock()
+
+	var released []string
+	for name, subnet := range ipam.Subnets {
+		if subnet.releaseAddressByNicIfOwned(podName, nicName) {
+			released = append(released, name)
+		}
+	}
+	return released
+}
+
 func releaseAddressByNic(subnets map[string]*Subnet, podName, nicName, subnetName string) {
 	if subnetName != "" {
 		if subnet, ok := subnets[subnetName]; ok {
@@ -430,7 +455,7 @@ func (ipam *IPAM) AddOrUpdateSubnet(name, cidrStr, gw string, excludeIps []strin
 		for nicName, mac := range subnet.NicToMac {
 			if subnet.V4NicToIP[nicName] == nil && subnet.V6NicToIP[nicName] == nil {
 				delete(subnet.NicToMac, nicName)
-				delete(subnet.MacToPod, mac)
+				subnet.deleteMACOwner(mac)
 			}
 		}
 		return nil
@@ -708,7 +733,7 @@ func (ipam *IPAM) RenewNicMac(subnetName, podName, nicName string) (string, erro
 	}
 
 	if oldMac, ok := subnet.NicToMac[nicName]; ok {
-		delete(subnet.MacToPod, oldMac)
+		subnet.deleteMACOwner(oldMac)
 		delete(subnet.NicToMac, nicName)
 	}
 	return subnet.GetRandomMac(podName, nicName), nil

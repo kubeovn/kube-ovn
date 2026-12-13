@@ -1281,6 +1281,19 @@ func (c *Controller) monitorBFD() {
 	}
 }
 
+type natGwBFDStatusNotifier interface {
+	OnNatGwBFDStatusChange(handler func(gateway string))
+}
+
+// watchNatGwBFDStatus reconciles a VPC NAT gateway whenever one of its BFD sessions changes status.
+func (c *Controller) watchNatGwBFDStatus() {
+	if notifier, ok := c.OVNNbClient.(natGwBFDStatusNotifier); ok {
+		notifier.OnNatGwBFDStatusChange(func(gateway string) {
+			c.enqueueAddOrUpdateVpcNatGwByName(gateway, "bfd-status-change")
+		})
+	}
+}
+
 // logicalSwitchPortParent returns the unique logical switch that owns an LSP
 // reference. The external ID is preferred; the UUID scan handles legacy rows
 // without a parent external ID and preserves the old client's validation.

@@ -192,6 +192,28 @@ func setCentralReplicas(client *framework.DeploymentClient, name string, replica
 	framework.ExpectNoError(client.SetScaleContext(ctx, name, replicas))
 }
 
+func waitForDatabaseProcessToStop(node *kind.Node, dbFileHost string) {
+	ginkgo.GinkgoHelper()
+
+	dbFileName := filepath.Base(dbFileHost)
+	framework.WaitUntil(time.Second, 30*time.Second, func(context.Context) (bool, error) {
+		stdout, stderr, err := node.Exec("sh", "-c", fmt.Sprintf(`
+command -v ps >/dev/null || exit 2
+if ps -eo args= | grep '[o]vsdb-server' | grep -F -- %q >/dev/null; then
+		echo running
+fi
+`, dbFileName))
+		if err != nil {
+			return false, fmt.Errorf("check ovsdb-server process on node %s: stdout=%q stderr=%q: %w", node.Name(), stdout, stderr, err)
+		}
+		if strings.TrimSpace(string(stdout)) != "" {
+			framework.Logf("waiting for ovsdb-server process using %s to stop on node %s", dbFileName, node.Name())
+			return false, nil
+		}
+		return true, nil
+	}, fmt.Sprintf("ovsdb-server process using %s to stop on node %s", dbFileName, node.Name()))
+}
+
 func clusterStatusHasAllServers(output string, expected int) bool {
 	status := ""
 	serverCount := 0
@@ -489,13 +511,16 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	nodeName := slices.Collect(diffNodes.All())[0]
 	framework.Logf("node with ovn-central pod removed: %s", nodeName)
 
+	framework.ExpectHaveKey(kindNodes, nodeName, "getting kind node by name")
+	ginkgo.By("Waiting for the removed ovn-central database process to stop")
+	waitForDatabaseProcessToStop(kindNodes[nodeName], dbFileHost)
+
 	ginkgo.By("Getting file info of db file " + dbFileHost + " on node " + nodeName + " before corruption")
 	birth, size := getFileInfo(kindNodes[nodeName], dbFileHost)
 	framework.Logf("file info of db file %s on node %s before corruption: birth time = %s, size = %s",
 		dbFileHost, nodeName, birth, size)
 
 	ginkgo.By("Corrupting db file " + dbFileHost + " on node " + nodeName)
-	framework.ExpectHaveKey(kindNodes, nodeName, "getting kind node by name")
 	node := kindNodes[nodeName]
 	dbKind := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(dbFile), "_db.db"), "ovn")
 	headerFileHost := raftHeaderFileHostPath(dbKind)
@@ -521,6 +546,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 			}
 			return len(pods.Items) == 0, nil
 		}, "all ovn-central pods to stop before restoring database files")
+		waitForDatabaseProcessToStop(kindNodes[nodeName], dbFileHost)
 
 		ginkgo.By("Restoring the original database and raft header")
 		stdout, stderr, err := node.Exec("cp", dbBackupFileHost, dbFileHost)

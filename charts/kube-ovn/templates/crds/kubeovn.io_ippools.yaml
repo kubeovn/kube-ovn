@@ -1,0 +1,202 @@
+{{- if include "kubeovn.renderDataPlane" . }}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: ippools.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: IPPool
+    listKind: IPPoolList
+    plural: ippools
+    shortNames:
+    - ippool
+    singular: ippool
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.subnet
+      name: Subnet
+      type: string
+    - jsonPath: .spec.enableAddressSet
+      name: enableAddressSet
+      type: boolean
+    - jsonPath: .spec.ips
+      name: IPs
+      type: string
+    - jsonPath: .status.v4UsingIPs
+      name: V4Used
+      type: number
+    - jsonPath: .status.v4AvailableIPs
+      name: V4Available
+      type: number
+    - jsonPath: .status.v6UsingIPs
+      name: V6Used
+      type: number
+    - jsonPath: .status.v6AvailableIPs
+      name: V6Available
+      type: number
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              enableAddressSet:
+                default: false
+                description: EnableAddressSet to work with policy-based routing and
+                  ACL
+                type: boolean
+              ipCount:
+                description: |-
+                  Number of addresses to pick automatically from the subnet's free addresses,
+                  per IP family (a dual-stack subnet yields ipCount IPv4 plus ipCount IPv6 addresses).
+                  The picked addresses are recorded in status.ips and stay stable; increasing the
+                  value appends addresses, decreasing it releases the most recently added ones first.
+                  Mutually exclusive with ips.
+                  An ippool carves a small set of addresses out of a subnet; needing more than a few
+                  dozen is better served by a dedicated subnet, or by spelling out ranges in ips.
+                  This bound must stay in sync with maxIPPoolIPCount in the controller, which still
+                  guards pools created before the limit was introduced.
+                format: int32
+                maximum: 32
+                minimum: 1
+                type: integer
+              ips:
+                description: |-
+                  IP addresses or ranges in the pool (IPv4/IPv6 addresses or CIDR ranges).
+                  Mutually exclusive with ipCount.
+                items:
+                  anyOf:
+                  - format: ipv4
+                  - format: ipv6
+                  - format: cidr
+                  - pattern: ^(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))\.\.(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])))$
+                  - not:
+                      pattern: ^(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))\.\.|\.\.(?:(?:0{1,4}:){5}|::(?:0{1,4}:){0,4}|(?:0{1,4}:){1}:(?:0{1,4}:){0,3}|(?:0{1,4}:){2}:(?:0{1,4}:){0,2}|(?:0{1,4}:){3}:(?:0{1,4}:){0,1}|(?:0{1,4}:){4}:(?:0{1,4}:){0,0})[fF]{4}:(?:[0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5]))$
+                    pattern: ^(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)\.\.(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)$
+                  type: string
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+              namespaces:
+                description: Namespaces that can use this IP pool
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              subnet:
+                description: Subnet name for the IP pool. This field is immutable.
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: This field is immutable.
+                  rule: size(oldSelf) == 0 || self == oldSelf
+            required:
+            - subnet
+            type: object
+            x-kubernetes-validations:
+            - message: exactly one of spec.ips and spec.ipCount must be set
+              rule: has(self.ips) != has(self.ipCount)
+          status:
+            properties:
+              conditions:
+                description: Conditions represents the latest state of the object
+                items:
+                  description: Condition describes the state of an object at a certain
+                    point.
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: Type of condition.
+                      type: string
+                  type: object
+                type: array
+              ips:
+                description: |-
+                  IP addresses the pool currently consists of, in allocation order.
+                  Maintained by the controller for pools using spec.ipCount, and cleared when the
+                  pool leaves that mode, so the recorded selection is never mistaken for the
+                  members of a pool that lists spec.ips.
+                items:
+                  type: string
+                type: array
+              v4AvailableIPRange:
+                description: Available IPv4 address range
+                type: string
+              v4AvailableIPs:
+                description: Number of available IPv4 addresses
+                type: number
+              v4UsingIPRange:
+                description: IPv4 address range in use
+                type: string
+              v4UsingIPs:
+                description: Number of using IPv4 addresses
+                type: number
+              v6AvailableIPRange:
+                description: Available IPv6 address range
+                type: string
+              v6AvailableIPs:
+                description: Number of available IPv6 addresses
+                type: number
+              v6UsingIPRange:
+                description: IPv6 address range in use
+                type: string
+              v6UsingIPs:
+                description: Number of using IPv6 addresses
+                type: number
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

@@ -28,8 +28,94 @@ var (
 	gwSleepResourceMemory      = resource.MustParse("10Mi")
 	gwBFDDResourceCPU          = resource.MustParse("200m")
 	gwBFDDResourceMemory       = resource.MustParse("50Mi")
+	gwConntrackdResourceCPU    = resource.MustParse("100m")
+	gwConntrackdResourceMemory = resource.MustParse("100Mi")
 	gwResourceEphemeralStorage = resource.MustParse("1Gi")
 )
+
+// natGwConntrackSyncInterface is the NAT gateway interface attached to the gateway subnet, the
+// only network every replica of a gateway shares. Conntrack entries are synchronized over it.
+const natGwConntrackSyncInterface = "eth0"
+
+// genNatGwConntrackdContainer creates a conntrackd container for HA NAT gateways. The daemon
+// multicasts the conntrack entries of its own Pod to the other replicas and writes the entries it
+// receives straight into the kernel table, so that any replica can translate a flow NATed by
+// another one.
+//
+// Only the IPv4 TCP, UDP and ICMP entries are synchronized, over an IPv4 channel: these are the
+// flows the gateway translates.
+//
+// The container shares the Pod network namespace, and therefore the conntrack table, with the
+// vpc-nat-gw container. It runs from the NAT gateway image, which is the one shipping
+// conntrack-tools.
+//
+// Parameters:
+//   - image: NAT gateway container image
+//   - group: IPv4 multicast group used to synchronize entries
+//   - port: UDP port used to synchronize entries
+//
+// Returns a container specification ready to be added to a pod template.
+func genNatGwConntrackdContainer(image, group string, port int32) corev1.Container {
+	return corev1.Container{
+		Name:            "conntrackd",
+		Image:           image,
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Command:         []string{"bash", "/kube-ovn/start-conntrackd.sh"},
+		Env: []corev1.EnvVar{
+			{
+				// Addresses conntrackd picks the source of the multicast socket from. They are
+				// the ones of the gateway subnet interface, never an EIP: EIPs move between
+				// replicas. The script keeps the IPv4 one, which a dual-stack subnet does not
+				// necessarily list first.
+				Name: "POD_IPS",
+				ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{
+						FieldPath: "status.podIPs",
+					},
+				},
+			},
+			{
+				Name:  "CONNTRACK_SYNC_INTERFACE",
+				Value: natGwConntrackSyncInterface,
+			},
+			{
+				Name:  "CONNTRACK_SYNC_GROUP",
+				Value: group,
+			},
+			{
+				Name:  "CONNTRACK_SYNC_PORT",
+				Value: strconv.Itoa(int(port)),
+			},
+		},
+		ReadinessProbe: &corev1.Probe{
+			Exec: &corev1.ExecAction{
+				// conntrackd -s only answers once the daemon is running and its socket is up.
+				Command: []string{"conntrackd", "-s"},
+			},
+			InitialDelaySeconds: 3,
+			PeriodSeconds:       3,
+			TimeoutSeconds:      10,
+			FailureThreshold:    1,
+		},
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    gwConntrackdResourceCPU,
+				corev1.ResourceMemory: gwConntrackdResourceMemory,
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:              gwConntrackdResourceCPU,
+				corev1.ResourceMemory:           gwConntrackdResourceMemory,
+				corev1.ResourceEphemeralStorage: gwResourceEphemeralStorage,
+			},
+		},
+		// conntrackd writes entries into the Pod conntrack table and tunes the netfilter sysctls
+		// of the network namespace it shares with the gateway container.
+		SecurityContext: &corev1.SecurityContext{
+			Privileged:               new(true),
+			AllowPrivilegeEscalation: new(true),
+		},
+	}
+}
 
 // genGatewayBFDDContainer creates a BFD daemon container for VPC gateways (both Egress and NAT).
 // The container runs OpenBFDD to establish BFD sessions with the VPC's BFD port for health monitoring.
@@ -84,8 +170,9 @@ func genGatewayBFDDContainer(image, bfdIP string, minTX, minRX, multiplier int32
 		},
 		LivenessProbe: &corev1.Probe{
 			Exec: &corev1.ExecAction{
-				// Restart bfdd when its local session table remains empty.
-				Command: []string{"bash", "/kube-ovn/bfdd-healthcheck.sh"},
+				// Only check that bfdd answers: it creates its sessions passively when OVN probes it,
+				// so having none is normal while OVN does not probe this replica.
+				Command: []string{"bfdd-control", "status"},
 			},
 			InitialDelaySeconds: 1,
 			PeriodSeconds:       5,
@@ -589,6 +676,75 @@ func reconcileNatGatewayPolicies(
 	return nil
 }
 
+// reconcileNatGatewayStandbyPolicies reconciles the policies routing the internal CIDRs to the
+// standby replicas of an ActiveBackup gateway, with their BFD sessions. OVN only probes a BFD
+// session whose destination is a next hop of a policy, so these policies are what keeps the
+// standby replicas probed: a failover then elects a replica whose path is known to work, and
+// does not wait for its session to come up. They never carry traffic, as they are below the drop
+// policy with the same matches: they must only exist while the drop policy does.
+// No policy is kept when standbyNextHops or internalCIDRs is empty.
+func reconcileNatGatewayStandbyPolicies(
+	ovnClient gatewayPolicyClient,
+	gwName, lrName string,
+	af int,
+	bfdIDs set.Set[string],
+	internalCIDRs []string,
+	standbyNextHops map[string]string,
+	externalIDs map[string]string,
+) error {
+	if len(internalCIDRs) == 0 || len(standbyNextHops) == 0 {
+		if err := ovnClient.DeleteLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs); err != nil {
+			klog.Errorf("failed to delete standby policies for NAT gateway %s: %v", gwName, err)
+			return err
+		}
+		return nil
+	}
+
+	policies, err := ovnClient.ListLogicalRouterPolicies(lrName, util.NatGatewayStandbyPolicyPriority, externalIDs, false)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+
+	matches := set.Of[string]()
+	for _, cidr := range internalCIDRs {
+		matches.Insert(fmt.Sprintf("ip%d.src == %s", af, cidr))
+	}
+	nextHops := set.Collect(maps.Values(standbyNextHops))
+	for _, policy := range policies {
+		if !matches.Contains(policy.Match) {
+			if err = ovnClient.DeleteLogicalRouterPolicyByUUID(lrName, policy.UUID); err != nil {
+				err = fmt.Errorf("failed to delete ovn lr policy %q: %w", policy.Match, err)
+				klog.Error(err)
+				return err
+			}
+			klog.V(3).Infof("deleted standby policy for NAT gateway %s: match %s", gwName, policy.Match)
+			continue
+		}
+		matches.Delete(policy.Match)
+		if nextHops.Equal(set.Of(policy.Nexthops...)) && bfdIDs.Equal(set.Of(policy.BFDSessions...)) {
+			continue
+		}
+		policy.Nexthops, policy.BFDSessions = slices.Collect(nextHops.All()), slices.Collect(bfdIDs.All())
+		if err = ovnClient.UpdateLogicalRouterPolicy(policy, &policy.Nexthops, &policy.BFDSessions); err != nil {
+			err = fmt.Errorf("failed to update standby logical router policy %s: %w", policy.UUID, err)
+			klog.Error(err)
+			return err
+		}
+		klog.V(3).Infof("updated standby policy for NAT gateway %s: match %s, nexthops %v", gwName, policy.Match, policy.Nexthops)
+	}
+
+	for match := range matches.All() {
+		if err = ovnClient.AddLogicalRouterPolicy(lrName, util.NatGatewayStandbyPolicyPriority, match,
+			ovnnb.LogicalRouterPolicyActionReroute, slices.Collect(nextHops.All()), slices.Collect(bfdIDs.All()), externalIDs); err != nil {
+			klog.Error(err)
+			return err
+		}
+		klog.V(3).Infof("added standby policy for NAT gateway %s: match %s, nexthops %v", gwName, match, slices.Collect(nextHops.All()))
+	}
+	return nil
+}
+
 // reconcileNatGatewayPolicies uses the same reconciliation algorithm for table
 // providers and legacy clients; only the OVN access operations differ.
 func (c *Controller) reconcileNatGatewayPolicies(
@@ -599,4 +755,15 @@ func (c *Controller) reconcileNatGatewayPolicies(
 		return fmt.Errorf("OVN NB table provider is nil for NAT gateway %q", gwName)
 	}
 	return reconcileNatGatewayPolicies(gatewayTableClient{c}, gwName, lrName, af, bfdEnabled, bfdIDs, internalCIDRs, nextHops, externalIDs)
+}
+
+// reconcileNatGatewayStandbyPolicies is the controller entry point of reconcileNatGatewayStandbyPolicies.
+func (c *Controller) reconcileNatGatewayStandbyPolicies(
+	gwName, lrName string, af int, bfdIDs set.Set[string],
+	internalCIDRs []string, standbyNextHops, externalIDs map[string]string,
+) error {
+	if c.OVNNbTables == nil {
+		return fmt.Errorf("OVN NB table provider is nil for NAT gateway %q", gwName)
+	}
+	return reconcileNatGatewayStandbyPolicies(gatewayTableClient{c}, gwName, lrName, af, bfdIDs, internalCIDRs, standbyNextHops, externalIDs)
 }

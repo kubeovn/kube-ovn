@@ -1,0 +1,498 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: subnets.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: Subnet
+    listKind: SubnetList
+    plural: subnets
+    shortNames:
+    - subnet
+    singular: subnet
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.provider
+      name: Provider
+      type: string
+    - jsonPath: .spec.vpc
+      name: Vpc
+      type: string
+    - jsonPath: .spec.vlan
+      name: Vlan
+      type: string
+    - jsonPath: .spec.protocol
+      name: Protocol
+      type: string
+    - jsonPath: .spec.cidrBlock
+      name: CIDR
+      type: string
+    - jsonPath: .spec.private
+      name: Private
+      type: boolean
+    - jsonPath: .spec.natOutgoing
+      name: NAT
+      type: boolean
+    - jsonPath: .spec.default
+      name: Default
+      type: boolean
+    - jsonPath: .spec.gatewayType
+      name: GatewayType
+      type: string
+    - jsonPath: .status.v4usingIPs
+      name: V4Used
+      type: number
+    - jsonPath: .status.v4availableIPs
+      name: V4Available
+      type: number
+    - jsonPath: .status.v6usingIPs
+      name: V6Used
+      type: number
+    - jsonPath: .status.v6availableIPs
+      name: V6Available
+      type: number
+    - jsonPath: .spec.excludeIps
+      name: ExcludeIPs
+      type: string
+    - jsonPath: .status.u2oInterconnectionIP
+      name: U2OInterconnectionIP
+      type: string
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            properties:
+              name:
+                pattern: ^[^0-9]
+                type: string
+            type: object
+          spec:
+            properties:
+              acls:
+                description: ACL rules for the subnet.
+                items:
+                  properties:
+                    action:
+                      enum:
+                      - allow-related
+                      - allow-stateless
+                      - allow
+                      - drop
+                      - reject
+                      - pass
+                      type: string
+                    direction:
+                      enum:
+                      - from-lport
+                      - to-lport
+                      type: string
+                    match:
+                      type: string
+                    priority:
+                      maximum: 32767
+                      minimum: 0
+                      type: integer
+                  type: object
+                type: array
+              allowEWTraffic:
+                description: Allow east-west traffic across subnets.
+                type: boolean
+              allowSubnets:
+                description: Allowed subnets for east-west traffic.
+                items:
+                  type: string
+                type: array
+              cidrBlock:
+                description: CIDR block for the subnet. Immutable after creation.
+                type: string
+              default:
+                description: Whether this is the default subnet.
+                type: boolean
+              dhcpV4Options:
+                description: DHCPv4 options UUID.
+                type: string
+              dhcpV6Options:
+                description: DHCPv6 options UUID.
+                type: string
+              disableGatewayCheck:
+                description: Disable gateway readiness check.
+                type: boolean
+              disableInterConnection:
+                description: Disable interconnection for the subnet.
+                type: boolean
+              enableDHCP:
+                description: Enable DHCP for the subnet.
+                type: boolean
+              enableEcmp:
+                description: Enable ECMP for centralized gateway.
+                type: boolean
+              enableExternalLBAddress:
+                description: Enable external LB address support.
+                type: boolean
+              enableIPv6RA:
+                description: Enable IPv6 Router Advertisement.
+                type: boolean
+              enableLb:
+                description: Enable LoadBalancer on this subnet.
+                type: boolean
+              enableMulticastSnoop:
+                description: Enable multicast snoop.
+                type: boolean
+              excludeIps:
+                description: IP addresses to exclude from allocation.
+                items:
+                  type: string
+                type: array
+              externalEgressGateway:
+                description: External egress gateway IPs.
+                type: string
+              gateway:
+                description: Gateway IP address for the subnet.
+                type: string
+              gatewayNode:
+                description: Gateway node(s) for centralized gateway type.
+                type: string
+              gatewayNodeSelectors:
+                description: Selectors to choose gateway nodes.
+                items:
+                  description: |-
+                    A label selector is a label query over a set of resources. The result of matchLabels and
+                    matchExpressions are ANDed. An empty label selector matches all objects. A null
+                    label selector matches no objects.
+                  properties:
+                    matchExpressions:
+                      description: matchExpressions is a list of label selector requirements.
+                        The requirements are ANDed.
+                      items:
+                        description: |-
+                          A label selector requirement is a selector that contains values, a key, and an operator that
+                          relates the key and values.
+                        properties:
+                          key:
+                            description: key is the label key that the selector applies
+                              to.
+                            type: string
+                          operator:
+                            description: |-
+                              operator represents a key's relationship to a set of values.
+                              Valid operators are In, NotIn, Exists and DoesNotExist.
+                            type: string
+                          values:
+                            description: |-
+                              values is an array of string values. If the operator is In or NotIn,
+                              the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                              the values array must be empty. This array is replaced during a strategic
+                              merge patch.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                        - key
+                        - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                        map is equivalent to an element of matchExpressions, whose key field is "key", the
+                        operator is "In", and the values array contains only "value". The requirements are ANDed.
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                type: array
+              gatewayType:
+                description: Gateway type (distributed or centralized).
+                type: string
+              ipv6RAConfigs:
+                description: IPv6 RA configuration options.
+                type: string
+              logicalGateway:
+                description: Enable logical gateway.
+                type: boolean
+              mtu:
+                description: MTU for pods in this subnet. Zero uses the default.
+                format: int32
+                maximum: 65535
+                minimum: 0
+                type: integer
+                x-kubernetes-validations:
+                - message: MTU must be 0 or at least 68
+                  rule: self == 0 || self >= 68
+              namespaceSelectors:
+                description: Namespace label selectors to associate with this subnet.
+                items:
+                  description: |-
+                    A label selector is a label query over a set of resources. The result of matchLabels and
+                    matchExpressions are ANDed. An empty label selector matches all objects. A null
+                    label selector matches no objects.
+                  properties:
+                    matchExpressions:
+                      description: matchExpressions is a list of label selector requirements.
+                        The requirements are ANDed.
+                      items:
+                        description: |-
+                          A label selector requirement is a selector that contains values, a key, and an operator that
+                          relates the key and values.
+                        properties:
+                          key:
+                            description: key is the label key that the selector applies
+                              to.
+                            type: string
+                          operator:
+                            description: |-
+                              operator represents a key's relationship to a set of values.
+                              Valid operators are In, NotIn, Exists and DoesNotExist.
+                            type: string
+                          values:
+                            description: |-
+                              values is an array of string values. If the operator is In or NotIn,
+                              the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                              the values array must be empty. This array is replaced during a strategic
+                              merge patch.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                        - key
+                        - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                        map is equivalent to an element of matchExpressions, whose key field is "key", the
+                        operator is "In", and the values array contains only "value". The requirements are ANDed.
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                type: array
+              namespaces:
+                description: List of namespaces associated with this subnet.
+                items:
+                  type: string
+                type: array
+              natOutgoing:
+                description: Enable NAT outgoing for the subnet.
+                type: boolean
+              natOutgoingPolicyRules:
+                description: NAT outgoing policy rules.
+                items:
+                  properties:
+                    action:
+                      enum:
+                      - nat
+                      - forward
+                      type: string
+                    match:
+                      properties:
+                        dstIPs:
+                          type: string
+                        srcIPs:
+                          type: string
+                      type: object
+                  type: object
+                type: array
+              nodeNetwork:
+                description: Node network name for underlay.
+                type: string
+              policyRoutingPriority:
+                description: Policy routing priority.
+                format: int32
+                maximum: 32765
+                minimum: 1
+                type: integer
+              policyRoutingTableID:
+                description: Policy routing table ID.
+                format: int32
+                maximum: 2147483647
+                minimum: 1
+                type: integer
+                x-kubernetes-validations:
+                - message: Policy routing table IDs 252 through 255 are reserved
+                  rule: '!(self in [252, 253, 254, 255])'
+              private:
+                description: Whether the subnet is private.
+                type: boolean
+              protocol:
+                description: Network protocol (IPv4, IPv6, Dual, or Mac). When unset,
+                  the controller derives it from the subnet.
+                enum:
+                - ""
+                - IPv4
+                - IPv6
+                - Dual
+                - Mac
+                type: string
+              provider:
+                description: Provider network name.
+                type: string
+              routeTable:
+                description: Route table associated with the subnet.
+                type: string
+              routed:
+                description: |-
+                  Routed configures pods with /32 (IPv4) or /128 (IPv6) addresses and
+                  on-link routes to the gateway. Same-subnet traffic is forced through the
+                  OVN logical router instead of direct L2. Requires an OVN logical router
+                  port (overlay, or underlay with logicalGateway / u2oInterconnection).
+                  Existing pods must be recreated after enabling or disabling this field.
+                type: boolean
+              u2oFeatures:
+                description: Feature configurations for underlay to overlay interconnection.
+                properties:
+                  overlayOnlyRouting:
+                    description: OverlayOnlyRouting controls whether only overlay
+                      CIDRs use U2O routing.
+                    type: boolean
+                type: object
+              u2oInterconnection:
+                description: Enable underlay to overlay interconnection.
+                type: boolean
+              u2oInterconnectionIP:
+                description: Underlay to overlay interconnection IP.
+                type: string
+              vips:
+                description: Virtual IP addresses for the subnet.
+                items:
+                  type: string
+                type: array
+              vlan:
+                description: VLAN ID or provider network name.
+                type: string
+              vpc:
+                description: VPC name for the subnet. Immutable after creation.
+                type: string
+            type: object
+          status:
+            properties:
+              activateGateway:
+                type: string
+              conditions:
+                description: Conditions represents the latest state of the object
+                items:
+                  description: Condition describes the state of an object at a certain
+                    point.
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: Type of condition.
+                      type: string
+                  type: object
+                type: array
+              dhcpV4OptionsUUID:
+                type: string
+              dhcpV6OptionsUUID:
+                type: string
+              gatewayMAC:
+                description: |-
+                  GatewayMAC is the mac address of the subnet's logical router port, recorded so
+                  the validating webhook can independently verify a switch_lb_rule vip mac repair
+                  (see pkg/webhook/vip.go) without needing access to the controller's in-memory IPAM.
+                type: string
+              mcastQuerierIP:
+                type: string
+              mcastQuerierMAC:
+                type: string
+              natOutgoingPolicyRules:
+                description: NAT outgoing policy rules.
+                items:
+                  properties:
+                    action:
+                      enum:
+                      - nat
+                      - forward
+                      type: string
+                    match:
+                      properties:
+                        dstIPs:
+                          type: string
+                        srcIPs:
+                          type: string
+                      type: object
+                    ruleID:
+                      type: string
+                  type: object
+                type: array
+              u2oInterconnectionIP:
+                description: Underlay to overlay interconnection IP.
+                type: string
+              u2oInterconnectionMAC:
+                type: string
+              u2oInterconnectionVPC:
+                type: string
+              v4availableIPrange:
+                type: string
+              v4availableIPs:
+                type: number
+              v4usingIPrange:
+                type: string
+              v4usingIPs:
+                type: number
+              v6availableIPrange:
+                type: string
+              v6availableIPs:
+                type: number
+              v6usingIPrange:
+                type: string
+              v6usingIPs:
+                type: number
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

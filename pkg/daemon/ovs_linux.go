@@ -1775,6 +1775,16 @@ func setVfMac(deviceID string, vfIndex int, mac string) error {
 }
 
 func TurnOffNicTxChecksum(nicName string) error {
+	return setNicTxChecksum(nicName, false)
+}
+
+// TurnOnNicTxChecksum undoes TurnOffNicTxChecksum on a NIC that outlived the
+// daemon which turned it off.
+func TurnOnNicTxChecksum(nicName string) error {
+	return setNicTxChecksum(nicName, true)
+}
+
+func setNicTxChecksum(nicName string, enable bool) error {
 	link, err := netlink.LinkByName(nicName)
 	if err != nil {
 		return fmt.Errorf("find NIC %s: %w", nicName, err)
@@ -1786,13 +1796,16 @@ func TurnOffNicTxChecksum(nicName string) error {
 	changes := make(map[string]bool)
 	for name, feature := range features {
 		if strings.HasPrefix(name, "tx-checksum-") && feature.Hardware && !feature.NoChange {
-			changes[name] = false
+			changes[name] = enable
 		}
 	}
 	if len(changes) == 0 {
 		return nil
 	}
 	if err := netDevFeaturesSet(link.Attrs().Index, changes); err != nil {
+		if enable {
+			return fmt.Errorf("enable TX checksum on %s: %w", nicName, err)
+		}
 		return fmt.Errorf("disable TX checksum on %s: %w", nicName, err)
 	}
 	return nil

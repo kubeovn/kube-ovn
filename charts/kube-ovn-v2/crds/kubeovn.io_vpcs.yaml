@@ -1,0 +1,308 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: vpcs.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: Vpc
+    listKind: VpcList
+    plural: vpcs
+    shortNames:
+    - vpc
+    singular: vpc
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.enableExternal
+      name: EnableExternal
+      type: boolean
+    - jsonPath: .status.enableBfd
+      name: EnableBfd
+      type: boolean
+    - jsonPath: .status.standby
+      name: Standby
+      type: boolean
+    - jsonPath: .status.subnets
+      name: Subnets
+      type: string
+    - jsonPath: .status.extraExternalSubnets
+      name: ExtraExternalSubnets
+      type: string
+    - jsonPath: .spec.namespaces
+      name: Namespaces
+      type: string
+    - jsonPath: .status.defaultLogicalSwitch
+      name: DefaultSubnet
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              bfdPort:
+                description: |-
+                  optional BFD LRP configuration
+                  currently the LRP is used for vpc external gateway only
+                properties:
+                  enabled:
+                    default: false
+                    description: Enable BFD port
+                    type: boolean
+                  ip:
+                    anyOf:
+                    - format: cidr
+                    - pattern: ^(?:\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*(?:,\s*(?:(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])(?:/(?:[0-9]|[12][0-9]|3[0-2]))?|(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|::(?:(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){1}:(?:(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){1}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){2}:(?:(?:[0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){2}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){3}:(?:(?:[0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){3}:(?:[0-9A-Fa-f]{1,4}:){0,2}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){4}:(?:(?:[0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){4}:(?:[0-9A-Fa-f]{1,4}:){0,1}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){5}:(?:(?:[0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){5}:(?:[0-9A-Fa-f]{1,4}:){0,0}(?:(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d{1,2}|2[0-4]\d|25[0-5])|(?:[0-9A-Fa-f]{1,4}:){6}:(?:(?:[0-9A-Fa-f]{1,4}:){0,0}[0-9A-Fa-f]{1,4})?|(?:[0-9A-Fa-f]{1,4}:){7}:)(?:/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?)\s*)*)?$
+                    description: ip address(es) of the BFD port
+                    type: string
+                  nodeSelector:
+                    description: |-
+                      Optional node selector used to select the nodes where the BFD LRP will be hosted.
+                      If not specified, at most 3 nodes will be selected.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              enum:
+                              - In
+                              - NotIn
+                              - Exists
+                              - DoesNotExist
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
+                x-kubernetes-validations:
+                - message: Port IP must be set when BFD Port is enabled
+                  rule: '!self.enabled || (has(self.ip) && size(self.ip) > 0)'
+              defaultSubnet:
+                description: The default subnet name for the VPC
+                type: string
+              enableBfd:
+                description: Enable BFD (Bidirectional Forwarding Detection) for the
+                  VPC
+                type: boolean
+              enableExternal:
+                description: Enable external network access for the VPC
+                type: boolean
+              extraExternalSubnets:
+                description: Extra external subnets for provider-network VLAN. Immutable
+                  after creation.
+                items:
+                  type: string
+                type: array
+              namespaces:
+                description: List of namespaces that can use this VPC
+                items:
+                  type: string
+                type: array
+              policyRoutes:
+                description: Policy routes for the VPC.
+                items:
+                  properties:
+                    action:
+                      description: Action of the policy route
+                      type: string
+                    match:
+                      description: Match of the policy route
+                      type: string
+                    nextHopIP:
+                      description: NextHopIP is an optional parameter. It needs to
+                        be provided only when 'action' is 'reroute'.
+                      type: string
+                    priority:
+                      description: Priority of the policy route (0-32767)
+                      maximum: 32767
+                      minimum: 0
+                      type: integer
+                  type: object
+                type: array
+              staticRoutes:
+                description: Static routes for the VPC.
+                items:
+                  properties:
+                    bfdId:
+                      type: string
+                    cidr:
+                      type: string
+                    ecmpMode:
+                      type: string
+                    nextHopIP:
+                      type: string
+                    policy:
+                      type: string
+                    routeTable:
+                      type: string
+                  type: object
+                type: array
+              vpcPeerings:
+                description: VPC peering configurations.
+                items:
+                  properties:
+                    localConnectIP:
+                      type: string
+                    remoteVpc:
+                      type: string
+                  type: object
+                type: array
+            type: object
+          status:
+            properties:
+              bfdPort:
+                properties:
+                  ip:
+                    description: BFD port IP address
+                    type: string
+                  name:
+                    description: BFD port name
+                    type: string
+                  nodes:
+                    description: Nodes where BFD port is deployed
+                    items:
+                      type: string
+                    type: array
+                type: object
+              conditions:
+                description: Conditions represents the latest state of the object
+                items:
+                  description: Condition describes the state of an object at a certain
+                    point.
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: Type of condition.
+                      type: string
+                  type: object
+                type: array
+              default:
+                description: Whether this is the default VPC.
+                type: boolean
+              defaultLogicalSwitch:
+                type: string
+              enableBfd:
+                type: boolean
+              enableExternal:
+                type: boolean
+              extraExternalSubnets:
+                description: Extra external subnets for provider-network VLAN. Immutable
+                  after creation.
+                items:
+                  type: string
+                type: array
+              router:
+                type: string
+              sctpLoadBalancer:
+                type: string
+              sctpSessionLoadBalancer:
+                type: string
+              standby:
+                type: boolean
+              subnets:
+                items:
+                  type: string
+                type: array
+              tcpLoadBalancer:
+                type: string
+              tcpSessionLoadBalancer:
+                type: string
+              udpLoadBalancer:
+                type: string
+              udpSessionLoadBalancer:
+                type: string
+              vpcPeerings:
+                description: VPC peering configurations.
+                items:
+                  type: string
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -861,6 +861,36 @@ func TestHandleUpdateServiceScopedLoadBalancerAnnotatesExternalSubnet(t *testing
 	require.Equal(t, subnetName, got.Annotations[util.ServiceExternalIPFromSubnetAnnotation])
 }
 
+func TestHandleUpdateHeadlessServiceDoesNotReadLegacyLoadBalancer(t *testing.T) {
+	svc := &v1.Service{
+		Name: "headless", Namespace: metav1.NamespaceDefault,
+		Spec: v1.ServiceSpec{
+			ClusterIP: v1.ClusterIPNone,
+			Ports:     []v1.ServicePort{{Name: "http", Port: 80, Protocol: v1.ProtocolTCP}},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		vpcs []*kubeovnv1.Vpc
+	}{
+		{name: "VPC absent"},
+		{name: "legacy LB configured", vpcs: []*kubeovnv1.Vpc{{
+			Name: util.DefaultVpc, Status: kubeovnv1.VpcStatus{TCPLoadBalancer: "cluster-tcp-loadbalancer"},
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeCtrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*v1.Service{svc}, Vpcs: tc.vpcs})
+			require.NoError(t, err)
+			ctrl := fakeCtrl.fakeController
+			ctrl.svcKeyMutex = keymutex.NewHashed(0)
+			ctrl.config.EnableOvnLB = true
+
+			// The strict OVN mock fails the test if the update reads a load balancer.
+			require.NoError(t, ctrl.handleUpdateService(&updateSvcObject{key: "default/headless"}))
+		})
+	}
+}
+
 func TestHandleUpdateServiceExternalTrafficPolicyChangeRequeuesEndpointReconcileAfterCleanup(t *testing.T) {
 	svc := &v1.Service{
 		Name:      "lb-svc",

@@ -1636,7 +1636,7 @@ false
   "enableLiveMigrationOptimization": true,
   "enableLoadbalancer": true,
   "enableLoadbalancerService": false,
-  "enableMacLearningFallback": false,
+  "enableMacLearningFallback": true,
   "enableNatGateways": true,
   "enableNetworkPolicies": true,
   "enableNmHelper": false,
@@ -1736,7 +1736,7 @@ false
 			<td>features.enableMacLearningFallback</td>
 			<td>bool</td>
 			<td><pre lang="json">
-false
+true
 </pre>
 </td>
 			<td>Enable fallback to the legacy MAC learning mode.</td>
@@ -3681,7 +3681,7 @@ false
 []
 </pre>
 </td>
-		<td>- antarctica-west1</td>
+		<td>Required node affinity terms for HCP or when `masterNodesLabels` is empty. Non-HCP deployments with automatic discovery match any configured master label. With explicit `masterNodes`, `ovn-central` matches every configured master label by exact value. To use custom required affinity with explicit IPs, set `masterNodesLabels` to `null` in the Helm values and configure affinity for the nodes with those IPs. Match expressions within a term are ANDed, and the terms are ORed.</td>
 	</tr>
 	<tr>
 		<td>controller.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution</td>

@@ -75,6 +75,7 @@ function show_help() {
     echo "  subnet-route-del         - Delete VPC internal routes"
     echo "  eip-add                  - Add external IP"
     echo "  eip-del                  - Delete external IP"
+    echo "  eip-garp                 - Send gratuitous ARPs for the held external IPs"
     echo "  vip-addr-sync            - Hold exactly the given share-DNAT VIPs (Service ClusterIPs) on lo"
     echo "  vip-hairpin-add          - Add a per-identity hairpin SNAT rule for a VIP"
     echo "  vip-hairpin-del          - Delete a per-identity hairpin SNAT rule for a VIP"
@@ -275,8 +276,18 @@ function add_eip() {
     do
         eip=${rule}
         eip_without_prefix=(${eip//\// })
+        # Announce the address only when this command adds it: re-adding a held EIP is a no-op, so
+        # the controller can make sure the active replica of an ActiveBackup gateway holds every
+        # EIP on each reconcile. A single gratuitous ARP keeps a failover fast, the controller
+        # sends more with eip-garp once the traffic has moved.
+        local held=false
+        if eip_held "$eip_without_prefix"; then
+            held=true
+        fi
         exec_cmd "ip addr replace $eip dev $EXTERNAL_INTERFACE"
-        exec_cmd "arping -I $EXTERNAL_INTERFACE -c 3 -U $eip_without_prefix"
+        if [ "$held" = false ]; then
+            exec_cmd "arping -q -I $EXTERNAL_INTERFACE -c 1 -U $eip_without_prefix"
+        fi
 
         # Add hairpin SNAT rule for this EIP
         # This rule SNATs traffic originating from the VPC and targeting an EIP back to the same EIP
@@ -300,6 +311,24 @@ function add_eip() {
     if [ -n "$GATEWAY_V6" ]; then
         exec_cmd "ip -6 route replace default via $GATEWAY_V6 dev $EXTERNAL_INTERFACE onlink"
     fi
+}
+
+# eip_held reports whether the external interface holds the given address.
+function eip_held() {
+    [ -n "$(ip -o addr show dev "$EXTERNAL_INTERFACE" to "$1" 2>/dev/null)" ]
+}
+
+# Send gratuitous ARPs for the given EIPs this replica holds, so that the peers whose ARP cache
+# still points to a former holder of an EIP update it. EIPs not held are skipped.
+function garp_eip() {
+    for rule in "$@"
+    do
+        eip=${rule}
+        eip_without_prefix=(${eip//\// })
+        if eip_held "$eip_without_prefix"; then
+            exec_cmd "arping -q -I $EXTERNAL_INTERFACE -c 2 -U $eip_without_prefix"
+        fi
+    done
 }
 
 function del_eip() {
@@ -2087,6 +2116,10 @@ case $opt in
     eip-del)
         echo "eip-del $*"
         del_eip "$@"
+        ;;
+    eip-garp)
+        echo "eip-garp $*"
+        garp_eip "$@"
         ;;
     vip-addr-sync)
         echo "vip-addr-sync $*"

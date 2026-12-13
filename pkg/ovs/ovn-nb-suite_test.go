@@ -280,6 +280,14 @@ func (suite *OvnClientTestSuite) Test_DeleteLogicalSwitchPort() {
 	suite.testDeleteLogicalSwitchPort()
 }
 
+func (suite *OvnClientTestSuite) Test_DeleteLogicalSwitchPortIfUnchanged() {
+	suite.testDeleteLogicalSwitchPortIfUnchanged()
+}
+
+func (suite *OvnClientTestSuite) Test_DeleteLogicalSwitchPortAfterParentChanges() {
+	suite.testDeleteLogicalSwitchPortAfterParentChanges()
+}
+
 func (suite *OvnClientTestSuite) Test_DeleteLogicalSwitchPorts() {
 	suite.testDeleteLogicalSwitchPorts()
 }
@@ -556,6 +564,10 @@ func (suite *OvnClientTestSuite) Test_DeleteLoadBalancers() {
 
 func (suite *OvnClientTestSuite) Test_DeleteLoadBalancerIfUnchanged() {
 	suite.testDeleteLoadBalancerIfUnchanged()
+}
+
+func (suite *OvnClientTestSuite) Test_DeleteLoadBalancerVIPsIfUnchanged() {
+	suite.testDeleteLoadBalancerVIPsIfUnchanged()
 }
 
 func (suite *OvnClientTestSuite) Test_DeleteLoadBalancer() {

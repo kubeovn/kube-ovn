@@ -74,13 +74,13 @@ type Controller struct {
 	// Legacy workers leave it nil and retain their existing ownership path.
 	subnetRuntimeFence func(context.Context) error
 
-	ipam             *ovnipam.IPAM
-	namedPort        *NamedPort
-	anpPrioNameMap   map[int32]string
-	anpNamePrioMap   map[string]int32
-	bnpPrioNameMap   map[int32]string
-	bnpNamePrioMap   map[string]int32
-	priorityMapMutex sync.RWMutex
+	ipam              *ovnipam.IPAM
+	namedPort         *NamedPort
+	anpPrioNameMap    map[int32]string
+	anpNamePrioMap    map[string]int32
+	bnpPrioNameMap    map[int32]string
+	cnpPriorityByName map[string]cnpPriorityEntry
+	priorityMapMutex  sync.RWMutex
 
 	OVNNbClient ovs.NbClient
 	OVNSbClient ovs.SbClient
@@ -127,8 +127,13 @@ type Controller struct {
 	// qosNatGwKeyMutex is the only QoS data-plane lock. It is keyed by NAT gateway,
 	// never by EIP or QoS policy, because every QoS rule on one gateway shares its
 	// HTB root, IFB device and ingress redirect state.
-	qosNatGwKeyMutex                 keymutex.KeyMutex
-	vpcNatGwExecKeyMutex             keymutex.KeyMutex
+	qosNatGwKeyMutex     keymutex.KeyMutex
+	vpcNatGwExecKeyMutex keymutex.KeyMutex
+	// natGwRoleKeyMutex is keyed by NAT gateway. It serializes the changes of the roles of the
+	// replicas of an HA gateway with the additions of EIPs to its replicas.
+	natGwRoleKeyMutex keymutex.KeyMutex
+	// natGwExecHook replaces the execution of the gateway script in the replicas, for tests.
+	natGwExecHook                    func(pod *corev1.Pod, operation string, rules []string) error
 	vpcEgressGatewayLister           kubeovnlister.VpcEgressGatewayLister
 	vpcEgressGatewaySynced           cache.InformerSynced
 	addOrUpdateVpcEgressGatewayQueue workqueue.TypedRateLimitingInterface[string]
@@ -152,6 +157,8 @@ type Controller struct {
 	// GCInterval==0 (same contract as gc()), so all three no-op when GC is
 	// disabled.
 	gcChassisMu sync.Mutex
+	// Only the periodic LSP GC worker accesses pending orphan IP cleanup.
+	pendingOrphanIPs map[string]orphanIPCleanup
 	// nodeChassisInitialized guards gcChassis against running before
 	// initNodeChassis has had a chance to tag every live node's chassis. The
 	// periodic GC ticker starts (and fires once immediately) inside
@@ -606,6 +613,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		vpcNatGwKeyMutex:                 keymutex.NewHashed(numKeyLocks),
 		qosNatGwKeyMutex:                 keymutex.NewHashed(numKeyLocks),
 		vpcNatGwExecKeyMutex:             keymutex.NewHashed(numKeyLocks),
+		natGwRoleKeyMutex:                keymutex.NewHashed(numKeyLocks),
 		vpcEgressGatewayLister:           vpcEgressGatewayInformer.Lister(),
 		vpcEgressGatewaySynced:           vpcEgressGatewayInformer.Informer().HasSynced,
 		addOrUpdateVpcEgressGatewayQueue: newTypedRateLimitingQueue("AddOrUpdateVpcEgressGateway", custCrdRateLimiter),
@@ -1254,7 +1262,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		controller.anpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
 		controller.anpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
 		controller.bnpPrioNameMap = make(map[int32]string, maxPriorityPerMap)
-		controller.bnpNamePrioMap = make(map[string]int32, maxPriorityPerMap)
+		controller.cnpPriorityByName = make(map[string]cnpPriorityEntry, maxPriorityPerMap)
 	}
 
 	if config.EnableDNSNameResolver {
@@ -1779,6 +1787,8 @@ func (c *Controller) startWorkers(ctx context.Context) {
 		// maintain l3 ha about the vpc external lrp binding to the gw chassis
 		c.monitorBFD()
 	}
+	// fail ActiveBackup NAT gateways over as soon as BFD detects the failure of their active replica
+	c.watchNatGwBFDStatus()
 	// TODO: we should merge these two vpc nat config into one config and resync them together
 	go wait.Until(func() {
 		c.resyncVpcNatGwConfig()

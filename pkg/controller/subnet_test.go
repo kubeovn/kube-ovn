@@ -1517,6 +1517,59 @@ func TestSyncDistributedSubnetPortGroupMembersGroupsPodPorts(t *testing.T) {
 	require.NoError(t, fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet))
 }
 
+// A pod rescheduled after the sync listed pods must be synced from its current
+// state: its retained LSP moves to the new node's group and is never re-added to
+// the old one.
+func TestSyncDistributedSubnetPortGroupMembersRereadsPod(t *testing.T) {
+	const subnet = "test-subnet"
+	newPod := func(name, node string) *corev1.Pod {
+		return &corev1.Pod{
+			Name: name, Namespace: "default",
+			Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet, util.IPAddressAnnotation: "10.0.0.2"},
+			Spec:        corev1.PodSpec{NodeName: node},
+		}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    []*corev1.Pod{newPod("sts-0", "node-a"), newPod("sts-1", "node-a")},
+	})
+	require.NoError(t, err)
+
+	oldGroup := getOverlaySubnetsPortGroupName(subnet, "node-a")
+	newGroup := getOverlaySubnetsPortGroupName(subnet, "node-b")
+	port0 := ovs.PodNameToPortName("sts-0", "default", util.OvnProvider)
+	port1 := ovs.PodNameToPortName("sts-1", "default", util.OvnProvider)
+	otherPod := map[string]string{port0: "sts-1", port1: "sts-0"}
+	// port of the pod rescheduled while the first pod was being synced
+	var moved string
+	members := map[string]string{}
+	nb := fc.mockOvnClient.EXPECT()
+	nb.ListPortGroups(gomock.Any()).Return([]ovnnb.PortGroup{
+		{Name: oldGroup, Ports: []string{port0 + "-uuid", port1 + "-uuid"}}, {Name: newGroup},
+	}, nil)
+	nb.GetLogicalSwitchPort(gomock.Any(), true).DoAndReturn(func(port string, _ bool) (*ovnnb.LogicalSwitchPort, error) {
+		if moved == "" {
+			other := otherPod[port]
+			moved = ovs.PodNameToPortName(other, "default", util.OvnProvider)
+			require.NoError(t, fc.fakeInformers.podInformer.Informer().GetIndexer().Update(newPod(other, "node-b")))
+		}
+		return &ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil
+	}).Times(2)
+	nb.PortGroupRemovePorts(oldGroup, gomock.Any()).DoAndReturn(func(_ string, port ...string) error {
+		require.Equal(t, []string{moved}, port)
+		return nil
+	})
+	nb.PortGroupAddPorts(gomock.Any(), gomock.Any()).DoAndReturn(func(group string, port ...string) error {
+		require.Len(t, port, 1)
+		members[port[0]] = group
+		return nil
+	}).Times(2)
+
+	require.NoError(t, fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet))
+	require.Equal(t, newGroup, members[moved])
+	require.Len(t, members, 2)
+}
+
 func Test_isOvnSubnet(t *testing.T) {
 	t.Parallel()
 

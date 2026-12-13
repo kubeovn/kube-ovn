@@ -83,7 +83,7 @@ kubectl ko
   trace TARGET --target IP [trace flags]
   capture TARGET [capture flags] -- [CAPTURE_ARGS...]
   network inspect TARGET [inspect flags]
-  diagnose cluster|node NODE|subnet SUBNET|connectivity|environment
+  diagnose cluster|node NODE|subnet SUBNET|connectivity|environment|load-balancers
   logs [flags]
   restart
   perf run [flags] | recovery --yes
@@ -234,6 +234,7 @@ Service/workload/VM/VMI output identifies the selected Pod.
 | `diagnose subnet SUBNET` | Same flags, `--tcp-port PORT`, `--udp-port PORT` | Subnet probes with temporary DaemonSet/NodePort resources. Port defaults are `$TCP_CONN_CHECK_PORT`/`$UDP_CONN_CHECK_PORT`, then `8100`/`8101`. |
 | `diagnose connectivity` | `--skip-kube-proxy`, repeatable `--target tcp://IP:PORT` or `udp://IP:PORT` | Probe explicit endpoints; IPv6 uses brackets. |
 | `diagnose environment` | none | Run environment checks on every Linux node through the independent agent. |
+| `diagnose load-balancers` | none | Read OVN Northbound load balancers and Kubernetes ownership data and print a JSON inventory. |
 | `restart` | none | Restart central, OVS, controller, CNI, pinger and monitor in dependency order. |
 | `logs` | `--component all\|kube-ovn\|ovn\|ovs\|linux`; `--output-dir DIR`; `--concurrency N` (4); `--item-timeout DURATION` (30s); `--max-bytes BYTES` (268435456); `--strict` | Collect logs and node state. `--strict` fails if any item fails. |
 | `perf run` | `--image IMAGE`; `--duration DURATION` (5s, whole seconds `1s..5m`); `--bandwidth RATE` (`1G`) | Measure Pod, host, Service and multicast performance; temporary resources are cleaned up. |
@@ -284,6 +285,7 @@ kubectl ko diagnose node worker-a --external-address 1.1.1.1
 kubectl ko diagnose subnet ovn-default --tcp-port 8100 --udp-port 8101
 kubectl ko diagnose connectivity --target tcp://10.0.0.8:8100 --target 'udp://[2001:db8::8]:8101'
 kubectl ko diagnose environment
+kubectl ko diagnose load-balancers
 kubectl ko restart
 kubectl ko db nb backup --output northbound.backup
 kubectl ko logs --component ovn --output-dir ./support --strict
@@ -294,6 +296,15 @@ kubectl ko acl listen --node worker-a
 kubectl ko version
 kubectl ko completion bash > ~/.local/share/bash-completion/completions/kubectl-ko
 ```
+
+`diagnose load-balancers` lists VIPs, backends, options, external IDs, and
+logical switch and router attachments, including attachments through load
+balancer groups. `owners` identifies Kubernetes objects matched by stored
+owner kind, name, and UID. For legacy shared load balancers, each entry in
+`vipOwnership` reports Service `candidates` matched by IP, port, protocol, and
+VPC. A VIP is `ambiguous` when several Services match and `orphan` when none
+match. A legacy row is `orphan` when none of its VIPs has a candidate.
+`invalidOwner` identifies incomplete or unsupported owner identity metadata.
 
 The separator belongs to the plugin and is removed exactly once. Every argument
 after it, including another `--`, `--help`, `--timeout`, `-n`, `-c`, whitespace or

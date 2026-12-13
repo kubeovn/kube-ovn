@@ -664,98 +664,18 @@ func TestShouldRecreateCnpACLs(t *testing.T) {
 	}
 }
 
-func TestGetCnpPriorityMaps(t *testing.T) {
+func TestGetCnpPriorityMap(t *testing.T) {
 	t.Parallel()
 
-	fakeController := newFakeController(t)
-	ctrl := fakeController.fakeController
-
-	ctrl.anpPrioNameMap = map[int32]string{1001: "test1"}
-	ctrl.anpNamePrioMap = map[string]int32{"test1": 1001}
-	ctrl.bnpPrioNameMap = map[int32]string{1002: "test2"}
-	ctrl.bnpNamePrioMap = map[string]int32{"test2": 1002}
-
-	t.Run("admin tier", func(t *testing.T) {
-		p1, p2, err := ctrl.getCnpPriorityMaps(v1beta1.AdminTier)
-		require.Equal(t, ctrl.anpPrioNameMap, p1)
-		require.Equal(t, ctrl.anpNamePrioMap, p2)
-		require.NoError(t, err)
-	})
-
-	t.Run("base tier", func(t *testing.T) {
-		p1, p2, err := ctrl.getCnpPriorityMaps(v1beta1.BaselineTier)
-		require.Equal(t, ctrl.bnpPrioNameMap, p1)
-		require.Equal(t, ctrl.bnpNamePrioMap, p2)
-		require.NoError(t, err)
-	})
-
-	t.Run("unknown tier", func(t *testing.T) {
-		_, _, err := ctrl.getCnpPriorityMaps("unknown")
-		require.Error(t, err)
-	})
-}
-
-func TestDeleteCnpPriorityMapEntries(t *testing.T) {
-	t.Parallel()
-
-	fakeController := newFakeController(t)
-	ctrl := fakeController.fakeController
-
-	ctrl.anpPrioNameMap = map[int32]string{1001: "test1"}
-	ctrl.anpNamePrioMap = map[string]int32{"test1": 1001}
-	ctrl.bnpPrioNameMap = map[int32]string{1002: "test2"}
-	ctrl.bnpNamePrioMap = map[string]int32{"test2": 1002}
-
-	cnpAdmin := &v1beta1.ClusterNetworkPolicy{
-		Name: "test1",
-		Spec: v1beta1.ClusterNetworkPolicySpec{
-			Tier:     v1beta1.AdminTier,
-			Priority: 1001,
-		},
-	}
-
-	cnpBase := &v1beta1.ClusterNetworkPolicy{
-		Name: "test2",
-		Spec: v1beta1.ClusterNetworkPolicySpec{
-			Tier:     v1beta1.BaselineTier,
-			Priority: 1002,
-		},
-		Status: v1beta1.ClusterNetworkPolicyStatus{},
-	}
-
-	cnpUnknown := &v1beta1.ClusterNetworkPolicy{
-		Spec: v1beta1.ClusterNetworkPolicySpec{
-			Tier: "unknown",
-		},
-	}
-
-	t.Run("admin tier", func(t *testing.T) {
-		err := ctrl.deleteCnpPriorityMapEntries(cnpAdmin)
-		require.Equal(t, 0, len(ctrl.anpPrioNameMap))
-		require.Equal(t, 0, len(ctrl.anpNamePrioMap))
-		require.NoError(t, err)
-	})
-
-	t.Run("base tier", func(t *testing.T) {
-		err := ctrl.deleteCnpPriorityMapEntries(cnpBase)
-		require.Equal(t, 0, len(ctrl.bnpPrioNameMap))
-		require.Equal(t, 0, len(ctrl.bnpNamePrioMap))
-		require.NoError(t, err)
-	})
-
-	t.Run("unknown tier", func(t *testing.T) {
-		ctrl.anpPrioNameMap = map[int32]string{1001: "test1"}
-		ctrl.anpNamePrioMap = map[string]int32{"test1": 1001}
-		ctrl.bnpPrioNameMap = map[int32]string{1002: "test2"}
-		ctrl.bnpNamePrioMap = map[string]int32{"test2": 1002}
-
-		err := ctrl.deleteCnpPriorityMapEntries(cnpUnknown)
-		require.Equal(t, 1, len(ctrl.anpPrioNameMap))
-		require.Equal(t, 1, len(ctrl.anpNamePrioMap))
-		require.Equal(t, 1, len(ctrl.bnpPrioNameMap))
-		require.Equal(t, 1, len(ctrl.bnpNamePrioMap))
-		require.Error(t, err)
-	})
+	ctrl := &Controller{anpPrioNameMap: map[int32]string{10: "admin"}, bnpPrioNameMap: map[int32]string{10: "baseline"}}
+	admin, err := ctrl.getCnpPriorityMap(v1beta1.AdminTier)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.anpPrioNameMap, admin)
+	baseline, err := ctrl.getCnpPriorityMap(v1beta1.BaselineTier)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.bnpPrioNameMap, baseline)
+	_, err = ctrl.getCnpPriorityMap("unknown")
+	require.Error(t, err)
 }
 
 func TestValidateCnpConfig(t *testing.T) {
@@ -1302,185 +1222,42 @@ func TestGetCnpACLAction(t *testing.T) {
 func TestUpdateCnpPriorityMapEntries(t *testing.T) {
 	t.Parallel()
 
-	fakeController := newFakeController(t)
-	ctrl := fakeController.fakeController
-
-	ctrl.anpPrioNameMap = map[int32]string{1001: "test1", 1002: "test2", 1003: "test3"}
-	ctrl.anpNamePrioMap = map[string]int32{"test1": 1001, "test2": 1002, "test3": 1003}
-	ctrl.bnpPrioNameMap = make(map[int32]string)
-	ctrl.bnpNamePrioMap = make(map[string]int32)
-
-	t.Run("no change", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test1",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Tier:     v1beta1.AdminTier,
-				Priority: 1001,
-			},
-		}
-
-		err := ctrl.updateCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, "test1", ctrl.anpPrioNameMap[1001])
-		require.Equal(t, int32(1001), ctrl.anpNamePrioMap["test1"])
-	})
-
-	t.Run("priority changed within same tier", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test1",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Tier:     v1beta1.AdminTier,
-				Priority: 1002,
-			},
-		}
-
-		err := ctrl.updateCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, "", ctrl.anpPrioNameMap[1001])
-		require.Equal(t, "test1", ctrl.anpPrioNameMap[1002])
-		require.Equal(t, int32(1002), ctrl.anpNamePrioMap["test1"])
-	})
-
-	t.Run("tier changed", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test2",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Tier:     v1beta1.BaselineTier,
-				Priority: 1002,
-			},
-		}
-
-		err := ctrl.updateCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		// CNP gone from admin maps
-		require.Equal(t, "", ctrl.anpPrioNameMap[1002])
-		require.Equal(t, int32(0), ctrl.anpNamePrioMap[cnp.Name])
-
-		// CNP present in base maps
-		require.Equal(t, "test2", ctrl.bnpPrioNameMap[1002])
-		require.Equal(t, int32(1002), ctrl.bnpNamePrioMap[cnp.Name])
-	})
-
-	t.Run("tier and priority changed", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test3",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Tier:     v1beta1.BaselineTier,
-				Priority: 1004,
-			},
-		}
-
-		err := ctrl.updateCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		// CNP gone from admin maps
-		require.Equal(t, "", ctrl.anpPrioNameMap[1003])
-		require.Equal(t, int32(0), ctrl.anpNamePrioMap[cnp.Name])
-
-		// CNP present in base maps
-		require.Equal(t, "test3", ctrl.bnpPrioNameMap[1004])
-		require.Equal(t, int32(1004), ctrl.bnpNamePrioMap[cnp.Name])
-	})
-
-	t.Run("new cnp should not wipe priority 0 entries", func(t *testing.T) {
-		ctrl.anpPrioNameMap = map[int32]string{0: "admin-zero"}
-		ctrl.anpNamePrioMap = map[string]int32{"admin-zero": 0}
-		ctrl.bnpPrioNameMap = map[int32]string{0: "baseline-zero"}
-		ctrl.bnpNamePrioMap = map[string]int32{"baseline-zero": 0}
-
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "newcomer",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Tier:     v1beta1.AdminTier,
-				Priority: 5,
-			},
-		}
-
-		err := ctrl.updateCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, "admin-zero", ctrl.anpPrioNameMap[0])
-		require.Equal(t, "newcomer", ctrl.anpPrioNameMap[5])
-		require.Equal(t, int32(5), ctrl.anpNamePrioMap["newcomer"])
-		require.Equal(t, "baseline-zero", ctrl.bnpPrioNameMap[0])
-		require.Equal(t, int32(0), ctrl.bnpNamePrioMap["baseline-zero"])
-	})
-}
-
-func TestWipeCnpPriorityMapEntries(t *testing.T) {
-	t.Parallel()
-
-	fakeController := newFakeController(t)
-	ctrl := fakeController.fakeController
-
-	ctrl.anpPrioNameMap = map[int32]string{1001: "test1", 1003: "test3"}
-	ctrl.anpNamePrioMap = map[string]int32{"test1": 1001, "test3": 1003}
-	ctrl.bnpPrioNameMap = map[int32]string{1002: "test2", 1003: "test3"}
-	ctrl.bnpNamePrioMap = map[string]int32{"test2": 1002, "test3": 1003}
-
-	t.Run("present in admin maps", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test1",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Priority: 1001,
-			},
-		}
-
-		err := ctrl.wipeCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, int32(0), ctrl.anpNamePrioMap[cnp.Name])
-		require.Equal(t, "", ctrl.anpPrioNameMap[1001])
-	})
-
-	t.Run("present in base maps", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test2",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Priority: 1002,
-			},
-		}
-
-		err := ctrl.wipeCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, int32(0), ctrl.bnpNamePrioMap[cnp.Name])
-		require.Equal(t, "", ctrl.bnpPrioNameMap[1002])
-	})
-
-	t.Run("present in both maps", func(t *testing.T) {
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "test3",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Priority: 1003,
-			},
-		}
-
-		err := ctrl.wipeCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, int32(0), ctrl.anpNamePrioMap[cnp.Name])
-		require.Equal(t, "", ctrl.anpPrioNameMap[1003])
-		require.Equal(t, int32(0), ctrl.bnpNamePrioMap[cnp.Name])
-		require.Equal(t, "", ctrl.bnpPrioNameMap[1003])
-	})
-
-	t.Run("absent cnp should not wipe priority 0 entries", func(t *testing.T) {
-		ctrl.anpPrioNameMap = map[int32]string{0: "admin-zero"}
-		ctrl.anpNamePrioMap = map[string]int32{"admin-zero": 0}
-		ctrl.bnpPrioNameMap = map[int32]string{0: "baseline-zero"}
-		ctrl.bnpNamePrioMap = map[string]int32{"baseline-zero": 0}
-
-		cnp := &v1beta1.ClusterNetworkPolicy{
-			Name: "newcomer",
-			Spec: v1beta1.ClusterNetworkPolicySpec{
-				Tier:     v1beta1.AdminTier,
-				Priority: 5,
-			},
-		}
-
-		err := ctrl.wipeCnpPriorityMapEntries(cnp)
-		require.NoError(t, err)
-		require.Equal(t, "admin-zero", ctrl.anpPrioNameMap[0])
-		require.Equal(t, int32(0), ctrl.anpNamePrioMap["admin-zero"])
-		require.Equal(t, "baseline-zero", ctrl.bnpPrioNameMap[0])
-		require.Equal(t, int32(0), ctrl.bnpNamePrioMap["baseline-zero"])
-	})
+	for _, test := range []struct {
+		name     string
+		tier     v1beta1.Tier
+		priority int32
+	}{
+		{name: "unchanged", tier: v1beta1.AdminTier, priority: 10},
+		{name: "priority change", tier: v1beta1.AdminTier, priority: 11},
+		{name: "tier change", tier: v1beta1.BaselineTier, priority: 10},
+		{name: "tier and priority change", tier: v1beta1.BaselineTier, priority: 11},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := &Controller{
+				anpPrioNameMap: map[int32]string{0: "legacy", 10: "policy"},
+				anpNamePrioMap: map[string]int32{"legacy": 0},
+				bnpPrioNameMap: map[int32]string{0: "baseline"},
+				cnpPriorityByName: map[string]cnpPriorityEntry{
+					"policy":   {uid: "policy-uid", tier: v1beta1.AdminTier, priority: 10},
+					"baseline": {tier: v1beta1.BaselineTier, priority: 0},
+				},
+			}
+			cnp := &v1beta1.ClusterNetworkPolicy{
+				Name: "policy", UID: "policy-uid",
+				Spec: v1beta1.ClusterNetworkPolicySpec{Tier: test.tier, Priority: test.priority},
+			}
+			require.NoError(t, ctrl.updateCnpPriorityMapEntries(cnp))
+			require.Equal(t, cnpPriorityEntry{uid: cnp.UID, tier: test.tier, priority: test.priority}, ctrl.cnpPriorityByName[cnp.Name])
+			index, err := ctrl.getCnpPriorityMap(test.tier)
+			require.NoError(t, err)
+			require.Equal(t, cnp.Name, index[test.priority])
+			if test.tier != v1beta1.AdminTier || test.priority != 10 {
+				require.NotContains(t, ctrl.anpPrioNameMap, int32(10))
+			}
+			require.Equal(t, "legacy", ctrl.anpPrioNameMap[0])
+			require.Equal(t, "baseline", ctrl.bnpPrioNameMap[0])
+		})
+	}
 }
 
 func TestGetCnpACLTier(t *testing.T) {

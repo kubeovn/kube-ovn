@@ -237,6 +237,7 @@ func (s *Subnet) clone() *Subnet {
 		V6IPToPod:    cloneStringMap(s.V6IPToPod),
 		NicToMac:     cloneStringMap(s.NicToMac),
 		MacToPod:     cloneStringMap(s.MacToPod),
+		sharedMACs:   maps.Clone(s.sharedMACs),
 		PodToNicList: make(map[string][]string, len(s.PodToNicList)),
 		IPPools:      make(map[string]*IPPool, len(s.IPPools)),
 	}

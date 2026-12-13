@@ -1,0 +1,206 @@
+{{- if include "kubeovn.renderDataPlane" . }}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: provider-networks.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: ProviderNetwork
+    listKind: ProviderNetworkList
+    plural: provider-networks
+    shortNames:
+    - pn
+    singular: provider-network
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.defaultInterface
+      name: DefaultInterface
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            properties:
+              name:
+                maxLength: 12
+                not:
+                  enum:
+                  - int
+                type: string
+            type: object
+          spec:
+            properties:
+              autoCreateVlanSubinterfaces:
+                description: Automatically create VLAN subinterfaces
+                type: boolean
+              customInterfaces:
+                description: Custom interface configurations for specific nodes
+                items:
+                  properties:
+                    interface:
+                      description: Interface name
+                      maxLength: 15
+                      pattern: ^[^/\s]+$
+                      type: string
+                    nodes:
+                      description: Nodes that use this custom interface
+                      items:
+                        type: string
+                      type: array
+                  type: object
+                type: array
+              defaultInterface:
+                description: Default interface name for the provider network. This
+                  field is immutable after creation.
+                maxLength: 15
+                pattern: ^[^/\s]+$
+                type: string
+              exchangeLinkName:
+                description: Exchange link name between host and container
+                type: boolean
+              excludeNodes:
+                description: Nodes to exclude from this provider network
+                items:
+                  type: string
+                type: array
+              nodeSelector:
+                description: Node selector for targeting specific nodes
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+            required:
+            - defaultInterface
+            type: object
+          status:
+            properties:
+              conditions:
+                description: |-
+                  Conditions represents the latest state of the object
+                  Conditions of nodes in the provider network
+                items:
+                  properties:
+                    lastTransitionTime:
+                      description: Last time the condition transitioned from one status
+                        to another.
+                      format: date-time
+                      type: string
+                    lastUpdateTime:
+                      description: Last time the condition was probed
+                      format: date-time
+                      type: string
+                    message:
+                      description: A human readable message indicating details about
+                        the transition.
+                      type: string
+                    node:
+                      description: Node name
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        ObservedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,
+                        the condition is out of date with respect to the current state of the instance.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: The reason for the condition's last transition.
+                      type: string
+                    status:
+                      description: Status of the condition, one of True, False, Unknown.
+                      type: string
+                    type:
+                      description: Type of condition.
+                      type: string
+                  type: object
+                type: array
+              notReadyNodes:
+                description: Nodes that are not ready
+                items:
+                  type: string
+                type: array
+              ready:
+                description: Whether the provider network is ready
+                type: boolean
+              readyNodes:
+                description: Nodes that are ready
+                items:
+                  type: string
+                type: array
+              vlans:
+                description: VLANs in use by this provider network
+                items:
+                  type: string
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

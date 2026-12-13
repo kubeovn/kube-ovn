@@ -1264,6 +1264,20 @@ func (mr *MockLogicalSwitchMockRecorder) LogicalSwitchUpdateLoadBalancers(lsName
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancers", reflect.TypeOf((*MockLogicalSwitch)(nil).LogicalSwitchUpdateLoadBalancers), varargs...)
 }
 
+// LogicalSwitchUpdateLoadBalancersWithLegacy mocks base method.
+func (m *MockLogicalSwitch) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName string, op ovsdb.Mutator, lbNames, legacyLBNames []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LogicalSwitchUpdateLoadBalancersWithLegacy", lsName, op, lbNames, legacyLBNames)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy indicates an expected call of LogicalSwitchUpdateLoadBalancersWithLegacy.
+func (mr *MockLogicalSwitchMockRecorder) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName, op, lbNames, legacyLBNames any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancersWithLegacy", reflect.TypeOf((*MockLogicalSwitch)(nil).LogicalSwitchUpdateLoadBalancersWithLegacy), lsName, op, lbNames, legacyLBNames)
+}
+
 // LogicalSwitchUpdateOtherConfig mocks base method.
 func (m *MockLogicalSwitch) LogicalSwitchUpdateOtherConfig(lsName string, op ovsdb.Mutator, otherConfig map[string]string) error {
 	m.ctrl.T.Helper()
@@ -1417,6 +1431,21 @@ func (m *MockLogicalSwitchPort) DeleteLogicalSwitchPortByUUID(lsName, lspUUID st
 func (mr *MockLogicalSwitchPortMockRecorder) DeleteLogicalSwitchPortByUUID(lsName, lspUUID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortByUUID", reflect.TypeOf((*MockLogicalSwitchPort)(nil).DeleteLogicalSwitchPortByUUID), lsName, lspUUID)
+}
+
+// DeleteLogicalSwitchPortIfUnchanged mocks base method.
+func (m *MockLogicalSwitchPort) DeleteLogicalSwitchPortIfUnchanged(observed *ovnnb.LogicalSwitchPort) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLogicalSwitchPortIfUnchanged", observed)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteLogicalSwitchPortIfUnchanged indicates an expected call of DeleteLogicalSwitchPortIfUnchanged.
+func (mr *MockLogicalSwitchPortMockRecorder) DeleteLogicalSwitchPortIfUnchanged(observed any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortIfUnchanged", reflect.TypeOf((*MockLogicalSwitchPort)(nil).DeleteLogicalSwitchPortIfUnchanged), observed)
 }
 
 // DeleteLogicalSwitchPorts mocks base method.
@@ -1795,6 +1824,20 @@ func (m *MockLoadBalancer) DeleteLoadBalancerIfUnchanged(observed *ovnnb.LoadBal
 func (mr *MockLoadBalancerMockRecorder) DeleteLoadBalancerIfUnchanged(observed any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerIfUnchanged", reflect.TypeOf((*MockLoadBalancer)(nil).DeleteLoadBalancerIfUnchanged), observed)
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged mocks base method.
+func (m *MockLoadBalancer) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLoadBalancerVIPsIfUnchanged", observed, vips)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged indicates an expected call of DeleteLoadBalancerVIPsIfUnchanged.
+func (mr *MockLoadBalancerMockRecorder) DeleteLoadBalancerVIPsIfUnchanged(observed, vips any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerVIPsIfUnchanged", reflect.TypeOf((*MockLoadBalancer)(nil).DeleteLoadBalancerVIPsIfUnchanged), observed, vips)
 }
 
 // DeleteLoadBalancers mocks base method.
@@ -4619,6 +4662,20 @@ func (mr *MockNbClientMockRecorder) DeleteLoadBalancerIfUnchanged(observed any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLoadBalancerIfUnchanged), observed)
 }
 
+// DeleteLoadBalancerVIPsIfUnchanged mocks base method.
+func (m *MockNbClient) DeleteLoadBalancerVIPsIfUnchanged(observed *ovnnb.LoadBalancer, vips []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLoadBalancerVIPsIfUnchanged", observed, vips)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteLoadBalancerVIPsIfUnchanged indicates an expected call of DeleteLoadBalancerVIPsIfUnchanged.
+func (mr *MockNbClientMockRecorder) DeleteLoadBalancerVIPsIfUnchanged(observed, vips any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLoadBalancerVIPsIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLoadBalancerVIPsIfUnchanged), observed, vips)
+}
+
 // DeleteLoadBalancers mocks base method.
 func (m *MockNbClient) DeleteLoadBalancers(filter func(*ovnnb.LoadBalancer) bool) error {
 	m.ctrl.T.Helper()
@@ -4828,6 +4885,21 @@ func (m *MockNbClient) DeleteLogicalSwitchPortByUUID(lsName, lspUUID string) err
 func (mr *MockNbClientMockRecorder) DeleteLogicalSwitchPortByUUID(lsName, lspUUID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortByUUID", reflect.TypeOf((*MockNbClient)(nil).DeleteLogicalSwitchPortByUUID), lsName, lspUUID)
+}
+
+// DeleteLogicalSwitchPortIfUnchanged mocks base method.
+func (m *MockNbClient) DeleteLogicalSwitchPortIfUnchanged(observed *ovnnb.LogicalSwitchPort) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteLogicalSwitchPortIfUnchanged", observed)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteLogicalSwitchPortIfUnchanged indicates an expected call of DeleteLogicalSwitchPortIfUnchanged.
+func (mr *MockNbClientMockRecorder) DeleteLogicalSwitchPortIfUnchanged(observed any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteLogicalSwitchPortIfUnchanged", reflect.TypeOf((*MockNbClient)(nil).DeleteLogicalSwitchPortIfUnchanged), observed)
 }
 
 // DeleteLogicalSwitchPorts mocks base method.
@@ -5826,6 +5898,20 @@ func (mr *MockNbClientMockRecorder) LogicalSwitchUpdateLoadBalancers(lsName, op 
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{lsName, op}, lbNames...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancers", reflect.TypeOf((*MockNbClient)(nil).LogicalSwitchUpdateLoadBalancers), varargs...)
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy mocks base method.
+func (m *MockNbClient) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName string, op ovsdb.Mutator, lbNames, legacyLBNames []string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LogicalSwitchUpdateLoadBalancersWithLegacy", lsName, op, lbNames, legacyLBNames)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LogicalSwitchUpdateLoadBalancersWithLegacy indicates an expected call of LogicalSwitchUpdateLoadBalancersWithLegacy.
+func (mr *MockNbClientMockRecorder) LogicalSwitchUpdateLoadBalancersWithLegacy(lsName, op, lbNames, legacyLBNames any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalSwitchUpdateLoadBalancersWithLegacy", reflect.TypeOf((*MockNbClient)(nil).LogicalSwitchUpdateLoadBalancersWithLegacy), lsName, op, lbNames, legacyLBNames)
 }
 
 // LogicalSwitchUpdateOtherConfig mocks base method.

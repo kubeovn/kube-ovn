@@ -18,6 +18,7 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -82,10 +83,10 @@ func Test_reconcileVipAttachSubnets(t *testing.T) {
 		require.NoError(t, err)
 
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("attach1", ovsdb.MutateOperationInsert, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("attach1", ovsdb.MutateOperationInsert, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil)
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("attach2", ovsdb.MutateOperationInsert, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("attach2", ovsdb.MutateOperationInsert, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil)
 
 		require.NoError(t, fc.fakeController.reconcileVipAttachSubnets(vip))
@@ -113,10 +114,10 @@ func Test_reconcileVipAttachSubnets(t *testing.T) {
 		require.NoError(t, err)
 
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("old", ovsdb.MutateOperationDelete, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("old", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil)
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("keep", ovsdb.MutateOperationInsert, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("keep", ovsdb.MutateOperationInsert, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil)
 
 		require.NoError(t, fc.fakeController.reconcileVipAttachSubnets(vip))
@@ -144,6 +145,116 @@ func Test_serviceScopedVipLoadBalancerNames(t *testing.T) {
 	assert.Equal(t, serviceScopedExternalLBName(svc, corev1.ProtocolTCP, "10.0.0.10"), names[0])
 }
 
+func TestVipAttachSubnetsPreservesNonLegacyLoadBalancers(t *testing.T) {
+	const vpcName = "vpc1"
+	vpc := vipAttachTestVpc(vpcName, "vpc-vpc1-tcp-load")
+	vpc.Status.TCPSessionLoadBalancer = "vpc-vpc1-tcp-sess-load"
+	vpc.Status.UDPLoadBalancer = "vpc-vpc1-udp-load"
+	vpc.Status.SctpLoadBalancer = "vpc-vpc1-sctp-load"
+	vip := vipAttachTestVip("vip1", "home", []string{"target"}, map[string]string{util.VipAttachSubnetsAnnotation: "target"})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{vpc}, Subnets: []*kubeovnv1.Subnet{vipAttachTestSubnet("home", vpcName)},
+		OvnDnatRules: []*kubeovnv1.OvnDnatRule{{Name: vpc.Status.TCPLoadBalancer, UID: "dnat-uid"}},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	nb := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nb
+	require.NoError(t, nb.CreateBareLogicalSwitch("target"))
+	require.NoError(t, nb.CreateLogicalRouter(vpcName))
+	require.NoError(t, nb.CreateLoadBalancer(vpc.Status.TCPLoadBalancer, "tcp"))
+	require.NoError(t, nb.LogicalRouterUpdateLoadBalancers(vpcName, ovsdb.MutateOperationInsert, vpc.Status.TCPLoadBalancer))
+	require.NoError(t, nb.CreateLoadBalancer(vpc.Status.TCPSessionLoadBalancer, "tcp"))
+	require.NoError(t, nb.ReconcileLoadBalancer(ovs.LoadBalancerConfig{
+		Name: vpc.Status.UDPLoadBalancer, Protocol: "udp", ExternalIDs: map[string]string{serviceLBOwnerKindID: "ovndnatrule"},
+	}))
+	require.NoError(t, nb.ReconcileLoadBalancer(ovs.LoadBalancerConfig{
+		Name: vpc.Status.SctpLoadBalancer, Protocol: "sctp", ExternalIDs: map[string]string{"vendor": "other"},
+	}))
+
+	require.NoError(t, ctrl.reconcileVipAttachSubnets(vip))
+	ls, err := nb.GetLogicalSwitch("target", false)
+	require.NoError(t, err)
+	legacy, err := nb.GetLoadBalancer(vpc.Status.TCPSessionLoadBalancer, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{legacy.UUID}, ls.LoadBalancer)
+	lr, err := nb.GetLogicalRouter(vpcName, false)
+	require.NoError(t, err)
+	require.Len(t, lr.LoadBalancer, 1)
+
+	// A load balancer already attached by another owner survives VIP deletion.
+	require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers("target", ovsdb.MutateOperationInsert, vpc.Status.SctpLoadBalancer))
+	require.NoError(t, ctrl.detachAllVipAttachSubnets(vip))
+	ls, err = nb.GetLogicalSwitch("target", false)
+	require.NoError(t, err)
+	foreign, err := nb.GetLoadBalancer(vpc.Status.SctpLoadBalancer, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{foreign.UUID}, ls.LoadBalancer)
+}
+
+func TestVipAttachSubnetsRetriesBlockedLegacyDetach(t *testing.T) {
+	const vpcName, lbName, subnetName = "vpc1", "vpc-vpc1-tcp-load", "old-subnet"
+	vip := vipAttachTestVip("vip1", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: subnetName})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{vipAttachTestVpc(vpcName, lbName)}, Subnets: []*kubeovnv1.Subnet{vipAttachTestSubnet("home", vpcName)},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	dnat := &kubeovnv1.OvnDnatRule{Name: lbName, UID: "dnat-uid"}
+	require.NoError(t, indexer.Add(dnat))
+	ctrl.ovnDnatRulesLister = kubeovnlisters.NewOvnDnatRuleLister(indexer)
+	otherVips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	other := vipAttachTestVip("other", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: subnetName})
+	require.NoError(t, otherVips.Add(other))
+	ctrl.virtualIpsLister = kubeovnlisters.NewVipLister(otherVips)
+	nb := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nb
+	require.NoError(t, nb.CreateBareLogicalSwitch(subnetName))
+	require.NoError(t, nb.CreateLoadBalancer(lbName, "tcp"))
+	require.NoError(t, nb.LogicalSwitchUpdateLoadBalancers(subnetName, ovsdb.MutateOperationInsert, lbName))
+	vips := ctrl.config.KubeOvnClient.KubeovnV1().Vips()
+	_, err = vips.Create(t.Context(), vip, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.ErrorContains(t, ctrl.reconcileVipAttachSubnets(vip), lbName)
+	current, err := vips.Get(t.Context(), vip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, subnetName, current.Annotations[util.VipAttachSubnetsAnnotation])
+	ls, err := nb.GetLogicalSwitch(subnetName, false)
+	require.NoError(t, err)
+	require.Len(t, ls.LoadBalancer, 1)
+
+	require.NoError(t, indexer.Delete(dnat))
+	require.NoError(t, ctrl.reconcileVipAttachSubnets(current))
+	ls, err = nb.GetLogicalSwitch(subnetName, false)
+	require.NoError(t, err)
+	require.Empty(t, ls.LoadBalancer)
+	current, err = vips.Get(t.Context(), vip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, current.Annotations[util.VipAttachSubnetsAnnotation])
+}
+
+func TestVipAttachSubnetsUpdatesStaleAnnotationWhenOnlyDnatRemains(t *testing.T) {
+	const vpcName, dnatName = "vpc1", "vpc-vpc1-tcp-load"
+	vip := vipAttachTestVip("vip1", "home", nil, map[string]string{util.VipAttachSubnetsAnnotation: "old-subnet"})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{vipAttachTestVpc(vpcName, dnatName)}, Subnets: []*kubeovnv1.Subnet{vipAttachTestSubnet("home", vpcName)},
+		OvnDnatRules: []*kubeovnv1.OvnDnatRule{{Name: dnatName, UID: "dnat-uid"}},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListLogicalSwitch(false, gomock.Any()).Return(nil, nil)
+	vips := ctrl.config.KubeOvnClient.KubeovnV1().Vips()
+	_, err = vips.Create(t.Context(), vip, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, ctrl.reconcileVipAttachSubnets(vip))
+	current, err := vips.Get(t.Context(), vip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, current.Annotations[util.VipAttachSubnetsAnnotation])
+}
+
 func Test_reconcileVipAttachSubnetsUsesServiceScopedLoadBalancer(t *testing.T) {
 	svc := vipAttachTestService("rule", "home")
 	vip := &kubeovnv1.Vip{
@@ -163,7 +274,7 @@ func Test_reconcileVipAttachSubnetsUsesServiceScopedLoadBalancer(t *testing.T) {
 	_, err = fc.fakeController.config.KubeOvnClient.KubeovnV1().Vips().Create(context.Background(), vip, metav1.CreateOptions{})
 	require.NoError(t, err)
 	lbName := serviceScopedExternalLBName(svc, corev1.ProtocolTCP, "10.0.0.10")
-	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("attached", ovsdb.MutateOperationInsert, lbName).Return(nil)
+	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancersWithLegacy("attached", ovsdb.MutateOperationInsert, []string{lbName}, gomock.Len(0)).Return(nil)
 
 	require.NoError(t, fc.fakeController.reconcileVipAttachSubnets(vip))
 	updated, err := fc.fakeController.config.KubeOvnClient.KubeovnV1().Vips().Get(context.Background(), "vip1", metav1.GetOptions{})
@@ -187,7 +298,7 @@ func Test_reconcileVipAttachSubnetsPreservesAnnotations(t *testing.T) {
 	require.NoError(t, err)
 
 	fc.mockOvnClient.EXPECT().
-		LogicalSwitchUpdateLoadBalancers("attach1", ovsdb.MutateOperationInsert, "vpc1-tcp-lb").
+		LogicalSwitchUpdateLoadBalancersWithLegacy("attach1", ovsdb.MutateOperationInsert, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 		Return(nil)
 
 	require.NoError(t, fc.fakeController.reconcileVipAttachSubnets(vip))
@@ -211,7 +322,7 @@ func Test_reconcileVipAttachSubnetsErrors(t *testing.T) {
 		})
 
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("old", ovsdb.MutateOperationDelete, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("old", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(assert.AnError)
 		// No INSERT expectation — attach loop must not run once detach fails.
 
@@ -227,7 +338,7 @@ func Test_reconcileVipAttachSubnetsErrors(t *testing.T) {
 		vip := vipAttachTestVip("vip1", "home", []string{"attach1"}, nil)
 
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("attach1", ovsdb.MutateOperationInsert, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("attach1", ovsdb.MutateOperationInsert, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(assert.AnError)
 
 		assert.Error(t, fc.fakeController.reconcileVipAttachSubnets(vip))
@@ -281,13 +392,13 @@ func Test_detachAllVipAttachSubnets(t *testing.T) {
 		})
 
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("shared", ovsdb.MutateOperationDelete, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("shared", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil).Times(1)
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("spec-only", ovsdb.MutateOperationDelete, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("spec-only", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil)
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("anno-only", ovsdb.MutateOperationDelete, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("anno-only", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(nil)
 
 		assert.NoError(t, fc.fakeController.detachAllVipAttachSubnets(vip))
@@ -302,7 +413,7 @@ func Test_detachAllVipAttachSubnets(t *testing.T) {
 		vip := vipAttachTestVip("vip1", "home", []string{"attach1"}, nil)
 
 		fc.mockOvnClient.EXPECT().
-			LogicalSwitchUpdateLoadBalancers("attach1", ovsdb.MutateOperationDelete, "vpc1-tcp-lb").
+			LogicalSwitchUpdateLoadBalancersWithLegacy("attach1", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"vpc1-tcp-lb"}).
 			Return(assert.AnError)
 
 		assert.Error(t, fc.fakeController.detachAllVipAttachSubnets(vip))
@@ -383,7 +494,7 @@ func Test_handleAddVirtualIPRetriesAttachAfterStatusAllocation(t *testing.T) {
 	fc.fakeController.virtualIpsLister = kubeovnlisters.NewVipLister(indexer)
 	fc.mockOvnClient.EXPECT().LogicalSwitchPortExists("home-vpc1").Return(false, nil)
 	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(gomock.Any()).Return(nil)
-	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("target", ovsdb.MutateOperationInsert, "tcp-lb").Return(nil)
+	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancersWithLegacy("target", ovsdb.MutateOperationInsert, gomock.Len(0), []string{"tcp-lb"}).Return(nil)
 	require.NoError(t, fc.fakeController.handleAddVirtualIP(vip.Name))
 }
 
@@ -408,7 +519,7 @@ func Test_handleUpdateVirtualIPTypeChangeDetachesAttachSubnets(t *testing.T) {
 	require.NoError(t, indexer.Add(vip))
 	fc.fakeController.virtualIpsLister = kubeovnlisters.NewVipLister(indexer)
 	fc.mockOvnClient.EXPECT().
-		LogicalSwitchUpdateLoadBalancers("target", ovsdb.MutateOperationDelete, "tcp-lb").
+		LogicalSwitchUpdateLoadBalancersWithLegacy("target", ovsdb.MutateOperationDelete, gomock.Len(0), []string{"tcp-lb"}).
 		Return(nil)
 	fc.mockOvnClient.EXPECT().LogicalSwitchPortExists("home-vpc1").Return(false, nil)
 	// a legacy lsp left from the former type is removed as well
@@ -487,7 +598,7 @@ func TestVipScopedAttachmentsIsolateNetworks(t *testing.T) {
 			assert.Equal(t, []string{"attached"}, subnets)
 			_, err = ctrl.config.KubeOvnClient.KubeovnV1().Vips().Create(t.Context(), vip, metav1.CreateOptions{})
 			require.NoError(t, err)
-			fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("attached", ovsdb.MutateOperationInsert, names[0]).Return(nil)
+			fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancersWithLegacy("attached", ovsdb.MutateOperationInsert, []string{names[0]}, gomock.Len(0)).Return(nil)
 			require.NoError(t, ctrl.reconcileVipAttachSubnets(vip))
 			require.Equal(t, 1, ctrl.addOrUpdateEndpointSliceQueue.Len())
 			key, shutdown := ctrl.addOrUpdateEndpointSliceQueue.Get()
@@ -521,7 +632,7 @@ func TestVipTypeChangeDetachesScopedLoadBalancer(t *testing.T) {
 	ctrl.addOrUpdateEndpointSliceQueue = newTypedRateLimitingQueue[string]("VipTypeChange", nil)
 	t.Cleanup(ctrl.addOrUpdateEndpointSliceQueue.ShutDown)
 	lbName := serviceScopedExternalLBName(svc, corev1.ProtocolTCP, vip.Spec.V4ip)
-	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("target", ovsdb.MutateOperationDelete, lbName).Return(nil)
+	fc.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancersWithLegacy("target", ovsdb.MutateOperationDelete, []string{lbName}, gomock.Len(0)).Return(nil)
 	fc.mockOvnClient.EXPECT().LogicalSwitchPortExists("home-vpc1").Return(false, nil)
 	// a legacy lsp left from the former type is removed as well
 	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(gomock.Any()).Return(nil)

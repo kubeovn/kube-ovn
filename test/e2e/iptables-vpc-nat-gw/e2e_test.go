@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strconv"
@@ -566,7 +567,8 @@ func natGwVipPolicyRouteLine(vpcName, vip string) string {
 }
 
 // natGwVipPolicyRouteNextHops returns the next hops of a policy route line printed by
-// ovn-nbctl lr-policy-list (the tokens after the reroute action, which may be comma separated).
+// ovn-nbctl lr-policy-list: the addresses after the reroute action, which may be comma separated.
+// Other tokens are skipped, such as the "bfd" marker of a policy with BFD sessions.
 //
 // TODO: this depends on the human readable column layout of lr-policy-list. Parse a machine
 // readable form (--format=json or --format=csv with explicit columns) if that layout ever changes.
@@ -579,13 +581,75 @@ func natGwVipPolicyRouteNextHops(line string) []string {
 	var nextHops []string
 	for field := range strings.FieldsSeq(after) {
 		for hop := range strings.SplitSeq(field, ",") {
-			if hop != "" {
+			if net.ParseIP(hop) != nil {
 				nextHops = append(nextHops, hop)
 			}
 		}
 	}
 	slices.Sort(nextHops)
 	return nextHops
+}
+
+// natGwInternalPolicyNextHops returns the sorted next hops of the policy route that sends the
+// traffic of an internal CIDR to the NAT gateway, nil when the route is absent. The standby policy
+// of an ActiveBackup gateway has the same match at a lower priority: it is not this route.
+func natGwInternalPolicyNextHops(vpcName, cidr string) []string {
+	stdout, _, err := framework.NBExec(fmt.Sprintf("ovn-nbctl lr-policy-list %s", vpcName))
+	if err != nil {
+		framework.Logf("failed to list policies of vpc %s: %v", vpcName, err)
+		return nil
+	}
+	priority := strconv.Itoa(util.NatGatewayPolicyPriority)
+	for line := range strings.SplitSeq(string(stdout), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 0 && fields[0] == priority && strings.Contains(line, "ip4.src == "+cidr) && strings.Contains(line, "reroute") {
+			return natGwVipPolicyRouteNextHops(line)
+		}
+	}
+	return nil
+}
+
+// natGwActiveBackupStandby returns the standby once both replicas are ready and the active
+// replica alone holds the EIP and is the next hop of the internal subnet.
+func natGwActiveBackupStandby(vpcName, cidr, eipIP, active string, instances map[string]string) (string, error) {
+	activeIP, ok := instances[active]
+	if len(instances) != 2 || !ok {
+		return "", fmt.Errorf("waiting for 2 ready replicas including the active one %q, got %v", active, instances)
+	}
+	var standby string
+	for name := range instances {
+		stdout, _, err := framework.KubectlExec(framework.KubeOvnNamespace, name, "ip", "-4", "-o", "addr", "show")
+		if err != nil {
+			return "", fmt.Errorf("listing addresses of pod %s: %w", name, err)
+		}
+		holdsEIP := strings.Contains(string(stdout), " "+eipIP+"/")
+		if holdsEIP != (name == active) {
+			return "", fmt.Errorf("pod %s holds EIP %s: %t, active replica is %s", name, eipIP, holdsEIP, active)
+		}
+		if name != active {
+			standby = name
+		}
+	}
+	if nextHops := natGwInternalPolicyNextHops(vpcName, cidr); !slices.Equal(nextHops, []string{activeIP}) {
+		return "", fmt.Errorf("next hops of %s are %v, expected the active replica %s", cidr, nextHops, activeIP)
+	}
+	return standby, nil
+}
+
+func checkNatGwStandbyBFD(vpcName, gatewayName, standby, standbyIP string) error {
+	// The controller requires the standby's BFD session to be up even when its Pod is Ready.
+	cmd := fmt.Sprintf("ovn-nbctl --format=csv --data=bare --no-heading --columns=status find BFD logical_port=bfd@%s dst_ip=%s external_ids:vpc-nat-gateway=%s",
+		vpcName, standbyIP, gatewayName)
+	stdout, _, err := framework.NBExec(cmd)
+	if err != nil {
+		return fmt.Errorf("querying OVN BFD status for standby %s (%s): %w", standby, standbyIP, err)
+	}
+	status := strings.TrimSpace(string(stdout))
+	framework.Logf("OVN BFD status for standby %s (%s) is %q", standby, standbyIP, status)
+	if status != "up" {
+		return fmt.Errorf("OVN BFD status for standby %s (%s) is %q, want up", standby, standbyIP, status)
+	}
+	return nil
 }
 
 // nanGwInstanceIPs returns the sorted VPC addresses of the given instances.
@@ -4018,6 +4082,274 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		vpcClient.DeleteSync(haVpcName)
 	})
 
+	framework.ConformanceIt("[6a] HA VPC NAT Gateway conntrack synchronization between replicas", func() {
+		f.SkipVersionPriorTo(1, 18, "Conntrack synchronization between HA NAT gateway replicas was introduced in v1.18")
+
+		// NAT gateway pods are in kube-system namespace
+		natGwPodClient := f.PodClientNS(framework.KubeOvnNamespace)
+		deploymentClient := f.DeploymentClientNS(framework.KubeOvnNamespace)
+
+		overlaySubnetV4Cidr := "10.0.7.0/24"
+		overlaySubnetV4Gw := "10.0.7.1"
+		ctVpcName := "ct-test-vpc-" + framework.RandomSuffix()
+		ctOverlaySubnetName := "ct-test-overlay-subnet-" + framework.RandomSuffix()
+		ctVpcNatGwName := "ct-test-natgw-" + framework.RandomSuffix()
+
+		// Running gateway pods, sorted by name so that the replicas can be told apart.
+		runningNatGwPods := func() []corev1.Pod {
+			deploy := deploymentClient.Get(util.GenNatGwName(ctVpcNatGwName))
+			pods, err := deploymentClient.GetAllPods(deploy)
+			if err != nil {
+				framework.Logf("Failed to get pods for deployment: %v", err)
+				return nil
+			}
+			var running []corev1.Pod
+			for _, pod := range pods.Items {
+				if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil {
+					running = append(running, pod)
+				}
+			}
+			slices.SortFunc(running, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
+			return running
+		}
+
+		// A replica synchronizes once its conntrackd container answers its readiness probe.
+		conntrackdReady := func(pod corev1.Pod) bool {
+			if pod.Annotations[util.VpcNatGatewayInitAnnotation] != "true" {
+				framework.Logf("Pod %s not initialized yet", pod.Name)
+				return false
+			}
+			for _, status := range pod.Status.ContainerStatuses {
+				if status.Name == "conntrackd" {
+					return status.Ready
+				}
+			}
+			framework.Logf("Pod %s has no conntrackd container", pod.Name)
+			return false
+		}
+
+		ginkgo.By("Creating custom HA VPC " + ctVpcName)
+		vpc := framework.MakeVpc(ctVpcName, "", false, false, nil)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom vpc " + ctVpcName)
+			vpcClient.DeleteSync(ctVpcName)
+		})
+		_ = vpcClient.CreateSync(vpc)
+
+		ginkgo.By("Creating custom overlay subnet " + ctOverlaySubnetName)
+		overlaySubnet := framework.MakeSubnet(ctOverlaySubnetName, "", overlaySubnetV4Cidr, overlaySubnetV4Gw, ctVpcName, "", nil, nil, nil)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom overlay subnet " + ctOverlaySubnetName)
+			subnetClient.DeleteSync(ctOverlaySubnetName)
+		})
+		_ = subnetClient.CreateSync(overlaySubnet)
+
+		ginkgo.By("1. Creating HA vpc nat gw with conntrack synchronization " + ctVpcNatGwName)
+		vpcNatGw := framework.MakeVpcNatGatewayWithAnnotations(ctVpcNatGwName, ctVpcName, ctOverlaySubnetName, "", networkAttachDefName, "", nil)
+		vpcNatGw.Spec.Replicas = 2
+		vpcNatGw.Spec.ConntrackSync.Enabled = true
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom vpc nat gw " + ctVpcNatGwName)
+			vpcNatGwClient.DeleteSync(ctVpcNatGwName)
+		})
+		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
+
+		ginkgo.By("2. Waiting for both replicas to run conntrackd")
+		gomega.Eventually(func() bool {
+			pods := runningNatGwPods()
+			if len(pods) != 2 {
+				framework.Logf("Expected 2 running pods, got %d", len(pods))
+				return false
+			}
+			for _, pod := range pods {
+				if !conntrackdReady(pod) {
+					return false
+				}
+			}
+			return true
+		}, 4*time.Minute, 5*time.Second).Should(gomega.BeTrue(),
+			"Both NAT gateway replicas should run a ready conntrackd container")
+
+		ginkgo.By("3. Verifying the gateway reports its synchronization settings")
+		gomega.Eventually(func() bool {
+			gw := vpcNatGwClient.Get(ctVpcNatGwName)
+			framework.Logf("Conntrack sync status of %s: %+v", ctVpcNatGwName, gw.Status.ConntrackSync)
+			return gw.Status.ConntrackSync.Enabled && gw.Status.ConntrackSync.Ready &&
+				gw.Status.ConntrackSync.MulticastGroup == util.GenNatGwConntrackSyncGroup(string(gw.UID)) &&
+				gw.Status.ConntrackSync.Port == util.NatGwConntrackSyncDefaultPort
+		}, 2*time.Minute, 5*time.Second).Should(gomega.BeTrue(),
+			"The gateway should report the derived multicast group and a ready synchronization")
+
+		ginkgo.By("4. Creating an EIP and a SNAT rule for the overlay subnet")
+		randomSuffix := framework.RandomSuffix()
+		eipName := "ct-eip-" + randomSuffix
+		eip := framework.MakeIptablesEIP(eipName, "", "", "", ctVpcNatGwName, "", "")
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up eip " + eipName)
+			iptablesEIPClient.DeleteSync(eipName)
+		})
+		_ = iptablesEIPClient.CreateSync(eip)
+		eip = iptablesEIPClient.Get(eipName)
+
+		snatName := "ct-snat-" + randomSuffix
+		snat := framework.MakeIptablesSnatRule(snatName, eipName, overlaySubnetV4Cidr)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up snat " + snatName)
+			iptablesSnatRuleClient.DeleteSync(snatName)
+		})
+		_ = iptablesSnatRuleClient.CreateSync(snat)
+
+		// The conntrack table is shared with the gateway container, which is the one kubectl exec
+		// lands in: the entries conntrackd receives are visible from there.
+		internalIP, remoteIP, natPort := "10.0.7.100", "10.99.0.2", "54321"
+		flowSynced := func(podName string) bool {
+			stdout, _, err := framework.KubectlExec(framework.KubeOvnNamespace, podName,
+				"conntrack", "-L", "-p", "tcp", "--orig-src", internalIP)
+			if err != nil {
+				framework.Logf("Failed to list conntrack entries on pod %s: %v", podName, err)
+				return false
+			}
+			framework.Logf("Conntrack entries of pod %s: %s", podName, string(stdout))
+			return strings.Contains(string(stdout), "dst="+eip.Status.IP)
+		}
+
+		ginkgo.By("5. Opening a NATed flow on the first replica")
+		pods := runningNatGwPods()
+		framework.ExpectEqual(len(pods), 2, "Both NAT gateway replicas should be running")
+		flowOwner, peer := pods[0].Name, pods[1].Name
+		// The entry an SNATed connection leaves behind: the reply comes back to the EIP. --src-nat
+		// flags the entry as source NATed, like the kernel does for an iptables SNAT: conntrackd only
+		// sends the NAT address of flagged entries, so without it the peer would rebuild the reply
+		// tuple from the original one and the EIP would be lost.
+		_, _, err := framework.KubectlExec(framework.KubeOvnNamespace, flowOwner,
+			"conntrack", "-I", "-s", internalIP, "-d", remoteIP, "-r", remoteIP, "-q", eip.Status.IP,
+			"-p", "tcp", "--sport", natPort, "--dport", "80",
+			"--reply-port-src", "80", "--reply-port-dst", natPort,
+			"--state", "ESTABLISHED", "-u", "SEEN_REPLY", "-t", "600", "--src-nat", eip.Status.IP)
+		framework.ExpectNoError(err, "Failed to open a flow on pod %s", flowOwner)
+
+		ginkgo.By("6. Verifying the flow reaches the other replica")
+		gomega.Eventually(func() bool {
+			return flowSynced(peer)
+		}, 60*time.Second, 2*time.Second).Should(gomega.BeTrue(),
+			"Replica %s should learn the flow NATed by %s", peer, flowOwner)
+
+		ginkgo.By("7. Deleting the replica holding the flow")
+		natGwPodClient.DeleteSync(flowOwner)
+
+		ginkgo.By("8. Verifying the flow survives and the replacement replica recovers it")
+		gomega.Eventually(func() bool {
+			pods := runningNatGwPods()
+			if len(pods) != 2 {
+				framework.Logf("Expected 2 running pods, got %d", len(pods))
+				return false
+			}
+			for _, pod := range pods {
+				if pod.Name == flowOwner {
+					framework.Logf("Pod %s is still running", flowOwner)
+					return false
+				}
+				if !conntrackdReady(pod) {
+					return false
+				}
+				// The surviving replica still translates the flow, and the replacement one
+				// asked it for the table it started without.
+				if !flowSynced(pod.Name) {
+					return false
+				}
+			}
+			return true
+		}, 4*time.Minute, 5*time.Second).Should(gomega.BeTrue(),
+			"The flow should be known by the surviving replica and by the replacement one")
+	})
+
+	framework.ConformanceIt("[6b] HA VPC NAT Gateway active/backup failover", func() {
+		f.SkipVersionPriorTo(1, 18, "Active/backup HA NAT gateways were introduced in v1.18")
+
+		// NAT gateway pods are in kube-system namespace
+		natGwPodClient := f.PodClientNS(framework.KubeOvnNamespace)
+
+		overlaySubnetV4Cidr := "10.0.7.0/24"
+		overlaySubnetV4Gw := "10.0.7.1"
+		bfdIP := "10.0.7.254"
+		abVpcName := "ab-test-vpc-" + framework.RandomSuffix()
+		abOverlaySubnetName := "ab-test-overlay-subnet-" + framework.RandomSuffix()
+		abVpcNatGwName := "ab-test-natgw-" + framework.RandomSuffix()
+
+		ginkgo.By("Creating custom HA VPC with BFD enabled " + abVpcName)
+		vpc := framework.MakeVpc(abVpcName, "", false, true, nil)
+		vpc.Spec.BFDPort = &apiv1.BFDPort{Enabled: true, IP: bfdIP}
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom vpc " + abVpcName)
+			vpcClient.DeleteSync(abVpcName)
+		})
+		_ = vpcClient.CreateSync(vpc)
+
+		ginkgo.By("Creating custom overlay subnet " + abOverlaySubnetName)
+		overlaySubnet := framework.MakeSubnet(abOverlaySubnetName, "", overlaySubnetV4Cidr, overlaySubnetV4Gw, abVpcName, "", nil, nil, nil)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom overlay subnet " + abOverlaySubnetName)
+			subnetClient.DeleteSync(abOverlaySubnetName)
+		})
+		_ = subnetClient.CreateSync(overlaySubnet)
+
+		ginkgo.By("1. Creating an active/backup vpc nat gw with BFD " + abVpcNatGwName)
+		vpcNatGw := framework.MakeVpcNatGatewayWithAnnotations(abVpcNatGwName, abVpcName, abOverlaySubnetName, "", networkAttachDefName, "", nil)
+		vpcNatGw.Spec.Replicas = 2
+		vpcNatGw.Spec.HAMode = apiv1.VpcNatGatewayHAModeActiveBackup
+		vpcNatGw.Spec.BFD = apiv1.VpcNatGatewayBFDConfig{Enabled: true, MinRX: 1000, MinTX: 1000, Multiplier: 3}
+		vpcNatGw.Spec.InternalSubnets = []string{abOverlaySubnetName}
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up custom vpc nat gw " + abVpcNatGwName)
+			vpcNatGwClient.DeleteSync(abVpcNatGwName)
+		})
+		_ = vpcNatGwClient.CreateSync(vpcNatGw, f.ClientSet)
+
+		ginkgo.By("2. Creating an EIP")
+		eipName := "ab-eip-" + framework.RandomSuffix()
+		eip := framework.MakeIptablesEIP(eipName, "", "", "", abVpcNatGwName, "", "")
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Cleaning up eip " + eipName)
+			iptablesEIPClient.DeleteSync(eipName)
+		})
+		_ = iptablesEIPClient.CreateSync(eip)
+		eipIP := iptablesEIPClient.Get(eipName).Status.IP
+
+		checkReplicas := func(expectedActive string) (string, string, error) {
+			active := vpcNatGwClient.Get(abVpcNatGwName).Status.ActiveInstance
+			if expectedActive != "" && active != expectedActive {
+				return "", "", fmt.Errorf("active replica is %q, expected %s", active, expectedActive)
+			}
+			instances := natGwInstances(f, abVpcNatGwName)
+			standby, err := natGwActiveBackupStandby(abVpcName, overlaySubnetV4Cidr, eipIP, active, instances)
+			if err != nil {
+				return "", "", err
+			}
+			if err := checkNatGwStandbyBFD(abVpcName, abVpcNatGwName, standby, instances[standby]); err != nil {
+				return "", "", err
+			}
+			return active, standby, nil
+		}
+
+		ginkgo.By("3. Verifying the active replica holds the EIP and the standby BFD session is up")
+		var firstActive, standby string
+		gomega.Eventually(func() error {
+			var err error
+			firstActive, standby, err = checkReplicas("")
+			return err
+		}, 4*time.Minute, 5*time.Second).Should(gomega.Succeed(), "The gateway should be ready for failover")
+
+		ginkgo.By("4. Deleting the active replica " + firstActive)
+		natGwPodClient.DeleteSync(firstActive)
+
+		ginkgo.By("5. Verifying the standby replica " + standby + " takes over and keeps the role")
+		gomega.Eventually(func() error {
+			_, _, err := checkReplicas(standby)
+			return err
+		}, 4*time.Minute, 5*time.Second).MustPassRepeatedly(2).Should(gomega.Succeed(),
+			"The original standby should keep the EIP and the active route once the replacement's BFD session is up")
+	})
+
 	framework.ConformanceIt("[7] FIP/DNAT/SNAT spec update with iptables rule verification", func() {
 		f.SkipVersionPriorTo(1, 16, "FIP/DNAT/SNAT spec update was introduced in v1.16")
 
@@ -4492,4 +4824,22 @@ func init() {
 func TestE2E(t *testing.T) {
 	k8sframework.AfterReadingAllFlags(&k8sframework.TestContext)
 	e2e.RunE2ETests(t)
+}
+
+func TestNatGwVipPolicyRouteNextHops(t *testing.T) {
+	// Lines as printed by ovn-nbctl lr-policy-list
+	tests := []struct {
+		name string
+		line string
+		want []string
+	}{
+		{name: "policy with BFD sessions", line: "     29200                             ip4.src == 10.0.7.0/24         reroute                  10.0.7.3               bfd", want: []string{"10.0.7.3"}},
+		{name: "ECMP policy", line: "     29210                             ip4.dst == 10.96.0.10         reroute                  10.0.7.3, 10.0.7.2", want: []string{"10.0.7.2", "10.0.7.3"}},
+		{name: "drop policy", line: "     29190                             ip4.src == 10.0.7.0/24            drop"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gomega.NewWithT(t).Expect(natGwVipPolicyRouteNextHops(tt.line)).To(gomega.Equal(tt.want))
+		})
+	}
 }

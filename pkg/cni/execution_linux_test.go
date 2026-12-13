@@ -2,15 +2,96 @@ package cni
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
+	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestConfigureCustomPodRoutesResolvesNextHop(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		onLink      request.Route
+		dependent   request.Route
+		unreachable error
+	}{
+		{
+			name:        "IPv4",
+			onLink:      request.Route{Destination: "198.18.0.0/24"},
+			dependent:   request.Route{Destination: "198.19.0.0/24", Gateway: "198.18.0.1"},
+			unreachable: unix.ENETUNREACH,
+		},
+		{
+			name:        "IPv6",
+			onLink:      request.Route{Destination: "2001:db8:100::/64"},
+			dependent:   request.Route{Destination: "2001:db8:200::/64", Gateway: "2001:db8:100::1"},
+			unreachable: unix.EHOSTUNREACH,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, reversed := range []bool{false, true} {
+				routes := []request.Route{tt.onLink, tt.dependent}
+				if reversed {
+					routes[0], routes[1] = routes[1], routes[0]
+				}
+				var installed []string
+				onLinkInstalled := false
+				err := configureCustomPodRoutes(routes, 7, func(route *netlink.Route) error {
+					require.Equal(t, 7, route.LinkIndex)
+					if route.Gw == nil {
+						require.Equal(t, netlink.SCOPE_LINK, route.Scope)
+						onLinkInstalled = true
+					} else if !onLinkInstalled {
+						return fmt.Errorf("replace route: %w", tt.unreachable)
+					}
+					installed = append(installed, route.Dst.String())
+					return nil
+				})
+				require.NoError(t, err)
+				want := []string{tt.onLink.Destination, tt.dependent.Destination}
+				if reversed {
+					want = append(want, tt.onLink.Destination)
+				}
+				require.Equal(t, want, installed)
+			}
+		})
+	}
+}
+
+func TestConfigureCustomPodRoutesKeepsReplacementOrder(t *testing.T) {
+	routes := []request.Route{
+		{Destination: "198.19.0.1/24", Gateway: "192.0.2.1"},
+		{Destination: "198.19.0.0/24"},
+	}
+	var scopes []netlink.Scope
+	err := configureCustomPodRoutes(routes, 7, func(route *netlink.Route) error {
+		require.Equal(t, "198.19.0.0/24", route.Dst.String())
+		scopes = append(scopes, route.Scope)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []netlink.Scope{netlink.SCOPE_UNIVERSE, netlink.SCOPE_LINK}, scopes)
+}
+
+func TestConfigureCustomPodRoutesReturnsUnreachableGateway(t *testing.T) {
+	routes := []request.Route{
+		{Destination: "198.19.0.0/24", Gateway: "192.0.2.1"},
+		{Destination: "198.18.0.0/24"},
+	}
+	err := configureCustomPodRoutes(routes, 7, func(route *netlink.Route) error {
+		require.Equal(t, "192.0.2.1", route.Gw.String())
+		return unix.ENETUNREACH
+	})
+	require.ErrorIs(t, err, unix.ENETUNREACH)
+}
 
 func TestGatewayCheckPreservesARPWithIngressDeny(t *testing.T) {
 	original := waitGatewayNetworkReady

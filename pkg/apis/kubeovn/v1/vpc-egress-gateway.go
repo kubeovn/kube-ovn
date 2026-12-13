@@ -91,6 +91,7 @@ type VpcEgressGateway struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata"`
 
+	// +kubebuilder:validation:Required
 	Spec   VpcEgressGatewaySpec   `json:"spec"`
 	Status VpcEgressGatewayStatus `json:"status"`
 }
@@ -320,6 +321,8 @@ type VpcEgressGatewaySpec struct {
 	// mutually exclusive with externalIPs
 	ExternalIPPool string `json:"externalIPPool,omitempty"`
 	// namespace/pod selectors
+	// The bound keeps the CEL cost below the API server limit.
+	// +kubebuilder:validation:MaxItems=1000000
 	Selectors []VpcEgressGatewaySelector `json:"selectors,omitempty"`
 	// optional traffic policy used to control the traffic routing
 	// if not specified, the default traffic policy "Cluster" will be used
@@ -340,6 +343,8 @@ type VpcEgressGatewaySpec struct {
 	BFD VpcEgressGatewayBFDConfig `json:"bfd"`
 	// egress policies
 	// at least one policy or selector must be specified
+	// The bound keeps the CEL cost below the API server limit.
+	// +kubebuilder:validation:MaxItems=1000000
 	Policies []VpcEgressGatewayPolicy `json:"policies,omitempty"`
 	// optional node selector used to select the nodes where the workload will be running
 	NodeSelector []VpcEgressGatewayNodeSelector `json:"nodeSelector,omitempty"`
@@ -462,9 +467,9 @@ type VpcEgressGatewayServiceMonitor struct {
 }
 
 type VpcEgressGatewaySelector struct {
-	// +kubebuilder:validation:XValidation:rule="has(self.matchLabels) || has(self.matchExpressions)",message="Each namespace selector MUST have at least one matchLabels or matchExpressions"
+	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="Each namespace selector MUST have at least one matchLabels or matchExpressions"
 	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
-	// +kubebuilder:validation:XValidation:rule="has(self.matchLabels) || has(self.matchExpressions)",message="Each pod selector MUST have at least one matchLabels or matchExpressions"
+	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="Each pod selector MUST have at least one matchLabels or matchExpressions"
 	PodSelector *metav1.LabelSelector `json:"podSelector,omitempty"`
 }
 
@@ -489,7 +494,7 @@ type VpcEgressGatewayBFDConfig struct {
 	Multiplier int32 `json:"multiplier,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="has(self.ipBlocks) || has(self.subnets)",message="Each policy MUST have at least one ipBlocks or subnets"
+// +kubebuilder:validation:XValidation:rule="(has(self.ipBlocks) && size(self.ipBlocks) > 0) || (has(self.subnets) && size(self.subnets) > 0)",message="Each policy MUST have at least one ipBlocks or subnets"
 type VpcEgressGatewayPolicy struct {
 	// whether to enable SNAT/MASQUERADE for the egress traffic
 	// +kubebuilder:default=false
@@ -498,6 +503,7 @@ type VpcEgressGatewayPolicy struct {
 	// +listType=set
 	IPBlocks []string `json:"ipBlocks,omitempty"`
 	// +listType=set
+	// +kubebuilder:validation:items:MinLength=1
 	Subnets []string `json:"subnets,omitempty"`
 }
 

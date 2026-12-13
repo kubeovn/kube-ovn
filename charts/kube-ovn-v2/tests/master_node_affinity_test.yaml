@@ -6,8 +6,6 @@ templates:
 tests:
   - it: uses Exists operator when label value is empty
     set:
-      masterNodes:
-        - "10.0.0.1"
       masterNodesLabels:
         node-role.kubernetes.io/control-plane: ""
       features.enableOvnInterconnections: true
@@ -25,8 +23,6 @@ tests:
 
   - it: uses In operator when label value is set
     set:
-      masterNodes:
-        - "10.0.0.1"
       masterNodesLabels:
         node-role.kubernetes.io/control-plane: "true"
       features.enableOvnInterconnections: true
@@ -46,8 +42,6 @@ tests:
 
   - it: uses In operator with custom label
     set:
-      masterNodes:
-        - "10.0.0.1"
       masterNodesLabels:
         kube-ovn/role: master
       features.enableOvnInterconnections: true
@@ -65,8 +59,6 @@ tests:
 
   - it: coerces unquoted YAML boolean to string in In operator values
     set:
-      masterNodes:
-        - "10.0.0.1"
       masterNodesLabels:
         node-role.kubernetes.io/control-plane: true
       features.enableOvnInterconnections: true
@@ -84,8 +76,6 @@ tests:
 
   - it: creates separate nodeSelectorTerms for multiple labels (OR semantics)
     set:
-      masterNodes:
-        - "10.0.0.1"
       masterNodesLabels:
         node-role.kubernetes.io/control-plane: ""
         kube-ovn/role: master
@@ -97,18 +87,70 @@ tests:
           path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
           count: 2
 
-  - it: keeps master labels in nodeSelector when HCP is disabled
+  - it: requires every configured master label when master IPs are explicit
+    template: central/central-deployment.yaml
+    release:
+      upgrade: true
+    set:
+      masterNodes:
+        - "10.0.0.1"
+        - "10.0.0.2"
+        - "10.0.0.3"
+      masterNodesLabels:
+        node-role.kubernetes.io/control-plane: ""
+        topology.kubernetes.io/zone: null
+    asserts:
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: kube-ovn/role
+                  operator: In
+                  values:
+                    - master
+                - key: node-role.kubernetes.io/control-plane
+                  operator: In
+                  values:
+                    - ""
+                - key: topology.kubernetes.io/zone
+                  operator: In
+                  values:
+                    - ""
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "ovn-central")].env[?(@.name == "NODE_IPS")].value
+          value: 10.0.0.1,10.0.0.2,10.0.0.3
+
+  - it: keeps master labels out of the nodeSelector when HCP is disabled
     template: central/central-deployment.yaml
     set:
       masterNodes:
         - "10.0.0.1"
       masterNodesLabels:
-        node-role.kubernetes.io/control-plane: ""
-      features.enableOvnInterconnections: true
+        node-role.kubernetes.io/control-plane: "true"
     asserts:
       - equal:
           path: spec.template.spec.nodeSelector
           value:
-            kube-ovn/role: master
             kubernetes.io/os: "linux"
-            node-role.kubernetes.io/control-plane: ""
+
+  - it: uses custom required affinity when master labels are cleared and IPs are explicit
+    template: central/central-deployment.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      masterNodesLabels: null
+      central.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution:
+        - matchExpressions:
+            - key: topology.kubernetes.io/zone
+              operator: In
+              values:
+                - zone-a
+    asserts:
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: topology.kubernetes.io/zone
+                  operator: In
+                  values:
+                    - zone-a

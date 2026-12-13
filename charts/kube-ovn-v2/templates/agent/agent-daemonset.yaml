@@ -171,7 +171,7 @@ spec:
           - --enable-mirror={{- .Values.agent.mirroring.enabled }}
           - --mirror-iface={{- .Values.agent.mirroring.interface }}
           - --node-switch={{ .Values.networking.join.subnetName }}
-          - --encap-checksum=true
+          - --encap-checksum={{ dig "enableEncapChecksum" true .Values.features }}
           {{- if eq .Values.networking.networkType "vlan" }}
           - --iface=
           {{- else}}

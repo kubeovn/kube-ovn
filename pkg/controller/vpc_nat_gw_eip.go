@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -184,6 +185,7 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 		klog.Errorf("failed to update eip %s, %v", key, err)
 		return err
 	}
+	c.enqueueNatGwActiveBackup(cachedEip.Spec.NatGwDp)
 
 	// Trigger subnet status update after all operations complete
 	// At this point: IPAM allocated, IptablesEIP CR created with labels+status+finalizer
@@ -387,6 +389,7 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 			klog.Errorf("failed to patch status for eip %s, %v", key, err)
 			return err
 		}
+		c.enqueueNatGwActiveBackup(cachedEip.Spec.NatGwDp)
 	}
 	if err = c.handleAddIptablesEipFinalizer(key); err != nil {
 		klog.Errorf("failed to handle add finalizer for eip, %v", err)
@@ -422,10 +425,43 @@ func (c *Controller) GetEip(eipName string) (*kubeovnv1.IptablesEIP, error) {
 }
 
 func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
+	gw, err := c.vpcNatGatewayLister.Get(dp)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		klog.Error(err)
+		return err
+	}
+	if err == nil && util.IsNatGwHAMode(gw) {
+		// The roles of the replicas must not change between the time they are read and the
+		// time the EIP is added, see reconcileNatGwHA.
+		return c.withNatGwRoleLock(dp, func() error { return c.createEipInHAPods(dp, addrV4, ns) })
+	}
+	return c.createEipInPods(dp, addrV4, ns, false)
+}
+
+// createEipInHAPods adds an EIP to the replicas of an HA gateway that hold the EIPs: all of them,
+// or the active one alone in ActiveBackup mode. Without an active replica, the EIP is added by
+// the election of the next one. The mode is read from the API server: a mode change that is not
+// in the cache yet may already have been reconciled.
+func (c *Controller) createEipInHAPods(dp, addrV4, ns string) error {
+	gw, err := c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Get(context.Background(), dp, metav1.GetOptions{})
+	if err != nil {
+		err = fmt.Errorf("failed to get vpc nat gateway %s: %w", dp, err)
+		klog.Error(err)
+		return err
+	}
+	return c.createEipInPods(dp, addrV4, ns, util.IsNatGwActiveBackup(gw))
+}
+
+// createEipInPods adds an EIP to the running replicas of a gateway, to the active one alone when
+// activeOnly is set.
+func (c *Controller) createEipInPods(dp, addrV4, ns string, activeOnly bool) error {
 	gwPods, err := c.getNatGwPods(dp, ns, false)
 	if err != nil {
 		klog.Error(err)
 		return err
+	}
+	if activeOnly {
+		gwPods = slices.DeleteFunc(gwPods, func(pod *corev1.Pod) bool { return !isNatGwActivePod(pod) })
 	}
 	var errs []error
 	for _, gwPod := range gwPods {
@@ -438,6 +474,15 @@ func (c *Controller) createEipInPod(dp, addrV4, ns string) error {
 		return errs[0]
 	}
 	return nil
+}
+
+// enqueueNatGwActiveBackup reconciles an ActiveBackup gateway once one of its EIPs is recorded:
+// an EIP added to the former active replica during a failover is not known to the failover yet,
+// and the reconcile then moves it to the active replica.
+func (c *Controller) enqueueNatGwActiveBackup(dp string) {
+	if gw, err := c.vpcNatGatewayLister.Get(dp); err == nil && util.IsNatGwActiveBackup(gw) {
+		c.addOrUpdateVpcNatGatewayQueue.Add(dp)
+	}
 }
 
 // natGwDeleted reports whether the VpcNatGateway is gone: the CRD no longer exists, or it is being

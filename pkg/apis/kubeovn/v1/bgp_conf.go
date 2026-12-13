@@ -23,7 +23,13 @@ type BgpConf struct {
 }
 
 type BgpConfSpec struct {
-	LocalASN      uint32          `json:"localASN"`
+	// +kubebuilder:validation:Format=int64
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=4294967295
+	LocalASN uint32 `json:"localASN"`
+	// +kubebuilder:validation:Format=int64
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=4294967295
 	PeerASN       uint32          `json:"peerASN"`
 	RouterID      string          `json:"routerId,omitempty"`
 	Neighbours    []string        `json:"neighbours"`

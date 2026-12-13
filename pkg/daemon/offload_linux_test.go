@@ -50,6 +50,49 @@ func TestTurnOffNicTxChecksumUsesNetlink(t *testing.T) {
 	require.Equal(t, map[string]bool{"tx-checksum-ipv4": false}, gotChanges)
 }
 
+func TestTurnOnNicTxChecksumUsesNetlink(t *testing.T) {
+	originalGet, originalSet := netDevFeaturesGet, netDevFeaturesSet
+	t.Cleanup(func() {
+		netDevFeaturesGet, netDevFeaturesSet = originalGet, originalSet
+	})
+
+	var gotChanges map[string]bool
+	netDevFeaturesGet = func(int) (map[string]netlink.NetDevFeature, error) {
+		return map[string]netlink.NetDevFeature{
+			"tx-checksum-ip-generic": {Hardware: true},
+			"tx-checksum-ipv6":       {Hardware: true, NoChange: true},
+			"tx-checksum-sctp":       {},
+			"tx-tcp-segmentation":    {Hardware: true},
+		}, nil
+	}
+	netDevFeaturesSet = func(_ int, changes map[string]bool) error {
+		gotChanges = changes
+		return nil
+	}
+	require.NoError(t, TurnOnNicTxChecksum("lo"))
+	require.Equal(t, map[string]bool{"tx-checksum-ip-generic": true}, gotChanges)
+}
+
+func TestTurnOnNicTxChecksumReturnsNetlinkErrors(t *testing.T) {
+	originalGet, originalSet := netDevFeaturesGet, netDevFeaturesSet
+	t.Cleanup(func() {
+		netDevFeaturesGet, netDevFeaturesSet = originalGet, originalSet
+	})
+
+	queryErr := errors.New("query failed")
+	netDevFeaturesGet = func(int) (map[string]netlink.NetDevFeature, error) { return nil, queryErr }
+	require.ErrorIs(t, TurnOnNicTxChecksum("lo"), queryErr)
+
+	netDevFeaturesGet = func(int) (map[string]netlink.NetDevFeature, error) {
+		return map[string]netlink.NetDevFeature{"tx-checksum-ip-generic": {Hardware: true}}, nil
+	}
+	setErr := errors.New("set failed")
+	netDevFeaturesSet = func(int, map[string]bool) error { return setErr }
+	err := TurnOnNicTxChecksum("lo")
+	require.ErrorIs(t, err, setErr)
+	require.ErrorContains(t, err, "enable TX checksum")
+}
+
 func TestTurnOffNicTxChecksumReturnsNetlinkErrors(t *testing.T) {
 	originalGet, originalSet := netDevFeaturesGet, netDevFeaturesSet
 	t.Cleanup(func() {

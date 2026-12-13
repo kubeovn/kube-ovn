@@ -68,40 +68,64 @@ type SecurityGroup struct {
 	Status SecurityGroupStatus `json:"status"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.tier) || self.tier == 0 || ((!has(self.ingressRules) || self.ingressRules.all(r, !has(r.policy) || r.policy != 'pass')) && (!has(self.egressRules) || self.egressRules.all(r, !has(r.policy) || r.policy != 'pass')))",message="Policy pass requires a subsequent tier"
 type SecurityGroupSpec struct {
 	// Ingress traffic rules for the security group
+	// Bounded for the per-rule CEL cost estimate.
+	// +kubebuilder:validation:MaxItems=65535
 	IngressRules []SecurityGroupRule `json:"ingressRules,omitempty"`
 	// Egress traffic rules for the security group
+	// Bounded for the per-rule CEL cost estimate.
+	// +kubebuilder:validation:MaxItems=65535
 	EgressRules []SecurityGroupRule `json:"egressRules,omitempty"`
 	// Allow traffic between pods in the same security group
 	AllowSameGroupTraffic bool `json:"allowSameGroupTraffic,omitempty"`
 	// ACL tier to which the rules are added
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
 	Tier int `json:"tier,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin > 0 && self.portRangeMin <= self.portRangeMax)",message="TCP and UDP rules require an ordered portRangeMin and portRangeMax"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || !has(self.localAddress) || size(self.localAddress) == 0 || (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax) && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <= self.sourcePortRangeMax)",message="TCP and UDP rules with a localAddress require an ordered sourcePortRangeMin and sourcePortRangeMax"
 type SecurityGroupRule struct {
 	// IP version (IPv4 or IPv6)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=ipv4;ipv6
 	IPVersion string `json:"ipVersion"`
 	// Protocol (tcp, udp, icmp, or all)
 	// +kubebuilder:validation:Enum="";all;icmp;tcp;udp
 	Protocol SgProtocol `json:"protocol,omitempty"`
 	// Rule priority (1-16384)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16384
 	Priority int `json:"priority,omitempty"`
-	// Type of remote (address, cidr, or securityGroup)
+	// Type of remote (address for an IP or CIDR, or securityGroup)
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Enum=address;securityGroup
 	RemoteType SgRemoteType `json:"remoteType"`
 	// Remote address or CIDR
 	RemoteAddress string `json:"remoteAddress,omitempty"`
 	// Remote security group name
 	RemoteSecurityGroup string `json:"remoteSecurityGroup,omitempty"`
 	// Start of port range (1-65535)
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
 	PortRangeMin int `json:"portRangeMin,omitempty"`
 	// End of port range (1-65535)
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
 	PortRangeMax int `json:"portRangeMax,omitempty"`
 	// Local address or CIDR
 	LocalAddress string `json:"localAddress,omitempty"`
 	// Start of source port range (1-65535)
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
 	SourcePortRangeMin int `json:"sourcePortRangeMin,omitempty"`
 	// End of source port range (1-65535)
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=65535
 	SourcePortRangeMax int `json:"sourcePortRangeMax,omitempty"`
 	// Policy action (allow, pass or deny)
 	Policy SgPolicy `json:"policy"`

@@ -1,0 +1,250 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: security-groups.kubeovn.io
+spec:
+  group: kubeovn.io
+  names:
+    kind: SecurityGroup
+    listKind: SecurityGroupList
+    plural: security-groups
+    shortNames:
+    - sg
+    singular: security-group
+  scope: Cluster
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              allowSameGroupTraffic:
+                description: Allow traffic between pods in the same security group
+                type: boolean
+              egressRules:
+                description: |-
+                  Egress traffic rules for the security group
+                  Bounded for the per-rule CEL cost estimate.
+                items:
+                  properties:
+                    ipVersion:
+                      description: IP version (IPv4 or IPv6)
+                      enum:
+                      - ipv4
+                      - ipv6
+                      type: string
+                    localAddress:
+                      description: Local address or CIDR
+                      type: string
+                    policy:
+                      description: Policy action (allow, pass or deny)
+                      type: string
+                    portRangeMax:
+                      description: End of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                    portRangeMin:
+                      description: Start of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                    priority:
+                      description: Rule priority (1-16384)
+                      maximum: 16384
+                      minimum: 1
+                      type: integer
+                    protocol:
+                      description: Protocol (tcp, udp, icmp, or all)
+                      enum:
+                      - ""
+                      - all
+                      - icmp
+                      - tcp
+                      - udp
+                      type: string
+                    remoteAddress:
+                      description: Remote address or CIDR
+                      type: string
+                    remoteSecurityGroup:
+                      description: Remote security group name
+                      type: string
+                    remoteType:
+                      description: Type of remote (address for an IP or CIDR, or securityGroup)
+                      enum:
+                      - address
+                      - securityGroup
+                      type: string
+                    sourcePortRangeMax:
+                      description: End of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                    sourcePortRangeMin:
+                      description: Start of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                  required:
+                  - ipVersion
+                  - priority
+                  - remoteType
+                  type: object
+                  x-kubernetes-validations:
+                  - message: TCP and UDP rules require an ordered portRangeMin and
+                      portRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
+                      > 0 && self.portRangeMin <= self.portRangeMax)'
+                  - message: TCP and UDP rules with a localAddress require an ordered
+                      sourcePortRangeMin and sourcePortRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || !has(self.localAddress) || size(self.localAddress) == 0 ||
+                      (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
+                      && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <=
+                      self.sourcePortRangeMax)'
+                maxItems: 65535
+                type: array
+              ingressRules:
+                description: |-
+                  Ingress traffic rules for the security group
+                  Bounded for the per-rule CEL cost estimate.
+                items:
+                  properties:
+                    ipVersion:
+                      description: IP version (IPv4 or IPv6)
+                      enum:
+                      - ipv4
+                      - ipv6
+                      type: string
+                    localAddress:
+                      description: Local address or CIDR
+                      type: string
+                    policy:
+                      description: Policy action (allow, pass or deny)
+                      type: string
+                    portRangeMax:
+                      description: End of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                    portRangeMin:
+                      description: Start of port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                    priority:
+                      description: Rule priority (1-16384)
+                      maximum: 16384
+                      minimum: 1
+                      type: integer
+                    protocol:
+                      description: Protocol (tcp, udp, icmp, or all)
+                      enum:
+                      - ""
+                      - all
+                      - icmp
+                      - tcp
+                      - udp
+                      type: string
+                    remoteAddress:
+                      description: Remote address or CIDR
+                      type: string
+                    remoteSecurityGroup:
+                      description: Remote security group name
+                      type: string
+                    remoteType:
+                      description: Type of remote (address for an IP or CIDR, or securityGroup)
+                      enum:
+                      - address
+                      - securityGroup
+                      type: string
+                    sourcePortRangeMax:
+                      description: End of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                    sourcePortRangeMin:
+                      description: Start of source port range (1-65535)
+                      maximum: 65535
+                      minimum: 0
+                      type: integer
+                  required:
+                  - ipVersion
+                  - priority
+                  - remoteType
+                  type: object
+                  x-kubernetes-validations:
+                  - message: TCP and UDP rules require an ordered portRangeMin and
+                      portRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin
+                      > 0 && self.portRangeMin <= self.portRangeMax)'
+                  - message: TCP and UDP rules with a localAddress require an ordered
+                      sourcePortRangeMin and sourcePortRangeMax
+                    rule: '!has(self.protocol) || !(self.protocol in [''tcp'', ''udp''])
+                      || !has(self.localAddress) || size(self.localAddress) == 0 ||
+                      (has(self.sourcePortRangeMin) && has(self.sourcePortRangeMax)
+                      && self.sourcePortRangeMin > 0 && self.sourcePortRangeMin <=
+                      self.sourcePortRangeMax)'
+                maxItems: 65535
+                type: array
+              tier:
+                description: ACL tier to which the rules are added
+                maximum: 1
+                minimum: 0
+                type: integer
+            type: object
+            x-kubernetes-validations:
+            - message: Policy pass requires a subsequent tier
+              rule: '!has(self.tier) || self.tier == 0 || ((!has(self.ingressRules)
+                || self.ingressRules.all(r, !has(r.policy) || r.policy != ''pass''))
+                && (!has(self.egressRules) || self.egressRules.all(r, !has(r.policy)
+                || r.policy != ''pass'')))'
+          status:
+            properties:
+              allowSameGroupTraffic:
+                description: Current allow same group traffic setting
+                type: boolean
+              egressLastSyncSuccess:
+                description: Last egress sync success status
+                type: boolean
+              egressMd5:
+                description: MD5 hash of egress rules
+                type: string
+              ingressLastSyncSuccess:
+                description: Last ingress sync success status
+                type: boolean
+              ingressMd5:
+                description: MD5 hash of ingress rules
+                type: string
+              portGroup:
+                description: OVN port group name
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

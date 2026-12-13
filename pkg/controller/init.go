@@ -487,7 +487,8 @@ func (c *Controller) InitIPAM() error {
 		} else {
 			ipamKey = util.NodeLspName(ip.Spec.PodName)
 		}
-		if _, _, _, err = c.ipam.GetStaticAddress(ipamKey, ip.Name, ip.Spec.IPAddress, &ip.Spec.MacAddress, ip.Spec.Subnet, true); err != nil {
+		v4, v6 := ipCRAddresses(ip)
+		if err = c.restoreIPAMAllocation(ipamKey, ip.Name, ip.Spec.Subnet, util.GetStringIP(v4, v6), ip.Spec.MacAddress); err != nil {
 			klog.Errorf("failed to init IPAM from IP CR %s: %v", ip.Name, err)
 		}
 	}
@@ -531,7 +532,7 @@ func (c *Controller) InitIPAM() error {
 					klog.Warningf("pod %s/%s has empty IP annotation for provider %s, skip IPAM init", pod.Namespace, podName, podNet.ProviderName)
 					continue
 				}
-				_, _, _, err := c.ipam.GetStaticAddress(key, portName, ip, &mac, podNet.Subnet.Name, true)
+				err := c.restoreIPAMAllocation(key, portName, podNet.Subnet.Name, ip, mac)
 				if err != nil {
 					klog.Errorf("failed to init pod %s.%s address %s: %v", podName, pod.Namespace, ip, err)
 				} else {
@@ -619,6 +620,15 @@ func (c *Controller) InitIPAM() error {
 
 	klog.Infof("take %.2f seconds to initialize IPAM", time.Since(start).Seconds())
 	return nil
+}
+
+func (c *Controller) restoreIPAMAllocation(owner, nic, subnet, address, mac string) error {
+	family := util.CheckProtocol(address)
+	if family == kubeovnv1.ProtocolDual {
+		family = ""
+	}
+	_, _, _, err := c.ipam.GetStaticAddressWithFamily(owner, nic, address, &mac, subnet, family, true)
+	return err
 }
 
 func (c *Controller) initDefaultProviderNetwork() error {

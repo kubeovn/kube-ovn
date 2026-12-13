@@ -140,7 +140,7 @@ func (c *Controller) planServiceScopedLoadBalancers(ctx *endpointSliceReconcileC
 					HealthChecks: make(map[string]map[string]string), LogicalSwitches: switches, LogicalRouters: routers,
 				}
 				if family == "" && (class == serviceLBInternalTraffic || owner.kind != serviceLBOwnerKind) {
-					ctx.loadBalancers.current[port.Protocol] = config.Name
+					ctx.loadBalancers[port.Protocol] = config.Name
 				}
 			}
 		}
@@ -188,7 +188,11 @@ func (c *Controller) serviceLoadBalancerParents(ctx *endpointSliceReconcileConte
 	return switches, routers, nil
 }
 
-func (c *Controller) planServiceEndpointVIP(ctx *endpointSliceReconcileContext, state *serviceEndpointVIPState) {
+func (c *Controller) planServiceEndpointVIP(ctx *endpointSliceReconcileContext, state *serviceEndpointVIPState) error {
+	candidates, err := c.serviceLBMigrationCandidates(ctx.service, state.port.Protocol, ctx.vpc, state.trafficClass)
+	if err != nil {
+		return err
+	}
 	plan := ctx.lbReconciliation
 	lb := plan.desired[state.lb]
 	if len(state.backends) != 0 || serviceRejectsEmptyBackends(ctx.service, state.trafficClass) {
@@ -202,9 +206,10 @@ func (c *Controller) planServiceEndpointVIP(ctx *endpointSliceReconcileContext, 
 			lb.HealthChecks[state.vip] = maps.Clone(state.externals)
 		}
 	}
-	for _, name := range c.serviceLBMigrationCandidates(ctx.service, state.port.Protocol, ctx.vpc, state.trafficClass) {
+	for _, name := range candidates {
 		plan.batch.VIPDeletions = append(plan.batch.VIPDeletions, ovs.TemplateVIPDeletion{LoadBalancer: name, VIP: state.vip})
 	}
+	return nil
 }
 
 func (plan *serviceLoadBalancerReconciliation) addTemplateState(prefix string, migrations []ovs.TemplateVIPMigration, desiredVIPs, variablesByChassis map[string]map[string]string) error {
@@ -243,7 +248,10 @@ func (c *Controller) commitServiceLoadBalancers(ctx *endpointSliceReconcileConte
 	for _, name := range slices.Sorted(maps.Keys(plan.desired)) {
 		plan.batch.LoadBalancers = append(plan.batch.LoadBalancers, *plan.desired[name])
 	}
-	regular, session := c.legacyVpcLoadBalancerNames(ctx.vpc)
+	regular, session, err := c.legacyVpcLoadBalancerNames(ctx.vpc)
+	if err != nil {
+		return err
+	}
 	for _, lbs := range []map[v1.Protocol]string{regular, session} {
 		plan.batch.DeleteEmptyLoadBalancers = append(plan.batch.DeleteEmptyLoadBalancers, slices.Collect(maps.Values(lbs))...)
 	}
@@ -267,10 +275,16 @@ func (c *Controller) deleteServiceLoadBalancerState(service *vpcService, service
 	regular := map[v1.Protocol]string{v1.ProtocolTCP: legacy.TCPLoadBalancer, v1.ProtocolUDP: legacy.UDPLoadBalancer, v1.ProtocolSCTP: legacy.SctpLoadBalancer}
 	session := map[v1.Protocol]string{v1.ProtocolTCP: legacy.TCPSessLoadBalancer, v1.ProtocolUDP: legacy.UDPSessLoadBalancer, v1.ProtocolSCTP: legacy.SctpSessLoadBalancer}
 	if vpc != nil {
-		regular, session = c.legacyVpcLoadBalancerNames(vpc)
+		var err error
+		regular, session, err = c.legacyVpcLoadBalancerNames(vpc)
+		if err != nil {
+			return err
+		}
 		for _, names := range []map[v1.Protocol]string{regular, session} {
 			plan.batch.DeleteEmptyLoadBalancers = append(plan.batch.DeleteEmptyLoadBalancers, slices.Collect(maps.Values(names))...)
 		}
+	} else if err := c.excludeDnatLoadBalancerNames(regular, session); err != nil {
+		return err
 	}
 	for _, ip := range getVipIps(service.Svc) {
 		if slices.ContainsFunc(services, func(svc *v1.Service) bool { return slices.Contains(util.ServiceClusterIPs(*svc), ip) }) {
@@ -309,7 +323,10 @@ func (c *Controller) deleteServiceScopedLoadBalancersWithLegacyVIPs(svc *v1.Serv
 			return fmt.Errorf("get vpc %s for legacy load balancer cleanup: %w", vpcName, err)
 		}
 		if err == nil {
-			regular, session := c.legacyVpcLoadBalancerNames(vpc)
+			regular, session, err := c.legacyVpcLoadBalancerNames(vpc)
+			if err != nil {
+				return err
+			}
 			for _, names := range []map[v1.Protocol]string{regular, session} {
 				plan.batch.DeleteEmptyLoadBalancers = append(plan.batch.DeleteEmptyLoadBalancers, slices.Collect(maps.Values(names))...)
 				for _, name := range names {

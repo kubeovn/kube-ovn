@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clienttesting "k8s.io/client-go/testing"
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 
@@ -62,6 +63,35 @@ func TestReconcileAnpDNSNameResolversUsesAllEgressRules(t *testing.T) {
 	require.Equal(t, "create", actions[0].GetVerb())
 	created := actions[0].(clienttesting.CreateAction).GetObject().(*kubeovnv1.DNSNameResolver)
 	require.Equal(t, kubeovnv1.DNSName("b.example"), created.Spec.Name)
+}
+
+func TestReconcileCnpDNSNameResolversWithStaleCache(t *testing.T) {
+	const name = "test-cnp"
+	// The cache still contains the wanted resolver after the old policy
+	// deleted it and has not observed an obsolete resolver created earlier.
+	wanted := &kubeovnv1.DNSNameResolver{
+		Name:   generateDNSNameResolverName(name, "wanted.example."),
+		Labels: map[string]string{adminNetworkPolicyKey: name},
+		Spec:   kubeovnv1.DNSNameResolverSpec{Name: "wanted.example."},
+	}
+	obsolete := &kubeovnv1.DNSNameResolver{
+		Name:   generateDNSNameResolverName(name, "old.example."),
+		Labels: map[string]string{adminNetworkPolicyKey: name},
+		Spec:   kubeovnv1.DNSNameResolverSpec{Name: "old.example."},
+	}
+	other := newTestDNSNameResolver()
+	c := newFakeDNSNameResolverController(t, false, wanted)
+	c.config.KubeOvnClient = kubeovnfake.NewSimpleClientset(obsolete, other)
+
+	require.NoError(t, c.reconcileDNSNameResolversForCNP(name, []string{string(wanted.Spec.Name)}))
+	resolvers := c.config.KubeOvnClient.KubeovnV1().DNSNameResolvers()
+	list, err := resolvers.List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	var names []string
+	for _, resolver := range list.Items {
+		names = append(names, resolver.Name)
+	}
+	require.ElementsMatch(t, []string{wanted.Name, other.Name}, names)
 }
 
 func Test_handleAddOrUpdateDNSNameResolver(t *testing.T) {
