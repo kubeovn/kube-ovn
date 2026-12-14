@@ -45,12 +45,6 @@ var _ = framework.SerialDescribe("[group:kubevirt] VM port garbage collection", 
 			util.LogicalSwitchAnnotation:                                subnetName,
 			fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider): subnetName,
 		}
-		ginkgo.DeferCleanup(func() {
-			vms.DeleteSync(vmName)
-			for _, port := range []string{primaryPort, attachmentPort} {
-				framework.ExpectNoError(ips.WaitToDisappear(port, time.Second, gcTimeout))
-			}
-		})
 		vms.CreateSync(vm)
 		launcher := getVMPod(pods, vmName)
 		primaryIP, attachmentIP := ips.Get(primaryPort), ips.Get(attachmentPort)
@@ -67,6 +61,12 @@ var _ = framework.SerialDescribe("[group:kubevirt] VM port garbage collection", 
 		// Roll out after the launcher disappears, with both NICs still in the VM template.
 		// The new controller can restore both allocations without a pending Pod deletion.
 		shortenControllerGCInterval(f)
+		ginkgo.DeferCleanup(func() {
+			vms.DeleteSync(vmName)
+			for _, port := range []string{primaryPort, attachmentPort} {
+				framework.ExpectNoError(ips.WaitToDisappear(port, time.Second, gcTimeout))
+			}
+		})
 		primaryUUID := vmPortUUID(primaryPort)
 		framework.ExpectNotEmpty(primaryUUID)
 		framework.ExpectNotEmpty(vmPortUUID(attachmentPort))
