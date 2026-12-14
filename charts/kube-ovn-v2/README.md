@@ -1632,6 +1632,7 @@ false
   "enableGwNftableServiceClusterIp": false,
   "enableHardwareOffload": false,
   "enableHostTunnelSrc": false,
+  "enableKubectlKoAgent": true,
   "enableKeepVmIps": true,
   "enableLiveMigrationOptimization": true,
   "enableLoadbalancer": true,
@@ -1695,6 +1696,15 @@ false
 </pre>
 </td>
 			<td>Allow a /32 address to be selected as the tunnel source (required on clouds that assign /32 to the host interface)</td>
+		</tr>
+		<tr>
+			<td>features.enableKubectlKoAgent</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Enable the kubectl-ko node agent used by the kubectl-ko diagnostics commands.</td>
 		</tr>
 		<tr>
 			<td>features.enableKeepVmIps</td>

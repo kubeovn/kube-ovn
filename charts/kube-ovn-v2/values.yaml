@@ -276,6 +276,9 @@ features:
   # -- Enable NOTRACK for overlay tunnel traffic to avoid connection tracking overhead
   # @section -- Opt-in/out Features
   enableTunnelNotrack: true
+  # -- Enable the kubectl-ko node agent used by the kubectl-ko diagnostics commands.
+  # @section -- Opt-in/out Features
+  enableKubectlKoAgent: true
 
   ENABLE_BIND_LOCAL_IP: true
   LS_DNAT_MOD_DL_DST: true

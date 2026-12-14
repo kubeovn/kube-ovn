@@ -94,6 +94,7 @@ ENABLE_TUNNEL_NOTRACK=${ENABLE_TUNNEL_NOTRACK:-true}
 OVSDB_CON_TIMEOUT=${OVSDB_CON_TIMEOUT:-3}
 OVSDB_INACTIVITY_TIMEOUT=${OVSDB_INACTIVITY_TIMEOUT:-10}
 ENABLE_LIVE_MIGRATION_OPTIMIZE=${ENABLE_LIVE_MIGRATION_OPTIMIZE:-true}
+ENABLE_KUBECTL_KO_AGENT=${ENABLE_KUBECTL_KO_AGENT:-true}
 LEADER_ELECT_LEASE_DURATION=${LEADER_ELECT_LEASE_DURATION:-30s}
 LEADER_ELECT_RENEW_DEADLINE=${LEADER_ELECT_RENEW_DEADLINE:-20s}
 LEADER_ELECT_RETRY_PERIOD=${LEADER_ELECT_RETRY_PERIOD:-6s}
@@ -10875,6 +10876,8 @@ kubectl wait pod --for=condition=Ready -l app=kube-ovn-pinger -n kube-system --t
 echo "-------------------------------"
 echo ""
 
+if [[ "$ENABLE_KUBECTL_KO_AGENT" == "true" ]]; then
+
 # Node operations use an independent agent, including install-time diagnostics.
 cat <<EOF > kubectl-ko-node-agent.yaml
 apiVersion: apps/v1
@@ -10995,6 +10998,9 @@ chmod +x /usr/local/bin/kubectl-ko
 # show pod status in kube-system namespace before diagnose
 kubectl get pod -n kube-system -o wide
 kubectl ko diagnose cluster
+else
+  echo "kubectl-ko node agent is disabled"
+fi
 
 echo "-------------------------------"
 echo "
