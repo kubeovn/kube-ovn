@@ -13,6 +13,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
+
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
 
 func TestDiagnoseLoadBalancers(t *testing.T) {
@@ -43,6 +45,12 @@ func TestDiagnoseLoadBalancers(t *testing.T) {
 	dynamic := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
 	require.NoError(t, dynamic.Tracker().Add(vpc))
 	require.NoError(t, dynamic.Tracker().Create(schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "switch-lb-rules"}, rule, ""))
+	dnat := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubeovn.io/v1", "kind": "OvnDnatRule", "metadata": map[string]any{"name": "custom-tcp", "uid": "dnat-uid"},
+		"spec":   map[string]any{"externalPort": "80", "protocol": "tcp"},
+		"status": map[string]any{"v4Eip": "10.96.0.11", "externalPort": "80", "protocol": "tcp", "ready": true},
+	}}
+	require.NoError(t, dynamic.Tracker().Create(schema.GroupVersionResource{Group: "kubeovn.io", Version: "v1", Resource: "ovn-dnat-rules"}, dnat, ""))
 	client.Dynamic = dynamic
 	responses := map[string]string{
 		"Load_Balancer": `{"headings":["_uuid","name","protocol","vips","ip_port_mappings","external_ids","options"],"data":[
@@ -75,7 +83,9 @@ func TestDiagnoseLoadBalancers(t *testing.T) {
 	require.Empty(t, legacy.Owners)
 	require.Equal(t, []loadBalancerOwner{{Kind: lbOwnerService, Namespace: "default", Name: "web", UID: "web-uid"}},
 		legacy.VIPOwnership["10.96.0.10:80"].Candidates)
-	require.True(t, legacy.VIPOwnership["10.96.0.11:80"].Orphan)
+	require.False(t, legacy.VIPOwnership["10.96.0.11:80"].Orphan)
+	require.Equal(t, []loadBalancerOwner{{Kind: lbOwnerDnat, Name: "custom-tcp", UID: "dnat-uid"}}, legacy.VIPOwnership["10.96.0.11:80"].Candidates)
+	require.True(t, legacy.MixedOwnership)
 	require.Equal(t, []loadBalancerOwner{{Kind: "switchlbrule", Name: "rule", UID: "rule-uid"}}, inventory[1].Owners)
 	require.Equal(t, []string{"Logical_Router:blue"}, inventory[1].Attachments)
 	require.Len(t, executor.calls, 4)
@@ -83,7 +93,7 @@ func TestDiagnoseLoadBalancers(t *testing.T) {
 
 func TestLegacyLoadBalancerVIPCandidates(t *testing.T) {
 	objects := &loadBalancerObjects{
-		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[serviceVIP][]serviceVIPOwner), defaultVPC: "red",
+		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[loadBalancerVIPKey][]serviceVIPOwner), defaultVPC: "red",
 	}
 	for _, entry := range []struct {
 		name, vpc string
@@ -130,7 +140,7 @@ func TestLegacyLoadBalancerVIPCandidates(t *testing.T) {
 
 func TestSwitchRuleVIPCandidatesSplitDualStackAnnotation(t *testing.T) {
 	objects := &loadBalancerObjects{
-		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[serviceVIP][]serviceVIPOwner),
+		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[loadBalancerVIPKey][]serviceVIPOwner),
 		defaultVPC: "ovn-cluster",
 	}
 	objects.indexService(&corev1.Service{
@@ -182,4 +192,58 @@ func TestLoadBalancerStoredOwner(t *testing.T) {
 	objects.correlate(foreign)
 	require.False(t, foreign.LegacyShared)
 	require.False(t, foreign.Orphan)
+}
+
+func TestLegacyDnatLoadBalancerVIPCandidates(t *testing.T) {
+	const name = "vpc-blue-tcp-load"
+	owner := loadBalancerOwner{Kind: lbOwnerDnat, Name: name, UID: "dnat-uid"}
+	objects := &loadBalancerObjects{
+		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[loadBalancerVIPKey][]serviceVIPOwner),
+		defaultVPC: "blue", dnatByName: make(map[string]dnatVIPs),
+	}
+	objects.indexService(&corev1.Service{
+		Name: "web", Namespace: "default", UID: "service-uid",
+		Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10", Ports: []corev1.ServicePort{{Port: 80}}},
+	})
+	dnat := &kubeovnv1.OvnDnatRule{
+		Name: name, UID: "dnat-uid",
+		Spec:   kubeovnv1.OvnDnatRuleSpec{ExternalPort: "80", Protocol: "tcp"},
+		Status: kubeovnv1.OvnDnatRuleStatus{V4Eip: "10.96.0.10", V6Eip: "2001:db8::10", ExternalPort: "80", Protocol: "tcp", Ready: true},
+	}
+	objects.indexDnat(dnat, owner)
+	vips := map[string]string{"10.96.0.10:80": "", "[2001:0db8::10]:80": "", "10.96.0.11:80": ""}
+	lb := &loadBalancerInventory{Name: name, Protocol: "tcp", VIPs: vips}
+	objects.correlate(lb)
+	require.True(t, lb.LegacyShared)
+	require.True(t, lb.MixedOwnership)
+	require.True(t, lb.Ambiguous)
+	require.False(t, lb.Orphan)
+	require.Nil(t, lb.UnresolvedDNAT)
+	require.Len(t, lb.VIPOwnership["10.96.0.10:80"].Candidates, 2)
+	require.True(t, lb.VIPOwnership["10.96.0.10:80"].Ambiguous)
+	require.Equal(t, []loadBalancerOwner{owner}, lb.VIPOwnership["[2001:0db8::10]:80"].Candidates)
+	require.True(t, lb.VIPOwnership["10.96.0.11:80"].Orphan)
+
+	// Unrecorded or changing status must preserve uncertainty.
+	dnat.Status.Ready = false
+	dnat.Status.V4Eip, dnat.Status.V6Eip = "", ""
+	objects.indexDnat(dnat, owner)
+	lb = &loadBalancerInventory{Name: name, Protocol: "tcp", VIPs: vips}
+	objects.correlate(lb)
+	require.Equal(t, &owner, lb.UnresolvedDNAT)
+	require.True(t, lb.VIPOwnership["10.96.0.11:80"].Unknown)
+	require.False(t, lb.VIPOwnership["10.96.0.11:80"].Orphan)
+	require.False(t, lb.Orphan)
+
+	// A historical per-DNAT LB need not have a VPC shared name.
+	dnat.Name = "legacy-dnat"
+	dnat.Status = kubeovnv1.OvnDnatRuleStatus{V6Eip: "2001:db8::10", ExternalPort: "80", Protocol: "tcp", Ready: true}
+	owner.Name = dnat.Name
+	objects.indexDnat(dnat, owner)
+	lb = &loadBalancerInventory{Name: dnat.Name, Protocol: "tcp", VIPs: vips}
+	objects.correlate(lb)
+	require.False(t, lb.LegacyShared)
+	require.False(t, lb.Orphan)
+	require.Equal(t, []loadBalancerOwner{owner}, lb.VIPOwnership["[2001:0db8::10]:80"].Candidates)
+	require.True(t, lb.VIPOwnership["10.96.0.10:80"].Orphan)
 }

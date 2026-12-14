@@ -302,9 +302,15 @@ logical switch and router attachments, including attachments through load
 balancer groups. `owners` identifies Kubernetes objects matched by stored
 owner kind, name, and UID. For legacy shared load balancers, each entry in
 `vipOwnership` reports Service `candidates` matched by IP, port, protocol, and
-VPC. A VIP is `ambiguous` when several Services match and `orphan` when none
-match. A legacy row is `orphan` when none of its VIPs has a candidate.
-`invalidOwner` identifies incomplete or unsupported owner identity metadata.
+VPC. It also reports candidates from a same-name OvnDnatRule using its recorded
+EIP, external port, and protocol, including unowned per-DNAT rows. `mixedOwnership`
+indicates that both a Service and a DNAT rule match VIPs on the same legacy row.
+A VIP is `ambiguous` when several objects match and `orphan` when none match.
+If a same-name DNAT rule has incomplete status, `unresolvedDNAT` identifies the
+rule and `unknown` marks VIPs whose ownership cannot be resolved. A row with
+an existing same-name DNAT rule is preserved in the inventory as a potential
+match even if none of its VIPs currently matches. `invalidOwner` identifies
+incomplete or unsupported owner identity metadata.
 
 The separator belongs to the plugin and is removed exactly once. Every argument
 after it, including another `--`, `--help`, `--timeout`, `-n`, `-c`, whitespace or
