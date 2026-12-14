@@ -145,6 +145,8 @@ func:
   OVSDB_CON_TIMEOUT: 3
   OVSDB_INACTIVITY_TIMEOUT: 10
   ENABLE_LIVE_MIGRATION_OPTIMIZE: true
+  # Enable the kubectl-ko node agent used by the kubectl-ko diagnostics commands.
+  ENABLE_KUBECTL_KO_AGENT: true
 
 # Experimental OVN ACL sampling for NetworkPolicy events.
 aclSampling:

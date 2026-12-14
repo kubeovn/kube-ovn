@@ -1,3 +1,4 @@
+{{- if .Values.features.enableKubectlKoAgent }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -101,3 +102,4 @@ spec:
           hostPath:
             path: /proc
             type: Directory
+{{- end }}
