@@ -136,13 +136,9 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		clientSecondaryIPs := splitIPsByProtocol(clientPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
 
 		primaryIP, primaryProtocol := pickIPForClient(primaryIPs, clientPrimaryIPs, ipFamily)
-		if primaryIP == "" {
-			ginkgo.Skip("no primary IP matching client protocol")
-		}
+		framework.ExpectNotEmpty(primaryIP, "server and client pods must have primary IPs of a common protocol")
 		secondaryIP, secondaryProtocol := pickIPForClient(secondaryIPs, clientSecondaryIPs, ipFamily)
-		if secondaryIP == "" {
-			ginkgo.Skip("no secondary IP matching client provider protocol")
-		}
+		framework.ExpectNotEmpty(secondaryIP, "server and client pods must have %s IPs of a common protocol", provider)
 
 		checks := []struct {
 			name, ip, protocol string
@@ -247,36 +243,10 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		_ = netpolClient.Create(netpol)
 
 		serverIPs := podIPsByProtocol(serverPod)
-		if len(serverIPs) == 0 {
-			ginkgo.Skip("no server IPs found")
-		}
-
-		for protocol, serverIP := range serverIPs {
-			if serverIP == "" {
-				continue
-			}
-			clusterIP := serviceClusterIPByProtocol(svc, protocol)
-			asName := policyAddressSetName(netpolName, namespaceName, "egress", protocol, 0)
-
-			ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
-			framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-				addresses, err := getAddressSetAddresses(asName)
-				if err != nil {
-					return false, err
-				}
-				return slices.Contains(addresses, serverIP), nil
-			}, "")
-
-			addresses, err := getAddressSetAddresses(asName)
-			framework.ExpectNoError(err)
-			framework.ExpectContainElement(addresses, serverIP)
-			if clusterIP != "" {
-				framework.ExpectNotContainElement(addresses, clusterIP)
-			}
-		}
+		expectEgressAddressSetPodIPsOnly(netpolName, namespaceName, serverIPs, svc)
 	})
 
-	framework.ConformanceIt("should include Service ClusterIP for default VPC provider", func() {
+	framework.ConformanceIt("should not include Service ClusterIP for default VPC provider", func() {
 		ginkgo.By("Creating server pod " + serverPodName)
 		serverLabels := map[string]string{"app": "server"}
 		port := 8080
@@ -316,32 +286,9 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		_ = netpolClient.Create(netpol)
 
 		serverIPs := podIPsByProtocol(serverPod)
-		if len(serverIPs) == 0 {
-			ginkgo.Skip("no server IPs found")
-		}
-
-		for protocol, serverIP := range serverIPs {
-			clusterIP := serviceClusterIPByProtocol(svc, protocol)
-			asName := policyAddressSetName(netpolName, namespaceName, "egress", protocol, 0)
-
-			ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
-			framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-				addresses, err := getAddressSetAddresses(asName)
-				if err != nil {
-					return false, err
-				}
-				return slices.Contains(addresses, serverIP), nil
-			}, "")
-
-			addresses, err := getAddressSetAddresses(asName)
-			framework.ExpectNoError(err)
-			framework.ExpectContainElement(addresses, serverIP)
-			if clusterIP != "" {
-				framework.ExpectContainElement(addresses, clusterIP)
-			}
-		}
+		expectEgressAddressSetPodIPsOnly(netpolName, namespaceName, serverIPs, svc)
 	})
-	framework.ConformanceIt("should include Service ClusterIP for default VPC provider with multus default network", func() {
+	framework.ConformanceIt("should not include Service ClusterIP for default VPC provider with multus default network", func() {
 		provider := fmt.Sprintf("%s.%s.%s", nadName, namespaceName, util.OvnProvider)
 
 		ginkgo.By("Creating network attachment definition " + nadName)
@@ -396,32 +343,36 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		_ = netpolClient.Create(netpol)
 
 		providerIPs := splitIPsByProtocol(serverPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
-		if len(providerIPs) == 0 {
-			ginkgo.Skip("no provider IPs found")
-		}
-
-		for protocol, providerIP := range providerIPs {
-			clusterIP := serviceClusterIPByProtocol(svc, protocol)
-			asName := policyAddressSetName(netpolName, namespaceName, "egress", protocol, 0)
-
-			ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
-			framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-				addresses, err := getAddressSetAddresses(asName)
-				if err != nil {
-					return false, err
-				}
-				return slices.Contains(addresses, providerIP), nil
-			}, "")
-
-			addresses, err := getAddressSetAddresses(asName)
-			framework.ExpectNoError(err)
-			framework.ExpectContainElement(addresses, providerIP)
-			if clusterIP != "" {
-				framework.ExpectContainElement(addresses, clusterIP)
-			}
-		}
+		expectEgressAddressSetPodIPsOnly(netpolName, namespaceName, providerIPs, svc)
 	})
 })
+
+// expectEgressAddressSetPodIPsOnly waits until the policy's first egress allow
+// address set of each protocol contains the selected pod IP, then checks that
+// it does not contain the Service ClusterIP. Egress ACLs are evaluated after
+// load balancing, so the address set only needs the backend pod IPs.
+func expectEgressAddressSetPodIPsOnly(netpolName, namespace string, podIPs map[string]string, svc *corev1.Service) {
+	ginkgo.GinkgoHelper()
+	framework.ExpectNotEmpty(podIPs, "selected pod has no IPs")
+	for protocol, podIP := range podIPs {
+		asName := policyAddressSetName(netpolName, namespace, "egress", protocol, 0)
+		ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
+		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+			addresses, err := getAddressSetAddresses(asName)
+			if err != nil {
+				return false, err
+			}
+			return slices.Contains(addresses, podIP), nil
+		}, "")
+
+		addresses, err := getAddressSetAddresses(asName)
+		framework.ExpectNoError(err)
+		framework.ExpectContainElement(addresses, podIP)
+		if clusterIP := serviceClusterIPByProtocol(svc, protocol); clusterIP != "" {
+			framework.ExpectNotContainElement(addresses, clusterIP)
+		}
+	}
+}
 
 func splitIPsByProtocol(ipStr string) map[string]string {
 	ips := map[string]string{}
