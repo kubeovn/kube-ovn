@@ -27,7 +27,7 @@ func isMultusInstalled(f *framework.Framework) bool {
 	return err == nil
 }
 
-var _ = framework.SerialDescribe("[group:network-policy]", func() {
+var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 	f := framework.NewDefaultFramework("multi-network-policy")
 
 	var podClient *framework.PodClient
@@ -96,7 +96,12 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		}
 	})
 
-	framework.ConformanceIt("should scope network policy to selected provider", func() {
+	// checkProviderScopedIngress creates server/client pods attached to both the
+	// default network and a secondary NAD, applies a deny-all ingress policy
+	// carrying the given network_policy_for annotation (rendered with
+	// fmt.Sprintf(policyFor, namespace, nad)), and verifies reachability of the
+	// server on each network.
+	checkProviderScopedIngress := func(policyFor string, primaryReachable, secondaryReachable bool) {
 		provider := fmt.Sprintf("%s.%s.%s", nadName, namespaceName, util.OvnProvider)
 
 		ginkgo.By("Creating VPC " + vpcName)
@@ -125,11 +130,33 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		clientPod := framework.MakePod(namespaceName, clientPodName, clientLabels, annotations, f.KubeOVNImage, clientCmd, nil)
 		clientPod = podClient.CreateSync(clientPod)
 
+		secondaryIPs := splitIPsByProtocol(serverPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
+		primaryIPs := podIPsByProtocol(serverPod)
+		clientPrimaryIPs := podIPsByProtocol(clientPod)
+		clientSecondaryIPs := splitIPsByProtocol(clientPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
+
+		primaryIP, primaryProtocol := pickIPForClient(primaryIPs, clientPrimaryIPs, ipFamily)
+		framework.ExpectNotEmpty(primaryIP, "server and client pods must have primary IPs of a common protocol")
+		secondaryIP, secondaryProtocol := pickIPForClient(secondaryIPs, clientSecondaryIPs, ipFamily)
+		framework.ExpectNotEmpty(secondaryIP, "server and client pods must have %s IPs of a common protocol", provider)
+
+		checks := []struct {
+			name, ip, protocol string
+			reachable          bool
+		}{
+			{"primary", primaryIP, primaryProtocol, primaryReachable},
+			{"secondary", secondaryIP, secondaryProtocol, secondaryReachable},
+		}
+		for _, c := range checks {
+			ginkgo.By(fmt.Sprintf("Establishing %s IP connectivity from client pod via %s before applying the policy", c.name, c.protocol))
+			waitForCurlResult(f, namespaceName, clientPod.Name, c.ip, port, true)
+		}
+
 		ginkgo.By("Creating network policy " + netpolName)
 		netpol := &netv1.NetworkPolicy{
 			Name: netpolName,
 			Annotations: map[string]string{
-				util.NetworkPolicyForAnnotation: fmt.Sprintf("%s/%s", namespaceName, nadName),
+				util.NetworkPolicyForAnnotation: fmt.Sprintf(policyFor, namespaceName, nadName),
 			},
 			Spec: netv1.NetworkPolicySpec{
 				PodSelector: metav1.LabelSelector{MatchLabels: serverLabels},
@@ -139,33 +166,31 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		}
 		_ = netpolClient.Create(netpol)
 
-		secondaryIPs := splitIPsByProtocol(serverPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
-		primaryIPs := podIPsByProtocol(serverPod)
-		clientPrimaryIPs := podIPsByProtocol(clientPod)
-		clientSecondaryIPs := splitIPsByProtocol(clientPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
-
-		primaryIP, primaryProtocol := pickIPForClient(primaryIPs, clientPrimaryIPs, ipFamily)
-		if primaryIP == "" {
-			ginkgo.Skip("no primary IP matching client protocol")
+		// Check isolated paths first: they only pass once the policy is
+		// enforced, so the reachable paths are then verified under the policy.
+		for _, reachable := range []bool{false, true} {
+			for _, c := range checks {
+				if c.reachable != reachable {
+					continue
+				}
+				ginkgo.By(fmt.Sprintf("Checking %s IP reachable=%v from client pod via %s", c.name, c.reachable, c.protocol))
+				waitForCurlResult(f, namespaceName, clientPod.Name, c.ip, port, c.reachable)
+			}
 		}
-		secondaryIP, secondaryProtocol := pickIPForClient(secondaryIPs, clientSecondaryIPs, ipFamily)
-		if secondaryIP == "" {
-			ginkgo.Skip("no secondary IP matching client provider protocol")
-		}
+	}
 
-		cmd := "curl -q -s --connect-timeout 2 --max-time 2 " + net.JoinHostPort(primaryIP, port)
-		ginkgo.By(fmt.Sprintf("Checking primary IP connectivity from client pod via %s", primaryProtocol))
-		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			_, _, err := framework.ExecShellInPod(context.Background(), f, namespaceName, clientPod.Name, cmd)
-			return err == nil, nil
-		}, "")
+	framework.ConformanceIt("should scope network policy to selected provider", func() {
+		checkProviderScopedIngress("%s/%s", true, false)
+	})
 
-		cmd = "curl -q -s --connect-timeout 2 --max-time 2 " + net.JoinHostPort(secondaryIP, port)
-		ginkgo.By(fmt.Sprintf("Checking secondary IP connectivity from client pod via %s", secondaryProtocol))
-		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			_, _, err := framework.ExecShellInPod(context.Background(), f, namespaceName, clientPod.Name, cmd)
-			return err != nil, nil
-		}, "")
+	framework.ConformanceIt("should exclude denied provider from network policy", func() {
+		f.SkipVersionPriorTo(1, 18, "network_policy_for deny syntax is supported from v1.18")
+		checkProviderScopedIngress("!%s/%s", false, true)
+	})
+
+	framework.ConformanceIt("should exclude denied provider from network policy with allow list", func() {
+		f.SkipVersionPriorTo(1, 18, "network_policy_for deny syntax is supported from v1.18")
+		checkProviderScopedIngress("ovn,%[1]s/%[2]s,!%[1]s/%[2]s", false, true)
 	})
 
 	framework.ConformanceIt("should not include Service ClusterIP for custom VPC default provider", func() {
@@ -218,36 +243,10 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		_ = netpolClient.Create(netpol)
 
 		serverIPs := podIPsByProtocol(serverPod)
-		if len(serverIPs) == 0 {
-			ginkgo.Skip("no server IPs found")
-		}
-
-		for protocol, serverIP := range serverIPs {
-			if serverIP == "" {
-				continue
-			}
-			clusterIP := serviceClusterIPByProtocol(svc, protocol)
-			asName := policyAddressSetName(netpolName, namespaceName, "egress", protocol, 0)
-
-			ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
-			framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-				addresses, err := getAddressSetAddresses(asName)
-				if err != nil {
-					return false, err
-				}
-				return slices.Contains(addresses, serverIP), nil
-			}, "")
-
-			addresses, err := getAddressSetAddresses(asName)
-			framework.ExpectNoError(err)
-			framework.ExpectContainElement(addresses, serverIP)
-			if clusterIP != "" {
-				framework.ExpectNotContainElement(addresses, clusterIP)
-			}
-		}
+		expectEgressAddressSetPodIPsOnly(netpolName, namespaceName, serverIPs, svc)
 	})
 
-	framework.ConformanceIt("should include Service ClusterIP for default VPC provider", func() {
+	framework.ConformanceIt("should not include Service ClusterIP for default VPC provider", func() {
 		ginkgo.By("Creating server pod " + serverPodName)
 		serverLabels := map[string]string{"app": "server"}
 		port := 8080
@@ -287,32 +286,9 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		_ = netpolClient.Create(netpol)
 
 		serverIPs := podIPsByProtocol(serverPod)
-		if len(serverIPs) == 0 {
-			ginkgo.Skip("no server IPs found")
-		}
-
-		for protocol, serverIP := range serverIPs {
-			clusterIP := serviceClusterIPByProtocol(svc, protocol)
-			asName := policyAddressSetName(netpolName, namespaceName, "egress", protocol, 0)
-
-			ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
-			framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-				addresses, err := getAddressSetAddresses(asName)
-				if err != nil {
-					return false, err
-				}
-				return slices.Contains(addresses, serverIP), nil
-			}, "")
-
-			addresses, err := getAddressSetAddresses(asName)
-			framework.ExpectNoError(err)
-			framework.ExpectContainElement(addresses, serverIP)
-			if clusterIP != "" {
-				framework.ExpectContainElement(addresses, clusterIP)
-			}
-		}
+		expectEgressAddressSetPodIPsOnly(netpolName, namespaceName, serverIPs, svc)
 	})
-	framework.ConformanceIt("should include Service ClusterIP for default VPC provider with multus default network", func() {
+	framework.ConformanceIt("should not include Service ClusterIP for default VPC provider with multus default network", func() {
 		provider := fmt.Sprintf("%s.%s.%s", nadName, namespaceName, util.OvnProvider)
 
 		ginkgo.By("Creating network attachment definition " + nadName)
@@ -367,32 +343,36 @@ var _ = framework.SerialDescribe("[group:network-policy]", func() {
 		_ = netpolClient.Create(netpol)
 
 		providerIPs := splitIPsByProtocol(serverPod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)])
-		if len(providerIPs) == 0 {
-			ginkgo.Skip("no provider IPs found")
-		}
-
-		for protocol, providerIP := range providerIPs {
-			clusterIP := serviceClusterIPByProtocol(svc, protocol)
-			asName := policyAddressSetName(netpolName, namespaceName, "egress", protocol, 0)
-
-			ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
-			framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-				addresses, err := getAddressSetAddresses(asName)
-				if err != nil {
-					return false, err
-				}
-				return slices.Contains(addresses, providerIP), nil
-			}, "")
-
-			addresses, err := getAddressSetAddresses(asName)
-			framework.ExpectNoError(err)
-			framework.ExpectContainElement(addresses, providerIP)
-			if clusterIP != "" {
-				framework.ExpectContainElement(addresses, clusterIP)
-			}
-		}
+		expectEgressAddressSetPodIPsOnly(netpolName, namespaceName, providerIPs, svc)
 	})
 })
+
+// expectEgressAddressSetPodIPsOnly waits until the policy's first egress allow
+// address set of each protocol contains the selected pod IP, then checks that
+// it does not contain the Service ClusterIP. Egress ACLs are evaluated after
+// load balancing, so the address set only needs the backend pod IPs.
+func expectEgressAddressSetPodIPsOnly(netpolName, namespace string, podIPs map[string]string, svc *corev1.Service) {
+	ginkgo.GinkgoHelper()
+	framework.ExpectNotEmpty(podIPs, "selected pod has no IPs")
+	for protocol, podIP := range podIPs {
+		asName := policyAddressSetName(netpolName, namespace, "egress", protocol, 0)
+		ginkgo.By(fmt.Sprintf("Checking address set %s for protocol %s", asName, protocol))
+		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+			addresses, err := getAddressSetAddresses(asName)
+			if err != nil {
+				return false, err
+			}
+			return slices.Contains(addresses, podIP), nil
+		}, "")
+
+		addresses, err := getAddressSetAddresses(asName)
+		framework.ExpectNoError(err)
+		framework.ExpectContainElement(addresses, podIP)
+		if clusterIP := serviceClusterIPByProtocol(svc, protocol); clusterIP != "" {
+			framework.ExpectNotContainElement(addresses, clusterIP)
+		}
+	}
+}
 
 func splitIPsByProtocol(ipStr string) map[string]string {
 	ips := map[string]string{}
@@ -473,4 +453,43 @@ func getAddressSetAddresses(asName string) ([]string, error) {
 		}
 	}
 	return addresses, nil
+}
+
+// curlExitTimeout is the curl exit code for "operation timed out", which is
+// what a client observes when an ACL silently drops its packets.
+const curlExitTimeout = 28
+
+// curlExitCode runs curl against ip:port from the given pod and returns curl's
+// exit code. The shell always exits 0, so a returned error means the command
+// could not be executed in the pod, never that the target was unreachable.
+func curlExitCode(f *framework.Framework, namespace, pod, ip, port string) (int, error) {
+	cmd := fmt.Sprintf("curl -q -s -o /dev/null --connect-timeout 2 --max-time 2 %s; echo $?", net.JoinHostPort(ip, port))
+	stdout, _, err := framework.ExecShellInPod(context.Background(), f, namespace, pod, cmd)
+	if err != nil {
+		return -1, err
+	}
+	return strconv.Atoi(strings.TrimSpace(stdout))
+}
+
+// waitForCurlResult waits until ip:port is reachable from the pod (curl exits
+// 0) or, when reachable is false, until the connection times out. Exec
+// failures and other curl errors such as "connection refused" are retried and
+// never counted as isolation.
+func waitForCurlResult(f *framework.Framework, namespace, pod, ip, port string, reachable bool) {
+	ginkgo.GinkgoHelper()
+	want := 0
+	if !reachable {
+		want = curlExitTimeout
+	}
+	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+		code, err := curlExitCode(f, namespace, pod, ip, port)
+		if err != nil {
+			framework.Logf("exec curl in pod %s/%s failed, retrying: %v", namespace, pod, err)
+			return false, nil
+		}
+		if code != want {
+			framework.Logf("curl %s from pod %s/%s exited with %d, want %d", net.JoinHostPort(ip, port), namespace, pod, code, want)
+		}
+		return code == want, nil
+	}, fmt.Sprintf("curl %s to exit with %d", net.JoinHostPort(ip, port), want))
 }

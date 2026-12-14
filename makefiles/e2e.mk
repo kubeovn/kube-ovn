@@ -203,6 +203,16 @@ kube-ovn-multus-conformance-e2e:
 	$(GINKGO_E2E_RUN_PARALLEL) --timeout=10m \
 		--focus=CNI:Kube-OVN ./test/e2e/multus/multus.test -- $(TEST_BIN_ARGS)
 
+.PHONY: kube-ovn-multi-network-policy-e2e
+kube-ovn-multi-network-policy-e2e:
+	$(call kind_load_image,kube-ovn,$(AGNHOST_IMAGE),1)
+	$(GINKGO_E2E_BUILD) ./test/e2e/kube-ovn
+	E2E_BRANCH=$(E2E_BRANCH) \
+	E2E_IP_FAMILY=$(E2E_IP_FAMILY) \
+	E2E_NETWORK_MODE=$(E2E_NETWORK_MODE) \
+	$(GINKGO_E2E_RUN) --timeout=20m \
+		--focus="\[group:multi-network-policy\]" ./test/e2e/kube-ovn/kube-ovn.test -- $(TEST_BIN_ARGS)
+
 .PHONY: kube-ovn-non-primary-cni-e2e
 kube-ovn-non-primary-cni-e2e:
 	$(GINKGO_E2E_BUILD) ./test/e2e/non-primary-cni
