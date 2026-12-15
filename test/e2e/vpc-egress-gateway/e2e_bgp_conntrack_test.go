@@ -3,6 +3,7 @@ package multus
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 	"github.com/kubeovn/kube-ovn/test/e2e/framework"
 )
+
+const vegHTTPServerPort = "8080"
 
 func verifyBGPReturnPaths(f *framework.Framework, peerName string, prefixes, nextHops []string) {
 	ginkgo.GinkgoHelper()
@@ -69,15 +72,20 @@ router bgp %d
 	framework.ExpectNoError(err, "starting the external FRR peer")
 }
 
-func verifySharedSNATFlowTracking(f *framework.Framework, subnet string, sharedVIPs, peerIPs []string, gateways []corev1.Pod) {
-	ginkgo.GinkgoHelper()
-	ginkgo.By("Verifying that both replicas synchronize the shared VIP SNAT mapping")
-	target := framework.MakePod(f.Namespace.Name, "snat-target-"+framework.RandomSuffix(), nil,
-		map[string]string{util.LogicalSwitchAnnotation: subnet}, framework.AgnhostImage, nil, []string{"pause"})
-	target = f.PodClient().CreateSync(target)
-	ginkgo.DeferCleanup(f.PodClient().DeleteSync, target.Name)
+func addHTTPServerToPod(pod *corev1.Pod, port string) {
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+		Name:            "http-server",
+		Image:           framework.AgnhostImage,
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Command:         []string{"netexec"},
+		Args:            []string{"--http-port=" + port},
+	})
+}
 
-	for _, destination := range peerIPs {
+func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, serverIPs []string, gateways []corev1.Pod) {
+	ginkgo.GinkgoHelper()
+	ginkgo.By("Verifying Pod-to-server traffic through an ActiveActive gateway while each replica records its shared SNAT entry")
+	for _, destination := range serverIPs {
 		protocol := util.CheckProtocol(destination)
 		vip := ""
 		for _, candidate := range sharedVIPs {
@@ -89,11 +97,15 @@ func verifySharedSNATFlowTracking(f *framework.Framework, subnet string, sharedV
 		if vip == "" {
 			continue
 		}
+		url := "http://" + net.JoinHostPort(destination, vegHTTPServerPort) + "/clientip"
 		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
-			_, stderr, err := framework.ExecShellInContainer(f, f.Namespace.Name, target.Name, "container",
-				"ping -c 1 -W 2 "+destination+" >/dev/null")
+			output, _, err := framework.KubectlExec(f.Namespace.Name, client, "curl", "-fsS", "--max-time", "5", url)
 			if err != nil {
-				framework.Logf("ping %s from VPC Pod: %v: %s", destination, err, stderr)
+				framework.Logf("GET %s from VPC Pod: %v", url, err)
+				return false, nil
+			}
+			if !strings.Contains(string(output), vip) {
+				framework.Logf("server %s returned %q, expected the shared VIP %s as the request source", destination, output, vip)
 				return false, nil
 			}
 			for _, gateway := range gateways {
@@ -108,7 +120,7 @@ func verifySharedSNATFlowTracking(f *framework.Framework, subnet string, sharedV
 				}
 			}
 			return true, nil
-		}, "both replicas have the "+protocol+" shared-VIP SNAT entry")
+		}, "the external server sees the shared VIP and both replicas have the "+protocol+" SNAT entry")
 	}
 }
 

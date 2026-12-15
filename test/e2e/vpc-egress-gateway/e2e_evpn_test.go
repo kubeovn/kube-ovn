@@ -368,6 +368,10 @@ func setupFRRPeerNetworkingViaPod(f *framework.Framework, namespace, podName, lo
 
 	cmds := []string{
 		"sysctl -w net.ipv4.ip_forward=1",
+		// The HTTP server listens on all addresses and must reply on the VRF
+		// selected by the interface on which the VXLAN-decapsulated request arrives.
+		"sysctl -w net.ipv4.tcp_l3mdev_accept=1",
+		"sysctl -w net.ipv4.udp_l3mdev_accept=1",
 		"ip link add vrf-vpn type vrf table 2000",
 		"ip link set vrf-vpn up",
 		"ip link add br-vpn type bridge",
