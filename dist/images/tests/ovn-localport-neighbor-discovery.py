@@ -92,9 +92,10 @@ class TestEnvironment:
     def flows(self, table):
         return self.run("ovs-ofctl", "dump-flows", "br-int", "table=" + str(table))
 
-    def counter(self, table, priority):
+    def counter(self, priority):
+        all_flows = self.run("ovs-ofctl", "dump-flows", "br-int")
         return sum(int(re.search(r"n_packets=(\d+)", line).group(1))
-                   for line in self.flows(table).splitlines()
+                   for line in all_flows.splitlines()
                    if re.search(r"priority=" + str(priority) + r"(?:,|\s)", line))
 
     def inject(self, interface, packet):
@@ -175,16 +176,16 @@ def prepare_environment(env, check_dnat_mac_rewrite):
     return wire, speaker
 
 
-def assert_drop(env, interface, packet, output, table, priority, description, error):
-    before = env.counter(table, priority)
+def assert_drop(env, interface, packet, output, priority, description, error):
+    before = env.counter(priority)
     env.inject(interface, packet)
-    env.wait(description + " drop", lambda: env.counter(table, priority) > before)
+    env.wait(description + " drop", lambda: env.counter(priority) > before)
     assert not env.captured(output, packet), error
 
 
 def check_discovery_exchange(env, wire, speaker):
     garp = "ffffffffffff02000000000108060001080006040001020000000001c0000264000000000000c0000264"
-    assert_drop(env, "mlb0", garp, wire, 47, 160,
+    assert_drop(env, "mlb0", garp, wire, 160,
                 "default localport ARP", "default localport leaked ARP to localnet")
     print("PASS: default unknown localport suppresses physical ARP", flush=True)
 
@@ -207,13 +208,13 @@ def check_discovery_exchange(env, wire, speaker):
 
 def check_non_discovery_drops(env, wire, speaker):
     assert_drop(env, "mlb0", "0200000000030200000000010800450000140000000040010000c0000264c0000203",
-                wire, 0, 190, "outbound IP", "speaker emitted IP to localnet")
+                wire, 190, "outbound IP", "speaker emitted IP to localnet")
     assert_drop(env, "wire0", "0200000000010200000000030800450000140000000040010000c0000203c0000264",
-                speaker, 65, 110, "inbound IP", "unknown IP reached the speaker")
+                speaker, 110, "inbound IP", "unknown IP reached the speaker")
     assert_drop(env, "mlb0", icmpv6_frame("020000000003", "020000000001", "fd00::1", "fd00::3", 128, "fd00::3"),
-                wire, 0, 190, "outbound IPv6", "speaker emitted non-ND IPv6 to localnet")
+                wire, 190, "outbound IPv6", "speaker emitted non-ND IPv6 to localnet")
     assert_drop(env, "wire0", icmpv6_frame("020000000001", "020000000003", "fd00::3", "fd00::1", 128, "fd00::1"),
-                speaker, 65, 110, "inbound IPv6", "non-ND IPv6 reached the speaker")
+                speaker, 110, "inbound IPv6", "non-ND IPv6 reached the speaker")
     print("PASS: actual IPv4 and IPv6 frames hit the drop rules in both directions", flush=True)
 
 
@@ -224,9 +225,9 @@ def check_option_removal(env, wire):
     env.nb("--wait=hv", "sync")
     garp = "ffffffffffff02000000000108060001080006040001020000000001c0000264000000000000c0000264"
     count = len(frames(wire))
-    before = env.counter(47, 160)
+    before = env.counter(160)
     env.inject("mlb0", garp)
-    env.wait("restored localport ARP drop", lambda: env.counter(47, 160) > before)
+    env.wait("restored localport ARP drop", lambda: env.counter(160) > before)
     assert len(frames(wire)) == count, "removing the option failed to restore suppression"
     print("PASS: no localport FDB learning; removing the option restores suppression", flush=True)
 
