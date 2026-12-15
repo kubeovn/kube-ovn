@@ -33,4 +33,16 @@ if [[ -z "${existing_vxlan_config_line}" || -z "${runtime_nolearning_line}" || "
   exit 1
 fi
 
+if grep -Eq -- '-t nat .* -j DROP' "${script}"; then
+  printf 'Shared SNAT traffic must not be dropped in the nft-incompatible nat table\n' >&2
+  exit 1
+fi
+
+for family in 4 6; do
+  if ! grep -Fq "VEG-SHARED-OUTBOUND-${family}" "${script}"; then
+    printf 'Shared SNAT requires an IPv%s filter chain for unmatched marked traffic\n' "${family}" >&2
+    exit 1
+  fi
+done
+
 printf 'EVPN IPv6 VRF setup preserves addresses before enslavement\n'

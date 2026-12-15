@@ -102,7 +102,17 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
       for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
         iptables -t nat -A ${nat_chain} -s "${src}" -o ${external_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV4}" --random-fully
       done
-      iptables -t nat -A ${nat_chain} -m mark --mark 0x4000/0x4000 -o ${external_iface} -j DROP
+      if ! iptables -t filter -S VEG-SHARED-OUTBOUND-4 &>/dev/null; then
+        iptables -t filter -N VEG-SHARED-OUTBOUND-4
+      fi
+      iptables -t filter -F VEG-SHARED-OUTBOUND-4
+      for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
+        iptables -t filter -A VEG-SHARED-OUTBOUND-4 -s "${src}" -o ${external_iface} -j RETURN
+      done
+      iptables -t filter -A VEG-SHARED-OUTBOUND-4 -m mark --mark 0x4000/0x4000 -o ${external_iface} -j DROP
+      if ! iptables -t filter -C FORWARD -j VEG-SHARED-OUTBOUND-4 &>/dev/null; then
+        iptables -t filter -I FORWARD -j VEG-SHARED-OUTBOUND-4
+      fi
       if ! iptables -t filter -S VEG-SHARED-INBOUND-4 1 &>/dev/null; then
         iptables -t filter -N VEG-SHARED-INBOUND-4
       fi
@@ -157,7 +167,17 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
       for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
         ip6tables -t nat -A ${nat_chain} -s "${src}" -o ${external_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV6}" --random-fully
       done
-      ip6tables -t nat -A ${nat_chain} -m mark --mark 0x4000/0x4000 -o ${external_iface} -j DROP
+      if ! ip6tables -t filter -S VEG-SHARED-OUTBOUND-6 &>/dev/null; then
+        ip6tables -t filter -N VEG-SHARED-OUTBOUND-6
+      fi
+      ip6tables -t filter -F VEG-SHARED-OUTBOUND-6
+      for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
+        ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -s "${src}" -o ${external_iface} -j RETURN
+      done
+      ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -m mark --mark 0x4000/0x4000 -o ${external_iface} -j DROP
+      if ! ip6tables -t filter -C FORWARD -j VEG-SHARED-OUTBOUND-6 &>/dev/null; then
+        ip6tables -t filter -I FORWARD -j VEG-SHARED-OUTBOUND-6
+      fi
       if ! ip6tables -t filter -S VEG-SHARED-INBOUND-6 1 &>/dev/null; then
         ip6tables -t filter -N VEG-SHARED-INBOUND-6
       fi
