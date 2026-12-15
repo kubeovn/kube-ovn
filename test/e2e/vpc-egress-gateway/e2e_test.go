@@ -244,7 +244,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		pods, err := deployClient.GetPods(deploy)
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(pods.Items, 2)
-		verifySharedSNATFlowTracking(f, peer.Name, internalSubnet, vipAddresses, peerIPs, pods.Items)
+		verifySharedSNATFlowTracking(f, internalSubnet, vipAddresses, peerIPs, pods.Items)
 
 		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
 		var flows []conntrackTestFlow
