@@ -718,14 +718,31 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		_ = deployClient.CreateSync(deploy)
 		service := framework.MakeService(serviceName, corev1.ServiceTypeLoadBalancer, nil, podLabels, []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt(80), Protocol: corev1.ProtocolTCP}}, "")
 		service.Annotations = map[string]string{util.ServiceExternalIPFromSubnetAnnotation: subnetName, "metallb.io/address-pool": metallbIPPoolName}
-		service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
-		if f.HasIPv6() {
+		if f.IsDual() {
+			service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicyPreferDualStack)
+			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
+		} else if f.IsIPv6() {
+			service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
 			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol}
 		} else {
+			service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
 			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
 		}
 		service.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeLocal
-		service = serviceClient.CreateSync(service, func(s *corev1.Service) (bool, error) { return len(s.Status.LoadBalancer.Ingress) != 0, nil }, "LoadBalancer address should be allocated")
+		expectedIngress := 1
+		if f.IsDual() {
+			expectedIngress = 2
+		}
+		service = serviceClient.CreateSync(service, func(s *corev1.Service) (bool, error) {
+			return len(s.Status.LoadBalancer.Ingress) == expectedIngress, nil
+		}, "LoadBalancer addresses should be allocated")
+		if f.IsDual() {
+			families := map[string]bool{}
+			for _, ingress := range service.Status.LoadBalancer.Ingress {
+				families[util.CheckProtocol(ingress.IP)] = true
+			}
+			framework.ExpectEqual(families, map[string]bool{"IPv4": true, "IPv6": true})
+		}
 		localport.service = service
 		vipNode := localport.checkTraffic()
 
@@ -769,8 +786,10 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		env.l2Advertisement.Spec = legacyAdvertisement.Spec
 		_, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
 		framework.ExpectNoError(err)
-		waitUnderlayServiceFlowOnAnyNode(nodeNames, providerNetworkName, service.Status.LoadBalancer.Ingress[0].IP, 80, 30*time.Second)
-		checkReachable(f, containerID, clientIPv4, clientIPv6, service.Status.LoadBalancer.Ingress[0].IP, "80", clusterName, true, false)
+		for _, vip := range localport.vipAddresses() {
+			waitUnderlayServiceFlowOnAnyNode(nodeNames, providerNetworkName, vip, 80, 30*time.Second)
+			checkReachable(f, containerID, clientIPv4, clientIPv6, vip, "80", clusterName, true, false)
+		}
 	})
 
 	framework.ConformanceIt("should support MetalLB underlay service lifecycle", func() {

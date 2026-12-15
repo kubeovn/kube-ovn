@@ -2,7 +2,7 @@ package kubevirt
 
 import (
 	"context"
-	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -124,17 +124,19 @@ func (t *localportTestEnvironment) checkLogicalPort(subnetName string, present b
 
 func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName string) {
 	ginkgo.GinkgoHelper()
-	vip := t.service.Status.LoadBalancer.Ingress[0].IP
+	vips := t.vipAddresses()
 	passed := false
-	family, prefixLen := "4", "32"
-	if util.CheckProtocol(vip) == "IPv6" {
-		family, prefixLen = "6", "128"
-	}
 	defer func() {
 		if !passed {
-			_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "show", "to", vip)
-			if err != nil {
-				framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
+			for _, vip := range vips {
+				family := "4"
+				if util.CheckProtocol(vip) == "IPv6" {
+					family = "6"
+				}
+				_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "show", "to", vip)
+				if err != nil {
+					framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
+				}
 			}
 			flows, stderr, err := framework.SBExec("ovn-sbctl", "--timeout=5", "lflow-list", subnetName)
 			if err != nil {
@@ -146,19 +148,36 @@ func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName 
 	}()
 	// This scenario tests fresh ARP resolution and remote backend access.
 	// The earlier Local-policy handoff already tests an existing neighbor.
-	_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
-	framework.ExpectNoError(err, "refreshing the test client's neighbor entry for %s: %s", vip, stderr)
+	for _, vip := range vips {
+		family, prefixLen := "4", "32"
+		if util.CheckProtocol(vip) == "IPv6" {
+			family, prefixLen = "6", "128"
+		}
+		_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
+		framework.ExpectNoError(err, "refreshing the test client's neighbor entry for %s: %s", vip, stderr)
+	}
 	framework.ExpectEqual(t.checkTraffic(), nodeName)
 	passed = true
 }
 
+func (t *localportTestEnvironment) vipAddresses() []string {
+	vips := make([]string, 0, len(t.service.Status.LoadBalancer.Ingress))
+	for _, ingress := range t.service.Status.LoadBalancer.Ingress {
+		vips = append(vips, ingress.IP)
+	}
+	framework.ExpectNotEmpty(vips, "service should have at least one VIP")
+	return vips
+}
+
 func (t *localportTestEnvironment) checkTraffic() string {
 	ginkgo.GinkgoHelper()
-	vip := t.service.Status.LoadBalancer.Ingress[0].IP
+	vips := t.vipAddresses()
 	var vipNode string
 	// The legacy helper identifies the leader by its physical NIC MAC. This
 	// mode uses an independent MAC, so verify the leader and local backend here.
-	checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
+	for _, vip := range vips {
+		checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
+	}
 	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
 		if err != nil {
@@ -175,40 +194,53 @@ func (t *localportTestEnvironment) checkTraffic() string {
 			return false, nil
 		}
 		vipNode = announcingNodes[0]
-		output, stderr, err := docker.Exec(t.containerID, nil, "ip", "neigh", "show", vip)
-		if err != nil {
-			framework.Logf("Reading the neighbor entry for %s: %v (%s)", vip, err, stderr)
-			return false, nil
+		for _, vip := range vips {
+			output, stderr, err := docker.Exec(t.containerID, nil, "ip", "neigh", "show", vip)
+			if err != nil {
+				framework.Logf("Reading the neighbor entry for %s: %v (%s)", vip, err, stderr)
+				return false, nil
+			}
+			if !strings.Contains(string(output), "lladdr "+t.macs[vipNode]+" ") {
+				return false, nil
+			}
 		}
-		return strings.Contains(string(output), "lladdr "+t.macs[vipNode]+" "), nil
+		return true, nil
 	}, "external client should learn the single announcing speaker's MAC")
-	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
-		output, stderr, err := docker.Exec(t.containerID, nil, "curl", "-q", "-sf", "--connect-timeout", "2", "--max-time", "2", fmt.Sprintf("%s:80/hostname", vip))
-		if err != nil {
-			framework.Logf("Checking the backend for %s: %v (%s)", vip, err, stderr)
-			return false, nil
-		}
-		backend, err := t.f.ClientSet.CoreV1().Pods(t.f.Namespace.Name).Get(ctx, strings.TrimSpace(string(output)), metav1.GetOptions{})
-		if err != nil {
-			framework.Logf("Getting the backend pod %q: %v", output, err)
-			return false, nil
-		}
-		return t.service.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeCluster || backend.Spec.NodeName == vipNode, nil
-	}, "backend selection should respect ExternalTrafficPolicy")
-	waitUnderlayServiceFlowCleaned(t.names, t.providerNetworkName, vip, 80, 30*time.Second)
+	for _, vip := range vips {
+		framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+			address := net.JoinHostPort(vip, "80")
+			output, stderr, err := docker.Exec(t.containerID, nil, "curl", "-q", "-sf", "--connect-timeout", "2", "--max-time", "2", address+"/hostname")
+			if err != nil {
+				framework.Logf("Checking the backend for %s: %v (%s)", vip, err, stderr)
+				return false, nil
+			}
+			backend, err := t.f.ClientSet.CoreV1().Pods(t.f.Namespace.Name).Get(ctx, strings.TrimSpace(string(output)), metav1.GetOptions{})
+			if err != nil {
+				framework.Logf("Getting the backend pod %q: %v", output, err)
+				return false, nil
+			}
+			return t.service.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeCluster || backend.Spec.NodeName == vipNode, nil
+		}, "backend selection should respect ExternalTrafficPolicy")
+		waitUnderlayServiceFlowCleaned(t.names, t.providerNetworkName, vip, 80, 30*time.Second)
+	}
 	return vipNode
 }
 
 func (t *localportTestEnvironment) checkRecovery(nodeName string) {
 	ginkgo.GinkgoHelper()
-	vip := t.service.Status.LoadBalancer.Ingress[0].IP
-	address := "198.51.100.254/32"
-	if util.CheckProtocol(vip) == "IPv6" {
-		address = "2001:db8:ffff::ffff/128"
+	families := map[string]bool{}
+	for _, vip := range t.vipAddresses() {
+		families[util.CheckProtocol(vip)] = true
 	}
-	ginkgo.By("Removing an accidentally assigned speaker address")
-	_, stderr, err := t.nodes[nodeName].Exec("ip", "addr", "add", address, "dev", localportInterface)
-	framework.ExpectNoError(err, "%s", stderr)
+	ginkgo.By("Removing accidentally assigned speaker addresses")
+	for protocol := range families {
+		address := "198.51.100.254/32"
+		if protocol == "IPv6" {
+			address = "2001:db8:ffff::ffff/128"
+		}
+		_, stderr, err := t.nodes[nodeName].Exec("ip", "addr", "add", address, "dev", localportInterface)
+		framework.ExpectNoError(err, "%s", stderr)
+	}
 	t.waitInterface(nodeName)
 	t.checkTraffic()
 
@@ -218,7 +250,7 @@ func (t *localportTestEnvironment) checkRecovery(nodeName string) {
 	})
 	framework.ExpectNoError(err)
 	framework.ExpectHaveLen(pods.Items, 1)
-	_, stderr, err = framework.KubectlExec(framework.KubeOvnNamespace, pods.Items[0].Name, "ovs-vsctl", "--if-exists", "del-port", "br-int", localportInterface)
+	_, stderr, err := framework.KubectlExec(framework.KubeOvnNamespace, pods.Items[0].Name, "ovs-vsctl", "--if-exists", "del-port", "br-int", localportInterface)
 	framework.ExpectNoError(err, "%s", stderr)
 	t.waitInterface(nodeName)
 	t.checkTraffic()

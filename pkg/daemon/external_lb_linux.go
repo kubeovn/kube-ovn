@@ -58,12 +58,12 @@ func (c *Controller) reconcileExternalLBInterfaces() error {
 	for name, subnet := range desired {
 		eligible, err := c.externalLBNodeEligible(node, subnet)
 		if conflicts[name] {
-			err = fmt.Errorf("multiple subnets request external LB interface %s", name)
+			errs = append(errs, fmt.Errorf("multiple subnets request external LB interface %s", name))
 		}
 		if err != nil {
 			errs = append(errs, err)
 		}
-		if err != nil || !eligible {
+		if err != nil || conflicts[name] || !eligible {
 			delete(desired, name)
 		}
 	}
@@ -146,6 +146,13 @@ func externalLBPortOwned(ids map[string]string) bool {
 	return ids["vendor"] == util.CniTypeName && ids["role"] == util.ExternalLBPortRole
 }
 
+func externalLBPortIDs(subnet *kubeovnv1.Subnet) map[string]string {
+	return map[string]string{
+		"vendor": util.CniTypeName, "role": util.ExternalLBPortRole,
+		"subnet": subnet.Name, "subnet-uid": string(subnet.UID),
+	}
+}
+
 func (c *Controller) ensureExternalLBInterface(subnet *kubeovnv1.Subnet) error {
 	name := subnet.Spec.ExternalLBInterface
 	interfaces, err := c.listVswitchInterfaces(func(iface *vswitch.Interface) bool { return iface.Name == name })
@@ -174,9 +181,10 @@ func (c *Controller) ensureExternalLBInterface(subnet *kubeovnv1.Subnet) error {
 		}
 	}
 	mac := util.ExternalLBInterfaceMAC(c.config.NodeName, string(subnet.UID))
-	ids := map[string]string{"vendor": util.CniTypeName, "role": util.ExternalLBPortRole, "subnet": subnet.Name, "subnet-uid": string(subnet.UID)}
+	ids := externalLBPortIDs(subnet)
 	port := &vswitch.Port{Name: name, ExternalIDs: ids}
-	ifaceIDs := map[string]string{"vendor": util.CniTypeName, "role": util.ExternalLBPortRole, "subnet": subnet.Name, "subnet-uid": string(subnet.UID), "iface-id": ""}
+	ifaceIDs := externalLBPortIDs(subnet)
+	ifaceIDs["iface-id"] = ""
 	// New ports remain unbound until the host stack has been isolated.
 	if len(interfaces) != 0 {
 		ifaceIDs["iface-id"] = interfaces[0].ExternalIDs["iface-id"]
@@ -224,7 +232,7 @@ func configureExternalLBHostInterface(name string, mac net.HardwareAddr, protoco
 	} // OVS creates the netdev asynchronously; retry next cycle.
 	// Linux ORs the global and per-interface proxy ARP switches. Reject a
 	// global proxy instead of silently changing host-wide routing policy.
-	if protocol == kubeovnv1.ProtocolIPv4 || protocol == kubeovnv1.ProtocolDual {
+	if externalLBUsesIPv4(protocol) {
 		for _, key := range []string{"proxy_arp", "proxy_arp_pvlan"} {
 			value, err := os.ReadFile(filepath.Join("/proc/sys/net/ipv4/conf/all", key))
 			if err != nil {
@@ -235,7 +243,7 @@ func configureExternalLBHostInterface(name string, mac net.HardwareAddr, protoco
 			}
 		}
 	}
-	if protocol == kubeovnv1.ProtocolIPv6 || protocol == kubeovnv1.ProtocolDual {
+	if externalLBUsesIPv6(protocol) {
 		value, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/proxy_ndp")
 		if err != nil {
 			return err
@@ -247,7 +255,7 @@ func configureExternalLBHostInterface(name string, mac net.HardwareAddr, protoco
 	if err := netlink.LinkSetIP6AddrGenMode(link, nl.IN6_ADDR_GEN_MODE_NONE); err != nil && !errors.Is(err, unix.EAFNOSUPPORT) {
 		return fmt.Errorf("disable automatic IPv6 link-local address generation: %w", err)
 	}
-	if err := protectExternalLBInterface(link); err != nil {
+	if err := protectExternalLBInterface(link, protocol); err != nil {
 		return err
 	}
 	return reconcileExternalLBLink(link, mac, externalLBLinkOperations{
@@ -281,7 +289,15 @@ func reconcileExternalLBLink(link netlink.Link, mac net.HardwareAddr, ops extern
 	return ops.setUp(link)
 }
 
-func protectExternalLBInterface(link netlink.Link) error {
+func externalLBUsesIPv4(protocol string) bool {
+	return protocol == kubeovnv1.ProtocolIPv4 || protocol == kubeovnv1.ProtocolDual
+}
+
+func externalLBUsesIPv6(protocol string) bool {
+	return protocol == kubeovnv1.ProtocolIPv6 || protocol == kubeovnv1.ProtocolDual
+}
+
+func protectExternalLBInterface(link netlink.Link, protocol string) error {
 	if link == nil || link.Attrs() == nil || link.Attrs().Index == 0 {
 		return errors.New("external LB interface has no link index")
 	}
@@ -293,32 +309,36 @@ func protectExternalLBInterface(link netlink.Link) error {
 	// /proc/sys read-only. Configure per-interface sysctls through rtnetlink
 	// instead; this uses the daemon's existing CAP_NET_ADMIN capability and
 	// avoids exposing a writable host /proc or granting CAP_SYS_ADMIN.
-	request := externalLBInterfaceSysctlRequest(link.Attrs().Index)
+	request := externalLBInterfaceSysctlRequest(link.Attrs().Index, protocol)
 	if _, err := request.Execute(unix.NETLINK_ROUTE, 0); err != nil {
 		return fmt.Errorf("set external LB interface sysctls through rtnetlink: %w", err)
 	}
 	return nil
 }
 
-func externalLBInterfaceSysctlRequest(index int) *nl.NetlinkRequest {
+func externalLBInterfaceSysctlRequest(index int, protocol string) *nl.NetlinkRequest {
 	request := nl.NewNetlinkRequest(unix.RTM_SETLINK, unix.NLM_F_ACK)
 	message := nl.NewIfInfomsg(unix.AF_UNSPEC)
 	message.Index = int32(index) //nolint:gosec // validated by protectExternalLBInterface
 	request.AddData(message)
 	spec := nl.NewRtAttr(unix.IFLA_AF_SPEC, nil)
-	ipv4 := spec.AddRtAttr(unix.AF_INET, nil)
-	ipv4Conf := ipv4.AddRtAttr(int(unix.IFLA_INET_CONF)|int(unix.NLA_F_NESTED), nil)
-	ipv4Conf.AddRtAttr(ipv4DevconfArpIgnore, nl.Uint32Attr(8))
-	ipv4Conf.AddRtAttr(ipv4DevconfProxyArp, nl.Uint32Attr(0))
-	ipv4Conf.AddRtAttr(ipv4DevconfProxyArpPvlan, nl.Uint32Attr(0))
-	ipv4Conf.AddRtAttr(ipv4DevconfForwarding, nl.Uint32Attr(0))
-	ipv6 := spec.AddRtAttr(unix.AF_INET6, nil)
-	ipv6Conf := ipv6.AddRtAttr(int(unix.IFLA_INET6_CONF)|int(unix.NLA_F_NESTED), nil)
-	ipv6Conf.AddRtAttr(ipv6DevconfForwarding, nl.Uint32Attr(0))
-	ipv6Conf.AddRtAttr(ipv6DevconfAcceptRA, nl.Uint32Attr(0))
-	ipv6Conf.AddRtAttr(ipv6DevconfAcceptRedirects, nl.Uint32Attr(0))
-	ipv6Conf.AddRtAttr(ipv6DevconfAutoconf, nl.Uint32Attr(0))
-	ipv6Conf.AddRtAttr(ipv6DevconfProxyNDP, nl.Uint32Attr(0))
+	if externalLBUsesIPv4(protocol) {
+		ipv4 := spec.AddRtAttr(unix.AF_INET, nil)
+		ipv4Conf := ipv4.AddRtAttr(int(unix.IFLA_INET_CONF)|int(unix.NLA_F_NESTED), nil)
+		ipv4Conf.AddRtAttr(ipv4DevconfArpIgnore, nl.Uint32Attr(8))
+		ipv4Conf.AddRtAttr(ipv4DevconfProxyArp, nl.Uint32Attr(0))
+		ipv4Conf.AddRtAttr(ipv4DevconfProxyArpPvlan, nl.Uint32Attr(0))
+		ipv4Conf.AddRtAttr(ipv4DevconfForwarding, nl.Uint32Attr(0))
+	}
+	if externalLBUsesIPv6(protocol) {
+		ipv6 := spec.AddRtAttr(unix.AF_INET6, nil)
+		ipv6Conf := ipv6.AddRtAttr(int(unix.IFLA_INET6_CONF)|int(unix.NLA_F_NESTED), nil)
+		ipv6Conf.AddRtAttr(ipv6DevconfForwarding, nl.Uint32Attr(0))
+		ipv6Conf.AddRtAttr(ipv6DevconfAcceptRA, nl.Uint32Attr(0))
+		ipv6Conf.AddRtAttr(ipv6DevconfAcceptRedirects, nl.Uint32Attr(0))
+		ipv6Conf.AddRtAttr(ipv6DevconfAutoconf, nl.Uint32Attr(0))
+		ipv6Conf.AddRtAttr(ipv6DevconfProxyNDP, nl.Uint32Attr(0))
+	}
 	request.AddData(spec)
 	return request
 }
