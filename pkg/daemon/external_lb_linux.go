@@ -189,7 +189,7 @@ func (c *Controller) ensureExternalLBInterface(subnet *kubeovnv1.Subnet) error {
 	if err := ensureVswitchPort(c.vswitchTables, config); err != nil {
 		return err
 	}
-	if err := configureExternalLBHostInterface(name, mac); err != nil {
+	if err := configureExternalLBHostInterface(name, mac, util.CheckProtocol(subnet.Spec.CIDRBlock)); err != nil {
 		iface.ExternalIDs["iface-id"] = ""
 		return errors.Join(err, ensureVswitchPort(c.vswitchTables, config))
 	}
@@ -214,22 +214,34 @@ func (c *Controller) deleteExternalLBInterface(name string) error {
 	return deleteVswitchPort(c.vswitchTables, name)
 }
 
-// No NOARP flag: MetalLB excludes NOARP interfaces. Kernel ARP responses and
-// proxy ARP are disabled independently of raw socket ARP sent by the speaker.
-func configureExternalLBHostInterface(name string, mac net.HardwareAddr) error {
+// No NOARP flag: MetalLB excludes NOARP interfaces. Kernel ARP/NDP responses
+// and proxy resolution are disabled independently of the raw packets sent by
+// the speaker.
+func configureExternalLBHostInterface(name string, mac net.HardwareAddr, protocol string) error {
 	link, err := netlink.LinkByName(name)
 	if err != nil {
 		return err
 	} // OVS creates the netdev asynchronously; retry next cycle.
 	// Linux ORs the global and per-interface proxy ARP switches. Reject a
 	// global proxy instead of silently changing host-wide routing policy.
-	for _, key := range []string{"proxy_arp", "proxy_arp_pvlan"} {
-		value, err := os.ReadFile(filepath.Join("/proc/sys/net/ipv4/conf/all", key))
+	if protocol == kubeovnv1.ProtocolIPv4 || protocol == kubeovnv1.ProtocolDual {
+		for _, key := range []string{"proxy_arp", "proxy_arp_pvlan"} {
+			value, err := os.ReadFile(filepath.Join("/proc/sys/net/ipv4/conf/all", key))
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(string(value)) != "0" {
+				return fmt.Errorf("external LB interface requires net.ipv4.conf.all.%s=0", key)
+			}
+		}
+	}
+	if protocol == kubeovnv1.ProtocolIPv6 || protocol == kubeovnv1.ProtocolDual {
+		value, err := os.ReadFile("/proc/sys/net/ipv6/conf/all/proxy_ndp")
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(string(value)) != "0" {
-			return fmt.Errorf("external LB interface requires net.ipv4.conf.all.%s=0", key)
+			return errors.New("external LB interface requires net.ipv6.conf.all.proxy_ndp=0")
 		}
 	}
 	if err := netlink.LinkSetIP6AddrGenMode(link, nl.IN6_ADDR_GEN_MODE_NONE); err != nil && !errors.Is(err, unix.EAFNOSUPPORT) {
@@ -300,15 +312,27 @@ func externalLBInterfaceSysctlRequest(index int) *nl.NetlinkRequest {
 	ipv4Conf.AddRtAttr(ipv4DevconfProxyArp, nl.Uint32Attr(0))
 	ipv4Conf.AddRtAttr(ipv4DevconfProxyArpPvlan, nl.Uint32Attr(0))
 	ipv4Conf.AddRtAttr(ipv4DevconfForwarding, nl.Uint32Attr(0))
+	ipv6 := spec.AddRtAttr(unix.AF_INET6, nil)
+	ipv6Conf := ipv6.AddRtAttr(int(unix.IFLA_INET6_CONF)|int(unix.NLA_F_NESTED), nil)
+	ipv6Conf.AddRtAttr(ipv6DevconfForwarding, nl.Uint32Attr(0))
+	ipv6Conf.AddRtAttr(ipv6DevconfAcceptRA, nl.Uint32Attr(0))
+	ipv6Conf.AddRtAttr(ipv6DevconfAcceptRedirects, nl.Uint32Attr(0))
+	ipv6Conf.AddRtAttr(ipv6DevconfAutoconf, nl.Uint32Attr(0))
+	ipv6Conf.AddRtAttr(ipv6DevconfProxyNDP, nl.Uint32Attr(0))
 	request.AddData(spec)
 	return request
 }
 
 const (
-	ipv4DevconfForwarding    = 1
-	ipv4DevconfProxyArp      = 3
-	ipv4DevconfArpIgnore     = 19
-	ipv4DevconfProxyArpPvlan = 25
+	ipv4DevconfForwarding      = 1
+	ipv4DevconfProxyArp        = 3
+	ipv4DevconfArpIgnore       = 19
+	ipv4DevconfProxyArpPvlan   = 25
+	ipv6DevconfForwarding      = 0
+	ipv6DevconfAcceptRA        = 3
+	ipv6DevconfAcceptRedirects = 4
+	ipv6DevconfAutoconf        = 5
+	ipv6DevconfProxyNDP        = 22
 )
 
 func (c *Controller) pruneExternalLBFlows(subnets []*kubeovnv1.Subnet) {

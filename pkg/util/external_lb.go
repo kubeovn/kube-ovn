@@ -14,7 +14,7 @@ import (
 const (
 	ExternalLBReadyLabelPrefix = "ovn.kubernetes.io/external-lb-"
 	ExternalLBPortRole         = "external-lb"
-	ExternalLBARPOption        = "localnet-arp-only"
+	ExternalLBDiscoveryOption  = "localnet-neighbor-discovery-only"
 )
 
 var externalLBInterfacePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`)
@@ -46,8 +46,10 @@ func ValidateExternalLBInterface(subnet kubeovnv1.Subnet) error {
 	if !externalLBInterfacePattern.MatchString(name) || name == "lo" || name == "br-int" || name == NodeNic {
 		return fmt.Errorf("externalLBInterface %q must be a non-reserved interface name of 1-15 letters, digits, underscores or hyphens", name)
 	}
-	if !subnet.Spec.EnableExternalLBAddress || subnet.Spec.Vlan == "" || CheckProtocol(subnet.Spec.CIDRBlock) != kubeovnv1.ProtocolIPv4 {
-		return errors.New("externalLBInterface requires enableExternalLBAddress and an IPv4-only underlay subnet")
+	protocol := CheckProtocol(subnet.Spec.CIDRBlock)
+	if !subnet.Spec.EnableExternalLBAddress || subnet.Spec.Vlan == "" ||
+		(protocol != kubeovnv1.ProtocolIPv4 && protocol != kubeovnv1.ProtocolIPv6 && protocol != kubeovnv1.ProtocolDual) {
+		return errors.New("externalLBInterface requires enableExternalLBAddress and an IPv4, IPv6, or dual-stack underlay subnet")
 	}
 	if subnet.Spec.Routed || !IsOvnProvider(subnet.Spec.Provider) || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection || subnet.Spec.EnableLb != nil && !*subnet.Spec.EnableLb {
 		return errors.New("externalLBInterface requires OVN load balancing without logicalGateway or u2oInterconnection")

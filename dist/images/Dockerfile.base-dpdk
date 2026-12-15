@@ -17,7 +17,7 @@ ADD patches/ovsdb-tool-add-optional-server-id-parameter-for-join-cluster-command
 ADD patches/fix-memory-leak-in-qos.patch $SRC_DIR
 ADD patches/ovsdb-raft-delay-join-completion.patch $SRC_DIR
 ADD patches/increase-the-default-probe-to-60s.patch $SRC_DIR
-ADD patches/ovn-controller-localport-arp-only.patch $SRC_DIR
+ADD patches/ovn-controller-localport-neighbor-discovery-only.patch $SRC_DIR
 ADD patches/ovn-controller-do-not-send-garp-on-localnet-for-kube-ovn-ports.patch $SRC_DIR
 ADD patches/ovn-controller-scope-virtual-port-neighbor-discovery.patch $SRC_DIR
 
@@ -52,8 +52,8 @@ RUN cd /usr/src/ && git clone -b branch-26.09 --depth=1 https://github.com/ovn-o
     git apply --unidiff-zero $SRC_DIR/ovn-controller-do-not-send-garp-on-localnet-for-kube-ovn-ports.patch && \
     # scope virtual port neighbor discovery by localnet availability
     git apply --unidiff-zero $SRC_DIR/ovn-controller-scope-virtual-port-neighbor-discovery.patch && \
-    # allow only ARP between opted-in localports and the physical network
-    git apply $SRC_DIR/ovn-controller-localport-arp-only.patch && \
+    # allow only ARP and IPv6 Neighbor Discovery between opted-in localports and the physical network
+    git apply $SRC_DIR/ovn-controller-localport-neighbor-discovery-only.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 

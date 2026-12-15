@@ -1,16 +1,16 @@
 diff --git a/controller/binding.c b/controller/binding.c
-index 56aa904be9..bd08646008 100644
+index cfb589b..32b82cb 100644
 --- a/controller/binding.c
 +++ b/controller/binding.c
-@@ -1981,6 +1981,19 @@ consider_localport(const struct sbrec_port_binding *pb,
+@@ -1994,6 +1994,19 @@ consider_localport(const struct sbrec_port_binding *pb,
          remove_related_lport(pb, b_ctx_out);
      }
 
-+    if (smap_get_bool(&pb->options, "localnet-arp-only", false) &&
++    if (smap_get_bool(&pb->options, "localnet-neighbor-discovery-only", false) &&
 +        is_lbinding_set(lbinding)) {
-+        /* An ARP-only speaker must work on a provider node even when this
-+         * switch has no ordinary VIF on the node.  Do not claim the shared
-+         * port binding or change the default localport behavior. */
++        /* A neighbor-discovery-only speaker must work on a provider node
++         * even when this switch has no ordinary VIF on the node. Do not
++         * claim the shared port binding or change default localport behavior. */
 +        add_local_datapath(b_ctx_in->sbrec_datapath_binding_by_key,
 +                           b_ctx_in->sbrec_port_binding_by_datapath,
 +                           b_ctx_in->sbrec_port_binding_by_name,
@@ -23,32 +23,49 @@ index 56aa904be9..bd08646008 100644
       * for them. */
      update_local_lports(pb->logical_port, b_ctx_out, LPORT_STATUS_BOUND);
 diff --git a/controller/physical.c b/controller/physical.c
-index fd8a4be7f6..1005f40ce4 100644
+index 01013be..7cdcc44 100644
 --- a/controller/physical.c
 +++ b/controller/physical.c
-@@ -2478,7 +2478,9 @@ consider_port_binding(const struct physical_ctx *ctx,
+@@ -2496,7 +2496,10 @@ consider_port_binding(const struct physical_ctx *ctx,
          load_logical_ingress_metadata(binding, &zone_ids, ctx->n_encap_ips,
                                        ctx->encap_ips, ofpacts_p, true);
 
 -        if (type == LP_LOCALPORT) {
-+        bool localnet_arp_only = type == LP_LOCALPORT &&
-+            smap_get_bool(&binding->options, "localnet-arp-only", false);
-+        if (type == LP_LOCALPORT && !localnet_arp_only) {
++        bool localnet_discovery_only = type == LP_LOCALPORT &&
++            smap_get_bool(&binding->options,
++                          "localnet-neighbor-discovery-only", false);
++        if (type == LP_LOCALPORT && !localnet_discovery_only) {
              /* mark the packet as incoming from a localport */
              put_load(1, MFF_LOG_FLAGS, MLF_LOCALPORT_BIT, 1, ofpacts_p);
          }
-@@ -2489,6 +2491,23 @@ consider_port_binding(const struct physical_ctx *ctx,
+@@ -2507,6 +2510,39 @@ consider_port_binding(const struct physical_ctx *ctx,
                          tag ? 150 : 100, binding->header_.uuid.parts[0],
                          &match, ofpacts_p, &binding->header_.uuid);
 
-+        if (localnet_arp_only) {
-+            /* An addressless L2 speaker may advertise its per-chassis MAC on
-+             * the physical network. Never admit IP traffic from this port.
-+             * Keep the localport REMOTE_OUTPUT rule to avoid tunnel copies. */
++        if (localnet_discovery_only) {
++            /* Addressless IPv4 and IPv6 speakers exchange ARP and ICMPv6
++             * Neighbor Discovery with the physical network. Never admit
++             * other IP traffic from this port. Keep the localport
++             * REMOTE_OUTPUT rule to avoid tunnel copies. */
++            struct match discovery_match = match;
 +            match_set_dl_type(&match, htons(ETH_TYPE_ARP));
 +            ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 200,
 +                            binding->header_.uuid.parts[0], &match,
 +                            ofpacts_p, &binding->header_.uuid);
++
++            match = discovery_match;
++            match_set_dl_type(&match, htons(ETH_TYPE_IPV6));
++            match_set_nw_proto(&match, IPPROTO_ICMPV6);
++            match_set_icmp_code(&match, 0);
++            match_set_icmp_type(&match, 135);
++            ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 200,
++                            binding->header_.uuid.parts[0], &match,
++                            ofpacts_p, &binding->header_.uuid);
++            match_set_icmp_type(&match, 136);
++            ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 200,
++                            binding->header_.uuid.parts[0], &match,
++                            ofpacts_p, &binding->header_.uuid);
++
 +            match_init_catchall(&match);
 +            match_set_in_port(&match, ofport);
 +            ofpbuf_clear(ofpacts_p);
@@ -61,18 +78,34 @@ index fd8a4be7f6..1005f40ce4 100644
          if (!tag && (type == LP_LOCALNET || type == LP_L2GATEWAY)) {
 
              /* Add a second flow for frames that lack any 802.1Q
-@@ -2532,6 +2551,21 @@ consider_port_binding(const struct physical_ctx *ctx,
+@@ -2553,6 +2589,37 @@ consider_port_binding(const struct physical_ctx *ctx,
                          binding->header_.uuid.parts[0],
                          &match, ofpacts_p, &binding->header_.uuid);
 
-+        if (localnet_arp_only) {
-+            /* Unknown addresses must not deliver flooded service data to the
-+             * host stack. Only raw ARP reaches the L2 speaker. */
++        if (localnet_discovery_only) {
++            /* Only neighbor discovery may reach the addressless speaker.
++             * An unknown unicast frame must not expose service traffic to
++             * either an IPv4 or IPv6 host stack. */
++            struct match discovery_match = match;
 +            match_set_dl_type(&match, htons(ETH_TYPE_ARP));
 +            ofctrl_add_flow(flow_table, OFTABLE_LOG_TO_PHY, 120,
 +                            binding->header_.uuid.parts[0], &match,
 +                            ofpacts_p, &binding->header_.uuid);
-+            match_outport_dp_and_port_keys(&match, dp_key, port_key);
++
++            match = discovery_match;
++            match_set_dl_type(&match, htons(ETH_TYPE_IPV6));
++            match_set_nw_proto(&match, IPPROTO_ICMPV6);
++            match_set_icmp_code(&match, 0);
++            match_set_icmp_type(&match, 135);
++            ofctrl_add_flow(flow_table, OFTABLE_LOG_TO_PHY, 120,
++                            binding->header_.uuid.parts[0], &match,
++                            ofpacts_p, &binding->header_.uuid);
++            match_set_icmp_type(&match, 136);
++            ofctrl_add_flow(flow_table, OFTABLE_LOG_TO_PHY, 120,
++                            binding->header_.uuid.parts[0], &match,
++                            ofpacts_p, &binding->header_.uuid);
++
++            match = discovery_match;
 +            ofpbuf_clear(ofpacts_p);
 +            put_drop(&ctx->debug, OFTABLE_LOG_TO_PHY, ofpacts_p);
 +            ofctrl_add_flow(flow_table, OFTABLE_LOG_TO_PHY, 110,
@@ -84,22 +117,24 @@ index fd8a4be7f6..1005f40ce4 100644
              put_replace_router_port_mac_flows(ctx, binding, ofpacts_p,
                                                ofport, flow_table);
 diff --git a/tests/ovn.at b/tests/ovn.at
-index 22d0e21766..b6d87d1add 100644
+index 6346c00..7e6b3ca 100644
 --- a/tests/ovn.at
 +++ b/tests/ovn.at
-@@ -14392,6 +14392,37 @@ AT_CHECK([tcpdump -vnne -r hv1/br-phys_n1-tx.pcap arp[[24:4]]=0x0a000064 | wc -l
+@@ -14734,6 +14734,39 @@ AT_CHECK([tcpdump -vnne -r hv1/br-phys_n1-tx.pcap arp[[24:4]]=0x0a000064 | wc -l
  0
  ],[ignore])
 
-+dnl The explicit ARP-only option allows an addressless L2 speaker to use
-+dnl a per-chassis MAC, without changing default localport behavior.
++dnl The explicit option allows an addressless speaker to exchange ARP and
++dnl IPv6 Neighbor Discovery without changing default localport behavior.
 +check ovn-nbctl lsp-set-addresses lp unknown
-+check ovn-nbctl set Logical_Switch_Port lp options:localnet-arp-only=true
++check ovn-nbctl set Logical_Switch_Port lp options:localnet-neighbor-discovery-only=true
 +check ovn-nbctl --wait=hv sync
 +send_garp hv1 vif1 1 "00:00:00:00:00:01" "ff:ff:ff:ff:ff:ff" $spa $tpa
 +OVS_WAIT_FOR_OUTPUT([tcpdump -vnne -r hv1/br-phys_n1-tx.pcap arp[[24:4]]=0x0a000064 2>/dev/null | wc -l], [0], [dnl
 +1
 +])
++OVS_WAIT_UNTIL([test 2 = `as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep 'priority=200' | grep -E 'icmp_type=(135|136),icmp_code=0' | wc -l`])
++OVS_WAIT_UNTIL([test 2 = `as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_LOG_TO_PHY | grep 'priority=120' | grep -E 'icmp_type=(135|136),icmp_code=0' | wc -l`])
 +
 +dnl Exercise the bidirectional IP guard with actual unknown unicast frames.
 +check ovs-appctl netdev-dummy/receive vif1 00000000009900000000000108004500001400000000400100000a0000010a000064
@@ -115,7 +150,7 @@ index 22d0e21766..b6d87d1add 100644
 +OVS_WAIT_FOR_OUTPUT([ovs-ofctl dump-flows br-int table=OFTABLE_LOG_TO_PHY | grep 'n_packets=1,.*priority=120' | wc -l], [0], [dnl
 +1
 +])
-+check ovn-nbctl remove Logical_Switch_Port lp options localnet-arp-only
++check ovn-nbctl remove Logical_Switch_Port lp options localnet-neighbor-discovery-only
 +check ovn-nbctl --wait=hv sync
 +send_garp hv1 vif1 1 "00:00:00:00:00:01" "ff:ff:ff:ff:ff:ff" $spa $tpa
 +AT_CHECK([tcpdump -vnne -r hv1/br-phys_n1-tx.pcap arp[[24:4]]=0x0a000064 | wc -l], [0], [dnl

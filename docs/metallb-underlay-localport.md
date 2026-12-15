@@ -1,16 +1,17 @@
 # MetalLB underlay localport interfaces
 
-`Subnet.spec.externalLBInterface` opts an IPv4 underlay subnet into an
+`Subnet.spec.externalLBInterface` opts an IPv4, IPv6, or dual-stack underlay subnet into an
 addressless L2 speaker interface. An empty value retains the existing MetalLB
 integration and its per-Service provider bridge flows.
 
 ```text
-MetalLB speaker -> mlb0 (ARP only) -> shared localport -> localnet -> physical LAN
+MetalLB speaker -> mlb0 (ARP/NDP only) -> shared localport -> localnet -> physical LAN
 physical LAN -> localnet -> OVN load balancer -> underlay backend
 ```
 
 The shared logical switch port is `external-lb_<subnet>` with type `localport`,
-addresses `unknown`, no port security, and option `localnet-arp-only=true`.
+addresses `unknown`, no port security, and option
+`localnet-neighbor-discovery-only=true`.
 Every eligible node binds its own `br-int` internal interface to that port.
 Its locally administered unicast MAC is derived from the node name and Subnet
 UID, so advertisements from different nodes do not move the same source MAC
@@ -24,20 +25,25 @@ the speaker port, allowing Cluster-policy election without a local backend.
 - Rebuild the Kube-OVN base image with the included OVN controller patch, then
   deploy that image on **all** participating nodes before enabling this field.
   An older OVN controller ignores the option and continues blocking localport
-  ARP to localnet. A Kubernetes readiness label does not verify OVN patch support.
+  ARP and IPv6 Neighbor Discovery to localnet. A Kubernetes readiness label does not
+  verify OVN patch support.
 - Use the normal base image for underlay Service traffic. Enable OVN load
   balancing and the `ls_dnat_mod_dl_dst` NB option for backend MAC rewriting.
-  Use the default VPC, `enableExternalLBAddress: true`, and an IPv4-only VLAN
-  subnet without `logicalGateway`, `u2oInterconnection`, or routed mode.
+  Use the default VPC, `enableExternalLBAddress: true`, and an IPv4, IPv6, or
+  dual-stack VLAN subnet without `logicalGateway`, `u2oInterconnection`, or
+  routed mode.
 - Use a unique Linux interface name (1–15 letters, digits, underscores or
   hyphens) per opted-in subnet. The daemon refuses to take over unrelated Linux
   interfaces, OVS interfaces or OVS ports. Reserved names are rejected.
-- Keep `net.ipv4.conf.all.proxy_arp` and `proxy_arp_pvlan` at zero. The daemon
-  refuses to bind an interface when host-wide proxy ARP is enabled.
+- Keep `net.ipv4.conf.all.proxy_arp` and `proxy_arp_pvlan` at zero for IPv4 and
+  dual-stack subnets, and `net.ipv6.conf.all.proxy_ndp` at zero for IPv6 and
+  dual-stack subnets. The daemon refuses to bind an interface when host-wide
+  proxy resolution is enabled for an address family in use.
 - Do not assign any IPv4 or IPv6 address to this interface or let a host network
   manager configure it. The daemon removes addresses during reconciliation and
   disables automatic IPv6 link-local address generation. The OVN port carries
-  only ARP, so IPv6 MetalLB NDP is outside this mode.
+  only ARP and IPv6 Neighbor Solicitation/Advertisement; other IPv4 and IPv6
+  traffic is dropped in both directions.
 
 ## Configuration
 
@@ -76,13 +82,15 @@ with that interface. Keep the readiness selector and ensure other advertisements
 for the same pool do not broaden the eligible nodes or interfaces. Existing
 provider network exclusions and readiness also determine which nodes get mlb0.
 
-The internal interface has `arp_ignore=8`, proxy ARP disabled and IPv4 forwarding
-disabled. It keeps ARP enabled at the link level because MetalLB excludes NOARP
-interfaces. These settings suppress kernel replies for addresses on other host
-interfaces, including IPVS VIPs, while allowing MetalLB's raw socket ARP replies.
-The patched OVN controller admits only ARP in either direction at this port and
-keeps its local-only tunnel behavior. Ordinary localports retain the original
-localnet restriction.
+The internal interface has `arp_ignore=8`, IPv4 and IPv6 proxy resolution and
+forwarding disabled, and IPv6 router advertisements, redirects, and automatic
+configuration disabled. It keeps ARP enabled at the link level because MetalLB
+excludes NOARP interfaces. These settings suppress kernel replies for addresses
+on other host interfaces, including IPVS VIPs, while allowing MetalLB's raw ARP
+and ICMPv6 replies. The patched OVN controller admits only ARP and ICMPv6
+Neighbor Solicitation/Advertisement in either direction at this port and keeps
+its local-only tunnel behavior. Ordinary localports retain the original localnet
+restriction.
 
 Service IP packets enter through localnet and run OVN DNAT and the existing
 backend destination MAC rewrite. They do not traverse the speaker interface or
@@ -117,14 +125,15 @@ against the packaged OVN/OVS binaries before uploading normal and DPDK images.
 The test runs byte-identical daemon copies from an executable temporary filesystem
 without inheriting file capability xattrs, so it can keep all container capabilities
 dropped. The image filesystem and its production binaries remain read-only.
-It verifies default ARP suppression, bidirectional ARP with the option enabled,
-bidirectional IP drops, no localport FDB learning, suppression after removing
-the option, and ARP advertisement from a switch with no local backend or router
-port. Normal images also verify the northd backend destination MAC rewrite.
+It verifies default ARP suppression, bidirectional ARP and IPv6 Neighbor
+Discovery with the option enabled, bidirectional IPv4 and IPv6 drops, no
+localport FDB learning, suppression after removing the option, and ARP/NDP
+advertisement from a switch with no local backend or router port. Normal images
+also verify the northd backend destination MAC rewrite.
 The same test runs in the scheduled base-image workflows, including normal
 multi-architecture builds.
 
-The MetalLB E2E suite runs the IPv4 localport case using the rebuilt image from
+The MetalLB E2E suite runs the localport case using the rebuilt image from
 the PR build. It checks unique addressless interfaces and kernel isolation,
 external access without source NAT, a local backend on the advertising node,
 absence of provider Service flows, VIP migration between two backend nodes,
@@ -132,13 +141,4 @@ accidental address removal, internal port recreation, CNI daemon restart,
 provider exclusion and restoration, Cluster-policy access through a node without
 a local backend, and cleanup and connectivity after returning
 to legacy mode. Leader checks use ServiceL2Status and the speaker MAC rather than
-the physical NIC MAC used by the legacy integration. IPv6 and dual-stack jobs
-continue to exercise the legacy cases and skip this IPv4-only feature.
-
-The draft currently fails the Cluster-policy case when the announcing node
-has no local backend. The client learns that speaker's MAC, but OVN redirects
-post-DNAT traffic for the remote backend back to the ingress localnet port,
-where its loopback check drops it. The DNAT state also resides on the speaker's
-chassis, while a remote backend sends its reply directly to the client. Keep
-the draft until the IPv4 Kind test passes with a remote backend and the
-original client IP.
+the physical NIC MAC used by the legacy integration.

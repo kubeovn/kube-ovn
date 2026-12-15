@@ -687,9 +687,6 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 
 	framework.ConformanceIt("should advertise through an addressless underlay localport", func() {
 		f.SkipVersionPriorTo(1, 17, "External LB localport interfaces were introduced in v1.17.")
-		if f.HasIPv6() {
-			ginkgo.Skip("Addressless L2 speaker interfaces support IPv4-only subnets")
-		}
 		env := setupUnderlayEnvironment()
 		legacyAdvertisement := env.l2Advertisement.DeepCopy()
 		modified := env.subnet.DeepCopy()
@@ -722,6 +719,11 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		service := framework.MakeService(serviceName, corev1.ServiceTypeLoadBalancer, nil, podLabels, []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt(80), Protocol: corev1.ProtocolTCP}}, "")
 		service.Annotations = map[string]string{util.ServiceExternalIPFromSubnetAnnotation: subnetName, "metallb.io/address-pool": metallbIPPoolName}
 		service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
+		if f.HasIPv6() {
+			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol}
+		} else {
+			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+		}
 		service.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeLocal
 		service = serviceClient.CreateSync(service, func(s *corev1.Service) (bool, error) { return len(s.Status.LoadBalancer.Ingress) != 0, nil }, "LoadBalancer address should be allocated")
 		localport.service = service

@@ -53,7 +53,7 @@ func (c *OVNNbClient) reconcileExternalLBLocalPort(subnet, uid string, enabled b
 	desired := &ovnnb.LogicalSwitchPort{
 		UUID: ovsclient.NamedUUID(), Name: name, Type: "localport",
 		Addresses: []string{"unknown"},
-		Options:   map[string]string{util.ExternalLBARPOption: "true"},
+		Options:   map[string]string{util.ExternalLBDiscoveryOption: "true"},
 		ExternalIDs: map[string]string{
 			"vendor": util.CniTypeName, "role": util.ExternalLBPortRole,
 			LogicalSwitchKey: subnet, "subnet-uid": uid,

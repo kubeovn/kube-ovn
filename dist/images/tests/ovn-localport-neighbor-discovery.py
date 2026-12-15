@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the packaged localport ARP exception with a dummy OVS datapath."""
+"""Exercise the packaged localport neighbor-discovery exception with a dummy OVS datapath."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
@@ -93,6 +94,15 @@ def run_test(directory, *, check_dnat_mac_rewrite):
         # A datapath can pad short Ethernet frames to the minimum wire length.
         return any(frame.startswith(packet) for frame in frames(path))
 
+    def icmpv6_frame(dst_mac, src_mac, src_ip, dst_ip, icmp_type, target):
+        icmp = (struct.pack("!BBHI", icmp_type, 0, 0, 0) +
+                socket.inet_pton(socket.AF_INET6, target))
+        ipv6 = struct.pack("!IHBB16s16s", 0x60000000, len(icmp), 58, 255,
+                           socket.inet_pton(socket.AF_INET6, src_ip),
+                           socket.inet_pton(socket.AF_INET6, dst_ip))
+        return (bytes.fromhex(dst_mac + src_mac) + struct.pack("!H", 0x86DD) +
+                ipv6 + icmp).hex()
+
     try:
         schemas = Path(env.get("OVN_PKGDATADIR", "/usr/share/ovn"))
         ovs_schema = Path(env.get("OVS_PKGDATADIR", "/usr/share/openvswitch"))
@@ -146,7 +156,7 @@ def run_test(directory, *, check_dnat_mac_rewrite):
         assert not captured(wire, garp), "default localport leaked ARP to localnet"
         print("PASS: default unknown localport suppresses physical ARP", flush=True)
 
-        nb("set", "Logical_Switch_Port", "speaker", "options:localnet-arp-only=true")
+        nb("set", "Logical_Switch_Port", "speaker", "options:localnet-neighbor-discovery-only=true")
         nb("--wait=hv", "sync")
         inject("mlb0", garp)
         wait("outbound ARP", lambda: captured(wire, garp))
@@ -156,7 +166,19 @@ def run_test(directory, *, check_dnat_mac_rewrite):
         request = "ffffffffffff02000000000308060001080006040001020000000003c0000203000000000000c0000264"
         inject("wire0", request)
         wait("inbound ARP", lambda: captured(speaker, request))
-        print("PASS: opted-in localport sends GARP/replies and receives ARP requests", flush=True)
+        ns = icmpv6_frame("3333ff000003", "020000000001", "fd00::1", "ff02::1:ff00:3", 135, "fd00::3")
+        inject("mlb0", ns)
+        wait("outbound IPv6 Neighbor Solicitation", lambda: captured(wire, ns))
+        na = icmpv6_frame("020000000003", "020000000001", "fd00::3", "fd00::1", 136, "fd00::1")
+        inject("mlb0", na)
+        wait("outbound IPv6 Neighbor Advertisement", lambda: captured(wire, na))
+        inbound_ns = icmpv6_frame("020000000001", "020000000003", "fd00::3", "fd00::1", 135, "fd00::1")
+        inject("wire0", inbound_ns)
+        wait("inbound IPv6 Neighbor Solicitation", lambda: captured(speaker, inbound_ns))
+        inbound_na = icmpv6_frame("020000000001", "020000000003", "fd00::1", "fd00::3", 136, "fd00::3")
+        inject("wire0", inbound_na)
+        wait("inbound IPv6 Neighbor Advertisement", lambda: captured(speaker, inbound_na))
+        print("PASS: opted-in localport exchanges ARP and IPv6 Neighbor Discovery", flush=True)
 
         outbound_ip = "0200000000030200000000010800450000140000000040010000c0000264c0000203"
         before = counter(0, 190)
@@ -168,11 +190,21 @@ def run_test(directory, *, check_dnat_mac_rewrite):
         inject("wire0", inbound_ip)
         wait("inbound IP drop", lambda: counter(65, 110) > before)
         assert not captured(speaker, inbound_ip), "unknown IP reached the speaker"
-        print("PASS: actual IP frames hit the drop rules in both directions", flush=True)
+        outbound_ipv6 = icmpv6_frame("020000000003", "020000000001", "fd00::1", "fd00::3", 128, "fd00::3")
+        before = counter(0, 190)
+        inject("mlb0", outbound_ipv6)
+        wait("outbound IPv6 drop", lambda: counter(0, 190) > before)
+        assert not captured(wire, outbound_ipv6), "speaker emitted non-ND IPv6 to localnet"
+        inbound_ipv6 = icmpv6_frame("020000000001", "020000000003", "fd00::3", "fd00::1", 128, "fd00::1")
+        before = counter(65, 110)
+        inject("wire0", inbound_ipv6)
+        wait("inbound IPv6 drop", lambda: counter(65, 110) > before)
+        assert not captured(speaker, inbound_ipv6), "non-ND IPv6 reached the speaker"
+        print("PASS: actual IPv4 and IPv6 frames hit the drop rules in both directions", flush=True)
 
         port_key = sb("--bare", "--columns=tunnel_key", "find", "Port_Binding", "logical_port=speaker").strip()
         assert not sb("--bare", "--columns=_uuid", "find", "FDB", "port_key=" + port_key).strip(), "localport learned an FDB entry"
-        nb("remove", "Logical_Switch_Port", "speaker", "options", "localnet-arp-only")
+        nb("remove", "Logical_Switch_Port", "speaker", "options", "localnet-neighbor-discovery-only")
         nb("--wait=hv", "sync")
         count = len(frames(wire))
         before = counter(47, 160)
@@ -191,7 +223,7 @@ def run_test(directory, *, check_dnat_mac_rewrite):
         nb("ls-add", "isolated", "--", "lsp-add", "isolated", "isolated-speaker", "--",
            "lsp-set-type", "isolated-speaker", "localport", "--",
            "lsp-set-addresses", "isolated-speaker", "unknown", "--",
-           "lsp-set-options", "isolated-speaker", "localnet-arp-only=true", "--",
+           "lsp-set-options", "isolated-speaker", "localnet-neighbor-discovery-only=true", "--",
            "lsp-add", "isolated", "isolated-localnet", "--",
            "lsp-set-type", "isolated-localnet", "localnet", "--",
            "lsp-set-addresses", "isolated-localnet", "unknown", "--",

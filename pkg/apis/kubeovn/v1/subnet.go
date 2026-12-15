@@ -63,6 +63,9 @@ type Subnet struct {
 	Status SubnetStatus `json:"status"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!has(self.externalLBInterface) || size(self.externalLBInterface) == 0 || ((has(self.enableExternalLBAddress) && self.enableExternalLBAddress) && (has(self.vlan) && size(self.vlan) > 0) && (has(self.cidrBlock) && size(self.cidrBlock) > 0) && (!has(self.protocol) || size(self.protocol) == 0 || self.protocol in ['IPv4', 'IPv6', 'Dual']))",message="externalLBInterface requires enableExternalLBAddress and an IPv4, IPv6, or dual-stack underlay subnet"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalLBInterface) || size(self.externalLBInterface) == 0 || (!has(self.provider) || size(self.provider) == 0 || self.provider == 'ovn' || (self.provider.split('.').size() == 3 && self.provider.split('.')[2] == 'ovn'))",message="externalLBInterface requires an OVN provider"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalLBInterface) || size(self.externalLBInterface) == 0 || ((!has(self.routed) || !self.routed) && (!has(self.logicalGateway) || !self.logicalGateway) && (!has(self.u2oInterconnection) || !self.u2oInterconnection) && (!has(self.enableLb) || self.enableLb))",message="externalLBInterface is incompatible with routed mode, logicalGateway, u2oInterconnection, or disabled enableLb"
 type SubnetSpec struct {
 	// Whether this is the default subnet.
 	Default bool `json:"default"`
@@ -165,10 +168,14 @@ type SubnetSpec struct {
 	EnableMulticastSnoop bool `json:"enableMulticastSnoop,omitempty"`
 	// Enable external LB address support.
 	EnableExternalLBAddress bool `json:"enableExternalLBAddress,omitempty"`
-	// ExternalLBInterface creates an addressless, ARP-only internal interface on
-	// eligible nodes for external L2 LoadBalancer speakers. Requires an IPv4
-	// underlay subnet with enableExternalLBAddress and no logical gateway.
+	// ExternalLBInterface creates an addressless internal interface for ARP
+	// and IPv6 Neighbor Discovery on eligible nodes for external L2
+	// LoadBalancer speakers. Requires an IP underlay subnet with
+	// enableExternalLBAddress and no logical gateway.
 	// +optional
+	// +kubebuilder:validation:MaxLength=15
+	// +kubebuilder:validation:Pattern=`^$|^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`
+	// +kubebuilder:validation:XValidation:rule="self == '' || !(self in ['lo', 'br-int', 'ovn0'])",message="externalLBInterface must not be a reserved interface name"
 	ExternalLBInterface string `json:"externalLBInterface,omitempty"`
 
 	// Route table associated with the subnet.

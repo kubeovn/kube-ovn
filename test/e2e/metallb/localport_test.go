@@ -56,6 +56,9 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		for name, expected := range map[string]string{
 			"ipv4/conf/mlb0/arp_ignore": "8", "ipv4/conf/mlb0/proxy_arp": "0",
 			"ipv4/conf/mlb0/proxy_arp_pvlan": "0", "ipv4/conf/mlb0/forwarding": "0",
+			"ipv6/conf/mlb0/forwarding": "0", "ipv6/conf/mlb0/proxy_ndp": "0",
+			"ipv6/conf/mlb0/accept_ra": "0", "ipv6/conf/mlb0/accept_redirects": "0",
+			"ipv6/conf/mlb0/autoconf": "0",
 		} {
 			output, err = exec("cat", "/proc/sys/net/"+name)
 			if err != nil || output != expected {
@@ -111,7 +114,7 @@ func (t *localportTestEnvironment) checkLogicalPort(subnetName string, present b
 		return (strings.TrimSpace(string(output)) == name) == present, nil
 	}, "shared localport presence should match the subnet mode")
 	if present {
-		for column, expected := range map[string]string{"type": "localport", "addresses": "[unknown]", "options:localnet-arp-only": "true"} {
+		for column, expected := range map[string]string{"type": "localport", "addresses": "[unknown]", "options:localnet-neighbor-discovery-only": "true"} {
 			output, stderr, err := framework.NBExec("ovn-nbctl", "get", "Logical_Switch_Port", name, column)
 			framework.ExpectNoError(err, "%s", stderr)
 			framework.ExpectEqual(strings.Trim(strings.TrimSpace(string(output)), "\""), expected)
@@ -123,9 +126,13 @@ func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName 
 	ginkgo.GinkgoHelper()
 	vip := t.service.Status.LoadBalancer.Ingress[0].IP
 	passed := false
+	family, prefixLen := "4", "32"
+	if util.CheckProtocol(vip) == "IPv6" {
+		family, prefixLen = "6", "128"
+	}
 	defer func() {
 		if !passed {
-			_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-4", "neigh", "show", "to", vip)
+			_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "show", "to", vip)
 			if err != nil {
 				framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
 			}
@@ -139,7 +146,7 @@ func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName 
 	}()
 	// This scenario tests fresh ARP resolution and remote backend access.
 	// The earlier Local-policy handoff already tests an existing neighbor.
-	_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-4", "neigh", "flush", "to", vip+"/32")
+	_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
 	framework.ExpectNoError(err, "refreshing the test client's neighbor entry for %s: %s", vip, stderr)
 	framework.ExpectEqual(t.checkTraffic(), nodeName)
 	passed = true
@@ -194,8 +201,13 @@ func (t *localportTestEnvironment) checkTraffic() string {
 
 func (t *localportTestEnvironment) checkRecovery(nodeName string) {
 	ginkgo.GinkgoHelper()
-	ginkgo.By("Removing an accidentally assigned speaker IPv4 address")
-	_, stderr, err := t.nodes[nodeName].Exec("ip", "addr", "add", "198.51.100.254/32", "dev", localportInterface)
+	vip := t.service.Status.LoadBalancer.Ingress[0].IP
+	address := "198.51.100.254/32"
+	if util.CheckProtocol(vip) == "IPv6" {
+		address = "2001:db8:ffff::ffff/128"
+	}
+	ginkgo.By("Removing an accidentally assigned speaker address")
+	_, stderr, err := t.nodes[nodeName].Exec("ip", "addr", "add", address, "dev", localportInterface)
 	framework.ExpectNoError(err, "%s", stderr)
 	t.waitInterface(nodeName)
 	t.checkTraffic()

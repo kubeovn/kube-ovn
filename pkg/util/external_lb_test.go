@@ -14,12 +14,23 @@ func TestExternalLBInterface(t *testing.T) {
 		ExternalLBInterface: "mlb0", EnableExternalLBAddress: true, Vlan: "vlan1", CIDRBlock: "192.0.2.0/24", Vpc: DefaultVpc,
 	}}
 	require.NoError(t, ValidateExternalLBInterface(subnet))
+	for name, cidr := range map[string]string{
+		"IPv4":       "192.0.2.0/24",
+		"IPv6":       "2001:db8::/64",
+		"dual stack": "192.0.2.0/24,2001:db8::/64",
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := subnet.DeepCopy()
+			changed.Spec.CIDRBlock = cidr
+			require.NoError(t, ValidateExternalLBInterface(*changed))
+		})
+	}
 	tests := map[string]func(*kubeovnv1.Subnet){
 		"reserved":         func(s *kubeovnv1.Subnet) { s.Spec.ExternalLBInterface = "br-int" },
 		"path":             func(s *kubeovnv1.Subnet) { s.Spec.ExternalLBInterface = "../mlb0" },
 		"too long":         func(s *kubeovnv1.Subnet) { s.Spec.ExternalLBInterface = "abcdefghijklmnop" },
-		"IPv6":             func(s *kubeovnv1.Subnet) { s.Spec.CIDRBlock = "fd00::/64" },
-		"dual stack":       func(s *kubeovnv1.Subnet) { s.Spec.CIDRBlock += ",fd00::/64" },
+		"MAC":              func(s *kubeovnv1.Subnet) { s.Spec.CIDRBlock = "mac" },
+		"duplicate family": func(s *kubeovnv1.Subnet) { s.Spec.CIDRBlock = "192.0.2.0/24,198.51.100.0/24" },
 		"overlay":          func(s *kubeovnv1.Subnet) { s.Spec.Vlan = "" },
 		"disabled":         func(s *kubeovnv1.Subnet) { s.Spec.EnableExternalLBAddress = false },
 		"logical gateway":  func(s *kubeovnv1.Subnet) { s.Spec.LogicalGateway = true },
