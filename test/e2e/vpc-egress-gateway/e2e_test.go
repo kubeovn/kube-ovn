@@ -254,11 +254,13 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 
 		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
 		var flows []conntrackTestFlow
+		seedIPs := framework.RandomIPPool(subnetClient.Get(internalSubnet).Spec.CIDRBlock, 1)
+		seedIPv4, seedIPv6 := util.SplitStringIP(strings.Join(seedIPs, ","))
 		if f.HasIPv4() {
-			flows = append(flows, conntrackTestFlow{"ipv4", "198.51.100.1", "198.51.100.2"})
+			flows = append(flows, conntrackTestFlow{"ipv4", seedIPv4, "198.51.100.2"})
 		}
 		if f.HasIPv6() {
-			flows = append(flows, conntrackTestFlow{"ipv6", "2001:db8::1", "2001:db8::2"})
+			flows = append(flows, conntrackTestFlow{"ipv6", seedIPv6, "2001:db8::2"})
 		}
 		for _, flow := range flows {
 			flow.insert(f, pods.Items[0].Name)
