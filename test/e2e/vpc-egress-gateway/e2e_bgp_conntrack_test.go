@@ -121,6 +121,7 @@ func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, s
 					if attempt%15 == 0 {
 						framework.Logf("gateway %s has no %s conntrack entry with SNAT %s to %s after %d attempts",
 							gateway.Name, protocol, vip, destination, attempt)
+						logSharedSNATDiagnostics(f, gateway.Name, strings.ToLower(protocol), destination)
 					}
 					return false, nil
 				}
@@ -128,6 +129,17 @@ func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, s
 			return true, nil
 		}, "the external server sees the shared VIP and both replicas have the "+protocol+" SNAT entry")
 	}
+}
+
+func logSharedSNATDiagnostics(f *framework.Framework, podName, protocol, destination string) {
+	flows, _, _ := framework.ExecCommandInContainer(f, f.Namespace.Name, podName, "conntrackd",
+		"conntrack", "-L", "-f", protocol, "-d", destination, "--dport", vegHTTPServerPort)
+	lines := strings.Split(strings.TrimSpace(flows), "\n")
+	if len(lines) > 3 {
+		lines = lines[len(lines)-3:]
+	}
+	stats, _, _ := framework.ExecCommandInContainer(f, f.Namespace.Name, podName, "conntrackd", "conntrackd", "-s")
+	framework.Logf("gateway %s flows to %s:\n%s\nconntrackd statistics:\n%s", podName, destination, strings.Join(lines, "\n"), stats)
 }
 
 type conntrackTestFlow struct {
