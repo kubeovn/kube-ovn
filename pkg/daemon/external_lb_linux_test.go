@@ -24,47 +24,46 @@ import (
 func TestExternalLBKernelProtection(t *testing.T) {
 	require.ErrorContains(t, protectExternalLBInterface(nil, kubeovnv1.ProtocolIPv4), "no link index")
 	for _, tt := range []struct {
-		name     string
-		protocol string
-		families []uint16
+		name string
+		ipv4 bool
+		ipv6 bool
 	}{
-		{name: "IPv4", protocol: kubeovnv1.ProtocolIPv4, families: []uint16{unix.AF_INET}},
-		{name: "IPv6", protocol: kubeovnv1.ProtocolIPv6, families: []uint16{unix.AF_INET6}},
-		{name: "dual stack", protocol: kubeovnv1.ProtocolDual, families: []uint16{unix.AF_INET, unix.AF_INET6}},
+		{name: "IPv4", ipv4: true},
+		{name: "IPv6", ipv6: true},
+		{name: "dual stack", ipv4: true, ipv6: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			request := externalLBInterfaceSysctlRequest(17, tt.protocol)
-			require.Len(t, request.Data, 2)
-			require.Equal(t, uint16(unix.RTM_SETLINK), request.Type)
-			require.NotEmpty(t, request.Serialize())
-			attrs, err := nl.ParseRouteAttr(request.Serialize()[unix.SizeofNlMsghdr+unix.SizeofIfInfomsg:])
-			require.NoError(t, err)
-			require.Len(t, attrs, 1)
-			require.Equal(t, uint16(unix.IFLA_AF_SPEC), attrs[0].Attr.Type)
-			families, err := nl.ParseRouteAttr(attrs[0].Value)
-			require.NoError(t, err)
-			var actual []uint16
-			for _, family := range families {
-				actual = append(actual, family.Attr.Type)
-				if family.Attr.Type != uint16(unix.AF_INET6) {
-					continue
-				}
-				ipv6, err := nl.ParseRouteAttr(family.Value)
-				require.NoError(t, err)
-				require.Len(t, ipv6, 1)
-				require.Equal(t, uint16(unix.IFLA_INET6_CONF),
-					ipv6[0].Attr.Type&^(unix.NLA_F_NESTED|unix.NLA_F_NET_BYTEORDER))
-				settings, err := nl.ParseRouteAttr(ipv6[0].Value)
-				require.NoError(t, err)
-				require.Len(t, settings, 5)
-				for _, setting := range settings {
-					require.NotEqual(t, 0, setting.Attr.Type)
-					require.Equal(t, []byte{0, 0, 0, 0}, setting.Value)
-				}
+			protocol := kubeovnv1.ProtocolIPv4
+			if tt.ipv6 && !tt.ipv4 {
+				protocol = kubeovnv1.ProtocolIPv6
+			} else if tt.ipv6 {
+				protocol = kubeovnv1.ProtocolDual
 			}
-			require.Equal(t, tt.families, actual)
+			require.Equal(t, tt.ipv4, externalLBUsesIPv4(protocol))
+			require.Equal(t, tt.ipv6, externalLBUsesIPv6(protocol))
 		})
 	}
+
+	request := externalLBInterfaceSysctlRequest(17)
+	require.Len(t, request.Data, 2)
+	require.Equal(t, uint16(unix.RTM_SETLINK), request.Type)
+	require.NotEmpty(t, request.Serialize())
+	attrs, err := nl.ParseRouteAttr(request.Serialize()[unix.SizeofNlMsghdr+unix.SizeofIfInfomsg:])
+	require.NoError(t, err)
+	require.Len(t, attrs, 1)
+	require.Equal(t, uint16(unix.IFLA_AF_SPEC), attrs[0].Attr.Type)
+	families, err := nl.ParseRouteAttr(attrs[0].Value)
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, uint16(unix.AF_INET), families[0].Attr.Type)
+	ipv4, err := nl.ParseRouteAttr(families[0].Value)
+	require.NoError(t, err)
+	require.Len(t, ipv4, 1)
+	require.Equal(t, uint16(unix.IFLA_INET_CONF),
+		ipv4[0].Attr.Type&^(unix.NLA_F_NESTED|unix.NLA_F_NET_BYTEORDER))
+	settings, err := nl.ParseRouteAttr(ipv4[0].Value)
+	require.NoError(t, err)
+	require.Len(t, settings, 4)
 }
 
 func TestExternalLBAddressRemoval(t *testing.T) {

@@ -82,15 +82,17 @@ with that interface. Keep the readiness selector and ensure other advertisements
 for the same pool do not broaden the eligible nodes or interfaces. Existing
 provider network exclusions and readiness also determine which nodes get mlb0.
 
-The internal interface has `arp_ignore=8`, IPv4 and IPv6 proxy resolution and
-forwarding disabled, and IPv6 router advertisements, redirects, and automatic
-configuration disabled. It keeps ARP enabled at the link level because MetalLB
-excludes NOARP interfaces. These settings suppress kernel replies for addresses
-on other host interfaces, including IPVS VIPs, while allowing MetalLB's raw ARP
-and ICMPv6 replies. The patched OVN controller admits only ARP and ICMPv6
-Neighbor Solicitation/Advertisement in either direction at this port and keeps
-its local-only tunnel behavior. Ordinary localports retain the original localnet
-restriction.
+For IPv4 and dual-stack subnets, the internal interface has `arp_ignore=8` and
+IPv4 proxy resolution and forwarding disabled. For IPv6 and dual-stack subnets,
+it disables automatic address generation and the daemon refuses to publish
+readiness unless global and interface `proxy_ndp` are zero. It keeps ARP enabled
+at the link level because MetalLB excludes NOARP interfaces. These settings
+suppress kernel replies for addresses on other host interfaces, including IPVS
+VIPs, while allowing MetalLB's raw ARP and ICMPv6 replies. The patched OVN
+controller admits only ARP and ICMPv6 Neighbor Solicitation/Advertisement in
+either direction at this port, so router advertisements, redirects, and other IP
+traffic never reach the host stack. It also keeps the port's local-only tunnel
+behavior. Ordinary localports retain the original localnet restriction.
 
 Service IP packets enter through localnet and run OVN DNAT and the existing
 backend destination MAC rewrite. They do not traverse the speaker interface or

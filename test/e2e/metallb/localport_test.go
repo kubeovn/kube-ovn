@@ -9,6 +9,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
 	"github.com/kubeovn/kube-ovn/test/e2e/framework"
@@ -29,6 +30,57 @@ type localportTestEnvironment struct {
 	clientIPv6          string
 	clusterName         string
 	providerNetworkName string
+}
+
+func (t *localportTestEnvironment) createService(deployName, serviceName, subnetName, ipPoolName string, annotations map[string]string) *corev1.Service {
+	podLabels := map[string]string{"app": "localport-lb"}
+	deploy := framework.MakeDeployment(deployName, 2, podLabels, annotations, "backend", framework.AgnhostImage, "")
+	deploy.Spec.Template.Spec.Affinity = &corev1.Affinity{
+		PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: podLabels},
+				TopologyKey:   "kubernetes.io/hostname",
+			}},
+		},
+	}
+	deploy.Spec.Template.Spec.Containers[0].Args = []string{"netexec", "--http-port", "80"}
+	_ = t.f.DeploymentClient().CreateSync(deploy)
+
+	service := framework.MakeService(serviceName, corev1.ServiceTypeLoadBalancer, nil, podLabels, []corev1.ServicePort{{
+		Name: "http", Port: 80, TargetPort: intstr.FromInt(80), Protocol: corev1.ProtocolTCP,
+	}}, "")
+	service.Annotations = map[string]string{
+		util.ServiceExternalIPFromSubnetAnnotation: subnetName,
+		"metallb.io/address-pool":                  ipPoolName,
+	}
+	switch {
+	case t.f.IsDual():
+		service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicyPreferDualStack)
+		service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
+	case t.f.IsIPv6():
+		service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
+		service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol}
+	default:
+		service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
+		service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+	}
+	service.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeLocal
+	expectedIngress := 1
+	if t.f.IsDual() {
+		expectedIngress = 2
+	}
+	service = t.f.ServiceClient().CreateSync(service, func(s *corev1.Service) (bool, error) {
+		return len(s.Status.LoadBalancer.Ingress) == expectedIngress, nil
+	}, "LoadBalancer addresses should be allocated")
+	if t.f.IsDual() {
+		families := map[string]bool{}
+		for _, ingress := range service.Status.LoadBalancer.Ingress {
+			families[util.CheckProtocol(ingress.IP)] = true
+		}
+		framework.ExpectEqual(families, map[string]bool{"IPv4": true, "IPv6": true})
+	}
+	t.service = service
+	return service
 }
 
 func (t *localportTestEnvironment) waitInterface(nodeName string) {
@@ -53,13 +105,17 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		if err != nil || output != "" {
 			return false, nil
 		}
-		for name, expected := range map[string]string{
-			"ipv4/conf/mlb0/arp_ignore": "8", "ipv4/conf/mlb0/proxy_arp": "0",
-			"ipv4/conf/mlb0/proxy_arp_pvlan": "0", "ipv4/conf/mlb0/forwarding": "0",
-			"ipv6/conf/mlb0/forwarding": "0", "ipv6/conf/mlb0/proxy_ndp": "0",
-			"ipv6/conf/mlb0/accept_ra": "0", "ipv6/conf/mlb0/accept_redirects": "0",
-			"ipv6/conf/mlb0/autoconf": "0",
-		} {
+		settings := map[string]string{}
+		if !t.f.IsIPv6() {
+			settings["ipv4/conf/mlb0/arp_ignore"] = "8"
+			settings["ipv4/conf/mlb0/proxy_arp"] = "0"
+			settings["ipv4/conf/mlb0/proxy_arp_pvlan"] = "0"
+			settings["ipv4/conf/mlb0/forwarding"] = "0"
+		}
+		if !t.f.IsIPv4() {
+			settings["ipv6/conf/mlb0/proxy_ndp"] = "0"
+		}
+		for name, expected := range settings {
 			output, err = exec("cat", "/proc/sys/net/"+name)
 			if err != nil || output != expected {
 				return false, nil

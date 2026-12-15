@@ -704,46 +704,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		var err error
 		env.l2Advertisement, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
 		framework.ExpectNoError(err)
-		podLabels := map[string]string{"app": "localport-lb"}
-		deploy := framework.MakeDeployment(deployName, 2, podLabels, env.annotations, "backend", framework.AgnhostImage, "")
-		deploy.Spec.Template.Spec.Affinity = &corev1.Affinity{
-			PodAntiAffinity: &corev1.PodAntiAffinity{
-				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
-					LabelSelector: &metav1.LabelSelector{MatchLabels: podLabels},
-					TopologyKey:   "kubernetes.io/hostname",
-				}},
-			},
-		}
-		deploy.Spec.Template.Spec.Containers[0].Args = []string{"netexec", "--http-port", "80"}
-		_ = deployClient.CreateSync(deploy)
-		service := framework.MakeService(serviceName, corev1.ServiceTypeLoadBalancer, nil, podLabels, []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt(80), Protocol: corev1.ProtocolTCP}}, "")
-		service.Annotations = map[string]string{util.ServiceExternalIPFromSubnetAnnotation: subnetName, "metallb.io/address-pool": metallbIPPoolName}
-		if f.IsDual() {
-			service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicyPreferDualStack)
-			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}
-		} else if f.IsIPv6() {
-			service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
-			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv6Protocol}
-		} else {
-			service.Spec.IPFamilyPolicy = new(corev1.IPFamilyPolicySingleStack)
-			service.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
-		}
-		service.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeLocal
-		expectedIngress := 1
-		if f.IsDual() {
-			expectedIngress = 2
-		}
-		service = serviceClient.CreateSync(service, func(s *corev1.Service) (bool, error) {
-			return len(s.Status.LoadBalancer.Ingress) == expectedIngress, nil
-		}, "LoadBalancer addresses should be allocated")
-		if f.IsDual() {
-			families := map[string]bool{}
-			for _, ingress := range service.Status.LoadBalancer.Ingress {
-				families[util.CheckProtocol(ingress.IP)] = true
-			}
-			framework.ExpectEqual(families, map[string]bool{"IPv4": true, "IPv6": true})
-		}
-		localport.service = service
+		service := localport.createService(deployName, serviceName, subnetName, metallbIPPoolName, env.annotations)
 		vipNode := localport.checkTraffic()
 
 		ginkgo.By("Moving the VIP to another node with a local backend")
