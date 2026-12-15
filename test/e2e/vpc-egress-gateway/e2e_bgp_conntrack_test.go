@@ -77,8 +77,8 @@ func addHTTPServerToPod(pod *corev1.Pod, port string) {
 		Name:            "http-server",
 		Image:           framework.AgnhostImage,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         []string{"netexec"},
-		Args:            []string{"--http-port=" + port},
+		Command:         []string{"/agnhost"},
+		Args:            []string{"netexec", "--http-port=" + port},
 	})
 }
 
