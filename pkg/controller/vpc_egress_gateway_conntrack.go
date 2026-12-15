@@ -230,6 +230,23 @@ func vpcEgressGatewayBGPReturnPrefixes(sources set.Set[string], internalGateway,
 	return slices.Sorted(prefixes.All()), nil
 }
 
+func vpcEgressGatewayBGPEVPNPrefixes(vip, internalGateway, externalGateway string, peers []string, family int) ([]string, error) {
+	if vip == "" {
+		return nil, nil
+	}
+	if internalGateway == "" || externalGateway == "" {
+		return nil, fmt.Errorf("IPv%d EVPN VIP requires IPv%d internal and external gateways", family, family)
+	}
+	if len(peers) == 0 {
+		return nil, errors.New("EVPN VIP requires a BGP neighbour")
+	}
+	addr, err := netip.ParseAddr(vip)
+	if err != nil || addr.Is4In6() || addr.Is4() != (family == 4) {
+		return nil, fmt.Errorf("invalid IPv%d EVPN VIP %q", family, vip)
+	}
+	return []string{netip.PrefixFrom(addr, addr.BitLen()).String()}, nil
+}
+
 func genVpcEgressGatewayConntrackdContainer(image string, channel gatewayConntrackChannel) corev1.Container {
 	container := genGatewayConntrackdContainer(image, channel.group, channel.port)
 	container.Env = append(container.Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"})

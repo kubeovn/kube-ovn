@@ -1042,18 +1042,30 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 			klog.Error(err)
 			return attachmentNetworkName, nil, nil, nil, err
 		}
+		if syncEnabled && bgpConf.Spec.RouterID != "" {
+			err = errors.New("shared external VIP requires per-replica BGP router IDs; leave bgpConf.spec.routerID empty")
+			return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
 
 		frrInitContainer := vpcEgressGatewayInitContainerFRRConfig(c.config.Image, bgpConf, evpnConf)
 		if syncEnabled {
 			var v4, v6 []string
 			if vipIPv4 != "" {
-				v4, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv4), intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+				if evpnConf != nil {
+					v4, err = vpcEgressGatewayBGPEVPNPrefixes(vipIPv4, intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+				} else {
+					v4, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv4), intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+				}
 				if err != nil {
 					return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 				}
 			}
 			if vipIPv6 != "" {
-				v6, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv6), intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+				if evpnConf != nil {
+					v6, err = vpcEgressGatewayBGPEVPNPrefixes(vipIPv6, intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+				} else {
+					v6, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv6), intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+				}
 				if err != nil {
 					return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 				}

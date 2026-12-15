@@ -36,10 +36,11 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	gatewayIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	c.vpcEgressGatewayLister = kubeovnlister.NewVpcEgressGatewayLister(gatewayIndex)
 	bgpIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, bgpIndex.Add(&kubeovnv1.BgpConf{
+	bgp := &kubeovnv1.BgpConf{
 		Name: gw.Spec.BgpConf,
 		Spec: kubeovnv1.BgpConfSpec{LocalASN: 65000, PeerASN: 65001, Neighbours: []string{" 172.20.0.2 "}},
-	}))
+	}
+	require.NoError(t, bgpIndex.Add(bgp))
 	c.bgpConfLister.Store(new(kubeovnlister.NewBgpConfLister(bgpIndex)))
 
 	_, ipv4, _, deployment, err := c.reconcileVpcEgressGatewayWorkload(gw, &kubeovnv1.Vpc{Name: "vpc"}, "", "", "")
@@ -58,6 +59,13 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.Contains(t, spec.InitContainers[1].Env, corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: "172.20.0.200/32"})
 	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV4", Value: "172.20.0.200"})
 	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV4", Value: internal.Spec.CIDRBlock})
+
+	bgp.Spec.RouterID = "172.20.0.254"
+	require.NoError(t, bgpIndex.Update(bgp))
+	_, _, _, _, err = c.reconcileVpcEgressGatewayWorkload(gw, &kubeovnv1.Vpc{Name: "vpc"}, "", "", "")
+	require.ErrorContains(t, err, "requires per-replica BGP router IDs")
+	bgp.Spec.RouterID = ""
+	require.NoError(t, bgpIndex.Update(bgp))
 
 	conflict := gw.DeepCopy()
 	conflict.Name, conflict.UID = "other", "second-gateway"
@@ -128,6 +136,10 @@ func TestVpcEgressGatewayBGPReturnPrefixes(t *testing.T) {
 	require.ErrorContains(t, err, "IPv6 BGP neighbour")
 	_, err = vpcEgressGatewayBGPReturnPrefixes(set.Of("0.0.0.0/0"), "10.0.0.1", "192.0.2.1", []string{"192.0.2.2"}, 4)
 	require.ErrorContains(t, err, "default route")
+
+	prefixes, err = vpcEgressGatewayBGPEVPNPrefixes("2001:db8::20", "fd00::1", "2001:db8:1::1", []string{"192.0.2.2"}, 6)
+	require.NoError(t, err)
+	require.Equal(t, []string{"2001:db8::20/128"}, prefixes)
 }
 
 func TestVpcEgressGatewayConntrackStatus(t *testing.T) {

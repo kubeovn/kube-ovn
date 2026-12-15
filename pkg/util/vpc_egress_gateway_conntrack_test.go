@@ -27,8 +27,7 @@ func TestValidateVpcEgressGatewayConntrack(t *testing.T) {
 	}{
 		{"one replica", "two replicas", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.Replicas = 1 }},
 		{"zero replicas", "two replicas", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.Replicas = 0 }},
-		{"no BGP", "L3 BGP", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.BgpConf = "" }},
-		{"EVPN", "L3 BGP", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.EvpnConf = "evpn" }},
+		{"no BGP", "BGP in Attachment", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.BgpConf = "" }},
 		{"non-SNAT", "requires every policy to enable SNAT", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.Policies[0].SNAT = false }},
 		{"no VIP", "explicit external VIP", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.ExternalVIPs = nil }},
 		{"two IPv4 VIPs", "one IPv4 external VIP", func(s *kubeovnv1.VpcEgressGatewaySpec) {
@@ -47,6 +46,9 @@ func TestValidateVpcEgressGatewayConntrack(t *testing.T) {
 			require.ErrorContains(t, ValidateVpcEgressGatewayConntrack(candidate), tc.want)
 		})
 	}
+	evpn := gw.DeepCopy()
+	evpn.Spec.EvpnConf = "evpn"
+	require.NoError(t, ValidateVpcEgressGatewayConntrack(evpn))
 }
 
 func TestVpcEgressGatewayConntrackChannel(t *testing.T) {

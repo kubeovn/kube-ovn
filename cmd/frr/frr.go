@@ -3,6 +3,7 @@ package frr
 import (
 	"crypto/sha256"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -38,6 +39,7 @@ type Config struct {
 	EbgpMultiHop       bool
 	ReturnPrefixesIPv4 []string
 	ReturnPrefixesIPv6 []string
+	EVPNRD             string
 }
 
 func (c Config) HasReturnPrefixes() bool {
@@ -123,6 +125,12 @@ func renderFRRConfig() error {
 			return errors.New("ROUTER_ID not set and unable to determine pod IP")
 		}
 	}
+	if config.EnableEVPN && config.HasReturnPrefixes() {
+		config.EVPNRD, err = evpnRouteDistinguisher(config.LocalASN, getFirstPodIP())
+		if err != nil {
+			return err
+		}
+	}
 
 	if err := validateConfig(&config); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
@@ -147,6 +155,21 @@ func renderFRRConfig() error {
 	f.Close()
 
 	return nil
+}
+
+func evpnRouteDistinguisher(asn, podIP string) (string, error) {
+	addr, err := netip.ParseAddr(podIP)
+	if err != nil || addr.Zone() != "" || addr.Is4In6() {
+		return "", fmt.Errorf("invalid Pod IP %q for EVPN route distinguisher", podIP)
+	}
+	var id uint32
+	if addr.Is4() {
+		id = binary.BigEndian.Uint32(addr.AsSlice())
+	} else {
+		sum := sha256.Sum256(addr.AsSlice())
+		id = binary.BigEndian.Uint32(sum[:4])
+	}
+	return fmt.Sprintf("%s:%d", asn, id), nil
 }
 
 func readReturnPrefixes(name string, ipv4 bool) ([]string, error) {
@@ -203,6 +226,9 @@ func validateConfig(config *Config) error {
 		if len(config.RouteTargets) == 0 {
 			return errors.New("ROUTE_TARGETS is required when VNI is set")
 		}
+	}
+	if config.EnableEVPN && config.HasReturnPrefixes() && config.EVPNRD == "" {
+		return errors.New("EVPN_RD is required for shared VIP advertisements")
 	}
 
 	return nil

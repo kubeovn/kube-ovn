@@ -107,7 +107,11 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
         iptables -t filter -N VEG-SHARED-INBOUND-4
       fi
       iptables -t filter -F VEG-SHARED-INBOUND-4
-      iptables -t filter -A VEG-SHARED-INBOUND-4 -i ${external_iface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      shared_ingress_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_ingress_ifaces+=(vxlan-vpn)
+      for ingress_iface in ${shared_ingress_ifaces[*]}; do
+        iptables -t filter -A VEG-SHARED-INBOUND-4 -i ${ingress_iface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      done
       if ! iptables -t filter -C FORWARD -j VEG-SHARED-INBOUND-4 &>/dev/null; then
         iptables -t filter -I FORWARD -j VEG-SHARED-INBOUND-4
       fi
@@ -158,7 +162,11 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
         ip6tables -t filter -N VEG-SHARED-INBOUND-6
       fi
       ip6tables -t filter -F VEG-SHARED-INBOUND-6
-      ip6tables -t filter -A VEG-SHARED-INBOUND-6 -i ${external_iface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      shared_ingress_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_ingress_ifaces+=(vxlan-vpn)
+      for ingress_iface in ${shared_ingress_ifaces[*]}; do
+        ip6tables -t filter -A VEG-SHARED-INBOUND-6 -i ${ingress_iface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      done
       if ! ip6tables -t filter -C FORWARD -j VEG-SHARED-INBOUND-6 &>/dev/null; then
         ip6tables -t filter -I FORWARD -j VEG-SHARED-INBOUND-6
       fi
@@ -219,12 +227,12 @@ if [ "${ENABLE_EVPN}" = "true" ] && [ -n "${VNI}" ]; then
     ip link set eth0 master "${vrf_name}"
   fi
 
-  for src in ${NO_SNAT_SOURCES_IPV4[*]}; do
+  for src in ${NO_SNAT_SOURCES_IPV4[*]} ${SHARED_SNAT_SOURCES_IPV4[*]}; do
     if [ -z "$(ip route show "${src}" table "${vrf_table}" 2>/dev/null)" ]; then
       ip route add "${src}" via "${INTERNAL_GATEWAY_IPV4}" dev eth0 table "${vrf_table}"
     fi
   done
-  for src in ${NO_SNAT_SOURCES_IPV6[*]}; do
+  for src in ${NO_SNAT_SOURCES_IPV6[*]} ${SHARED_SNAT_SOURCES_IPV6[*]}; do
     if [ -z "$(ip -6 route show "${src}" table "${vrf_table}" 2>/dev/null)" ]; then
       ip -6 route add "${src}" via "${INTERNAL_GATEWAY_IPV6}" dev eth0 table "${vrf_table}"
     fi

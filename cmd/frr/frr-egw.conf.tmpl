@@ -99,14 +99,37 @@ router bgp {{ .LocalASN }} vrf vrf-vpn
   no bgp network import-check
   no bgp default ipv4-unicast
   
+  {{- if .HasReturnPrefixes }}
+  address-family ipv4 unicast
+{{- range .ReturnPrefixesIPv4 }}
+    network {{ . }}
+{{- end }}
+  exit-address-family
+{{- if .ReturnPrefixesIPv6 }}
+
+  address-family ipv6 unicast
+{{- range .ReturnPrefixesIPv6 }}
+    network {{ . }}
+{{- end }}
+  exit-address-family
+{{- end }}
+  {{- else }}
   address-family ipv4 unicast
     redistribute connected
     redistribute kernel
   exit-address-family
+  {{- end }}
 
   address-family l2vpn evpn
     advertise ipv4 unicast
+{{- if .ReturnPrefixesIPv6 }}
+    advertise ipv6 unicast
+{{- end }}
+{{- if .HasReturnPrefixes }}
+    rd {{ .EVPNRD }}
+{{- else }}
     rd {{ .LocalASN }}:{{ .VNI }}
+{{- end }}
 {{- range .RouteTargets }}
     route-target import {{ . }}
     route-target export {{ . }}

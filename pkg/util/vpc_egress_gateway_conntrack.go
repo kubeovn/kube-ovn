@@ -24,8 +24,8 @@ func ValidateVpcEgressGatewayConntrack(gw *kubeovnv1.VpcEgressGateway) error {
 	if gw.Spec.Replicas < 2 {
 		return errors.New("conntrackSync requires at least two replicas")
 	}
-	if gw.Spec.BgpConf == "" || gw.Spec.EvpnConf != "" || gw.Spec.ExternalNetworkMode == kubeovnv1.ExternalNetworkModePrimaryCNI {
-		return errors.New("conntrackSync requires L3 BGP in Attachment mode")
+	if gw.Spec.BgpConf == "" || gw.Spec.ExternalNetworkMode == kubeovnv1.ExternalNetworkModePrimaryCNI {
+		return errors.New("conntrackSync requires BGP in Attachment mode")
 	}
 	if len(gw.Spec.Selectors) != 0 || len(gw.Spec.Policies) == 0 {
 		return errors.New("conntrackSync requires explicit SNAT policies and does not support selectors")

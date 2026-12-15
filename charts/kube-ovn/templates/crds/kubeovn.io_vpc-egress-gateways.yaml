@@ -1191,10 +1191,10 @@ spec:
               rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
                 || !self.conntrackSync.enabled || self.replicas > 1'
             - fieldPath: .conntrackSync
-              message: conntrackSync requires L3 BGP
+              message: conntrackSync requires BGP
               rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
                 || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf)
-                > 0 && (!has(self.evpnConf) || size(self.evpnConf) == 0))'
+                > 0)'
             - fieldPath: .selectors
               message: conntrackSync does not support selectors
               rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
