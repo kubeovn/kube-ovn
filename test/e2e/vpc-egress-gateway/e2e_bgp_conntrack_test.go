@@ -115,13 +115,27 @@ func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, s
 					framework.Logf("list NAT entries on %s: %v: %s", gateway.Name, err, stderr)
 					return false, err
 				}
-				if !strings.Contains(stdout, "src="+vip+" dst="+destination) {
+				if !hasSharedSNATEntry(stdout, vip, destination) {
 					return false, nil
 				}
 			}
 			return true, nil
 		}, "the external server sees the shared VIP and both replicas have the "+protocol+" SNAT entry")
 	}
+}
+
+func hasSharedSNATEntry(output, vip, destination string) bool {
+	for line := range strings.SplitSeq(output, "\n") {
+		var foundVIPDestination, foundServerSource bool
+		for field := range strings.FieldsSeq(line) {
+			foundVIPDestination = foundVIPDestination || field == "dst="+vip
+			foundServerSource = foundServerSource || field == "src="+destination
+		}
+		if foundVIPDestination && foundServerSource {
+			return true
+		}
+	}
+	return false
 }
 
 type conntrackTestFlow struct {
