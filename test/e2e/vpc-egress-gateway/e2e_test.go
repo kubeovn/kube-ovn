@@ -233,7 +233,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		ginkgo.DeferCleanup(gwClient.DeleteSync, gw.Name)
 
 		client := framework.MakePod(namespaceName, "client-"+framework.RandomSuffix(), nil,
-			map[string]string{util.LogicalSwitchAnnotation: internalSubnet}, framework.AgnhostImage, []string{"pause"}, nil)
+			map[string]string{util.LogicalSwitchAnnotation: internalSubnet}, framework.AgnhostImage, nil, []string{"pause"})
 		client = f.PodClient().CreateSync(client)
 		ginkgo.DeferCleanup(f.PodClient().DeleteSync, client.Name)
 
@@ -349,7 +349,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		ginkgo.DeferCleanup(evpnClient.DeleteSync, evpn.Name)
 
 		client := framework.MakePod(namespaceName, "client-"+framework.RandomSuffix(), nil,
-			map[string]string{util.LogicalSwitchAnnotation: internalSubnet}, framework.AgnhostImage, []string{"pause"}, nil)
+			map[string]string{util.LogicalSwitchAnnotation: internalSubnet}, framework.AgnhostImage, nil, []string{"pause"})
 		client = f.PodClient().CreateSync(client)
 		ginkgo.DeferCleanup(f.PodClient().DeleteSync, client.Name)
 
