@@ -496,7 +496,6 @@ func (*nftGatewayBackend) renderNFTNATRules(tx *knftables.Transaction, snapshot 
 	), "nat-subnet-between")
 	addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
 		"ct status dnat",
-		ipToken+" daddr @subnets",
 		originalDestination+" @node-ips",
 		"jump nodeport-local",
 	), "nat-nodeport")
