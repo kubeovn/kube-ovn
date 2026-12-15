@@ -613,3 +613,63 @@ func TestSyncSecurityGroupReturnsDatabaseError(t *testing.T) {
 
 	require.ErrorIs(t, ctrl.syncSecurityGroup(), dbErr)
 }
+
+// With external VPC support enabled, a port kube-ovn did not create (no vendor=kube-ovn, for
+// example a VM NIC another system attaches to a kube-ovn subnet) that joins a security group
+// must get the deny-all fallback too; syncSgLogicalPort already puts it in the group's port
+// group, so without deny-all only the group's allow ACLs would apply. Without external VPC
+// support, deny-all keeps kube-ovn's own ports only, as before.
+func TestUpdateDenyAllSgPortsIncludesExternalPortsWithExternalVpc(t *testing.T) {
+	for _, externalVpc := range []bool{false, true} {
+		for _, provider := range []bool{false, true} {
+			name := map[bool]string{false: "external-vpc-off", true: "external-vpc-on"}[externalVpc] +
+				"/" + map[bool]string{false: "legacy", true: "provider"}[provider]
+			t.Run(name, func(t *testing.T) {
+				nb := newInMemoryOVNNbClient(t)
+				c := &Controller{OVNNbClient: nb, config: &Configuration{EnableExternalVpc: externalVpc}}
+				if provider {
+					c.OVNNbTables = nb
+				}
+				require.NoError(t, nb.CreateLogicalSwitch("ls", "", "10.0.0.0/24", "10.0.0.1", "", false, false))
+				denyAll := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
+				require.NoError(t, nb.CreatePortGroup(denyAll, map[string]string{"vendor": util.CniTypeName}))
+
+				// kube-ovn's own port in a security group
+				require.NoError(t, nb.CreateBareLogicalSwitchPort("ls", "kube-ovn-port", "10.0.0.2", "00:00:00:00:00:02"))
+				require.NoError(t, nb.SetLogicalSwitchPortExternalIDs("kube-ovn-port", map[string]string{sgsKey: "sg1"}))
+				// a port another system created, in a security group (no vendor=kube-ovn)
+				require.NoError(t, nb.CreateBareLogicalSwitchPort("ls", "external-port", "10.0.0.3", "00:00:00:00:00:03"))
+				external, err := nb.GetLogicalSwitchPort("external-port", false)
+				require.NoError(t, err)
+				external.ExternalIDs = map[string]string{sgsKey: "sg1", "associated_sg_sg1": "true"}
+				require.NoError(t, nb.UpdateLogicalSwitchPort(external, &external.ExternalIDs))
+				// a port another system created, in no security group: never deny-all
+				require.NoError(t, nb.CreateBareLogicalSwitchPort("ls", "external-plain", "10.0.0.4", "00:00:00:00:00:04"))
+				plain, err := nb.GetLogicalSwitchPort("external-plain", false)
+				require.NoError(t, err)
+				plain.ExternalIDs = map[string]string{"owner": "other"}
+				require.NoError(t, nb.UpdateLogicalSwitchPort(plain, &plain.ExternalIDs))
+
+				require.NoError(t, c.updateDenyAllSgPorts())
+
+				pg, err := nb.GetPortGroup(denyAll, false)
+				require.NoError(t, err)
+				all, err := nb.ListLogicalSwitchPorts(false, nil, nil)
+				require.NoError(t, err)
+				names := make(map[string]string, len(all))
+				for _, lsp := range all {
+					names[lsp.UUID] = lsp.Name
+				}
+				members := make([]string, 0, len(pg.Ports))
+				for _, uuid := range pg.Ports {
+					members = append(members, names[uuid])
+				}
+				want := []string{"kube-ovn-port"}
+				if externalVpc {
+					want = append(want, "external-port")
+				}
+				require.ElementsMatch(t, want, members)
+			})
+		}
+	}
+}
