@@ -56,6 +56,8 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.Equal(t, gw.Spec.Image, spec.Containers[1].Image)
 	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"})
 	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_GROUP", Value: "239.1.2.3"})
+	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_SOURCES_IPV4", Value: internal.Spec.CIDRBlock})
+	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_SOURCES_IPV6", Value: ""})
 	require.Contains(t, spec.InitContainers[1].Env, corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: "172.20.0.200/32"})
 	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV4", Value: "172.20.0.200"})
 	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV4", Value: internal.Spec.CIDRBlock})

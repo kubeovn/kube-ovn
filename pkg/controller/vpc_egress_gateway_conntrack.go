@@ -248,9 +248,13 @@ func vpcEgressGatewayBGPEVPNPrefixes(vip, internalGateway, externalGateway strin
 	return []string{netip.PrefixFrom(addr, addr.BitLen()).String()}, nil
 }
 
-func genVpcEgressGatewayConntrackdContainer(image string, channel gatewayConntrackChannel) corev1.Container {
+func genVpcEgressGatewayConntrackdContainer(image string, channel gatewayConntrackChannel, sourcesIPv4, sourcesIPv6 []string) corev1.Container {
 	container := genGatewayConntrackdContainer(image, channel.group, channel.port)
-	container.Env = append(container.Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"})
+	container.Env = append(container.Env,
+		corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"},
+		corev1.EnvVar{Name: "CONNTRACK_SYNC_SOURCES_IPV4", Value: strings.Join(sourcesIPv4, ",")},
+		corev1.EnvVar{Name: "CONNTRACK_SYNC_SOURCES_IPV6", Value: strings.Join(sourcesIPv6, ",")},
+	)
 	return container
 }
 
