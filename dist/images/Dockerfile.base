@@ -97,8 +97,10 @@ RUN cd /usr/src/ && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
-RUN cd /usr/src/ && git clone -b branch-26.09 --depth=1 https://github.com/ovn-org/ovn.git && \
-    cd ovn && \
+RUN cd /usr/src/ && git init ovn && cd ovn && \
+    git remote add origin https://github.com/ovn-org/ovn.git && \
+    git fetch --depth=1 origin 8459a83f24a955550948ddd334009699696aabee && \
+    git checkout --detach FETCH_HEAD && \
     # modify src route priority
     git apply --unidiff-zero $SRC_DIR/modify-src-route-priority.patch && \
     # consolidate northd conntrack skip flows
