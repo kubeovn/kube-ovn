@@ -1075,8 +1075,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 			}
 			configureVpcEgressGatewayBGPReturnPrefixes(&frrInitContainer, v4, v6)
-			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers,
-				genVpcEgressGatewayConntrackdContainer(image, syncChannel, slices.Sorted(ipv4SNATSrc.All()), slices.Sorted(ipv6SNATSrc.All())))
+			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, syncChannel))
 			// Keep an old replica available while its replacement requests state.
 			deploy.Spec.MinReadySeconds = 30
 			syncChannel.markDeployment(deploy, gw)

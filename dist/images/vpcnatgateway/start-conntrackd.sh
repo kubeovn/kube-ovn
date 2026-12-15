@@ -14,7 +14,6 @@ set -eo pipefail
 #   CONNTRACK_SYNC_GROUP      - multicast group the replicas synchronize over
 #   CONNTRACK_SYNC_PORT       - UDP port the replicas synchronize over (default: 3780)
 #   CONNTRACK_SYNC_ROUTED     - use dual-stack forwarding mode (default: false)
-#   CONNTRACK_SYNC_SOURCES_*  - source prefixes whose shared-SNAT flows are synchronized
 #   CONNTRACK_RESYNC_INTERVAL - seconds between two rebuilds of the internal cache from the kernel
 #                               table (default: 10), see resync_loop
 
@@ -25,8 +24,6 @@ SYNC_PORT=${CONNTRACK_SYNC_PORT:-3780}
 # configuration has to land there. CONNTRACKD_CONF only exists so that tests can write elsewhere.
 CONNTRACKD_CONF=${CONNTRACKD_CONF:-/etc/conntrackd/conntrackd.conf}
 ROUTED=${CONNTRACK_SYNC_ROUTED:-false}
-SYNC_SOURCES_IPV4=${CONNTRACK_SYNC_SOURCES_IPV4:-}
-SYNC_SOURCES_IPV6=${CONNTRACK_SYNC_SOURCES_IPV6:-}
 PEER_READY_FILE=/run/conntrackd-peer-ready
 
 if [ "${1:-}" = peer-ready ]; then
@@ -38,11 +35,6 @@ fi
 
 if [ -z "$SYNC_GROUP" ]; then
     >&2 echo "Error: CONNTRACK_SYNC_GROUP is not set"
-    exit 1
-fi
-
-if [ "$ROUTED" = true ] && [ -z "$SYNC_SOURCES_IPV4" ] && [ -z "$SYNC_SOURCES_IPV6" ]; then
-    >&2 echo "Error: routed conntrack synchronization requires shared-SNAT source prefixes"
     exit 1
 fi
 
@@ -144,25 +136,15 @@ if [ "$ROUTED" = true ]; then
         DisableExternalCache on
     }'
     extra_protocols='IPv6-ICMP'
-    # Only shared-SNAT policy sources need to traverse replicas. conntrackd checks
-    # the original and reply sources, so selecting the policy sources also
-    # selects both directions of a translated flow without trapping replica-local traffic.
-    filter_addresses=
-    for source in ${SYNC_SOURCES_IPV4//,/ }; do
-        filter_addresses+="            IPv4_address $source"$'\n'
-    done
-    for source in ${SYNC_SOURCES_IPV6//,/ }; do
-        filter_addresses+="            IPv6_address $source"$'\n'
-    done
-    address_filter="Address Accept {
-$filter_addresses        }"
+    # Keep replica-local conntrack state, including BGP and BFD sessions, out
+    # of the replication channel. Collect addresses from both interfaces.
+    ignored_addresses=$(ip -o address show | awk '
+        $3 == "inet" || $3 == "inet6" {
+            split($4, address, "/")
+            family = ($3 == "inet" ? "IPv4_address" : "IPv6_address")
+            print family, address[1]
+        }')
     rm -f "$PEER_READY_FILE"
-else
-    address_filter="Address Ignore {
-            $ignored_addresses
-            IPv4_address 127.0.0.1
-            $sync_group_setting
-        }"
 fi
 
 mkdir -p "$(dirname "$CONNTRACKD_CONF")"
@@ -209,7 +191,12 @@ General {
             $extra_protocols
         }
 
-        $address_filter
+        # Exclude replica-local connections and synchronization traffic.
+        Address Ignore {
+            $ignored_addresses
+            IPv4_address 127.0.0.1
+            $sync_group_setting
+        }
     }
 }
 EOF

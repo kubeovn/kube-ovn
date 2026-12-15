@@ -886,9 +886,6 @@ func TestConntrackdStartScript(t *testing.T) {
 
 	// The gateway NATs IPv4 TCP, UDP and ICMP: everything else stays local to its replica.
 	assert.Contains(t, content, "Filter From Kernelspace")
-	assert.Contains(t, content, "Address Accept")
-	assert.Contains(t, content, "CONNTRACK_SYNC_SOURCES_IPV4")
-	assert.Contains(t, content, "CONNTRACK_SYNC_SOURCES_IPV6")
 	assert.Contains(t, content, "IPv6_address ::/0")
 	for _, protocol := range []string{"tcp", "udp", "icmp"} {
 		assert.Regexp(t, `(?m)^\s+`+protocol+`$`, content, "protocol %s must be synchronized", protocol)
