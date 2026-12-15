@@ -112,12 +112,12 @@ func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, s
 			}
 			for _, gateway := range gateways {
 				stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, gateway.Name, "conntrackd",
-					"conntrack", "-L", "-f", strings.ToLower(protocol), "-n", vip, "-d", destination)
+					"conntrack", "-L", "-f", strings.ToLower(protocol))
 				if err != nil {
 					framework.Logf("list NAT entries on %s: %v: %s", gateway.Name, err, stderr)
 					return false, err
 				}
-				if strings.TrimSpace(stdout) == "" {
+				if !hasSharedSNATEntry(stdout, vip, destination) {
 					if attempt%15 == 0 {
 						framework.Logf("gateway %s has no %s conntrack entry with SNAT %s to %s after %d attempts",
 							gateway.Name, protocol, vip, destination, attempt)
@@ -129,6 +129,20 @@ func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, s
 			return true, nil
 		}, "the external server sees the shared VIP and both replicas have the "+protocol+" SNAT entry")
 	}
+}
+
+func hasSharedSNATEntry(output, vip, destination string) bool {
+	for line := range strings.SplitSeq(output, "\n") {
+		var foundVIP, foundDestination bool
+		for field := range strings.FieldsSeq(line) {
+			foundVIP = foundVIP || field == "src="+vip || field == "dst="+vip
+			foundDestination = foundDestination || field == "src="+destination || field == "dst="+destination
+		}
+		if foundVIP && foundDestination {
+			return true
+		}
+	}
+	return false
 }
 
 func logSharedSNATDiagnostics(f *framework.Framework, podName, protocol, destination string) {
