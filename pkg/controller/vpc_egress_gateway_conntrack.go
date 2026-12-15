@@ -155,7 +155,8 @@ func (c *Controller) validateGatewayConntrackChannel(channel gatewayConntrackCha
 	}
 	gw, ok := owner.(*kubeovnv1.VpcEgressGateway)
 	if !ok {
-		return errors.New("conntrack VIP validation requires a VpcEgressGateway owner")
+		// VpcNatGateway has no shared egress VIPs to validate.
+		return nil
 	}
 	vipIPv4, vipIPv6, err := util.VpcEgressGatewayConntrackVIPs(gw)
 	if err != nil {
