@@ -23,9 +23,11 @@ func TestVpcEgressGatewayConntrackAdmission(t *testing.T) {
 	gateway := &ovnv1.VpcEgressGateway{
 		Name: "gateway", Namespace: "ns",
 		Spec: ovnv1.VpcEgressGatewaySpec{
-			Replicas: 2,
-			BgpConf:  "router",
-			Policies: []ovnv1.VpcEgressGatewayPolicy{{Subnets: []string{"default-internal"}}},
+			Replicas:       2,
+			BgpConf:        "router",
+			ExternalSubnet: "external",
+			ExternalVIPs:   []string{"198.51.100.10"},
+			Policies:       []ovnv1.VpcEgressGatewayPolicy{{SNAT: true, Subnets: []string{"default-internal"}}},
 			ConntrackSync: &ovnv1.VpcEgressGatewayConntrackSyncConfig{
 				Enabled: true, MulticastGroup: "239.33.0.1",
 			},
@@ -35,6 +37,8 @@ func TestVpcEgressGatewayConntrackAdmission(t *testing.T) {
 	peer.Name, peer.Namespace = "peer", "other"
 	peerIPv6 := peer.DeepCopy()
 	peerIPv6.Spec.ConntrackSync.MulticastGroup = "FF15:0::42"
+	peerWithUniqueChannel := peer.DeepCopy()
+	peerWithUniqueChannel.Spec.ConntrackSync.MulticastGroup = "239.33.0.2"
 	nat := &ovnv1.VpcNatGateway{
 		Name: "nat",
 		Spec: ovnv1.VpcNatGatewaySpec{
@@ -55,6 +59,7 @@ func TestVpcEgressGatewayConntrackAdmission(t *testing.T) {
 		{name: "IPv6 channel on IPv4-only subnet", cidr: "10.0.0.0/24", group: "ff15::42", message: "requires IPv6 on internal subnet"},
 		{name: "egress gateway channel conflict", cidr: "10.0.0.0/24", group: "239.33.0.1", message: "VpcEgressGateway other/peer uses conntrack sync channel", other: peer},
 		{name: "equivalent IPv6 channel conflict", cidr: "fd00::/64", group: "ff15::42", message: "VpcEgressGateway other/peer uses conntrack sync channel [ff15::42]:3780", other: peerIPv6},
+		{name: "duplicate external VIP", cidr: "10.0.0.0/24", other: peerWithUniqueChannel, message: "overlaps addresses"},
 		{name: "NAT gateway channel conflict", cidr: "10.0.0.0/24", group: "239.33.0.1", message: "VpcNatGateway nat uses conntrack sync channel", other: nat},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,7 +69,9 @@ func TestVpcEgressGatewayConntrackAdmission(t *testing.T) {
 			require.NoError(t, err)
 			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(defaultVPC, &ovnv1.Subnet{
 				Name: "default-internal", Spec: ovnv1.SubnetSpec{CIDRBlock: tc.cidr},
-			})
+			}, &ovnv1.Subnet{Name: "external", Spec: ovnv1.SubnetSpec{
+				CIDRBlock: "198.51.100.0/24", ExcludeIps: []string{"198.51.100.10"},
+			}})
 			if tc.other != nil {
 				builder.WithObjects(tc.other)
 			}

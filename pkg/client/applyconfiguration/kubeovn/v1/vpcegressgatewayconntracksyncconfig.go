@@ -24,7 +24,7 @@ package v1
 // VpcEgressGatewayConntrackSyncConfig configures the IPv4 multicast channel used
 // to replicate IPv4 and IPv6 forwarding state between active replicas.
 type VpcEgressGatewayConntrackSyncConfigApplyConfiguration struct {
-	// Enable conntrack synchronization for non-SNAT L3 BGP forwarding policies.
+	// Enable shared-VIP SNAT with BGP advertisement and conntrack synchronization for L3 BGP policies.
 	Enabled *bool `json:"enabled,omitempty"`
 	// IPv4 multicast group. Defaults to an administratively scoped group derived from the gateway UID.
 	MulticastGroup *string `json:"multicastGroup,omitempty"`

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
@@ -660,10 +661,15 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		return "", nil, nil, nil, err
 	}
 
-	syncEnabled := util.VpcEgressGatewayConntrackEnabled(gw)
 	var syncChannel gatewayConntrackChannel
+	var vipIPv4, vipIPv6 string
+	syncEnabled := util.VpcEgressGatewayConntrackEnabled(gw) || len(gw.Spec.ExternalVIPs) != 0
 	if syncEnabled {
 		if err := util.ValidateVpcEgressGatewayConntrack(gw); err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+		vipIPv4, vipIPv6, err = util.VpcEgressGatewayConntrackVIPs(gw)
+		if err != nil {
 			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 		}
 		channel, err := util.VpcEgressGatewayConntrackChannel(gw, intSubnet)
@@ -736,6 +742,59 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	ipv6ForwardSrc.Delete("")
 	ipv4SNATSrc.Delete("")
 	ipv6SNATSrc.Delete("")
+	if syncEnabled {
+		for family, state := range map[int]struct {
+			sources set.Set[string]
+			vip     string
+		}{4: {ipv4SNATSrc, vipIPv4}, 6: {ipv6SNATSrc, vipIPv6}} {
+			if len(state.sources) > 0 && state.vip == "" {
+				err := fmt.Errorf("conntrackSync requires an IPv%d external VIP for its SNAT policies", family)
+				return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			if len(state.sources) == 0 && state.vip != "" {
+				err := fmt.Errorf("conntrackSync IPv%d external VIP requires an IPv%d SNAT policy", family, family)
+				return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			if state.vip != "" && extSubnet != nil {
+				addr, parseErr := netip.ParseAddr(state.vip)
+				extIPv4, extIPv6 := util.SplitStringIP(extSubnet.Spec.CIDRBlock)
+				cidr := extIPv6
+				if family == 4 {
+					cidr = extIPv4
+				}
+				prefix, prefixErr := netip.ParsePrefix(cidr)
+				if parseErr != nil || prefixErr != nil || !prefix.Contains(addr) {
+					return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync IPv%d external VIP %q is not in external subnet %s", family, state.vip, extSubnet.Name)}
+				}
+				if !util.IPPoolContainsAddress(extSubnet.Spec.ExcludeIps, addr) {
+					return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync external VIP %s must be excluded from IP allocation by subnet %s", state.vip, extSubnet.Name)}
+				}
+				pools, listErr := c.ippoolLister.List(labels.Everything())
+				if listErr != nil {
+					return "", nil, nil, nil, listErr
+				}
+				for _, pool := range pools {
+					if pool.Spec.Subnet == extSubnet.Name &&
+						(util.IPPoolContainsAddress(pool.Spec.IPs, addr) || util.IPPoolContainsAddress(pool.Status.IPs, addr)) {
+						return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync external VIP %s overlaps IPPool %s", state.vip, pool.Name)}
+					}
+				}
+				allocatedIPs, listErr := c.ipsLister.List(labels.Everything())
+				if listErr != nil {
+					return "", nil, nil, nil, listErr
+				}
+				for _, ip := range allocatedIPs {
+					if ip.Spec.Subnet != extSubnet.Name {
+						continue
+					}
+					ipv4, ipv6 := util.SplitStringIP(ip.Spec.IPAddress)
+					if ipv4 == state.vip || ipv6 == state.vip {
+						return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync external VIP %s is already allocated in subnet %s", state.vip, extSubnet.Name)}
+					}
+				}
+			}
+		}
+	}
 	ipv4Src := ipv4ForwardSrc.Union(ipv4SNATSrc)
 	ipv6Src := ipv6ForwardSrc.Union(ipv6SNATSrc)
 
@@ -810,7 +869,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, intProvider)] = gw.Spec.InternalIPPool
 	}
 	if !plan.usesPrimaryCNIExternalNetwork && len(gw.Spec.ExternalIPs) != 0 {
-		// set external IPs
+		// Set per-replica external IPs.
 		annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, extSubnet.Spec.Provider)] = strings.Join(gw.Spec.ExternalIPs, ";")
 	} else if !plan.usesPrimaryCNIExternalNetwork && gw.Spec.ExternalIPPool != "" {
 		// allocate the external IP from the referenced IPPool
@@ -843,6 +902,14 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		return attachmentNetworkName, nil, nil, nil, err
 	}
 	initEnv = append(initEnv, ipv6Env...)
+	if syncEnabled {
+		initEnv = append(initEnv,
+			corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV4", Value: vipIPv4},
+			corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV6", Value: vipIPv6},
+			corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV4", Value: strings.Join(slices.Sorted(ipv4SNATSrc.All()), ",")},
+			corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV6", Value: strings.Join(slices.Sorted(ipv6SNATSrc.All()), ",")},
+		)
+	}
 	if plan.usesPrimaryCNIExternalNetwork {
 		initEnv = append(initEnv, corev1.EnvVar{Name: "EXTERNAL_NETWORK_MODE", Value: "primary-cni"})
 	}
@@ -978,16 +1045,21 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 
 		frrInitContainer := vpcEgressGatewayInitContainerFRRConfig(c.config.Image, bgpConf, evpnConf)
 		if syncEnabled {
-			v4, err := vpcEgressGatewayBGPReturnPrefixes(ipv4ForwardSrc, intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
-			if err != nil {
-				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			var v4, v6 []string
+			if vipIPv4 != "" {
+				v4, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv4), intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+				if err != nil {
+					return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+				}
 			}
-			v6, err := vpcEgressGatewayBGPReturnPrefixes(ipv6ForwardSrc, intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
-			if err != nil {
-				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			if vipIPv6 != "" {
+				v6, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv6), intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+				if err != nil {
+					return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+				}
 			}
 			if len(v4)+len(v6) == 0 {
-				err := errors.New("conntrackSync requires at least one BGP return prefix")
+				err := errors.New("conntrackSync requires at least one BGP-advertised external VIP")
 				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
 			}
 			configureVpcEgressGatewayBGPReturnPrefixes(&frrInitContainer, v4, v6)

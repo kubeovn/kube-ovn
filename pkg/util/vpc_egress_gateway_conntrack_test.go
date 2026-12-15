@@ -14,7 +14,8 @@ func TestValidateVpcEgressGatewayConntrack(t *testing.T) {
 		Spec: kubeovnv1.VpcEgressGatewaySpec{
 			Replicas:      2,
 			BgpConf:       "bgp",
-			Policies:      []kubeovnv1.VpcEgressGatewayPolicy{{Subnets: []string{"workloads"}}},
+			ExternalVIPs:  []string{"192.0.2.10"},
+			Policies:      []kubeovnv1.VpcEgressGatewayPolicy{{SNAT: true, Subnets: []string{"workloads"}}},
 			ConntrackSync: &kubeovnv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true},
 		},
 	}
@@ -28,7 +29,14 @@ func TestValidateVpcEgressGatewayConntrack(t *testing.T) {
 		{"zero replicas", "two replicas", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.Replicas = 0 }},
 		{"no BGP", "L3 BGP", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.BgpConf = "" }},
 		{"EVPN", "L3 BGP", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.EvpnConf = "evpn" }},
-		{"SNAT", "SNAT policies", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.Policies[0].SNAT = true }},
+		{"non-SNAT", "requires every policy to enable SNAT", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.Policies[0].SNAT = false }},
+		{"no VIP", "explicit external VIP", func(s *kubeovnv1.VpcEgressGatewaySpec) { s.ExternalVIPs = nil }},
+		{"two IPv4 VIPs", "one IPv4 external VIP", func(s *kubeovnv1.VpcEgressGatewaySpec) {
+			s.ExternalVIPs = []string{"192.0.2.10", "192.0.2.11"}
+		}},
+		{"VIP overlaps per-replica address", "overlaps a per-replica external IP", func(s *kubeovnv1.VpcEgressGatewaySpec) {
+			s.ExternalIPs = []string{"192.0.2.10"}
+		}},
 		{"selectors", "selectors", func(s *kubeovnv1.VpcEgressGatewaySpec) {
 			s.Selectors = []kubeovnv1.VpcEgressGatewaySelector{{}}
 		}},
@@ -81,5 +89,15 @@ func TestVpcEgressGatewayConntrackChannel(t *testing.T) {
 				require.Equal(t, tc.want, channel.Addr().String())
 			}
 		})
+	}
+}
+
+func TestIPPoolContainsAddress(t *testing.T) {
+	entries := []string{"192.0.2.1", "198.51.100.0/24", "203.0.113.10..203.0.113.20"}
+	for _, address := range []string{"192.0.2.1", "198.51.100.42", "203.0.113.10", "203.0.113.20"} {
+		require.True(t, IPPoolContainsAddress(entries, netip.MustParseAddr(address)), address)
+	}
+	for _, address := range []string{"192.0.2.2", "198.51.101.1", "203.0.113.9", "203.0.113.21"} {
+		require.False(t, IPPoolContainsAddress(entries, netip.MustParseAddr(address)), address)
 	}
 }

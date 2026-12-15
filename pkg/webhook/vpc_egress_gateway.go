@@ -23,8 +23,11 @@ func (v *ValidatingHook) VpcEgressGatewayCreateOrUpdateHook(ctx context.Context,
 	if err := v.decoder.Decode(req, gw); err != nil {
 		return ctrlwebhook.Errored(http.StatusBadRequest, err)
 	}
-	if !util.VpcEgressGatewayConntrackEnabled(gw) {
+	if !util.VpcEgressGatewayConntrackEnabled(gw) && len(gw.Spec.ExternalVIPs) == 0 {
 		return ctrlwebhook.Allowed("")
+	}
+	if err := util.ValidateVpcEgressGatewayConntrack(gw); err != nil {
+		return ctrlwebhook.Denied(err.Error())
 	}
 	var old *ovnv1.VpcEgressGateway
 	if len(req.OldObject.Raw) != 0 {
@@ -52,7 +55,85 @@ func (v *ValidatingHook) VpcEgressGatewayCreateOrUpdateHook(ctx context.Context,
 	if err := v.validateEgressGatewayConntrackChannel(ctx, gw, old, subnet, channel); err != nil {
 		return ctrlwebhook.Denied(err.Error())
 	}
+	if err := v.validateEgressGatewayConntrackVIPs(ctx, gw); err != nil {
+		return ctrlwebhook.Denied(err.Error())
+	}
 	return ctrlwebhook.Allowed("")
+}
+
+func (v *ValidatingHook) validateEgressGatewayConntrackVIPs(ctx context.Context, gw *ovnv1.VpcEgressGateway) error {
+	vipIPv4, vipIPv6, err := util.VpcEgressGatewayConntrackVIPs(gw)
+	if err != nil {
+		return err
+	}
+	externalSubnet := &ovnv1.Subnet{}
+	if err := v.apiReader.Get(ctx, client.ObjectKey{Name: gw.Spec.ExternalSubnet}, externalSubnet); err != nil {
+		return err
+	}
+	for _, vip := range []string{vipIPv4, vipIPv6} {
+		if vip == "" {
+			continue
+		}
+		addr := netip.MustParseAddr(vip)
+		if !util.IPPoolContainsAddress(externalSubnet.Spec.ExcludeIps, addr) {
+			return fmt.Errorf("conntrackSync external VIP %s must be excluded from IP allocation by subnet %s", vip, externalSubnet.Name)
+		}
+	}
+	pools := &ovnv1.IPPoolList{}
+	if err := v.apiReader.List(ctx, pools); err != nil {
+		return err
+	}
+	for i := range pools.Items {
+		pool := &pools.Items[i]
+		if pool.Spec.Subnet != externalSubnet.Name {
+			continue
+		}
+		for _, vip := range []string{vipIPv4, vipIPv6} {
+			if vip == "" {
+				continue
+			}
+			addr := netip.MustParseAddr(vip)
+			if util.IPPoolContainsAddress(pool.Spec.IPs, addr) || util.IPPoolContainsAddress(pool.Status.IPs, addr) {
+				return fmt.Errorf("conntrackSync external VIP %s overlaps IPPool %s", vip, pool.Name)
+			}
+		}
+	}
+	ips := &ovnv1.IPList{}
+	if err := v.apiReader.List(ctx, ips); err != nil {
+		return err
+	}
+	for i := range ips.Items {
+		ip := &ips.Items[i]
+		if ip.Spec.Subnet != externalSubnet.Name {
+			continue
+		}
+		ipv4, ipv6 := util.SplitStringIP(ip.Spec.IPAddress)
+		if (vipIPv4 != "" && ipv4 == vipIPv4) || (vipIPv6 != "" && ipv6 == vipIPv6) {
+			return fmt.Errorf("conntrackSync external VIP overlaps an address already allocated in subnet %s", externalSubnet.Name)
+		}
+	}
+	gateways := &ovnv1.VpcEgressGatewayList{}
+	if err := v.apiReader.List(ctx, gateways); err != nil {
+		return err
+	}
+	for i := range gateways.Items {
+		other := &gateways.Items[i]
+		if other.Name == gw.Name && other.Namespace == gw.Namespace {
+			continue
+		}
+		for _, addresses := range [][]string{other.Spec.ExternalIPs, other.Spec.ExternalVIPs} {
+			for _, address := range addresses {
+				addr, err := netip.ParseAddr(address)
+				if err != nil {
+					continue
+				}
+				if (addr.Is4() && addr.String() == vipIPv4) || (addr.Is6() && addr.String() == vipIPv6) {
+					return fmt.Errorf("external VIP %s overlaps addresses of VpcEgressGateway %s/%s", addr, other.Namespace, other.Name)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (v *ValidatingHook) egressGatewayInternalSubnet(ctx context.Context, gw *ovnv1.VpcEgressGateway) (string, error) {

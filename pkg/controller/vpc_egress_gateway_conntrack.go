@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -150,6 +151,33 @@ func (c *Controller) validateGatewayConntrackChannel(channel gatewayConntrackCha
 		if err == nil && peerChannel.Addr().String() == channel.group && int32(peerChannel.Port()) == channel.port {
 			return fmt.Errorf("VpcEgressGateway %s uses conntrack sync channel %s:%d on subnet %q",
 				cache.MetaObjectToName(other), channel.group, channel.port, channel.subnet)
+		}
+	}
+	gw, ok := owner.(*kubeovnv1.VpcEgressGateway)
+	if !ok {
+		return errors.New("conntrack VIP validation requires a VpcEgressGateway owner")
+	}
+	vipIPv4, vipIPv6, err := util.VpcEgressGatewayConntrackVIPs(gw)
+	if err != nil {
+		return err
+	}
+	for _, other := range gateways {
+		if other.Name == owner.GetName() && other.Namespace == owner.GetNamespace() {
+			continue
+		}
+		if !gatewayConntrackOwnerPrecedes(other, owner) {
+			continue
+		}
+		for _, addresses := range [][]string{other.Spec.ExternalIPs, other.Spec.ExternalVIPs} {
+			for _, address := range addresses {
+				addr, err := netip.ParseAddr(address)
+				if err != nil {
+					continue
+				}
+				if (addr.Is4() && addr.String() == vipIPv4) || (addr.Is6() && addr.String() == vipIPv6) {
+					return fmt.Errorf("external VIP %s overlaps addresses of VpcEgressGateway %s/%s", addr, other.Namespace, other.Name)
+				}
+			}
 		}
 	}
 	natGateways, err := c.vpcNatGatewayLister.List(labels.Everything())

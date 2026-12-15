@@ -129,6 +129,49 @@ func verifyForwardedFlowTracking(f *framework.Framework, peer, subnet, gatewayIP
 	}
 }
 
+func verifySharedSNATFlowTracking(f *framework.Framework, peer, subnet string, sharedVIPs, peerIPs []string, gateways []corev1.Pod) {
+	ginkgo.GinkgoHelper()
+	ginkgo.By("Verifying that both replicas synchronize the shared VIP SNAT mapping")
+	target := framework.MakePod(f.Namespace.Name, "snat-target-"+framework.RandomSuffix(), nil,
+		map[string]string{util.LogicalSwitchAnnotation: subnet}, framework.AgnhostImage, nil, []string{"pause"})
+	target = f.PodClient().CreateSync(target)
+	ginkgo.DeferCleanup(f.PodClient().DeleteSync, target.Name)
+
+	for _, destination := range peerIPs {
+		protocol := util.CheckProtocol(destination)
+		vip := ""
+		for _, candidate := range sharedVIPs {
+			if util.CheckProtocol(candidate) == protocol {
+				vip = candidate
+				break
+			}
+		}
+		if vip == "" {
+			continue
+		}
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			_, stderr, err := framework.ExecShellInContainer(f, f.Namespace.Name, target.Name, "container",
+				"ping -c 1 -W 2 "+destination+" >/dev/null")
+			if err != nil {
+				framework.Logf("ping %s from VPC Pod: %v: %s", destination, err, stderr)
+				return false, nil
+			}
+			for _, gateway := range gateways {
+				stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, gateway.Name, "conntrackd",
+					"conntrack", "-L", "-f", strings.ToLower(protocol))
+				if err != nil {
+					framework.Logf("list NAT entries on %s: %v: %s", gateway.Name, err, stderr)
+					return false, err
+				}
+				if !strings.Contains(stdout, "src="+vip+" dst="+destination) {
+					return false, nil
+				}
+			}
+			return true, nil
+		}, "both replicas have the "+protocol+" shared-VIP SNAT entry")
+	}
+}
+
 type conntrackTestFlow struct {
 	family, source, destination string
 }

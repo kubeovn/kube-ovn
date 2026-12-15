@@ -34,7 +34,7 @@ type VpcEgressGatewaySpecApplyConfiguration struct {
 	// optional EVPN configuration name
 	// it references a cluster-scoped EvpnConf resource
 	EvpnConf *string `json:"evpnConf,omitempty"`
-	// Optional best-effort conntrack synchronization for ActiveActive L3 BGP gateways.
+	// Optional shared-VIP ActiveActive SNAT synchronization for L3 BGP gateways.
 	ConntrackSync *VpcEgressGatewayConntrackSyncConfigApplyConfiguration `json:"conntrackSync,omitempty"`
 	// workload replicas
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -59,6 +59,10 @@ type VpcEgressGatewaySpecApplyConfiguration struct {
 	// External IP addresses for the egress gateway
 	// mutually exclusive with externalIPPool
 	ExternalIPs []string `json:"externalIPs,omitempty"`
+	// External VIP addresses shared by all replicas for explicit SNAT. At most one VIP is
+	// supported per address family. Setting externalVIPs enables shared-VIP ActiveActive SNAT
+	// and requires conntrackSync, L3 BGP, and explicit SNAT-only policies.
+	ExternalVIPs []string `json:"externalVIPs,omitempty"`
 	// optional name of an IPPool resource used to allocate the internal IP for the workload
 	// the referenced IPPool's subnet must match the internal subnet
 	// mutually exclusive with internalIPs
@@ -200,6 +204,16 @@ func (b *VpcEgressGatewaySpecApplyConfiguration) WithInternalIPs(values ...strin
 func (b *VpcEgressGatewaySpecApplyConfiguration) WithExternalIPs(values ...string) *VpcEgressGatewaySpecApplyConfiguration {
 	for i := range values {
 		b.ExternalIPs = append(b.ExternalIPs, values[i])
+	}
+	return b
+}
+
+// WithExternalVIPs adds the given value to the ExternalVIPs field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ExternalVIPs field.
+func (b *VpcEgressGatewaySpecApplyConfiguration) WithExternalVIPs(values ...string) *VpcEgressGatewaySpecApplyConfiguration {
+	for i := range values {
+		b.ExternalVIPs = append(b.ExternalVIPs, values[i])
 	}
 	return b
 }

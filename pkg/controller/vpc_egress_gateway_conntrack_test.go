@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -22,13 +23,16 @@ import (
 )
 
 func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
-	c, internal, external := newVpcEgressGatewayWorkloadTestController(t, nil)
+	externalIPPool := &kubeovnv1.IPPool{Name: "ext-pool", Spec: kubeovnv1.IPPoolSpec{Subnet: "ext-subnet"}}
+	c, internal, external := newVpcEgressGatewayWorkloadTestController(t, []*kubeovnv1.IPPool{externalIPPool})
 	gw := newVpcEgressGatewayForWorkloadTest(internal, external)
 	gw.Spec.Replicas = 2
 	gw.UID = "first-gateway"
 	gw.Spec.BgpConf = "bgp"
+	gw.Spec.ExternalVIPs = []string{"172.20.0.200"}
+	gw.Spec.ExternalIPPool = externalIPPool.Name
 	gw.Spec.ConntrackSync = &kubeovnv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true, MulticastGroup: "239.1.2.3", Port: 3781}
-	gw.Spec.Policies = []kubeovnv1.VpcEgressGatewayPolicy{{IPBlocks: []string{internal.Spec.CIDRBlock}}}
+	gw.Spec.Policies = []kubeovnv1.VpcEgressGatewayPolicy{{SNAT: true, IPBlocks: []string{internal.Spec.CIDRBlock}}}
 	gatewayIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	c.vpcEgressGatewayLister = kubeovnlister.NewVpcEgressGatewayLister(gatewayIndex)
 	bgpIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
@@ -42,6 +46,7 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ipv4.Contains(internal.Spec.CIDRBlock))
 	spec := deployment.Spec.Template.Spec
+	require.Equal(t, externalIPPool.Name, deployment.Spec.Template.Annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, external.Spec.Provider)])
 	require.Equal(t, gw.Spec.Replicas, *deployment.Spec.Replicas)
 	require.EqualValues(t, 30, deployment.Spec.MinReadySeconds)
 	require.NotContains(t, deployment.Spec.Selector.MatchLabels, gatewayConntrackChannelLabel)
@@ -50,10 +55,13 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.Equal(t, gw.Spec.Image, spec.Containers[1].Image)
 	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"})
 	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_GROUP", Value: "239.1.2.3"})
-	require.Contains(t, spec.InitContainers[1].Env, corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: internal.Spec.CIDRBlock})
+	require.Contains(t, spec.InitContainers[1].Env, corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: "172.20.0.200/32"})
+	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV4", Value: "172.20.0.200"})
+	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV4", Value: internal.Spec.CIDRBlock})
 
 	conflict := gw.DeepCopy()
 	conflict.Name, conflict.UID = "other", "second-gateway"
+	conflict.Spec.ExternalVIPs = []string{"172.20.0.201"}
 	require.NoError(t, gatewayIndex.Add(conflict))
 	deploymentIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	require.NoError(t, deploymentIndex.Add(deployment))

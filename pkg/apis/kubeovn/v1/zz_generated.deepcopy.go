@@ -3260,6 +3260,11 @@ func (in *VpcEgressGatewaySpec) DeepCopyInto(out *VpcEgressGatewaySpec) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.ExternalVIPs != nil {
+		in, out := &in.ExternalVIPs, &out.ExternalVIPs
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.Selectors != nil {
 		in, out := &in.Selectors, &out.Selectors
 		*out = make([]VpcEgressGatewaySelector, len(*in))

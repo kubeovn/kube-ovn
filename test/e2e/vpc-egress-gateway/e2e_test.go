@@ -197,6 +197,9 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 
 		_, vpc, internalSubnet := createMacvlanVpc()
 		external := subnetClient.Get(externalSubnetName)
+		vipAddresses := framework.RandomIPPool(external.Spec.CIDRBlock, 1)
+		external.Spec.ExcludeIps = append(external.Spec.ExcludeIps, vipAddresses...)
+		external = subnetClient.UpdateSync(external, metav1.UpdateOptions{}, 30*time.Second)
 		peer := framework.MakePrivilegedPod(namespaceName, "bgp-peer-"+framework.RandomSuffix(), nil,
 			map[string]string{nadv1.NetworkAttachmentAnnot: namespaceName + "/" + nadName},
 			frrImage, []string{"sleep", "infinity"}, nil)
@@ -222,7 +225,8 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		gw := framework.MakeVpcEgressGateway(namespaceName, "veg-"+framework.RandomSuffix(), vpc.Name, 2, internalSubnet, externalSubnetName)
 		gw.Spec.BgpConf = bgp.Name
 		gw.Spec.PodAntiAffinity = apiv1.PodAntiAffinityRequired
-		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{Subnets: []string{internalSubnet}}}
+		gw.Spec.ExternalVIPs = vipAddresses
+		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{SNAT: true, Subnets: []string{internalSubnet}}}
 		gw.Spec.ConntrackSync = &apiv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true}
 		gw = gwClient.CreateSync(gw)
 		ginkgo.DeferCleanup(gwClient.DeleteSync, gw.Name)
@@ -233,15 +237,14 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 			return current.Status.Conditions.IsConditionTrue(apiv1.ConntrackSyncReady, current.Generation), nil
 		}, "conntrack synchronization ready")
 		current := gwClient.Get(gw.Name)
-		internalCIDRs := strings.Split(subnetClient.Get(internalSubnet).Spec.CIDRBlock, ",")
-		verifyBGPReturnPaths(f, peer.Name, internalCIDRs, strings.Split(strings.Join(current.Status.ExternalIPs, ","), ","))
+		verifyBGPReturnPaths(f, peer.Name, vipAddresses, strings.Split(strings.Join(current.Status.ExternalIPs, ","), ","))
 
 		deployClient := f.DeploymentClient()
 		deploy := deployClient.Get(gw.Status.Workload.Name)
 		pods, err := deployClient.GetPods(deploy)
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(pods.Items, 2)
-		verifyForwardedFlowTracking(f, peer.Name, internalSubnet, current.Status.ExternalIPs[0], peerIPs, pods.Items)
+		verifySharedSNATFlowTracking(f, peer.Name, internalSubnet, vipAddresses, peerIPs, pods.Items)
 
 		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
 		var flows []conntrackTestFlow

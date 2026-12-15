@@ -4355,13 +4355,13 @@ spec:
                   it references a cluster-scoped BgpConf resource
                 type: string
               conntrackSync:
-                description: Optional best-effort conntrack synchronization for ActiveActive
-                  L3 BGP gateways.
+                description: Optional shared-VIP ActiveActive SNAT synchronization
+                  for L3 BGP gateways.
                 properties:
                   enabled:
                     default: false
-                    description: Enable conntrack synchronization for non-SNAT L3
-                      BGP forwarding policies.
+                    description: Enable shared-VIP SNAT with BGP advertisement and
+                      conntrack synchronization for L3 BGP policies.
                     type: boolean
                   multicastGroup:
                     anyOf:
@@ -4397,9 +4397,8 @@ spec:
                   mutually exclusive with externalIPs
                 type: string
               externalIPs:
-                description: |-
-                  External IP addresses for the egress gateway
-                  mutually exclusive with externalIPPool
+                description: External IP addresses for the egress gateway workloads.
+                  Mutually exclusive with externalIPPool.
                 items:
                   anyOf:
                   - format: ipv4
@@ -4426,6 +4425,16 @@ spec:
                 description: External subnet used to create the workload in Attachment
                   mode.
                 type: string
+              externalVIPs:
+                description: |-
+                  External VIP addresses shared by all replicas for explicit SNAT. At most one VIP is
+                  supported per address family. Setting externalVIPs enables shared-VIP ActiveActive SNAT
+                  and requires conntrackSync, L3 BGP, and explicit SNAT-only policies.
+                items:
+                  type: string
+                maxItems: 2
+                type: array
+                x-kubernetes-list-type: set
               image:
                 description: |-
                   optional image used by the workload
@@ -5390,10 +5399,20 @@ spec:
                 || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors)
                 == 0'
             - fieldPath: .policies
-              message: conntrackSync requires non-SNAT policies
+              message: conntrackSync requires SNAT policies
               rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
-                || !self.conntrackSync.enabled || (has(self.policies) && self.policies.all(policy,
-                !policy.snat))'
+                || !self.conntrackSync.enabled || (has(self.policies) && size(self.policies)
+                > 0 && self.policies.all(policy, policy.snat))'
+            - fieldPath: .externalVIPs
+              message: conntrackSync requires one explicit external VIP per address
+                family
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.externalVIPs) && size(self.externalVIPs)
+                > 0 && size(self.externalVIPs) <= 2)'
+            - fieldPath: .externalVIPs
+              message: externalVIPs requires conntrackSync
+              rule: '!has(self.externalVIPs) || size(self.externalVIPs) == 0 || (has(self.conntrackSync)
+                && has(self.conntrackSync.enabled) && self.conntrackSync.enabled)'
           status:
             properties:
               conditions:
