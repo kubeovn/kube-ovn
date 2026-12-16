@@ -364,6 +364,32 @@ func TestTopologyBackendsIgnoresEndpointNodeName(t *testing.T) {
 	assert.ElementsMatch(t, []string{"10.0.0.2:80"}, topologyBackendSubset(backends, localNode, "zone-a", corev1.ServiceTrafficDistributionPreferSameNode))
 }
 
+func TestTopologyBackendsIgnoresHintsForTerminatingFallback(t *testing.T) {
+	notReady, terminating := false, true
+	endpointSlices := []*discoveryv1.EndpointSlice{{
+		Ports: []discoveryv1.EndpointPort{{Name: new("http"), Port: new(int32(80))}},
+		Endpoints: []discoveryv1.Endpoint{
+			{
+				Addresses: []string{"10.0.0.1"},
+				Conditions: discoveryv1.EndpointConditions{
+					Ready: &notReady, Serving: &terminating, Terminating: &terminating,
+				},
+				Hints: &discoveryv1.EndpointHints{ForNodes: []discoveryv1.ForNode{{Name: "node-a"}}, ForZones: []discoveryv1.ForZone{{Name: "zone-a"}}},
+			},
+			{
+				Addresses: []string{"10.0.0.2"},
+				Conditions: discoveryv1.EndpointConditions{
+					Ready: &notReady, Serving: &terminating, Terminating: &terminating,
+				},
+				Hints: &discoveryv1.EndpointHints{ForNodes: []discoveryv1.ForNode{{Name: "node-b"}}, ForZones: []discoveryv1.ForZone{{Name: "zone-b"}}},
+			},
+		},
+	}}
+
+	backends := topologyBackends(endpointSlices, corev1.ServicePort{Name: "http"}, "10.96.0.10")
+	assert.ElementsMatch(t, []string{"10.0.0.1:80", "10.0.0.2:80"}, topologyBackendSubset(backends, "node-a", "zone-a", corev1.ServiceTrafficDistributionPreferSameNode))
+}
+
 func TestGetEndpointTargetLSPNameFromProvider(t *testing.T) {
 	tests := []struct {
 		name     string

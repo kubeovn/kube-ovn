@@ -66,6 +66,57 @@ func TestServiceNodePortsUseStaticClusterBackends(t *testing.T) {
 	}
 }
 
+func TestServiceTerminatingBackendsRemainRoutable(t *testing.T) {
+	for _, policy := range []corev1.ServiceExternalTrafficPolicy{corev1.ServiceExternalTrafficPolicyTypeCluster, corev1.ServiceExternalTrafficPolicyTypeLocal} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctrl, nb, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeNodePort, false)
+			svc.Spec.InternalTrafficPolicy = new(corev1.ServiceInternalTrafficPolicyCluster)
+			svc.Spec.ExternalTrafficPolicy = policy
+			svc.Spec.Ports[0].NodePort = 30080
+			node, err := ctrl.nodesLister.Get("node")
+			require.NoError(t, err)
+			node.Status.Addresses = []corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: "192.0.2.10"},
+				{Type: corev1.NodeExternalIP, Address: "2001:db8::10"},
+			}
+			for _, endpointSlice := range endpoints {
+				for i := range endpointSlice.Endpoints {
+					endpointSlice.Endpoints[i].Conditions = discoveryv1.EndpointConditions{
+						Ready: new(false), Serving: new(true), Terminating: new(true),
+					}
+				}
+			}
+
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			internalName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBInternalTraffic)
+			internal, err := nb.GetLoadBalancer(internalName, false)
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.2:8080", internal.Vips["10.96.0.10:80"])
+			require.Equal(t, "[fd00::2]:8080", internal.Vips["[fd00::10]:80"])
+			nodePortName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBNodePortTraffic)
+			nodePort, err := nb.GetLoadBalancer(nodePortName, false)
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.2:8080", nodePort.Vips["192.0.2.10:30080"])
+			require.Equal(t, "[fd00::2]:8080", nodePort.Vips["[2001:db8::10]:30080"])
+
+			for _, endpointSlice := range endpoints {
+				for i := range endpointSlice.Endpoints {
+					endpointSlice.Endpoints[i].Conditions.Serving = new(false)
+				}
+			}
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			internal, err = nb.GetLoadBalancer(internalName, false)
+			require.NoError(t, err)
+			backends, ok := internal.Vips["10.96.0.10:80"]
+			require.True(t, ok, "VIP must remain present to reject traffic without eligible backends")
+			require.Empty(t, backends)
+			nodePort, err = nb.GetLoadBalancer(nodePortName, false)
+			require.NoError(t, err)
+			require.NotContains(t, nodePort.Vips, "192.0.2.10:30080")
+		})
+	}
+}
+
 func TestServiceNodePortsAttachToRouterForLogicalGateway(t *testing.T) {
 	ctrl, nb, svc, endpoints := serviceLBReconcileFixture(t, corev1.ServiceTypeNodePort, false)
 	subnet, err := ctrl.subnetsLister.Get("subnet")
