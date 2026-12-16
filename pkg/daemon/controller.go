@@ -1053,19 +1053,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 	go wait.Until(c.runSubnetWorker, time.Second, stopCh)
 	go wait.Until(c.runUpdatePodWorker, time.Second, stopCh)
 	go wait.Until(c.runUpdateNodeWorker, time.Second, stopCh)
-	if c.config.EnableNonPrimaryCNI {
-		// Non-primary CNI mode only cleans up once at startup because it has no dynamic netfilter state to reconcile.
-		if err := c.cleanupKubeOVNIptablesAndIPSets(); err != nil {
-			klog.Errorf("failed to clean up Kube-OVN netfilter objects in non-primary CNI mode: %v", err)
-		}
-		if backend, err := newNFTGatewayBackend(c); err != nil {
-			klog.Errorf("failed to initialize nftables cleanup in non-primary CNI mode: %v", err)
-		} else if err := backend.Cleanup(context.Background()); err != nil {
-			klog.Errorf("failed to clean up the Kube-OVN nftables table in non-primary CNI mode: %v", err)
-		}
-	} else {
-		go wait.Until(c.runGateway, 3*time.Second, stopCh)
-	}
+	go wait.Until(c.runGateway, 3*time.Second, stopCh)
 	go wait.Until(c.loopEncapIPCheck, 3*time.Second, stopCh)
 	go wait.Until(c.ovnMetricsUpdate, 3*time.Second, stopCh)
 	go wait.Until(func() {

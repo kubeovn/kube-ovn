@@ -55,6 +55,8 @@ type nftSubnetCounter struct {
 type nftFamilySnapshot struct {
 	TunnelOnly              bool
 	PreserveTunnelRemoteIPs bool
+	DisableServices         bool
+	DisableHostPolicy       bool
 	Family                  knftables.Family
 	Table                   string
 	NodeInternalIP          string
@@ -93,6 +95,8 @@ type nftSnapshotInput struct {
 	TunnelRemoteIPs    []string
 	TunnelRemoteIPsErr error
 	LocalEncapIPs      []string
+	DisableServices    bool
+	DisableHostPolicy  bool
 }
 
 func buildNFTGatewaySnapshot(input nftSnapshotInput) (gatewayNFTSnapshot, error) {
@@ -110,6 +114,8 @@ func buildNFTGatewaySnapshot(input nftSnapshotInput) (gatewayNFTSnapshot, error)
 	}
 	for i := range snapshot.Families {
 		family := &snapshot.Families[i]
+		family.DisableServices = input.DisableServices
+		family.DisableHostPolicy = input.DisableHostPolicy
 		family.TunnelPort = input.TunnelPort
 		familyRemoteIPsCount := 0
 		for _, ip := range input.TunnelRemoteIPs {
@@ -135,7 +141,9 @@ func buildNFTGatewaySnapshot(input nftSnapshotInput) (gatewayNFTSnapshot, error)
 			family.LocalEncapIPs = sortedUniqueStrings(family.LocalEncapIPs)
 			continue
 		}
-		addNFTServices(family, input.Services)
+		if !input.DisableServices {
+			addNFTServices(family, input.Services)
+		}
 		if err := addNFTSubnets(family, input); err != nil {
 			return gatewayNFTSnapshot{}, err
 		}

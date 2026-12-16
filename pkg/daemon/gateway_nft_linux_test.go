@@ -110,6 +110,35 @@ func TestRenderNFTServiceNAT(t *testing.T) {
 	require.NotContains(t, dump, "0x4000")
 }
 
+func TestRenderNFTNonPrimaryCNIKeepsGatewayNATAndOmitsServiceRules(t *testing.T) {
+	dump := renderTestSnapshot(t, nftFamilySnapshot{
+		Family:            knftables.IPv4Family,
+		Table:             nftGatewayTable,
+		DisableServices:   true,
+		DisableHostPolicy: true,
+		Subnets:           []string{"10.16.0.0/16"},
+		NATSubnets:        []string{"10.16.0.0/16"},
+		NATPolicies: []nftNATPolicy{{
+			SubnetCIDR: "10.16.0.0/16",
+			RuleID:     "allow-external",
+			SrcIPs:     []string{"10.16.0.0/24"},
+			Action:     "nat",
+		}},
+	})
+
+	require.Contains(t, dump, "comment \"nat-default\"")
+	require.Contains(t, dump, "comment \"nat-policy:")
+	require.Contains(t, dump, "comment \"mangle-invalid-rst\"")
+	require.NotContains(t, dump, "@cluster-ip-ports")
+	require.NotContains(t, dump, "@service-vip-ports")
+	require.NotContains(t, dump, "@local-nodeports")
+	require.NotContains(t, dump, "comment \"nat-service\"")
+	require.NotContains(t, dump, "comment \"nat-nodeport\"")
+	require.NotContains(t, dump, "comment \"filter-input-source\"")
+	require.NotContains(t, dump, "comment \"filter-forward-source\"")
+	require.NotContains(t, dump, "comment \"filter-forward-destination\"")
+}
+
 func TestRenderNFTNodePort(t *testing.T) {
 	dump := renderTestSnapshot(t, nftFamilySnapshot{
 		Family:               knftables.IPv4Family,
