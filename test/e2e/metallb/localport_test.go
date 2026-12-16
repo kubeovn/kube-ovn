@@ -178,44 +178,6 @@ func (t *localportTestEnvironment) checkLogicalPort(subnetName string, present b
 	}
 }
 
-func (t *localportTestEnvironment) checkBackendlessTraffic(nodeName, subnetName string) {
-	ginkgo.GinkgoHelper()
-	vips := t.vipAddresses()
-	passed := false
-	defer func() {
-		if !passed {
-			for _, vip := range vips {
-				family := "4"
-				if util.CheckProtocol(vip) == "IPv6" {
-					family = "6"
-				}
-				_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "show", "to", vip)
-				if err != nil {
-					framework.Logf("Reading the neighbor entry for %s after failure: %v (%s)", vip, err, stderr)
-				}
-			}
-			flows, stderr, err := framework.SBExec("ovn-sbctl", "--timeout=5", "lflow-list", subnetName)
-			if err != nil {
-				framework.Logf("Reading logical flows for %s after failure: %v (%s)", subnetName, err, stderr)
-			} else {
-				framework.Logf("Logical flows for %s after failure:\n%s", subnetName, flows)
-			}
-		}
-	}()
-	// This scenario tests fresh ARP resolution and remote backend access.
-	// The earlier Local-policy handoff already tests an existing neighbor.
-	for _, vip := range vips {
-		family, prefixLen := "4", "32"
-		if util.CheckProtocol(vip) == "IPv6" {
-			family, prefixLen = "6", "128"
-		}
-		_, stderr, err := docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
-		framework.ExpectNoError(err, "refreshing the test client's neighbor entry for %s: %s", vip, stderr)
-	}
-	framework.ExpectEqual(t.checkTraffic(), nodeName)
-	passed = true
-}
-
 func (t *localportTestEnvironment) vipAddresses() []string {
 	vips := make([]string, 0, len(t.service.Status.LoadBalancer.Ingress))
 	for _, ingress := range t.service.Status.LoadBalancer.Ingress {
@@ -341,27 +303,4 @@ func (t *localportTestEnvironment) checkProviderExclusion(nodeName string) {
 	}()
 	t.waitInterfaceRemoved(nodeName)
 	t.checkTraffic()
-}
-
-func (t *localportTestEnvironment) allowSpeakerOnBackendlessNode(backends []corev1.Pod) string {
-	ginkgo.GinkgoHelper()
-	var nodeName string
-	for _, name := range t.names {
-		if name != backends[0].Spec.NodeName && name != backends[1].Spec.NodeName {
-			nodeName = name
-			break
-		}
-	}
-	framework.ExpectNotEmpty(nodeName, "Cluster-policy coverage requires a node without a backend")
-	nodes := t.f.ClientSet.CoreV1().Nodes()
-	node, err := nodes.Get(context.Background(), nodeName, metav1.GetOptions{})
-	framework.ExpectNoError(err)
-	if value, excluded := node.Labels[corev1.LabelNodeExcludeBalancers]; excluded {
-		// Kind excludes control-plane nodes from external load balancers.
-		ginkgo.DeferCleanup(func() {
-			framework.ExpectNoError(util.PatchLabels(nodes, nodeName, util.KVPatch{corev1.LabelNodeExcludeBalancers: value}))
-		})
-		framework.ExpectNoError(util.PatchLabels(nodes, nodeName, util.KVPatch{corev1.LabelNodeExcludeBalancers: nil}))
-	}
-	return nodeName
 }

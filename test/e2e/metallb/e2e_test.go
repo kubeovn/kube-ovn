@@ -704,7 +704,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		var err error
 		env.l2Advertisement, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
 		framework.ExpectNoError(err)
-		service := localport.createService(deployName, serviceName, subnetName, metallbIPPoolName, env.annotations)
+		localport.createService(deployName, serviceName, subnetName, metallbIPPoolName, env.annotations)
 		vipNode := localport.checkTraffic()
 
 		ginkgo.By("Moving the VIP to another node with a local backend")
@@ -723,18 +723,6 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		framework.ExpectEqual(localport.checkTraffic(), newVIPNode)
 		localport.checkRecovery(newVIPNode)
 		localport.checkProviderExclusion(vipNode)
-
-		ginkgo.By("Advertising a Cluster-policy VIP from a node without a local backend")
-		noBackendNode := localport.allowSpeakerOnBackendlessNode(backends.Items)
-		modifiedService := service.DeepCopy()
-		modifiedService.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeCluster
-		service = serviceClient.Patch(service, modifiedService)
-		localport.service = service
-		env.l2Advertisement.Spec.NodeSelectors[0].MatchLabels["kubernetes.io/hostname"] = noBackendNode
-		env.l2Advertisement, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
-		framework.ExpectNoError(err)
-		waitVIPNodeFromService(f, serviceName, noBackendNode, time.Minute)
-		localport.checkBackendlessTraffic(noBackendNode, subnetName)
 
 		ginkgo.By("Restoring the legacy mode and removing the local interfaces")
 		modified = env.subnet.DeepCopy()

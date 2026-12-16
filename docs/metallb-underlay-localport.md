@@ -18,7 +18,8 @@ UID, so advertisements from different nodes do not move the same source MAC
 between physical switch ports. In OVN 26.03 localports do not learn logical FDB
 entries; the per-node MACs therefore do not compete for one logical FDB entry.
 The explicit option also makes the logical switch local to a node that has only
-the speaker port, allowing Cluster-policy election without a local backend.
+the speaker port, so MetalLB can learn that the interface is ready on every
+eligible node.
 
 ## Requirements
 
@@ -32,6 +33,12 @@ the speaker port, allowing Cluster-policy election without a local backend.
   Use the default VPC, `enableExternalLBAddress: true`, and an IPv4, IPv6, or
   dual-stack VLAN subnet without `logicalGateway`, `u2oInterconnection`, or
   routed mode.
+- Use `ExternalTrafficPolicy: Local`. External packets enter the node selected
+  by MetalLB and OVN applies DNAT there. A reply from a backend on another node
+  would leave through that backend node's localnet port without traversing the
+  announcing node's conntrack state, so Cluster-policy traffic cannot preserve
+  the client IP or reliably return through the Service VIP. Keep MetalLB on
+  nodes that have a local backend for the Service.
 - Use a unique Linux interface name (1–15 letters, digits, underscores or
   hyphens) per opted-in subnet. The daemon refuses to take over unrelated Linux
   interfaces, OVS interfaces or OVS ports. Reserved names are rejected.
@@ -140,7 +147,7 @@ the PR build. It checks unique addressless interfaces and kernel isolation,
 external access without source NAT, a local backend on the advertising node,
 absence of provider Service flows, VIP migration between two backend nodes,
 accidental address removal, internal port recreation, CNI daemon restart,
-provider exclusion and restoration, Cluster-policy access through a node without
-a local backend, and cleanup and connectivity after returning
-to legacy mode. Leader checks use ServiceL2Status and the speaker MAC rather than
-the physical NIC MAC used by the legacy integration.
+provider exclusion and restoration, and cleanup and connectivity after returning
+to legacy mode. The supported data path requires a backend on the announcing
+node. Leader checks use ServiceL2Status and the speaker MAC rather than the
+physical NIC MAC used by the legacy integration.
