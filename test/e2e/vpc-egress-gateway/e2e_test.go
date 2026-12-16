@@ -386,6 +386,7 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		pods, err := deployClient.GetPods(deploy)
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(pods.Items, 2)
+		waitSharedVIPEVPNRoutes(f, peer.Name, pods.Items, vipAddresses[0], backendPingIP)
 		verifySharedSNATAccess(f, client.Name, vipAddresses, []string{backendPingIP}, pods.Items)
 
 		ginkgo.By("Replacing one EVPN gateway and checking Pod-to-server traffic through the new replicas")

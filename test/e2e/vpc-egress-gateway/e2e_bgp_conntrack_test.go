@@ -82,6 +82,31 @@ func addHTTPServerToPod(pod *corev1.Pod, port string) {
 	})
 }
 
+func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName string, gateways []corev1.Pod, vip, backend string) {
+	ginkgo.GinkgoHelper()
+	ginkgo.By("Verifying both gateway and external VRF routes for " + backend + " and shared VIP " + vip)
+	framework.WaitUntil(3*time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
+		for _, gateway := range gateways {
+			stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, gateway.Name, "frr",
+				"vtysh", "-c", "show ip route vrf vrf-vpn")
+			if err != nil {
+				framework.Logf("show VRF routes on %s: %v: %s", gateway.Name, err, stderr)
+				return false, nil
+			}
+			if !strings.Contains(stdout, backend) {
+				return false, nil
+			}
+		}
+		stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, peerName, frrPeerContainerName,
+			"vtysh", "-c", "show ip route vrf vrf-vpn")
+		if err != nil {
+			framework.Logf("show VRF routes on %s: %v: %s", peerName, err, stderr)
+			return false, nil
+		}
+		return strings.Contains(stdout, vip), nil
+	}, "EVPN routes for the shared VIP and backend")
+}
+
 func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, serverIPs []string, gateways []corev1.Pod) {
 	ginkgo.GinkgoHelper()
 	ginkgo.By("Verifying Pod-to-server traffic through an ActiveActive gateway while each replica records its shared SNAT entry")
