@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/emicklei/go-restful/v3"
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -187,6 +189,91 @@ func appendIfNameForAnnotations(annotations map[string]string, provider, ifName 
 	return false
 }
 
+// podRequiresIfNameSuffix reports whether the controller allocates the
+// requested interface under a provider suffixed with the interface name.
+// Kube-OVN appends the requested pod interface name when an OVN NAD is
+// referenced more than once by the pod. Relying only on the presence of
+// interface-scoped annotations races with controller reconciliation: before
+// the controller publishes them, the CNI handler would read the base
+// provider's annotations (owned by another interface on the same NAD).
+func podRequiresIfNameSuffix(pod *v1.Pod, provider, ifName string) bool {
+	if pod == nil || ifName == "" || strings.HasSuffix(provider, "."+ifName) || !util.IsOvnProvider(provider) {
+		return false
+	}
+	providerNadName, providerNadNamespace, ok := util.GetNadBySubnetProvider(provider)
+	if !ok {
+		return false
+	}
+
+	parse := func(annotation string) ([]*nadv1.NetworkSelectionElement, error) {
+		value := pod.Annotations[annotation]
+		if value == "" {
+			return nil, nil
+		}
+		return nadutils.ParseNetworkAnnotation(value, pod.Namespace)
+	}
+	defaultAttachments, err := parse(util.DefaultNetworkAnnotation)
+	if err != nil {
+		return false
+	}
+	attachAttachments, err := parse(nadv1.NetworkAttachmentAnnot)
+	if err != nil {
+		return false
+	}
+
+	nadKey := fmt.Sprintf("%s/%s", providerNadNamespace, providerNadName)
+	nadCounts := make(map[string]int, len(defaultAttachments)+len(attachAttachments))
+	var (
+		requestSeen        bool
+		explicitRef        bool
+		defaultRef         bool
+		ambiguousAttachRef bool
+	)
+	account := func(attachments []*nadv1.NetworkSelectionElement, fromAttachAnnotation bool) {
+		for _, attach := range attachments {
+			key := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
+			nadCounts[key]++
+			if key != nadKey {
+				continue
+			}
+			if fromAttachAnnotation {
+				if attach.InterfaceRequest == "" {
+					ambiguousAttachRef = true
+				} else {
+					explicitRef = true
+				}
+			} else {
+				defaultRef = true
+				if attach.InterfaceRequest != "" {
+					explicitRef = true
+				}
+			}
+			if attach.InterfaceRequest == ifName {
+				requestSeen = true
+			}
+		}
+	}
+	account(defaultAttachments, false)
+	account(attachAttachments, true)
+
+	if requestSeen {
+		return nadCounts[nadKey] > 1
+	}
+	// The pod cache may not yet contain the attachment being added. Only infer
+	// a pending explicit-interface attachment when the pod already uses
+	// interface-scoped attachments on this NAD (or references it as the default
+	// network). Interface-less attach annotations use Multus' ordinal naming and
+	// are not suffixed by the controller.
+	if ifName == "eth0" || ambiguousAttachRef {
+		return false
+	}
+	if explicitRef || defaultRef {
+		nadCounts[nadKey]++
+		return nadCounts[nadKey] > 1
+	}
+	return false
+}
+
 func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfName bool) (ip, cidr string, macOnly bool, err error) {
 	annotation := func(template string) string {
 		return util.GetAnnotationWithIfNameOverride(pod.Annotations, provider, ifName, template, appendIfName)
@@ -260,7 +347,8 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		// Match the effective annotation key used below when building the plan.
 		// This must happen before providerExists so stale interface-specific
 		// annotations cannot select a different subnet for validation.
-		appendIfName = appendIfNameForAnnotations(pod.Annotations, podRequest.Provider, podRequest.IfName)
+		appendIfName = appendIfNameForAnnotations(pod.Annotations, podRequest.Provider, podRequest.IfName) ||
+			podRequiresIfNameSuffix(pod, podRequest.Provider, podRequest.IfName)
 		var exist bool
 		podSubnet, exist = csh.providerExists(podRequest.Provider, podRequest.IfName, pod.Annotations, appendIfName)
 		if !exist {
