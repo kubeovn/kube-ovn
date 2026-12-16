@@ -45,4 +45,18 @@ for family in 4 6; do
   fi
 done
 
+commands=(iptables ip6tables)
+for command in "${commands[@]}"; do
+  if ! grep -Fq "for outbound_iface in \${shared_snat_ifaces[*]}; do" "${script}" ||
+    ! grep -Fq "${command} -t nat -A \${nat_chain} -s \"\${src}\" -o \${outbound_iface} -j SNAT" "${script}"; then
+    printf 'Shared SNAT must cover both external and EVPN VXLAN output interfaces\n' >&2
+    exit 1
+  fi
+done
+
+if [[ $(grep -Fc '[ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(vxlan-vpn)' "${script}") -ne 2 ]]; then
+  printf 'Shared IPv4 and IPv6 SNAT must include vxlan-vpn when EVPN is enabled\n' >&2
+  exit 1
+fi
+
 printf 'EVPN IPv6 VRF setup preserves addresses before enslavement\n'

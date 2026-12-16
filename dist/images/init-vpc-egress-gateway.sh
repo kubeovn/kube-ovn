@@ -99,8 +99,12 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
     iptables -t nat -A POSTROUTING -j ${nat_chain}
     if [ -n "${SHARED_SNAT_VIP_IPV4}" ]; then
       [ ${#SHARED_SNAT_SOURCES_IPV4[@]} -gt 0 ] || { echo "shared IPv4 SNAT requires source prefixes" >&2; exit 1; }
-      for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
-        iptables -t nat -A ${nat_chain} -s "${src}" -o ${external_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV4}" --random-fully
+      shared_snat_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(vxlan-vpn)
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
+          iptables -t nat -A ${nat_chain} -s "${src}" -o ${outbound_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV4}" --random-fully
+        done
       done
       if ! iptables -t filter -S VEG-SHARED-OUTBOUND-4 &>/dev/null; then
         iptables -t filter -N VEG-SHARED-OUTBOUND-4
@@ -164,8 +168,12 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
     ip6tables -t nat -A POSTROUTING -j ${nat_chain}
     if [ -n "${SHARED_SNAT_VIP_IPV6}" ]; then
       [ ${#SHARED_SNAT_SOURCES_IPV6[@]} -gt 0 ] || { echo "shared IPv6 SNAT requires source prefixes" >&2; exit 1; }
-      for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
-        ip6tables -t nat -A ${nat_chain} -s "${src}" -o ${external_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV6}" --random-fully
+      shared_snat_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(vxlan-vpn)
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
+          ip6tables -t nat -A ${nat_chain} -s "${src}" -o ${outbound_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV6}" --random-fully
+        done
       done
       if ! ip6tables -t filter -S VEG-SHARED-OUTBOUND-6 &>/dev/null; then
         ip6tables -t filter -N VEG-SHARED-OUTBOUND-6
