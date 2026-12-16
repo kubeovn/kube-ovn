@@ -2,6 +2,41 @@ package multus
 
 import "testing"
 
+func TestRouteCoversIP(t *testing.T) {
+	tests := []struct {
+		name   string
+		routes string
+		ip     string
+		want   bool
+	}{
+		{
+			name:   "prefix route",
+			routes: "B>* 10.99.0.0/24 [20/0] via 172.18.0.5, br-vpn onlink, weight 1",
+			ip:     "10.99.0.1",
+			want:   true,
+		},
+		{
+			name:   "host route",
+			routes: "B>* 172.18.0.10/32 [20/0] via 172.18.0.5, br-vpn onlink, weight 1",
+			ip:     "172.18.0.10",
+			want:   true,
+		},
+		{
+			name:   "unrelated route",
+			routes: "C>* 10.241.6.0/24 is directly connected, eth0, weight 1",
+			ip:     "10.99.0.1",
+			want:   false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := routeCoversIP(tt.routes, tt.ip); got != tt.want {
+				t.Fatalf("routeCoversIP() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestHasSharedSNATEntry(t *testing.T) {
 	const vip = "fc00:f853:ccd:e793:1234:5678:9abc:def0"
 	const destination = "fc00:f853:ccd:e793::5"

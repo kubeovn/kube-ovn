@@ -126,7 +126,7 @@ func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName, peerIP string, ga
 				framework.Logf("show VRF routes on %s: %v: %s", gateway.Name, err, stderr)
 				return false, nil
 			}
-			if !strings.Contains(stdout, backend) {
+			if !routeCoversIP(stdout, backend) {
 				if attempt%10 == 0 {
 					framework.Logf("VRF routes on %s do not contain %s yet:\n%s", gateway.Name, backend, stdout)
 				}
@@ -142,8 +142,22 @@ func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName, peerIP string, ga
 		if attempt%10 == 0 {
 			framework.Logf("VRF routes on %s:\n%s", peerName, stdout)
 		}
-		return strings.Contains(stdout, vip), nil
+		return routeCoversIP(stdout, vip), nil
 	}, "EVPN routes for the shared VIP and backend")
+}
+
+func routeCoversIP(routes, ip string) bool {
+	addr := net.ParseIP(ip)
+	if addr == nil {
+		return false
+	}
+	for field := range strings.FieldsSeq(routes) {
+		_, prefix, err := net.ParseCIDR(field)
+		if err == nil && prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func verifySharedSNATAccess(f *framework.Framework, client string, sharedVIPs, serverIPs []string, gateways []corev1.Pod) {
