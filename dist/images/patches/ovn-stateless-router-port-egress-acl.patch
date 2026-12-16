@@ -1,0 +1,301 @@
+diff --git a/NEWS b/NEWS
+index 983e817..6b958c4 100644
+--- a/NEWS
++++ b/NEWS
+@@ -14,6 +14,12 @@ OVN v26.09.1 - xx xxx xxxx
+      egress table, after port security.  Packets dropped by ingress port
+      security are now mirrored, while packets dropped by egress port
+      security are not mirrored anymore.
++   - Added a new Logical_Switch_Port option
++     "stateless_router_port_egress_acl" for router ports. When set, the
++     conntrack state inherited from the ingress pipeline is cleared before
++     to-lport ACLs are evaluated for traffic sent to the router port, so
++     that stateless ACLs on a router port are enforced on switches that
++     also have stateful ACLs.
+ 
+ OVN v26.09.0 - Sep 18 2026
+ --------------------------
+diff --git a/northd/northd.c b/northd/northd.c
+index 5f000cc..feb02ca 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -6916,9 +6916,26 @@ skip_port_from_conntrack(const struct ovn_datapath *od, struct ovn_port *op,
+     /* Clear the ct_state for packets egressing through localnet ports to
+      * prevent them from matching flows in ls_out_acl_eval stage based on
+      * ct_state carried over from ingress pipeline */
++    /* A router port with "stateless_router_port_egress_acl" must not
++     * evaluate its to-lport ACLs with ct_state borrowed from the ingress
++     * port's zone.
++     * Clear it in the pre-LB stage: that stage runs after the stateless
++     * filters of ls_out_pre_acl, which have a higher priority than the
++     * pre-ACL flow added here, and before the ACL stages.  Use priority
++     * 116: above the REGBIT_ACL_STATELESS pre-LB flows (110 and 115) so
++     * that they cannot preempt the clear, and below the IGMP/MLD punt
++     * flows of interconnect transit switches (120).  A router port with
++     * "enable_router_port_acl" in effect has its own CT zone and is left
++     * alone. */
++    bool clear_rp = lsp_is_router(op->nbsp)
++        && !op->enable_router_port_acl
++        && out_stage == S_SWITCH_OUT_PRE_LB
++        && smap_get_bool(&op->nbsp->options,
++                         "stateless_router_port_egress_acl", false);
++    uint16_t egress_priority = clear_rp ? 116 : priority;
+     const char *ingress_action = "next;";
+     const char *egress_action =
+-        (has_stateful_acl && !lsp_is_localnet(op->nbsp))
++        (has_stateful_acl && !lsp_is_localnet(op->nbsp) && !clear_rp)
+         ? "next;"
+         : "flags.pkt_sampled = 0; ct_clear; next;";
+ 
+@@ -6928,8 +6945,8 @@ skip_port_from_conntrack(const struct ovn_datapath *od, struct ovn_port *op,
+     ovn_lflow_add(lflows, od, in_stage, priority, ingress_match,
+                   ingress_action, lflow_ref, WITH_IO_PORT(op->key),
+                   WITH_HINT(&op->nbsp->header_));
+-    ovn_lflow_add(lflows, od, out_stage, priority, egress_match, egress_action,
+-                  lflow_ref, WITH_IO_PORT(op->key),
++    ovn_lflow_add(lflows, od, out_stage, egress_priority, egress_match,
++                  egress_action, lflow_ref, WITH_IO_PORT(op->key),
+                   WITH_HINT(&op->nbsp->header_));
+ 
+     free(ingress_match);
+diff --git a/ovn-nb.xml b/ovn-nb.xml
+index bf99582..e61a24a 100644
+--- a/ovn-nb.xml
++++ b/ovn-nb.xml
+@@ -1478,6 +1478,92 @@
+           <code>false</code>.
+         </column>
+ 
++        <column name="options" key="stateless_router_port_egress_acl"
++                type='{"type": "boolean"}'>
++          <p>
++            Optional.  If set to <code>true</code> on a router port,
++            <code>ovn-northd</code> gives the egress pre-LB logical flow
++            of the port priority 116 and makes it clear the conntrack
++            state.  For IP packets that reach the port's priority-116
++            pre-LB flow, <code>ovn-northd</code> clears the inherited
++            conntrack state before <code>to-lport</code> ACL evaluation.
++            The default value is <code>false</code>.
++          </p>
++
++          <p>
++            When the logical switch has stateful ACLs, router ports skip
++            conntrack but, by default, keep the connection tracking state
++            that was set in the ingress pipeline in the zone of the source
++            port.  Reply and related traffic of connections tracked for
++            another port is therefore accepted before any
++            <code>to-lport</code> ACL applied to the router port is
++            evaluated, and <code>drop</code> ACLs applied to the router
++            port may mark connections of the source port as blocked.  With
++            this option, <code>to-lport</code> ACLs that match the packets
++            described above are evaluated as for untracked traffic, which
++            is what a CMS needs in order to implement stateless filtering
++            on router ports of a switch that also has stateful ACLs on
++            other ports.
++          </p>
++
++          <p>
++            This applies to any <code>to-lport</code> ACL whose match
++            covers those packets, not only to the ACLs that name the
++            port.  In particular, ACLs applied to the whole switch without
++            restricting <code>outport</code> are evaluated for untracked
++            traffic too: replies leaving through this router port are no
++            longer implicitly accepted and need an explicit ACL that
++            allows them.  The same holds for <code>allow-related</code>
++            ACLs applied to the router port itself.  Stateful ACLs whose
++            match is restricted to other ports of the switch (e.g.
++            <code>outport == @port_group</code> of VIFs) are not affected.
++          </p>
++
++          <p>
++            Interaction with other options:
++          </p>
++
++          <ul>
++            <li>
++              The option is ignored on a router port for which
++              <ref column="options" key="enable_router_port_acl"/> is in
++              effect, that is, on the peer of a distributed gateway port
++              with that option set to <code>true</code>.  Such a port
++              uses its own conntrack zone.
++            </li>
++
++            <li>
++              <code>ovn-northd</code> does not reject the combination
++              with <ref table="NB_Global" column="options"
++              key="acl_ct_translation"/>, but the two options should not
++              be used together.  With <code>acl_ct_translation</code>,
++              matches on TCP, UDP and SCTP port fields of ACLs other than
++              <code>allow-stateless</code> and <code>pass</code> are
++              translated to conntrack fields, which are only set for
++              tracked packets.  For the untracked packets sent to a
++              router port with this option, a <code>drop</code> rule
++              that depends on a translated port field can fail to match,
++              allowing a lower-priority rule to decide the packet.
++            </li>
++
++            <li>
++              On a switch with
++              <ref table="Logical_Switch" column="other_config"
++              key="enable-stateless-acl-with-lb"/>, traffic sent to this
++              router port that matches an <code>allow-stateless</code>
++              ACL is not sent to conntrack again in the egress pipeline.
++            </li>
++
++            <li>
++              IGMP and MLD packets received from remote ports of an
++              interconnection transit switch with multicast snooping
++              enabled match a higher priority pre-LB flow that punts them
++              to <code>ovn-controller</code>.  They do not reach the
++              priority-116 flow and keep their conntrack state.
++            </li>
++          </ul>
++        </column>
++
+         <column name="options" key="ct-zone-limit"
+                 type='{"type": "integer", "minInteger": 0,
+                        "maxInteger": 4294967295}'>
+@@ -2947,7 +3033,12 @@ or
+ 
+       <p>
+         Return traffic from an <code>allow-related</code> flow is always
+-        allowed and cannot be changed through an ACL.
++        allowed and cannot be changed through an ACL.  The exception is
++        traffic whose conntrack state is cleared because of
++        <ref table="Logical_Switch_Port" column="options"
++        key="stateless_router_port_egress_acl"/>; see that option for the
++        conditions.  Such traffic is evaluated as untracked traffic by
++        the <code>to-lport</code> ACLs.
+       </p>
+ 
+       <p>
+@@ -2993,7 +3084,12 @@ or
+ 
+       <p>
+         Note that you can not create an ACL matching on a port with
+-        type=router or type=localnet.
++        type=router or type=localnet.  For router ports, see
++        <ref table="Logical_Switch_Port" column="options"
++        key="enable_router_port_acl"/> and
++        <ref table="Logical_Switch_Port" column="options"
++        key="stateless_router_port_egress_acl"/> for the cases where ACLs that
++        match on the port are supported.
+       </p>
+     </column>
+ 
+diff --git a/tests/ovn-northd.at b/tests/ovn-northd.at
+index 055d910..698c875 100644
+--- a/tests/ovn-northd.at
++++ b/tests/ovn-northd.at
+@@ -25478,3 +25478,111 @@ AT_CHECK([ovn-sbctl --no-heading list datapath_binding], [0], [dnl
+ OVN_CLEANUP_NORTHD
+ AT_CLEANUP
+ ])
++
++OVN_FOR_EACH_NORTHD_NO_HV([
++AT_SETUP([LS router port stateless_router_port_egress_acl option])
++ovn_start
++
++check ovn-nbctl ls-add sw
++check ovn-nbctl lr-add r
++check ovn-nbctl lrp-add r r-sw 00:00:00:00:00:ff 10.0.0.1/24
++check ovn-nbctl lsp-add-router-port sw sw-r r-sw
++check ovn-nbctl lr-add r2
++check ovn-nbctl lrp-add r2 r2-sw 00:00:00:00:00:fe 10.0.0.254/24
++check ovn-nbctl lsp-add-router-port sw sw-r2 r2-sw
++check ovn-nbctl lsp-add sw vm \
++    -- lsp-set-addresses vm "00:00:00:00:00:02 10.0.0.2"
++
++dnl Stateful ACLs on the VIF.
++check ovn-nbctl pg-add pg_sg vm
++check ovn-nbctl acl-add pg_sg from-lport 1002 'inport == @pg_sg && ip4' \
++    allow-related
++check ovn-nbctl acl-add pg_sg to-lport 1002 \
++    'outport == @pg_sg && ip4 && tcp.dst == 80' allow-related
++check ovn-nbctl acl-add pg_sg to-lport 1001 'outport == @pg_sg && ip4' drop
++
++dnl Stateless ACLs on one router port: replies of tcp/80 are allowed except
++dnl towards 10.0.1.4, everything else is dropped.
++check ovn-nbctl pg-add pg_fw sw-r
++check ovn-nbctl acl-add pg_fw to-lport 1900 'outport == @pg_fw && ip4' drop
++check ovn-nbctl acl-add pg_fw to-lport 2000 \
++    'outport == @pg_fw && ip4 && tcp.src == 80' allow-stateless
++check ovn-nbctl acl-add pg_fw to-lport 2005 \
++    'outport == @pg_fw && ip4 && tcp.src == 80 && ip4.dst == 10.0.1.4' drop
++check ovn-nbctl --wait=sb sync
++
++reply="inport == \"vm\" && eth.src == 00:00:00:00:00:02 && \
++eth.dst == 00:00:00:00:00:ff && ip4.src == 10.0.0.2 && \
++ip4.dst == 10.0.1.4 && ip.ttl == 64 && tcp.src == 80 && tcp.dst == 40000"
++reply_ok="inport == \"vm\" && eth.src == 00:00:00:00:00:02 && \
++eth.dst == 00:00:00:00:00:ff && ip4.src == 10.0.0.2 && \
++ip4.dst == 10.0.1.5 && ip.ttl == 64 && tcp.src == 80 && tcp.dst == 40000"
++
++dnl Default: the router port egress flows keep the ct_state of the ingress
++dnl zone, so the reply skips the ACLs applied to the router port.
++ovn-sbctl dump-flows sw > lflows
++AT_CHECK([grep 'ls_out_pre.*outport == "sw-r")' lflows | ovn_strip_lflows], [0], [dnl
++  table=??(ls_out_pre_acl     ), priority=110  , match=(ip && outport == "sw-r"), action=(next;)
++  table=??(ls_out_pre_lb      ), priority=110  , match=(ip && outport == "sw-r"), action=(next;)
++])
++AT_CHECK([ovn-trace --ct est,rpl sw "$reply" | grep ls_out_acl_eval | grep -c 'priority 65532'], [0], [1
++])
++
++dnl Option set on sw-r only: the pre-LB flow of that port clears the
++dnl ct_state at a priority above the REGBIT_ACL_STATELESS flows.
++check ovn-nbctl --wait=sb set logical_switch_port sw-r \
++    options:stateless_router_port_egress_acl=true
++ovn-sbctl dump-flows sw > lflows
++AT_CHECK([grep 'ls_out_pre.*outport == "sw-r")' lflows | ovn_strip_lflows], [0], [dnl
++  table=??(ls_out_pre_acl     ), priority=110  , match=(ip && outport == "sw-r"), action=(next;)
++  table=??(ls_out_pre_lb      ), priority=116  , match=(ip && outport == "sw-r"), action=(flags.pkt_sampled = 0; ct_clear; next;)
++])
++dnl The other router port is not affected.
++AT_CHECK([grep 'ls_out_pre.*outport == "sw-r2")' lflows | ovn_strip_lflows], [0], [dnl
++  table=??(ls_out_pre_acl     ), priority=110  , match=(ip && outport == "sw-r2"), action=(next;)
++  table=??(ls_out_pre_lb      ), priority=110  , match=(ip && outport == "sw-r2"), action=(next;)
++])
++dnl The higher priority drop ACL decides, even though the packet also
++dnl matches an allow-stateless ACL.
++AT_CHECK([ovn-trace --ct est,rpl sw "$reply" | grep ls_out_acl_eval | grep -c 'priority 3005'], [0], [1
++])
++dnl A reply allowed by the allow-stateless ACL is decided by that ACL.
++AT_CHECK([ovn-trace --ct est,rpl sw "$reply_ok" | grep ls_out_acl_eval | grep -c 'priority 3000'], [0], [1
++])
++
++dnl enable_router_port_acl has no effect on a router port that is not
++dnl the peer of a distributed gateway port, so the new option applies.
++check ovn-nbctl --wait=sb set logical_switch_port sw-r \
++    options:enable_router_port_acl=true
++ovn-sbctl dump-flows sw > lflows
++AT_CHECK([grep -c 'ls_out_pre_lb.*priority=116.*outport == "sw-r")' lflows], [0], [1
++])
++
++dnl On the peer of a distributed gateway port enable_router_port_acl is
++dnl in effect and the new option is ignored.
++check ovn-sbctl chassis-add gw1 geneve 127.0.0.1
++check ovn-nbctl --wait=sb lrp-set-gateway-chassis r-sw gw1
++ovn-sbctl dump-flows sw > lflows
++AT_CHECK([grep -c 'priority=116.*outport == "sw-r")' lflows], [1], [0
++])
++AT_CHECK([grep 'ls_out_pre_lb.*outport == "sw-r")' lflows | ovn_strip_lflows], [0], [dnl
++  table=??(ls_out_pre_lb      ), priority=110  , match=(ip && outport == "sw-r"), action=(next;)
++])
++check ovn-nbctl --wait=sb lrp-del-gateway-chassis r-sw gw1
++check ovn-nbctl --wait=sb remove logical_switch_port sw-r options \
++    enable_router_port_acl
++
++dnl Removing the option restores the default flows.
++check ovn-nbctl --wait=sb remove logical_switch_port sw-r options \
++    stateless_router_port_egress_acl
++ovn-sbctl dump-flows sw > lflows
++AT_CHECK([grep 'ls_out_pre.*outport == "sw-r")' lflows | ovn_strip_lflows], [0], [dnl
++  table=??(ls_out_pre_acl     ), priority=110  , match=(ip && outport == "sw-r"), action=(next;)
++  table=??(ls_out_pre_lb      ), priority=110  , match=(ip && outport == "sw-r"), action=(next;)
++])
++AT_CHECK([ovn-trace --ct est,rpl sw "$reply" | grep ls_out_acl_eval | grep -c 'priority 65532'], [0], [1
++])
++
++OVN_CLEANUP_NORTHD
++AT_CLEANUP
++])
