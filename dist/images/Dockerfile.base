@@ -62,6 +62,7 @@ ADD patches/ovn-controller-scope-virtual-port-neighbor-discovery.patch $SRC_DIR
 ADD patches/scope-ecmp-source-hashing-to-policy-routes.patch $SRC_DIR
 ADD patches/northd-bcast-arp-nd-req-flood-default-false.patch $SRC_DIR
 ADD patches/ovn-controller-propagate-ipsec-protection.patch $SRC_DIR
+ADD patches/ovn-stateless-router-port-egress-acl.patch $SRC_DIR
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -123,6 +124,9 @@ RUN cd /usr/src/ && git clone -b branch-26.03 --depth=1 https://github.com/ovn-o
     git apply --unidiff-zero $SRC_DIR/northd-bcast-arp-nd-req-flood-default-false.patch && \
     # retain marked IPsec output protection through IKE and SB transitions
     git apply $SRC_DIR/ovn-controller-propagate-ipsec-protection.patch && \
+    # clear router-port conntrack state for stateless egress ACLs when enabled
+    # https://mail.openvswitch.org/pipermail/ovs-dev/2026-December/439091.html
+    git apply $SRC_DIR/ovn-stateless-router-port-egress-acl.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 

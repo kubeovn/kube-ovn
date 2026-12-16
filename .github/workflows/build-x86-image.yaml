@@ -1326,7 +1326,13 @@ jobs:
           E2E_BRANCH: ${{ github.base_ref || github.ref_name }}
           E2E_IP_FAMILY: ${{ matrix.ip-family }}
           E2E_NETWORK_MODE: ${{ matrix.mode }}
-        run: make kube-ovn-conformance-e2e
+        run: |
+          if [ '${{ matrix.mode }}' = overlay ] && [ '${{ matrix.ip-family }}' = ipv4 ]; then
+            docker pull ghcr.io/kubeovn/agnhost:2.61
+            kind load docker-image --name kube-ovn ghcr.io/kubeovn/agnhost:2.61
+            bash "$GITHUB_WORKSPACE/hack/stateless-router-port-acl-e2e.sh"
+          fi
+          make kube-ovn-conformance-e2e
 
       - name: Collect k8s events
         if: failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure')
