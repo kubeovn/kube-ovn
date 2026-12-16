@@ -4,6 +4,12 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 script=${script_dir}/init-vpc-egress-gateway.sh
+withdraw_script=${script_dir}/withdraw-vpc-egress-gateway.sh
+
+if [[ ! -s "${withdraw_script}" ]] || ! grep -Fq 'VEG-SHARED-SNAT-${family}' "${withdraw_script}"; then
+  printf 'Shared SNAT termination cleanup script must flush family-specific NAT state\n' >&2
+  exit 1
+fi
 
 keep_addr_line=$(grep -n '^  sysctl -w net\.ipv6\.conf\.all\.keep_addr_on_down=1$' "${script}" | cut -d: -f1)
 vrf_placeholder="\${vrf_name}"
@@ -50,6 +56,14 @@ for command in "${commands[@]}"; do
   if ! grep -Fq "for outbound_iface in \${shared_snat_ifaces[*]}; do" "${script}" ||
     ! grep -Fq "${command} -t nat -A \${nat_chain} -s \"\${src}\" -o \${outbound_iface} -j SNAT" "${script}"; then
     printf 'Shared SNAT must cover both external and EVPN VXLAN output interfaces\n' >&2
+    exit 1
+  fi
+done
+
+for command in "${commands[@]}"; do
+  if ! grep -Fq "${command} -t filter -A VEG-SHARED-OUTBOUND-" "${script}" ||
+    ! grep -Fq -- "-o \${outbound_iface} -j DROP" "${script}"; then
+    printf 'Shared SNAT must filter unmatched traffic on every external and EVPN output interface\n' >&2
     exit 1
   fi
 done

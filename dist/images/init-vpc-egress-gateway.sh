@@ -110,10 +110,12 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
         iptables -t filter -N VEG-SHARED-OUTBOUND-4
       fi
       iptables -t filter -F VEG-SHARED-OUTBOUND-4
-      for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
-        iptables -t filter -A VEG-SHARED-OUTBOUND-4 -s "${src}" -o ${external_iface} -j RETURN
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
+          iptables -t filter -A VEG-SHARED-OUTBOUND-4 -s "${src}" -o ${outbound_iface} -j RETURN
+        done
+        iptables -t filter -A VEG-SHARED-OUTBOUND-4 -m mark --mark 0x4000/0x4000 -o ${outbound_iface} -j DROP
       done
-      iptables -t filter -A VEG-SHARED-OUTBOUND-4 -m mark --mark 0x4000/0x4000 -o ${external_iface} -j DROP
       if ! iptables -t filter -C FORWARD -j VEG-SHARED-OUTBOUND-4 &>/dev/null; then
         iptables -t filter -I FORWARD -j VEG-SHARED-OUTBOUND-4
       fi
@@ -179,10 +181,12 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
         ip6tables -t filter -N VEG-SHARED-OUTBOUND-6
       fi
       ip6tables -t filter -F VEG-SHARED-OUTBOUND-6
-      for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
-        ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -s "${src}" -o ${external_iface} -j RETURN
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
+          ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -s "${src}" -o ${outbound_iface} -j RETURN
+        done
+        ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -m mark --mark 0x4000/0x4000 -o ${outbound_iface} -j DROP
       done
-      ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -m mark --mark 0x4000/0x4000 -o ${external_iface} -j DROP
       if ! ip6tables -t filter -C FORWARD -j VEG-SHARED-OUTBOUND-6 &>/dev/null; then
         ip6tables -t filter -I FORWARD -j VEG-SHARED-OUTBOUND-6
       fi

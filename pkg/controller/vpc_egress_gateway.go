@@ -1078,6 +1078,12 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, syncChannel))
 			// Keep an old replica available while its replacement requests state.
 			deploy.Spec.MinReadySeconds = 30
+			deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64(30))
+			deploy.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
+				PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
+					Command: []string{"bash", "/kube-ovn/withdraw-vpc-egress-gateway.sh"},
+				}},
+			}
 			syncChannel.markDeployment(deploy, gw)
 		}
 		deploy.Spec.Template.Spec.InitContainers = append(deploy.Spec.Template.Spec.InitContainers, frrInitContainer)
@@ -1726,6 +1732,15 @@ func vpcEgressGatewayContainerFRR(image string) corev1.Container {
 			"-c",
 			"/usr/lib/frr/docker-start & until [[ -f /etc/frr/frr.log ]]; do sleep 1; done; tail -f /etc/frr/frr.log",
 		},
+		LivenessProbe: &corev1.Probe{Exec: &corev1.ExecAction{
+			Command: []string{"vtysh", "-c", "show version"},
+		}, InitialDelaySeconds: 5, PeriodSeconds: 5, TimeoutSeconds: 10, FailureThreshold: 3},
+		ReadinessProbe: &corev1.Probe{Exec: &corev1.ExecAction{
+			Command: []string{"bash", "-c", `summary=$(vtysh -c "show bgp summary") || exit 1; grep -q "Neighbor" <<<"$summary" && ! grep -Eq '[[:space:]](Active|Connect|Idle|OpenSent|OpenConfirm)[[:space:]]' <<<"$summary"`},
+		}, InitialDelaySeconds: 5, PeriodSeconds: 3, TimeoutSeconds: 10, FailureThreshold: 1},
+		Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
+			Command: []string{"vtysh", "-c", "clear bgp *"},
+		}}},
 		SecurityContext: &corev1.SecurityContext{
 			Capabilities: &corev1.Capabilities{
 				Add: []corev1.Capability{"NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_ADMIN"},

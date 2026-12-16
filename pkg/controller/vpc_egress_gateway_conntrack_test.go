@@ -50,8 +50,11 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.Equal(t, externalIPPool.Name, deployment.Spec.Template.Annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, external.Spec.Provider)])
 	require.Equal(t, gw.Spec.Replicas, *deployment.Spec.Replicas)
 	require.EqualValues(t, 30, deployment.Spec.MinReadySeconds)
+	require.EqualValues(t, int64(30), *spec.TerminationGracePeriodSeconds)
 	require.NotContains(t, deployment.Spec.Selector.MatchLabels, gatewayConntrackChannelLabel)
 	require.Len(t, spec.Containers, 3)
+	require.NotNil(t, spec.Containers[0].Lifecycle)
+	require.Equal(t, []string{"bash", "/kube-ovn/withdraw-vpc-egress-gateway.sh"}, spec.Containers[0].Lifecycle.PreStop.Exec.Command)
 	require.Equal(t, gatewayConntrackdContainerName, spec.Containers[1].Name)
 	require.Equal(t, gw.Spec.Image, spec.Containers[1].Image)
 	require.Contains(t, spec.Containers[1].Env, corev1.EnvVar{Name: "CONNTRACK_SYNC_ROUTED", Value: "true"})
@@ -59,6 +62,10 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 	require.Contains(t, spec.InitContainers[1].Env, corev1.EnvVar{Name: "BGP_RETURN_PREFIXES_IPV4", Value: "172.20.0.200/32"})
 	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV4", Value: "172.20.0.200"})
 	require.Contains(t, spec.InitContainers[0].Env, corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV4", Value: internal.Spec.CIDRBlock})
+	require.NotNil(t, spec.Containers[2].LivenessProbe)
+	require.NotNil(t, spec.Containers[2].ReadinessProbe)
+	require.NotNil(t, spec.Containers[2].Lifecycle)
+	require.Equal(t, []string{"vtysh", "-c", "clear bgp *"}, spec.Containers[2].Lifecycle.PreStop.Exec.Command)
 
 	bgp.Spec.RouterID = "172.20.0.254"
 	require.NoError(t, bgpIndex.Update(bgp))
