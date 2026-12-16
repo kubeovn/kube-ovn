@@ -70,7 +70,7 @@ require (
 	k8s.io/streaming v0.37.4
 	k8s.io/utils v0.0.0-20261209134722-0fdc4ec4e9cd
 	kernel.org/pub/linux/libs/security/libcap/cap v1.2.78
-	kubevirt.io/api v1.10.0
+	kubevirt.io/api v1.9.1
 	kubevirt.io/client-go v1.9.1
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/knftables v0.0.22
