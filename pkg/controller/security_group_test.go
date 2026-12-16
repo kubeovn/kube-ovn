@@ -679,8 +679,9 @@ func TestUpdateDenyAllSgPortsIncludesExternalPortsWithExternalVpc(t *testing.T) 
 func TestEnqueueUpdateSgResyncAnnotation(t *testing.T) {
 	newSg := func(annotations map[string]string, ingressPriority int) *kubeovnv1.SecurityGroup {
 		return &kubeovnv1.SecurityGroup{
-			ObjectMeta: metav1.ObjectMeta{Name: "sg1", Annotations: annotations},
-			Spec:       kubeovnv1.SecurityGroupSpec{IngressRules: []kubeovnv1.SecurityGroupRule{{Priority: ingressPriority}}},
+			Name:        "sg1",
+			Annotations: annotations,
+			Spec:        kubeovnv1.SecurityGroupSpec{IngressRules: []kubeovnv1.SecurityGroupRule{{Priority: ingressPriority}}},
 		}
 	}
 	tests := []struct {
