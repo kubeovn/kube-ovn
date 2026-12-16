@@ -149,6 +149,42 @@ func TestBuildNFTGatewaySnapshot(t *testing.T) {
 	require.Contains(t, v6.TProxyTargets, nftTProxyTarget{Address: "fd00:30::2", Port: 8081})
 }
 
+func TestBuildNFTGatewaySnapshotForNonPrimaryCNI(t *testing.T) {
+	service := &corev1.Service{
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.10",
+			Ports:     []corev1.ServicePort{{Port: 80}},
+		},
+	}
+	service.Name = "service"
+	service.Namespace = "default"
+	subnet := &kubeovnv1.Subnet{
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:         util.DefaultVpc,
+			CIDRBlock:   "10.16.0.0/16",
+			NatOutgoing: true,
+		},
+	}
+	subnet.Name = "nat-outgoing"
+	subnet.UID = "nat-outgoing-uid"
+
+	snapshot, err := buildNFTGatewaySnapshot(nftSnapshotInput{
+		Protocol:        kubeovnv1.ProtocolIPv4,
+		ClusterRouter:   util.DefaultVpc,
+		Services:        []*corev1.Service{service},
+		Subnets:         []*kubeovnv1.Subnet{subnet},
+		DisableServices: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, snapshot.Families, 1)
+
+	family := snapshot.Families[0]
+	require.Empty(t, family.ClusterIPPorts)
+	require.Empty(t, family.HostServiceVIPPorts)
+	require.Empty(t, family.ServiceVIPPorts)
+	require.Equal(t, []string{"10.16.0.0/16"}, family.NATSubnets)
+}
+
 func TestBuildNFTGatewaySnapshotOmitsUnreachableTCPProbe(t *testing.T) {
 	pod := &corev1.Pod{
 		Name: "probe", Namespace: "default", UID: "uid-probe",

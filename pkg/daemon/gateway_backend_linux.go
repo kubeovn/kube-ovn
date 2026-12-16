@@ -14,6 +14,19 @@ type gatewayNetfilterBackend interface {
 	ReadSubnetCounters(context.Context) error
 }
 
+type gatewayNetfilterCapabilities struct {
+	services   bool
+	hostPolicy bool
+}
+
+func (c *Controller) gatewayNetfilterCapabilities() gatewayNetfilterCapabilities {
+	primary := !c.config.EnableNonPrimaryCNI
+	return gatewayNetfilterCapabilities{
+		services:   primary,
+		hostPolicy: primary,
+	}
+}
+
 type gatewayBackendManager struct {
 	mutex          sync.RWMutex
 	backends       map[gatewayNetfilterMode]gatewayNetfilterBackend
@@ -255,6 +268,9 @@ func (b *iptablesGatewayBackend) Reconcile(context.Context) error {
 	}
 	if err := b.controller.setIptables(); err != nil {
 		return err
+	}
+	if !b.controller.gatewayNetfilterCapabilities().services {
+		b.controller.removeServiceIPSets()
 	}
 	return b.controller.gcIPSet()
 }

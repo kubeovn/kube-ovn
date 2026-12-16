@@ -28,17 +28,22 @@ func (c *Controller) runGateway() {
 		return
 	}
 
-	stages := []struct {
+	type reconcileStage struct {
 		name      string
 		reconcile func() error
-	}{
+	}
+	stages := []reconcileStage{
 		{name: "reconcileGatewayNetfilter", reconcile: func() error {
 			return c.gatewayBackendManager.Reconcile(context.Background())
 		}},
-		{name: "setPolicyRouting", reconcile: c.setPolicyRouting},
-		{name: "setGatewayBandwidth", reconcile: c.setGatewayBandwidth},
-		{name: "setICGateway", reconcile: c.setICGateway},
-		{name: "setExGateway", reconcile: c.setExGateway},
+	}
+	if !c.config.EnableNonPrimaryCNI {
+		stages = append(stages,
+			reconcileStage{name: "setPolicyRouting", reconcile: c.setPolicyRouting},
+			reconcileStage{name: "setGatewayBandwidth", reconcile: c.setGatewayBandwidth},
+			reconcileStage{name: "setICGateway", reconcile: c.setICGateway},
+			reconcileStage{name: "setExGateway", reconcile: c.setExGateway},
+		)
 	}
 	for _, stage := range stages {
 		if err := c.reconcileNodeNetworkStage(node, stage.name, stage.reconcile); err != nil {
