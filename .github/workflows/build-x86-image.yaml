@@ -36,7 +36,7 @@ env:
 jobs:
   network-e2e-diagnostics-validation:
     name: Validate network E2E diagnostics
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - name: Run diagnostics tests
@@ -48,7 +48,7 @@ jobs:
     permissions:
       contents: read
       packages: read
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -78,7 +78,7 @@ jobs:
 
   build-kube-ovn-base:
     name: Build kube-ovn-base
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       build-base: ${{ steps.check.outputs.build-base }}
       images: ${{ steps.check.outputs.images }}
@@ -157,7 +157,7 @@ jobs:
 
   build-kube-ovn-dpdk-base:
     name: Build kube-ovn-dpdk-base
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       build-dpdk-base: ${{ steps.check.outputs.build-dpdk-base }}
       images: ${{ steps.check.outputs.images }}
@@ -212,7 +212,7 @@ jobs:
 
   build-kube-ovn:
     name: Build kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     needs:
       - build-kube-ovn-base
       - build-kube-ovn-dpdk-base
@@ -467,7 +467,7 @@ jobs:
 
   build-vpc-nat-gateway:
     name: Build vpc-nat-gateway
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
         with:
@@ -497,7 +497,7 @@ jobs:
 
   build-e2e-binaries:
     name: Build E2E Binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -575,7 +575,7 @@ jobs:
   netpol-path-filter:
     name: Network Policy Path Filter
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       test-netpol: ${{ steps.filter.outputs.kube-ovn-controller }}
     steps:
@@ -613,7 +613,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Leave time after the Ginkgo timeout for diagnostics and artifact uploads.
     timeout-minutes: 90
     strategy:
@@ -809,7 +809,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -900,7 +900,7 @@ jobs:
       - build-kube-ovn
       - build-e2e-binaries
       - netpol-path-filter
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Leave time after the Ginkgo timeout for diagnostics and artifact uploads.
     timeout-minutes: 150
     strategy:
@@ -1093,7 +1093,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - netpol-path-filter
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1227,7 +1227,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -1385,7 +1385,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -1540,7 +1540,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -1704,7 +1704,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -1866,7 +1866,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -2046,7 +2046,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2218,7 +2218,7 @@ jobs:
     needs:
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -2393,7 +2393,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -2473,7 +2473,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2555,7 +2555,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -2627,7 +2627,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -2701,7 +2701,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -2775,7 +2775,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -2851,7 +2851,7 @@ jobs:
       - build-kube-ovn
       - build-vpc-nat-gateway
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -3001,7 +3001,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -3209,7 +3209,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -3356,7 +3356,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -3502,7 +3502,7 @@ jobs:
     needs:
       - prepare-kind-node-images
       - build-kube-ovn
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -3626,7 +3626,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -3797,7 +3797,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -3949,7 +3949,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -4109,7 +4109,7 @@ jobs:
       - build-kube-ovn
       - build-vpc-nat-gateway
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -4259,7 +4259,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -4409,7 +4409,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -4596,7 +4596,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
@@ -4745,7 +4745,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -4884,7 +4884,7 @@ jobs:
       - prepare-kind-node-images
       - build-kube-ovn
       - build-e2e-binaries
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -5064,7 +5064,7 @@ jobs:
       - kube-ovn-connectivity-test
       - kube-ovn-underlay-metallb-e2e
     if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: jlumbroso/free-disk-space@v2.0.0
         with:
