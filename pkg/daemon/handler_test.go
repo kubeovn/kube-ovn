@@ -304,17 +304,20 @@ func TestHandleAddWaitsForInterfaceAllocationOnSharedNAD(t *testing.T) {
 	})
 }
 
-func TestPodRequiresIfNameSuffix(t *testing.T) {
+func TestPodIfNameSuffixDecision(t *testing.T) {
 	const (
-		provider     = "attachnet.default.ovn"
-		sharedAttach = `[{"name":"attachnet","namespace":"default","interface":"net1"},{"name":"attachnet","namespace":"default","interface":"net2"}]`
+		provider      = "attachnet.default.ovn"
+		sharedAttach  = `[{"name":"attachnet","namespace":"default","interface":"net1"},{"name":"attachnet","namespace":"default","interface":"net2"}]`
+		mixedAttach   = `[{"name":"attachnet","namespace":"default"},{"name":"attachnet","namespace":"default","interface":"net2"}]`
+		interfaceLess = `[{"name":"attachnet","namespace":"default"}]`
 	)
 	for _, tc := range []struct {
 		name        string
 		annotations map[string]string
 		provider    string
 		ifName      string
-		want        bool
+		want        ifNameSuffixDecision
+		wantErr     string
 	}{
 		{
 			name: "default and secondary on same NAD",
@@ -322,35 +325,56 @@ func TestPodRequiresIfNameSuffix(t *testing.T) {
 				util.DefaultNetworkAnnotation: "default/attachnet",
 				nadv1.NetworkAttachmentAnnot:  `[{"name":"attachnet","namespace":"default","interface":"net1"}]`,
 			},
-			provider: provider, ifName: "net1", want: true,
+			provider: provider, ifName: "net1", want: ifNameSuffixRequired,
 		},
 		{
 			name: "two secondary interfaces on same NAD",
 			annotations: map[string]string{
 				nadv1.NetworkAttachmentAnnot: sharedAttach,
 			},
-			provider: provider, ifName: "net2", want: true,
+			provider: provider, ifName: "net2", want: ifNameSuffixRequired,
+		},
+		{
+			name: "mixed selection suffixes explicit interface",
+			annotations: map[string]string{
+				nadv1.NetworkAttachmentAnnot: mixedAttach,
+			},
+			provider: provider, ifName: "net2", want: ifNameSuffixRequired,
+		},
+		{
+			name: "mixed selection keeps interface-less ordinal on base provider",
+			annotations: map[string]string{
+				nadv1.NetworkAttachmentAnnot: mixedAttach,
+			},
+			provider: provider, ifName: "net1", want: ifNameSuffixNotRequired,
+		},
+		{
+			name: "only interface-less reference cached while net2 is pending",
+			annotations: map[string]string{
+				nadv1.NetworkAttachmentAnnot: interfaceLess,
+			},
+			provider: provider, ifName: "net2", want: ifNameSuffixUndetermined,
 		},
 		{
 			name: "secondary interface annotation not yet visible",
 			annotations: map[string]string{
 				util.DefaultNetworkAnnotation: "default/attachnet",
 			},
-			provider: provider, ifName: "pod7e0055a6880", want: true,
+			provider: provider, ifName: "pod7e0055a6880", want: ifNameSuffixUndetermined,
 		},
 		{
 			name: "second secondary interface annotation not yet visible",
 			annotations: map[string]string{
 				nadv1.NetworkAttachmentAnnot: `[{"name":"attachnet","namespace":"default","interface":"pod7e0055a6880"}]`,
 			},
-			provider: provider, ifName: "pod48802102d24", want: true,
+			provider: provider, ifName: "pod48802102d24", want: ifNameSuffixUndetermined,
 		},
 		{
 			name: "single secondary interface on its own NAD",
 			annotations: map[string]string{
 				nadv1.NetworkAttachmentAnnot: `[{"name":"attachnet","namespace":"default","interface":"net1"}]`,
 			},
-			provider: provider, ifName: "net1", want: false,
+			provider: provider, ifName: "net1", want: ifNameSuffixNotRequired,
 		},
 		{
 			name: "multus annotation without explicit interface request",
@@ -358,35 +382,170 @@ func TestPodRequiresIfNameSuffix(t *testing.T) {
 				util.DefaultNetworkAnnotation: "default/attachnet",
 				nadv1.NetworkAttachmentAnnot:  "default/attachnet",
 			},
-			provider: provider, ifName: "net1", want: false,
+			provider: provider, ifName: "net1", want: ifNameSuffixNotRequired,
 		},
 		{
 			name: "primary interface",
 			annotations: map[string]string{
 				util.DefaultNetworkAnnotation: "default/attachnet",
 			},
-			provider: provider, ifName: "eth0", want: false,
+			provider: provider, ifName: "eth0", want: ifNameSuffixNotRequired,
 		},
 		{
 			name: "non-OVN provider",
 			annotations: map[string]string{
 				nadv1.NetworkAttachmentAnnot: `[{"name":"attachnet","namespace":"default","interface":"net1"}]`,
 			},
-			provider: "macvlan.default", ifName: "net1", want: false,
+			provider: "macvlan.default", ifName: "net1", want: ifNameSuffixNotRequired,
 		},
 		{
-			name: "invalid network annotation",
+			name: "invalid network attachment annotation",
 			annotations: map[string]string{
 				nadv1.NetworkAttachmentAnnot: "[",
 			},
-			provider: provider, ifName: "net1", want: false,
+			provider: provider, ifName: "net1", want: ifNameSuffixUndetermined, wantErr: "parse network attachment annotation",
+		},
+		{
+			name: "invalid default network annotation",
+			annotations: map[string]string{
+				util.DefaultNetworkAnnotation: "[",
+			},
+			provider: provider, ifName: "eth0", want: ifNameSuffixUndetermined, wantErr: "parse default network annotation",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := &v1.Pod{Name: "pod", Namespace: "ns", Annotations: tc.annotations}
-			require.Equal(t, tc.want, podRequiresIfNameSuffix(pod, tc.provider, tc.ifName))
+			decision, err := podIfNameSuffixDecision(pod, tc.provider, tc.ifName)
+			require.Equal(t, tc.want, decision)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
+}
+
+func TestHandleAddWaitsForMixedSharedNADSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			provider    = "attachnet.default.ovn"
+			ifName      = "net2"
+			primaryIP   = "10.0.0.2"
+			secondaryIP = "10.0.0.3"
+			cidr        = "10.0.0.0/24"
+			subnetName  = "shared-subnet"
+		)
+		attachment := provider + "." + ifName
+		const interfaceLessSelection = `[{"name":"attachnet","namespace":"default"}]`
+		const mixedSelection = `[{"name":"attachnet","namespace":"default"},{"name":"attachnet","namespace":"default","interface":"net2"}]`
+		subnet := &kubeovnv1.Subnet{
+			Name: subnetName,
+			Spec: kubeovnv1.SubnetSpec{Provider: provider, CIDRBlock: cidr},
+		}
+		pod := &v1.Pod{
+			Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
+			Annotations: map[string]string{
+				nadv1.NetworkAttachmentAnnot:                                interfaceLessSelection,
+				fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
+				fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     primaryIP,
+				fmt.Sprintf(util.CidrAnnotationTemplate, provider):          cidr,
+				fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    "00:00:00:00:00:02",
+				fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider): subnetName,
+			},
+		}
+		recorder := &cniEventRecorder{}
+		indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		require.NoError(t, indexer.Add(pod))
+		handler := cniEventTestHandlerWithPodIndexer(t, indexer, subnet, recorder)
+		handler.KubeOvnClient = kubeovnfake.NewSimpleClientset(
+			&kubeovnv1.IP{
+				Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, provider),
+				Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+			},
+			&kubeovnv1.IP{
+				Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, attachment),
+				Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+			},
+		)
+
+		var selectionErr, allocationErr error
+		time.AfterFunc(time.Millisecond, func() {
+			selected := pod.DeepCopy()
+			selected.Annotations[nadv1.NetworkAttachmentAnnot] = mixedSelection
+			selectionErr = indexer.Update(selected)
+		})
+		time.AfterFunc(1500*time.Millisecond, func() {
+			allocated := pod.DeepCopy()
+			allocated.Annotations[nadv1.NetworkAttachmentAnnot] = mixedSelection
+			allocated.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, attachment)] = "true"
+			allocated.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, attachment)] = secondaryIP
+			allocated.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, attachment)] = cidr
+			allocated.Annotations[fmt.Sprintf(util.MacAddressAnnotationTemplate, attachment)] = "00:00:00:00:00:03"
+			allocated.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachment)] = subnetName
+			allocated.Annotations[fmt.Sprintf(util.RoutedAnnotationTemplate, attachment)] = "true"
+			allocationErr = indexer.Update(allocated)
+		})
+
+		start := time.Now()
+		response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+			CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+			Provider: provider, IfName: ifName, PrepareOnly: true,
+		})
+		require.GreaterOrEqual(t, time.Since(start), 2*time.Second)
+		synctest.Wait()
+		require.NoError(t, selectionErr)
+		require.NoError(t, allocationErr)
+		plan := requireCNIPlan(t, response)
+		require.Equal(t, secondaryIP, plan.IP, "must wait for the scoped net2 allocation, not reuse the cached base allocation")
+		require.True(t, plan.AppendIfName)
+		require.Equal(t, subnetName, plan.Subnet)
+	})
+}
+
+func TestHandleAddWaitsOnInvalidNetworkAnnotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			provider   = "attachnet.default.ovn"
+			primaryIP  = "10.0.0.2"
+			cidr       = "10.0.0.0/24"
+			subnetName = "shared-subnet"
+		)
+		subnet := &kubeovnv1.Subnet{
+			Name: subnetName,
+			Spec: kubeovnv1.SubnetSpec{Provider: provider, CIDRBlock: cidr},
+		}
+		pod := &v1.Pod{
+			Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
+			Annotations: map[string]string{
+				nadv1.NetworkAttachmentAnnot:                                "[",
+				fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
+				fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     primaryIP,
+				fmt.Sprintf(util.CidrAnnotationTemplate, provider):          cidr,
+				fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    "00:00:00:00:00:02",
+				fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider): subnetName,
+			},
+		}
+		recorder := &cniEventRecorder{}
+		handler := cniEventTestHandler(t, pod, subnet, recorder)
+		client := kubeovnfake.NewSimpleClientset(&kubeovnv1.IP{
+			Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, provider),
+			Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+		})
+		handler.KubeOvnClient = client
+
+		start := time.Now()
+		response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+			CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+			Provider: provider, IfName: "net1", PrepareOnly: true,
+		})
+		require.GreaterOrEqual(t, time.Since(start), time.Second)
+		require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+		require.Contains(t, response.Body.String(), "failed to determine interface-scoped annotations")
+		event := requireSingleCNIEvent(t, recorder)
+		require.Contains(t, event.message, "stage=wait-address")
+		require.Empty(t, client.Actions())
+	})
 }
 
 func TestHandleAddRejectsInvalidNetworkAnnotationsAfterWaiting(t *testing.T) {

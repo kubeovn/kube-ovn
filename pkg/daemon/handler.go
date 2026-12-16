@@ -189,89 +189,107 @@ func appendIfNameForAnnotations(annotations map[string]string, provider, ifName 
 	return false
 }
 
-// podRequiresIfNameSuffix reports whether the controller allocates the
+type ifNameSuffixDecision int
+
+const (
+	ifNameSuffixNotRequired ifNameSuffixDecision = iota
+	ifNameSuffixRequired
+	ifNameSuffixUndetermined
+)
+
+func resolveIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffixDecision, error) {
+	if appendIfNameForAnnotations(pod.Annotations, provider, ifName) {
+		return ifNameSuffixRequired, nil
+	}
+	return podIfNameSuffixDecision(pod, provider, ifName)
+}
+
+func parsePodNetworkAttachments(pod *v1.Pod, annotation string) ([]*nadv1.NetworkSelectionElement, error) {
+	value := pod.Annotations[annotation]
+	if value == "" {
+		return nil, nil
+	}
+	attachments, err := nadutils.ParseNetworkAnnotation(value, pod.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return attachments, nil
+}
+
+// multusDefaultInterfaceName mirrors Multus' getIfname for a non-master
+// delegate without an explicit interface request. The default network delegate
+// occupies index 0, so secondary attachments start at net1.
+func multusDefaultInterfaceName(attachIndex int) string {
+	return fmt.Sprintf("net%d", attachIndex+1)
+}
+
+// podIfNameSuffixDecision reports whether the controller allocates the
 // requested interface under a provider suffixed with the interface name.
 // Kube-OVN appends the requested pod interface name when an OVN NAD is
-// referenced more than once by the pod. Relying only on the presence of
-// interface-scoped annotations races with controller reconciliation: before
-// the controller publishes them, the CNI handler would read the base
-// provider's annotations (owned by another interface on the same NAD).
-func podRequiresIfNameSuffix(pod *v1.Pod, provider, ifName string) bool {
+// referenced more than once by the pod. If the cached pod selection does not
+// yet show the requested attachment and already references this NAD, the
+// required provider key is not determinable yet and the caller must wait for
+// the selection or interface-scoped allocation to arrive.
+func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffixDecision, error) {
 	if pod == nil || ifName == "" || strings.HasSuffix(provider, "."+ifName) || !util.IsOvnProvider(provider) {
-		return false
+		return ifNameSuffixNotRequired, nil
 	}
 	providerNadName, providerNadNamespace, ok := util.GetNadBySubnetProvider(provider)
 	if !ok {
-		return false
+		return ifNameSuffixNotRequired, nil
 	}
-
-	parse := func(annotation string) ([]*nadv1.NetworkSelectionElement, error) {
-		value := pod.Annotations[annotation]
-		if value == "" {
-			return nil, nil
-		}
-		return nadutils.ParseNetworkAnnotation(value, pod.Namespace)
-	}
-	defaultAttachments, err := parse(util.DefaultNetworkAnnotation)
+	defaultAttachments, err := parsePodNetworkAttachments(pod, util.DefaultNetworkAnnotation)
 	if err != nil {
-		return false
+		return ifNameSuffixUndetermined, fmt.Errorf("parse default network annotation: %w", err)
 	}
-	attachAttachments, err := parse(nadv1.NetworkAttachmentAnnot)
+	attachAttachments, err := parsePodNetworkAttachments(pod, nadv1.NetworkAttachmentAnnot)
 	if err != nil {
-		return false
+		return ifNameSuffixUndetermined, fmt.Errorf("parse network attachment annotation: %w", err)
 	}
 
 	nadKey := fmt.Sprintf("%s/%s", providerNadNamespace, providerNadName)
-	nadCounts := make(map[string]int, len(defaultAttachments)+len(attachAttachments))
 	var (
-		requestSeen        bool
-		explicitRef        bool
-		defaultRef         bool
-		ambiguousAttachRef bool
+		nadCount     int
+		requestSeen  bool
+		ordinalMatch bool
 	)
-	account := func(attachments []*nadv1.NetworkSelectionElement, fromAttachAnnotation bool) {
-		for _, attach := range attachments {
-			key := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
-			nadCounts[key]++
-			if key != nadKey {
-				continue
-			}
-			if fromAttachAnnotation {
-				if attach.InterfaceRequest == "" {
-					ambiguousAttachRef = true
-				} else {
-					explicitRef = true
-				}
-			} else {
-				defaultRef = true
-				if attach.InterfaceRequest != "" {
-					explicitRef = true
-				}
-			}
-			if attach.InterfaceRequest == ifName {
-				requestSeen = true
-			}
+	for _, attach := range defaultAttachments {
+		if fmt.Sprintf("%s/%s", attach.Namespace, attach.Name) != nadKey {
+			continue
+		}
+		nadCount++
+		if attach.InterfaceRequest == ifName {
+			requestSeen = true
 		}
 	}
-	account(defaultAttachments, false)
-	account(attachAttachments, true)
-
+	for idx, attach := range attachAttachments {
+		if fmt.Sprintf("%s/%s", attach.Namespace, attach.Name) != nadKey {
+			continue
+		}
+		nadCount++
+		if attach.InterfaceRequest == "" {
+			if multusDefaultInterfaceName(idx) == ifName {
+				ordinalMatch = true
+			}
+			continue
+		}
+		if attach.InterfaceRequest == ifName {
+			requestSeen = true
+		}
+	}
 	if requestSeen {
-		return nadCounts[nadKey] > 1
+		if nadCount > 1 {
+			return ifNameSuffixRequired, nil
+		}
+		return ifNameSuffixNotRequired, nil
 	}
-	// The pod cache may not yet contain the attachment being added. Only infer
-	// a pending explicit-interface attachment when the pod already uses
-	// interface-scoped attachments on this NAD (or references it as the default
-	// network). Interface-less attach annotations use Multus' ordinal naming and
-	// are not suffixed by the controller.
-	if ifName == "eth0" || ambiguousAttachRef {
-		return false
+	if ordinalMatch || ifName == "eth0" {
+		return ifNameSuffixNotRequired, nil
 	}
-	if explicitRef || defaultRef {
-		nadCounts[nadKey]++
-		return nadCounts[nadKey] > 1
+	if nadCount > 0 {
+		return ifNameSuffixUndetermined, nil
 	}
-	return false
+	return ifNameSuffixNotRequired, nil
 }
 
 func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfName bool) (ip, cidr string, macOnly bool, err error) {
@@ -347,8 +365,25 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		// Match the effective annotation key used below when building the plan.
 		// This must happen before providerExists so stale interface-specific
 		// annotations cannot select a different subnet for validation.
-		appendIfName = appendIfNameForAnnotations(pod.Annotations, podRequest.Provider, podRequest.IfName) ||
-			podRequiresIfNameSuffix(pod, podRequest.Provider, podRequest.IfName)
+		decision, decisionErr := resolveIfNameSuffixDecision(pod, podRequest.Provider, podRequest.IfName)
+		if decisionErr != nil {
+			klog.Errorf("failed to determine interface-scoped annotations for pod %s/%s provider %s interface %s: %v",
+				pod.Namespace, pod.Name, podRequest.Provider, podRequest.IfName, decisionErr)
+			allocationErr = fmt.Errorf("failed to determine interface-scoped annotations for pod %s/%s provider %s: %w",
+				pod.Namespace, pod.Name, podRequest.Provider, decisionErr)
+			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
+			time.Sleep(time.Second)
+			continue
+		}
+		if decision == ifNameSuffixUndetermined {
+			klog.Infof("wait for network selection or interface-scoped allocation for pod %s/%s provider %s interface %s",
+				pod.Namespace, pod.Name, podRequest.Provider, podRequest.IfName)
+			allocationErr = fmt.Errorf("no address allocated to pod %s/%s provider %s", pod.Namespace, pod.Name, podRequest.Provider)
+			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
+			time.Sleep(time.Second)
+			continue
+		}
+		appendIfName = decision == ifNameSuffixRequired
 		var exist bool
 		podSubnet, exist = csh.providerExists(podRequest.Provider, podRequest.IfName, pod.Annotations, appendIfName)
 		if !exist {
