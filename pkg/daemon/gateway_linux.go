@@ -137,7 +137,7 @@ func (c *Controller) setIPSet() error {
 }
 
 func (c *Controller) reconcileOverlayIPSets(manager *ipsets.IPSets, protocol string, allSubnets []*kubeovnv1.Subnet) error {
-	services := c.getServicesCIDR(protocol)
+	capabilities := c.gatewayNetfilterCapabilities()
 	subnets, _ := c.getDefaultVpcSubnetsCIDR(allSubnets, protocol)
 	subnetsNeedNat := c.getSubnetsNeedNAT(allSubnets, protocol)
 	subnetsDistributedGateway := c.getSubnetsDistributedGateway(allSubnets, protocol)
@@ -146,11 +146,13 @@ func (c *Controller) reconcileOverlayIPSets(manager *ipsets.IPSets, protocol str
 		klog.Errorf("failed to get node, %+v", err)
 		return err
 	}
-	manager.AddOrReplaceIPSet(ipsets.IPSetMetadata{
-		MaxSize: 1048576,
-		SetID:   ServiceSet,
-		Type:    ipsets.IPSetTypeHashNet,
-	}, services)
+	if capabilities.services {
+		manager.AddOrReplaceIPSet(ipsets.IPSetMetadata{
+			MaxSize: 1048576,
+			SetID:   ServiceSet,
+			Type:    ipsets.IPSetTypeHashNet,
+		}, c.getServicesCIDR(protocol))
+	}
 	manager.AddOrReplaceIPSet(ipsets.IPSetMetadata{
 		MaxSize: 1048576,
 		SetID:   SubnetSet,
@@ -184,6 +186,14 @@ func (c *Controller) reconcileOverlayIPSets(manager *ipsets.IPSets, protocol str
 		return err
 	}
 	return nil
+}
+
+func (c *Controller) removeServiceIPSets() {
+	for _, protocol := range getProtocols(c.protocol) {
+		if manager := c.getIPSet(protocol); manager != nil {
+			manager.RemoveIPSet(ServiceSet)
+		}
+	}
 }
 
 func (c *Controller) syncTunnelIPSets(manager *ipsets.IPSets, protocol string, peerIPs []string, peerErr error, localIPs []string) {
@@ -1188,17 +1198,20 @@ func (c *Controller) reconcileOverlayFamilyIptables(
 		kubeProxyIpsetProtocol = "6-"
 	}
 
-	iptablesRules := append(slices.Clone(getBaseIptablesRules(protocol)), activeTunnelRules...)
-	obsoleteRules, err := c.applyKubeProxyAndNodeRules(ipt, &iptablesRules, protocol, kubeProxyIpsetProtocol, matchset, svcMatchset, nodeMatchSet, nodeIPs[protocol], existingIPSets, allServices)
+	capabilities := c.gatewayNetfilterCapabilities()
+	iptablesRules := append(slices.Clone(getGatewayIptablesRules(protocol, capabilities)), activeTunnelRules...)
+	obsoleteRules, err := c.applyKubeProxyAndNodeRules(ipt, &iptablesRules, protocol, kubeProxyIpsetProtocol, matchset, svcMatchset, nodeMatchSet, nodeIPs[protocol], existingIPSets, allServices, capabilities.services)
 	if err != nil {
 		return err
 	}
 
-	forwardRules, err := c.reconcileSubnetGatewayForwardRules(ipt, allSubnets, protocol)
-	if err != nil {
-		return err
+	if capabilities.hostPolicy {
+		forwardRules, err := c.reconcileSubnetGatewayForwardRules(ipt, allSubnets, protocol)
+		if err != nil {
+			return err
+		}
+		iptablesRules = append(iptablesRules, forwardRules...)
 	}
-	iptablesRules = append(iptablesRules, forwardRules...)
 
 	natPre, natPost, ovnMasq, manglePost, err := c.classifyAndApplyIptablesRules(ipt, iptablesRules)
 	if err != nil {
@@ -1234,13 +1247,23 @@ func (c *Controller) reconcileOverlayFamilyIptables(
 	}
 
 	for _, rule := range obsoleteRules {
-		if err := deleteIptablesRule(ipt, rule); err != nil {
+		if err = deleteIptablesRule(ipt, rule); err != nil {
 			klog.Errorf("failed to delete obsolete iptables rule: %v", err)
 			return err
 		}
 	}
+	if !capabilities.services {
+		if err = c.cleanupNonPrimaryCNIIptablesRules(ipt, protocol); err != nil {
+			return err
+		}
+	}
+	if !capabilities.hostPolicy {
+		if err = cleanupSubnetGatewayForwardRules(ipt); err != nil {
+			return err
+		}
+	}
 
-	if err = c.cleanObsoleteIptablesRules(protocol, obsoleteRules); err != nil {
+	if err = c.cleanObsoleteIptablesRules(protocol, nil); err != nil {
 		klog.Errorf("failed to clean legacy iptables rules: %v", err)
 		return err
 	}
@@ -1300,8 +1323,18 @@ func (c *Controller) reconcileTunnelOnlyFamilyIptables(ipt *iptables.IPTables, a
 	return nil
 }
 
-func (c *Controller) applyKubeProxyAndNodeRules(ipt *iptables.IPTables, iptablesRules *[]util.IPTableRule, protocol, kubeProxyIpsetProtocol, matchset, svcMatchset, nodeMatchSet, nodeIP string, existingIPSets set.Set[string], allServices []*v1.Service) ([]util.IPTableRule, error) {
+func (c *Controller) applyKubeProxyAndNodeRules(ipt *iptables.IPTables, iptablesRules *[]util.IPTableRule, protocol, kubeProxyIpsetProtocol, matchset, svcMatchset, nodeMatchSet, nodeIP string, existingIPSets set.Set[string], allServices []*v1.Service, manageServices bool) ([]util.IPTableRule, error) {
 	var obsoleteRules []util.IPTableRule
+	if !manageServices {
+		if nodeIP != "" {
+			obsoleteRules = append(obsoleteRules,
+				util.IPTableRule{Table: NAT, Chain: Postrouting, Rule: strings.Fields(fmt.Sprintf(`! -s %s -m set --match-set %s dst -j MASQUERADE`, nodeIP, matchset))},
+				util.IPTableRule{Table: NAT, Chain: Postrouting, Rule: strings.Fields(fmt.Sprintf(`! -s %s -m mark --mark 0x4000/0x4000 -j MASQUERADE`, nodeIP))},
+				util.IPTableRule{Table: NAT, Chain: Postrouting, Rule: strings.Fields(fmt.Sprintf(`! -s %s -m set ! --match-set %s src -m set --match-set %s dst -j MASQUERADE`, nodeIP, matchset, matchset))},
+			)
+		}
+		return obsoleteRules, nil
+	}
 	ipset := fmt.Sprintf("KUBE-%sCLUSTER-IP", kubeProxyIpsetProtocol)
 	if existingIPSets.Contains(ipset) {
 		(*iptablesRules)[0].Rule = strings.Fields(fmt.Sprintf(`-i %s -m set --match-set %s src -m set --match-set %s dst,dst -j MARK --set-xmark 0x4000/0x4000`, util.NodeNic, matchset, ipset))
@@ -1455,6 +1488,19 @@ func (c *Controller) classifyAndApplyIptablesRules(ipt *iptables.IPTables, rules
 	return natPre, natPost, ovnMasq, manglePost, nil
 }
 
+func (c *Controller) cleanupNonPrimaryCNIIptablesRules(ipt *iptables.IPTables, protocol string) error {
+	for _, rule := range getKubeOVNBaseIptablesRulesForCleanup(protocol) {
+		if !isKubeOVNServiceIptablesRule(rule) && !isKubeOVNHostPolicyIptablesRule(rule) {
+			continue
+		}
+		if err := deleteIptablesRule(ipt, rule); err != nil {
+			klog.Errorf("failed to clean up legacy Kube-OVN iptables rule: %v", err)
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Controller) applyCentralizedSNATRules(protocol string, centralGwNatIPs map[string]string, matchset string, natPost, manglePost *[]util.IPTableRule) {
 	const randomFully = "--random-fully"
 	for _, cidr := range slices.Sorted(maps.Keys(centralGwNatIPs)) {
@@ -1529,6 +1575,31 @@ func getBaseIptablesRules(protocol string) []util.IPTableRule {
 		{Table: "filter", Chain: "OUTPUT", Rule: strings.Fields(`-p udp -m udp --dport 4789 -j MARK --set-xmark 0x0`)},
 		{Table: MANGLE, Chain: OvnPostrouting, Rule: strings.Fields(`-p tcp -m set --match-set ovn40subnets src -m tcp --tcp-flags RST RST -m state --state INVALID -j DROP`)},
 	}
+}
+
+func getGatewayIptablesRules(protocol string, capabilities gatewayNetfilterCapabilities) []util.IPTableRule {
+	rules := getBaseIptablesRules(protocol)
+	return slices.DeleteFunc(rules, func(rule util.IPTableRule) bool {
+		if !capabilities.services && isKubeOVNServiceIptablesRule(rule) {
+			return true
+		}
+		return !capabilities.hostPolicy && isKubeOVNHostPolicyIptablesRule(rule)
+	})
+}
+
+func isKubeOVNServiceIptablesRule(rule util.IPTableRule) bool {
+	value := strings.Join(rule.Rule, " ")
+	return strings.Contains(value, "ovn40services") ||
+		strings.Contains(value, "ovn60services") ||
+		strings.Contains(value, "0x4000/0x4000") ||
+		strings.Contains(value, "0x80000/0x80000") ||
+		slices.Contains(rule.Rule, "REJECT")
+}
+
+func isKubeOVNHostPolicyIptablesRule(rule util.IPTableRule) bool {
+	return rule.Table == "filter" &&
+		(rule.Chain == "INPUT" || rule.Chain == "FORWARD") &&
+		slices.Contains(rule.Rule, "ACCEPT")
 }
 
 func (c *Controller) cleanupKubeOVNIptablesAndIPSets() error {
