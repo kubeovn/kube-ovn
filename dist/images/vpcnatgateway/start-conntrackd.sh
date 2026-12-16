@@ -33,6 +33,16 @@ if [ "${1:-}" = peer-ready ]; then
     exit $?
 fi
 
+SYNC_VRF=
+master_if=$(ip -o link show dev "$SYNC_INTERFACE" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "master") {print $(i+1); exit}}' || true)
+master_details=
+if [ -n "$master_if" ]; then
+    master_details=$(ip -d link show dev "$master_if" 2>/dev/null || true)
+fi
+if [ -n "$master_if" ] && grep -q 'vrf table' <<< "$master_details"; then
+    SYNC_VRF=$master_if
+fi
+
 if [ -z "$SYNC_GROUP" ]; then
     >&2 echo "Error: CONNTRACK_SYNC_GROUP is not set"
     exit 1
@@ -245,7 +255,12 @@ function resync_loop() {
     done
 }
 
-conntrackd -C "$CONNTRACKD_CONF" &
+conntrackd_cmd=(conntrackd -C "$CONNTRACKD_CONF")
+if [ -n "$SYNC_VRF" ]; then
+    # Sockets created in the default VRF do not receive traffic from an interface enslaved to a VRF.
+    conntrackd_cmd=(ip vrf exec "$SYNC_VRF" "${conntrackd_cmd[@]}")
+fi
+"${conntrackd_cmd[@]}" &
 conntrackd_pid=$!
 trap 'kill -TERM "$conntrackd_pid" 2>/dev/null' TERM INT
 resync_loop &

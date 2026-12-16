@@ -898,6 +898,8 @@ func TestConntrackdStartScript(t *testing.T) {
 	assert.Contains(t, content, `sync_source_setting="IPv4_interface $SYNC_IP"`)
 	assert.Contains(t, content, `sync_group_setting="IPv6_address $SYNC_GROUP"`)
 	assert.Contains(t, content, `sync_firewall=ip6tables`)
+	assert.Contains(t, content, `ip -d link show dev "$master_if"`)
+	assert.Contains(t, content, `conntrackd_cmd=(ip vrf exec "$SYNC_VRF"`)
 
 	dockerfile, err := os.ReadFile(filepath.Join(gwDir, "Dockerfile"))
 	require.NoError(t, err)
