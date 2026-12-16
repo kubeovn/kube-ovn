@@ -81,6 +81,11 @@ type policyRouteMeta struct {
 	priority uint32
 }
 
+type iptablesChainRef struct {
+	table string
+	chain string
+}
+
 func (c *Controller) setIPSet() error {
 	localEncapIPs := c.getLocalEncapIPs()
 	activeProtocols := c.getActiveNetfilterProtocols(localEncapIPs)
@@ -1095,10 +1100,14 @@ func (c *Controller) setIptables() error {
 		klog.Errorf("failed to list subnets: %v", err)
 		return err
 	}
-	allServices, err := c.servicesLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list services: %v", err)
-		return err
+	capabilities := c.gatewayNetfilterCapabilities()
+	var allServices []*v1.Service
+	if capabilities.services {
+		allServices, err = c.servicesLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to list services: %v", err)
+			return err
+		}
 	}
 
 	var allPods []*v1.Pod
@@ -1252,9 +1261,11 @@ func (c *Controller) reconcileOverlayFamilyIptables(
 			return err
 		}
 	}
-	if !capabilities.services {
-		if err = c.cleanupNonPrimaryCNIIptablesRules(ipt, protocol); err != nil {
-			return err
+	if !capabilities.services || !capabilities.hostPolicy {
+		for _, client := range uniqueIPTablesClients(ipt, c.getIptablesObsolete(protocol)) {
+			if err = c.cleanupUnmanagedCNIIptablesRules(client, protocol, capabilities); err != nil {
+				return err
+			}
 		}
 	}
 	if !capabilities.hostPolicy {
@@ -1263,7 +1274,7 @@ func (c *Controller) reconcileOverlayFamilyIptables(
 		}
 	}
 
-	if err = c.cleanObsoleteIptablesRules(protocol, nil); err != nil {
+	if err = c.cleanObsoleteIptablesRules(protocol, obsoleteRules); err != nil {
 		klog.Errorf("failed to clean legacy iptables rules: %v", err)
 		return err
 	}
@@ -1271,6 +1282,7 @@ func (c *Controller) reconcileOverlayFamilyIptables(
 }
 
 func (c *Controller) cleanupInactiveTunnelFamilyIptables(protocol, tunnelMatchSet, localMatchSet string) error {
+	capabilities := c.gatewayNetfilterCapabilities()
 	ipt := c.getIptables(protocol)
 	if ipt == nil {
 		if err := c.ensureIptablesFamily(protocol); err != nil {
@@ -1291,9 +1303,35 @@ func (c *Controller) cleanupInactiveTunnelFamilyIptables(protocol, tunnelMatchSe
 				return err
 			}
 		}
+		if !capabilities.services || !capabilities.hostPolicy {
+			for _, client := range uniqueIPTablesClients(ipt, c.getIptablesObsolete(protocol)) {
+				if err := c.cleanupUnmanagedCNIIptablesRules(client, protocol, capabilities); err != nil {
+					return err
+				}
+				if !capabilities.hostPolicy {
+					if err := cleanupSubnetGatewayForwardRules(client); err != nil {
+						return err
+					}
+				}
+				for _, rule := range getKubeOVNJumpRulesForCleanup() {
+					bestEffortDeleteIptablesRule(client, rule)
+				}
+				for _, chain := range gatewayIptablesChains() {
+					if err := clearAndDeleteChainIfExists(client, chain.table, chain.chain); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 	if manager := c.getIPSet(protocol); manager != nil {
-		if err := manager.ApplyDeletions(); err != nil {
+		var err error
+		if !capabilities.services || !capabilities.hostPolicy {
+			err = manager.Cleanup()
+		} else {
+			err = manager.ApplyDeletions()
+		}
+		if err != nil {
 			klog.Errorf("failed to apply deletions for %s ipsets: %v", protocol, err)
 			return err
 		}
@@ -1311,6 +1349,28 @@ func (c *Controller) cleanupInactiveTunnelFamilyIptables(protocol, tunnelMatchSe
 		c.iptablesMutex.Unlock()
 	}
 	return nil
+}
+
+func uniqueIPTablesClients(clients ...*iptables.IPTables) []*iptables.IPTables {
+	unique := make([]*iptables.IPTables, 0, len(clients))
+	for _, client := range clients {
+		if client != nil && !slices.Contains(unique, client) {
+			unique = append(unique, client)
+		}
+	}
+	return unique
+}
+
+func gatewayIptablesChains() []iptablesChainRef {
+	return []iptablesChainRef{
+		{table: NAT, chain: OvnPrerouting},
+		{table: NAT, chain: OvnPostrouting},
+		{table: NAT, chain: OvnMasquerade},
+		{table: NAT, chain: OvnNatOutGoingPolicy},
+		{table: MANGLE, chain: OvnPrerouting},
+		{table: MANGLE, chain: OvnPostrouting},
+		{table: MANGLE, chain: OvnOutput},
+	}
 }
 
 func (c *Controller) reconcileTunnelOnlyFamilyIptables(ipt *iptables.IPTables, activeTunnelRules []util.IPTableRule) error {
@@ -1488,9 +1548,10 @@ func (c *Controller) classifyAndApplyIptablesRules(ipt *iptables.IPTables, rules
 	return natPre, natPost, ovnMasq, manglePost, nil
 }
 
-func (c *Controller) cleanupNonPrimaryCNIIptablesRules(ipt *iptables.IPTables, protocol string) error {
-	for _, rule := range getKubeOVNBaseIptablesRulesForCleanup(protocol) {
-		if !isKubeOVNServiceIptablesRule(rule) && !isKubeOVNHostPolicyIptablesRule(rule) {
+func (c *Controller) cleanupUnmanagedCNIIptablesRules(ipt *iptables.IPTables, protocol string, capabilities gatewayNetfilterCapabilities) error {
+	rules := append(getKubeOVNBaseIptablesRulesForCleanup(protocol), getObsoleteIptablesRules(protocol)...)
+	for _, rule := range rules {
+		if !shouldCleanupUnmanagedIptablesRule(rule, capabilities) {
 			continue
 		}
 		if err := deleteIptablesRule(ipt, rule); err != nil {
@@ -1499,6 +1560,11 @@ func (c *Controller) cleanupNonPrimaryCNIIptablesRules(ipt *iptables.IPTables, p
 		}
 	}
 	return nil
+}
+
+func shouldCleanupUnmanagedIptablesRule(rule util.IPTableRule, capabilities gatewayNetfilterCapabilities) bool {
+	return !capabilities.services && isKubeOVNServiceIptablesRule(rule) ||
+		!capabilities.hostPolicy && isKubeOVNHostPolicyIptablesRule(rule)
 }
 
 func (c *Controller) applyCentralizedSNATRules(protocol string, centralGwNatIPs map[string]string, matchset string, natPost, manglePost *[]util.IPTableRule) {
@@ -1591,6 +1657,7 @@ func isKubeOVNServiceIptablesRule(rule util.IPTableRule) bool {
 	value := strings.Join(rule.Rule, " ")
 	return strings.Contains(value, "ovn40services") ||
 		strings.Contains(value, "ovn60services") ||
+		strings.Contains(value, "0x40000/0x40000") ||
 		strings.Contains(value, "0x4000/0x4000") ||
 		strings.Contains(value, "0x80000/0x80000") ||
 		slices.Contains(rule.Rule, "REJECT")
@@ -1652,18 +1719,7 @@ func (c *Controller) cleanupKubeOVNIptablesAndIPSets() error {
 				return err
 			}
 
-			for _, item := range []struct {
-				table string
-				chain string
-			}{
-				{table: NAT, chain: OvnPrerouting},
-				{table: NAT, chain: OvnPostrouting},
-				{table: NAT, chain: OvnMasquerade},
-				{table: NAT, chain: OvnNatOutGoingPolicy},
-				{table: MANGLE, chain: OvnPrerouting},
-				{table: MANGLE, chain: OvnPostrouting},
-				{table: MANGLE, chain: OvnOutput},
-			} {
+			for _, item := range gatewayIptablesChains() {
 				if err := clearAndDeleteChainIfExists(ipt, item.table, item.chain); err != nil {
 					klog.Errorf("failed to cleanup chain %s/%s: %v", item.table, item.chain, err)
 					return err

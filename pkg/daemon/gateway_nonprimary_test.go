@@ -34,6 +34,47 @@ func TestGatewayIptablesRulesForPrimaryCNIRetainExistingBehavior(t *testing.T) {
 	require.Contains(t, joinedIptablesRules(rules), "-j ACCEPT")
 }
 
+func TestShouldCleanupUnmanagedIptablesRule(t *testing.T) {
+	rules := append(getKubeOVNBaseIptablesRulesForCleanup(kubeovnv1.ProtocolIPv4), getObsoleteIptablesRules(kubeovnv1.ProtocolIPv4)...)
+	manageAll := gatewayNetfilterCapabilities{services: true, hostPolicy: true}
+	manageNeither := gatewayNetfilterCapabilities{}
+	managePolicy := gatewayNetfilterCapabilities{hostPolicy: true}
+
+	for _, rule := range rules {
+		require.False(t, shouldCleanupUnmanagedIptablesRule(rule, manageAll))
+	}
+	require.True(t, shouldCleanupUnmanagedIptablesRule(util.IPTableRule{
+		Table: "filter",
+		Chain: "INPUT",
+		Rule:  strings.Fields("-m set --match-set ovn40subnets src -j ACCEPT"),
+	}, manageNeither))
+	require.True(t, shouldCleanupUnmanagedIptablesRule(util.IPTableRule{
+		Table: "filter",
+		Chain: "FORWARD",
+		Rule:  strings.Fields("-m set --match-set ovn40services src -j ACCEPT"),
+	}, manageNeither))
+	require.False(t, shouldCleanupUnmanagedIptablesRule(util.IPTableRule{
+		Table: "filter",
+		Chain: "INPUT",
+		Rule:  strings.Fields("-m set --match-set ovn40subnets src -j ACCEPT"),
+	}, managePolicy))
+	require.True(t, shouldCleanupUnmanagedIptablesRule(util.IPTableRule{
+		Table: "filter",
+		Chain: "FORWARD",
+		Rule:  strings.Fields("-m set --match-set ovn40services src -j ACCEPT"),
+	}, managePolicy))
+	require.False(t, shouldCleanupUnmanagedIptablesRule(util.IPTableRule{
+		Table: "filter",
+		Chain: "FORWARD",
+		Rule:  strings.Fields("-m set --match-set ovn40subnets src -j ACCEPT"),
+	}, managePolicy))
+	require.True(t, shouldCleanupUnmanagedIptablesRule(util.IPTableRule{
+		Table: NAT,
+		Chain: Postrouting,
+		Rule:  strings.Fields("-m mark --mark 0x40000/0x40000 -j MASQUERADE"),
+	}, manageNeither))
+}
+
 func joinedIptablesRules(rules []util.IPTableRule) string {
 	values := make([]string, 0, len(rules))
 	for _, rule := range rules {

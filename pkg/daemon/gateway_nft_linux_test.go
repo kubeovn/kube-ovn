@@ -136,6 +136,7 @@ func TestRenderNFTNonPrimaryCNIKeepsGatewayNATAndOmitsServiceRules(t *testing.T)
 	require.NotContains(t, dump, "comment \"nat-nodeport\"")
 	require.NotContains(t, dump, "comment \"filter-input-source\"")
 	require.NotContains(t, dump, "comment \"filter-forward-source\"")
+	require.NotContains(t, dump, "comment \"filter-forward-destination\"")
 }
 
 func TestRenderNFTNodePort(t *testing.T) {

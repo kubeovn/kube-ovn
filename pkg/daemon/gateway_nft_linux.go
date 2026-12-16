@@ -220,9 +220,13 @@ func (b *nftGatewayBackend) ReadSubnetCounters(ctx context.Context) error {
 
 func (c *Controller) buildNFTSnapshot() (gatewayNFTSnapshot, error) {
 	capabilities := c.gatewayNetfilterCapabilities()
-	services, err := c.servicesLister.List(labels.Everything())
-	if err != nil {
-		return gatewayNFTSnapshot{}, fmt.Errorf("list Services: %w", err)
+	var services []*corev1.Service
+	if capabilities.services {
+		var err error
+		services, err = c.servicesLister.List(labels.Everything())
+		if err != nil {
+			return gatewayNFTSnapshot{}, fmt.Errorf("list Services: %w", err)
+		}
 	}
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
