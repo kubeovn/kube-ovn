@@ -54,8 +54,8 @@ for command in "${commands[@]}"; do
   fi
 done
 
-if [[ $(grep -Fc '[ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(vxlan-vpn)' "${script}") -ne 2 ]]; then
-  printf 'Shared IPv4 and IPv6 SNAT must include vxlan-vpn when EVPN is enabled\n' >&2
+if [[ $(grep -Fc '[ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(br-vpn vxlan-vpn)' "${script}") -ne 2 ]]; then
+  printf 'Shared IPv4 and IPv6 SNAT must include the EVPN bridge and VXLAN output interfaces\n' >&2
   exit 1
 fi
 

@@ -100,7 +100,7 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
     if [ -n "${SHARED_SNAT_VIP_IPV4}" ]; then
       [ ${#SHARED_SNAT_SOURCES_IPV4[@]} -gt 0 ] || { echo "shared IPv4 SNAT requires source prefixes" >&2; exit 1; }
       shared_snat_ifaces=(${external_iface})
-      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(vxlan-vpn)
+      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(br-vpn vxlan-vpn)
       for outbound_iface in ${shared_snat_ifaces[*]}; do
         for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
           iptables -t nat -A ${nat_chain} -s "${src}" -o ${outbound_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV4}" --random-fully
@@ -169,7 +169,7 @@ if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${
     if [ -n "${SHARED_SNAT_VIP_IPV6}" ]; then
       [ ${#SHARED_SNAT_SOURCES_IPV6[@]} -gt 0 ] || { echo "shared IPv6 SNAT requires source prefixes" >&2; exit 1; }
       shared_snat_ifaces=(${external_iface})
-      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(vxlan-vpn)
+      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(br-vpn vxlan-vpn)
       for outbound_iface in ${shared_snat_ifaces[*]}; do
         for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
           ip6tables -t nat -A ${nat_chain} -s "${src}" -o ${outbound_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV6}" --random-fully
