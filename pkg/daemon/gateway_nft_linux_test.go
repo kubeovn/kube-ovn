@@ -131,6 +131,19 @@ func TestRenderNFTNodePort(t *testing.T) {
 	require.Contains(t, dump, "ip daddr @distributed-gw-subnets accept")
 }
 
+func TestRenderNFTNodePortWithUnderlayVLANEndpoint(t *testing.T) {
+	dump := renderTestSnapshot(t, nftFamilySnapshot{
+		Family:         knftables.IPv4Family,
+		Table:          nftGatewayTable,
+		OtherNodeIPs:   []string{"192.168.1.11"},
+		NodeIPs:        []string{"192.168.1.10"},
+		LocalNodePorts: []nftProtocolPort{{Protocol: "tcp", Port: 30080}},
+	})
+
+	require.Contains(t, dump, `ct status dnat ct original ip daddr @node-ips jump nodeport-local comment "nat-nodeport"`)
+	require.Contains(t, dump, "ct original ip saddr @other-node-ips masquerade fully-random")
+}
+
 func TestRenderNFTNATOutgoingOrder(t *testing.T) {
 	dump := renderTestSnapshot(t, nftFamilySnapshot{
 		Family:               knftables.IPv4Family,
