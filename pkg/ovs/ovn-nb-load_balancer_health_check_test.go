@@ -28,7 +28,7 @@ func (suite *OvnClientTestSuite) testAddLoadBalancerHealthCheck() {
 	err = nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 	require.NoError(t, err)
 
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 	require.NoError(t, err)
 
 	_, lbhc, err = nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
@@ -37,7 +37,7 @@ func (suite *OvnClientTestSuite) testAddLoadBalancerHealthCheck() {
 	require.NotEmpty(t, lbhc.UUID)
 
 	// should no err create lbhc repeatedly
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 	require.NoError(t, err)
 
 	_, lbhcRepeat, err = nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
@@ -48,11 +48,11 @@ func (suite *OvnClientTestSuite) testAddLoadBalancerHealthCheck() {
 	require.Equal(t, lbhc.UUID, lbhcRepeat.UUID)
 
 	// create lbhc with empty lbName
-	err = nbClient.AddLoadBalancerHealthCheck("", vip, map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck("", vip, map[string]string{}, nil)
 	require.ErrorContains(t, err, "the lb name is required")
 
 	// create lbhc with empty vip
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, "", map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, "", map[string]string{}, nil)
 	require.ErrorContains(t, err, "the vip endpoint is required")
 }
 
@@ -71,7 +71,7 @@ func (suite *OvnClientTestSuite) testUpdateLoadBalancerHealthCheck() {
 	err = nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 	require.NoError(t, err)
 
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 	require.NoError(t, err)
 
 	_, lbhc, err = nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
@@ -111,7 +111,7 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerHealthCheck() {
 	err = nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 	require.NoError(t, err)
 
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 	require.NoError(t, err)
 
 	err = nbClient.DeleteLoadBalancerHealthCheck(lbName, vip)
@@ -142,7 +142,7 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerHealthChecks() {
 		err = nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 		require.NoError(t, err)
 
-		err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+		err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 		require.NoError(t, err)
 
 		vips = append(vips, vip)
@@ -187,7 +187,7 @@ func (suite *OvnClientTestSuite) testGetLoadBalancerHealthCheck() {
 	err = nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 	require.NoError(t, err)
 
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 	require.NoError(t, err)
 
 	t.Run("should return no err when found load balancer health check",
@@ -275,7 +275,7 @@ func (suite *OvnClientTestSuite) testListLoadBalancerHealthChecks() {
 		err = nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 		require.NoError(t, err)
 
-		err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+		err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 		require.NoError(t, err)
 
 		vips = append(vips, vip)
@@ -348,7 +348,7 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerHealthCheckOp() {
 	require.NoError(t, err)
 	require.NotNil(t, lb)
 
-	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, nil)
+	err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, nil, nil)
 	require.NoError(t, err)
 
 	_, lbhc, err = nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
@@ -431,15 +431,17 @@ func (suite *OvnClientTestSuite) testNewLoadBalancerHealthCheck() {
 
 	t.Run("create new load balancer health check", func(t *testing.T) {
 		externals := map[string]string{"key1": "value1", "key2": "value2"}
-		lbhc, err := nbClient.newLoadBalancerHealthCheck(lbName, vip, externals)
+		lbhc, exists, err := nbClient.newLoadBalancerHealthCheck(lbName, vip, externals, nil)
 		require.ErrorContains(t, err, "not found load balancer")
+		require.False(t, exists)
 		require.Nil(t, lbhc)
 
 		err = nbClient.CreateLoadBalancer(lbName, "tcp")
 		require.NoError(t, err)
 
-		lbhc, err = nbClient.newLoadBalancerHealthCheck(lbName, vip, externals)
+		lbhc, exists, err = nbClient.newLoadBalancerHealthCheck(lbName, vip, externals, nil)
 		require.NoError(t, err)
+		require.False(t, exists)
 		require.NotNil(t, lbhc)
 		require.Equal(t, vip, lbhc.Vip)
 		require.Equal(t, externals, lbhc.ExternalIDs)
@@ -449,15 +451,25 @@ func (suite *OvnClientTestSuite) testNewLoadBalancerHealthCheck() {
 		require.Equal(t, "3", lbhc.Options["failure_count"])
 	})
 
+	t.Run("create new load balancer health check with options", func(t *testing.T) {
+		options := map[string]string{"interval": "7", "timeout": "30", "success_count": "2", "failure_count": "4"}
+		lbhc, exists, err := nbClient.newLoadBalancerHealthCheck(lbName, "4.4.4.5:80", nil, options)
+		require.NoError(t, err)
+		require.False(t, exists)
+		require.Equal(t, options, lbhc.Options)
+		options["interval"] = "8"
+		require.Equal(t, "7", lbhc.Options["interval"], "options must be copied")
+	})
+
 	t.Run("create with empty lb name", func(t *testing.T) {
-		lbhc, err := nbClient.newLoadBalancerHealthCheck("", vip, nil)
+		lbhc, _, err := nbClient.newLoadBalancerHealthCheck("", vip, nil, nil)
 		require.Error(t, err)
 		require.Nil(t, lbhc)
 		require.Contains(t, err.Error(), "the lb name is required")
 	})
 
 	t.Run("create with empty vip", func(t *testing.T) {
-		lbhc, err := nbClient.newLoadBalancerHealthCheck(lbName, "", nil)
+		lbhc, _, err := nbClient.newLoadBalancerHealthCheck(lbName, "", nil, nil)
 		require.Error(t, err)
 		require.Nil(t, lbhc)
 		require.Contains(t, err.Error(), "the vip endpoint is required")
@@ -467,11 +479,13 @@ func (suite *OvnClientTestSuite) testNewLoadBalancerHealthCheck() {
 		err := nbClient.CreateLoadBalancer(lbName, "tcp", "ip_dst")
 		require.NoError(t, err)
 
-		err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, nil)
+		err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, nil, nil)
 		require.NoError(t, err)
 
-		lbhc, err := nbClient.newLoadBalancerHealthCheck(lbName, vip, nil)
+		lbhc, exists, err := nbClient.newLoadBalancerHealthCheck(lbName, vip, nil, nil)
 		require.NoError(t, err)
-		require.Nil(t, lbhc)
+		require.True(t, exists)
+		require.NotNil(t, lbhc)
+		require.Equal(t, vip, lbhc.Vip)
 	})
 }

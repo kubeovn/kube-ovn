@@ -527,6 +527,7 @@ func generateHeadlessService(slr *kubeovnv1.SwitchLBRule, oldSvc *corev1.Service
 
 	// Set healthcheck annotation on the service if the setting is provided by the user
 	setHealthCheckAnnotation(newSvc, slr)
+	setServiceHealthCheckOptionAnnotations(newSvc, slr.Spec.HealthCheck)
 
 	return newSvc
 }

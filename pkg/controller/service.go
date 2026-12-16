@@ -174,6 +174,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 		oldSvc.Annotations[util.EipAnnotation] == newSvc.Annotations[util.EipAnnotation] &&
 		oldSvc.Annotations[v1.AnnotationTopologyMode] == newSvc.Annotations[v1.AnnotationTopologyMode] &&
 		oldSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] == newSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] &&
+		!serviceHealthCheckOptionsChanged(oldSvc, newSvc) &&
 		slices.Equal(oldClusterIps, newClusterIps) &&
 		reflect.DeepEqual(oldSvc.Spec, newSvc.Spec) {
 		return
@@ -219,7 +220,8 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 		oldSvc.Annotations[util.VpcNatGatewayAnnotation] != newSvc.Annotations[util.VpcNatGatewayAnnotation] ||
 		oldSvc.Annotations[util.EipAnnotation] != newSvc.Annotations[util.EipAnnotation] ||
 		oldSvc.Annotations[v1.AnnotationTopologyMode] != newSvc.Annotations[v1.AnnotationTopologyMode] ||
-		oldSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] != newSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints]
+		oldSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] != newSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] ||
+		serviceHealthCheckOptionsChanged(oldSvc, newSvc)
 	if endpointReconcile && (serviceUsesScopedLB(oldSvc) || serviceUsesScopedLB(newSvc)) && c.addOrUpdateEndpointSliceQueue != nil {
 		c.enqueueEndpointSliceService(cache.MetaObjectToName(newSvc).String(), oldSvc, newSvc)
 	}

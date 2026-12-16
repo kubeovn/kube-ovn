@@ -1885,17 +1885,17 @@ func (mr *MockLoadBalancerMockRecorder) ListLoadBalancers(filter any) *gomock.Ca
 }
 
 // LoadBalancerAddHealthCheck mocks base method.
-func (m *MockLoadBalancer) LoadBalancerAddHealthCheck(lbName, vip string, ignoreHealthCheck bool, ipPortMapping, externals map[string]string) error {
+func (m *MockLoadBalancer) LoadBalancerAddHealthCheck(lbName, vip string, ignoreHealthCheck bool, ipPortMapping, externals, healthCheckOptions map[string]string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadBalancerAddHealthCheck", lbName, vip, ignoreHealthCheck, ipPortMapping, externals)
+	ret := m.ctrl.Call(m, "LoadBalancerAddHealthCheck", lbName, vip, ignoreHealthCheck, ipPortMapping, externals, healthCheckOptions)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // LoadBalancerAddHealthCheck indicates an expected call of LoadBalancerAddHealthCheck.
-func (mr *MockLoadBalancerMockRecorder) LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, ipPortMapping, externals any) *gomock.Call {
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, ipPortMapping, externals, healthCheckOptions any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddHealthCheck", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerAddHealthCheck), lbName, vip, ignoreHealthCheck, ipPortMapping, externals)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddHealthCheck", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerAddHealthCheck), lbName, vip, ignoreHealthCheck, ipPortMapping, externals, healthCheckOptions)
 }
 
 // LoadBalancerAddIPPortMapping mocks base method.
@@ -2228,17 +2228,17 @@ func (m *MockLoadBalancerHealthCheck) EXPECT() *MockLoadBalancerHealthCheckMockR
 }
 
 // AddLoadBalancerHealthCheck mocks base method.
-func (m *MockLoadBalancerHealthCheck) AddLoadBalancerHealthCheck(lbName, vip string, externals map[string]string) error {
+func (m *MockLoadBalancerHealthCheck) AddLoadBalancerHealthCheck(lbName, vip string, externals, options map[string]string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddLoadBalancerHealthCheck", lbName, vip, externals)
+	ret := m.ctrl.Call(m, "AddLoadBalancerHealthCheck", lbName, vip, externals, options)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // AddLoadBalancerHealthCheck indicates an expected call of AddLoadBalancerHealthCheck.
-func (mr *MockLoadBalancerHealthCheckMockRecorder) AddLoadBalancerHealthCheck(lbName, vip, externals any) *gomock.Call {
+func (mr *MockLoadBalancerHealthCheckMockRecorder) AddLoadBalancerHealthCheck(lbName, vip, externals, options any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddLoadBalancerHealthCheck", reflect.TypeOf((*MockLoadBalancerHealthCheck)(nil).AddLoadBalancerHealthCheck), lbName, vip, externals)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddLoadBalancerHealthCheck", reflect.TypeOf((*MockLoadBalancerHealthCheck)(nil).AddLoadBalancerHealthCheck), lbName, vip, externals, options)
 }
 
 // CreateLoadBalancerHealthCheck mocks base method.
@@ -3811,17 +3811,17 @@ func (m *MockNbClient) EXPECT() *MockNbClientMockRecorder {
 }
 
 // AddLoadBalancerHealthCheck mocks base method.
-func (m *MockNbClient) AddLoadBalancerHealthCheck(lbName, vip string, externals map[string]string) error {
+func (m *MockNbClient) AddLoadBalancerHealthCheck(lbName, vip string, externals, options map[string]string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddLoadBalancerHealthCheck", lbName, vip, externals)
+	ret := m.ctrl.Call(m, "AddLoadBalancerHealthCheck", lbName, vip, externals, options)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // AddLoadBalancerHealthCheck indicates an expected call of AddLoadBalancerHealthCheck.
-func (mr *MockNbClientMockRecorder) AddLoadBalancerHealthCheck(lbName, vip, externals any) *gomock.Call {
+func (mr *MockNbClientMockRecorder) AddLoadBalancerHealthCheck(lbName, vip, externals, options any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddLoadBalancerHealthCheck", reflect.TypeOf((*MockNbClient)(nil).AddLoadBalancerHealthCheck), lbName, vip, externals)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddLoadBalancerHealthCheck", reflect.TypeOf((*MockNbClient)(nil).AddLoadBalancerHealthCheck), lbName, vip, externals, options)
 }
 
 // AddLogicalRouterPolicy mocks base method.
@@ -5622,17 +5622,17 @@ func (mr *MockNbClientMockRecorder) ListUpBFDs(dstIP any) *gomock.Call {
 }
 
 // LoadBalancerAddHealthCheck mocks base method.
-func (m *MockNbClient) LoadBalancerAddHealthCheck(lbName, vip string, ignoreHealthCheck bool, ipPortMapping, externals map[string]string) error {
+func (m *MockNbClient) LoadBalancerAddHealthCheck(lbName, vip string, ignoreHealthCheck bool, ipPortMapping, externals, healthCheckOptions map[string]string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadBalancerAddHealthCheck", lbName, vip, ignoreHealthCheck, ipPortMapping, externals)
+	ret := m.ctrl.Call(m, "LoadBalancerAddHealthCheck", lbName, vip, ignoreHealthCheck, ipPortMapping, externals, healthCheckOptions)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // LoadBalancerAddHealthCheck indicates an expected call of LoadBalancerAddHealthCheck.
-func (mr *MockNbClientMockRecorder) LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, ipPortMapping, externals any) *gomock.Call {
+func (mr *MockNbClientMockRecorder) LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, ipPortMapping, externals, healthCheckOptions any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddHealthCheck", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerAddHealthCheck), lbName, vip, ignoreHealthCheck, ipPortMapping, externals)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddHealthCheck", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerAddHealthCheck), lbName, vip, ignoreHealthCheck, ipPortMapping, externals, healthCheckOptions)
 }
 
 // LoadBalancerAddIPPortMapping mocks base method.

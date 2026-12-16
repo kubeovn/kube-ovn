@@ -951,11 +951,11 @@ func TestReleasedServiceVIPCleanupMatchesIPv6Addresses(t *testing.T) {
 			require.NoError(t, nb.LoadBalancerAddVip(legacyLB, otherVIP, backend))
 			require.NoError(t, nb.SetLoadBalancerExternalIDs(legacyLB, map[string]string{localExternalVIPKeyPrefix + markerOnlyVIP: "node"}))
 			healthCheckVIP := util.JoinHostPort(shortIP, 80)
-			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, healthCheckVIP, nil))
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, healthCheckVIP, nil, nil))
 			_, healthCheck, err := nb.GetLoadBalancerHealthCheck(legacyLB, healthCheckVIP, false)
 			require.NoError(t, err)
 			require.NotNil(t, healthCheck)
-			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, otherVIP, nil))
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(legacyLB, otherVIP, nil, nil))
 
 			external := oldSvc.DeepCopy()
 			external.ResourceVersion = "2"
@@ -1377,7 +1377,7 @@ func TestServiceLoadBalancerCompatibilityPathDisablesHealthCheck(t *testing.T) {
 	const lbName, vip, backend = "legacy", "10.96.0.10:80", "10.0.0.2:8080"
 	require.NoError(t, nbClient.CreateLoadBalancer(lbName, "tcp"))
 	require.NoError(t, nbClient.LoadBalancerAddVip(lbName, vip, backend))
-	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, false, map[string]string{"10.0.0.2": "backend.default:10.0.0.254"}, nil))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, false, map[string]string{"10.0.0.2": "backend.default:10.0.0.254"}, nil, nil))
 
 	mapping := IPPortMapping{"10.0.0.2": "backend.default"}
 	ctx := &endpointSliceReconcileContext{

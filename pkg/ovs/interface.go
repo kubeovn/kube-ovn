@@ -157,7 +157,7 @@ type LoadBalancer interface {
 	LoadBalancerUpdateIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerDeleteIPPortMapping(lbName, vip string) error
 	SetLoadBalancerVIPExternalTrafficLocal(lbName, vip, vipNodeLSP string) error
-	LoadBalancerAddHealthCheck(lbName, vip string, ignoreHealthCheck bool, ipPortMapping, externals map[string]string) error
+	LoadBalancerAddHealthCheck(lbName, vip string, ignoreHealthCheck bool, ipPortMapping, externals, healthCheckOptions map[string]string) error
 	LoadBalancerDeleteHealthCheck(lbName, uuid string) error
 	SetLoadBalancerAffinityTimeout(lbName string, timeout int) error
 	DeleteLoadBalancerAffinityTimeout(lbName string) error
@@ -179,7 +179,7 @@ type LoadBalancer interface {
 }
 
 type LoadBalancerHealthCheck interface {
-	AddLoadBalancerHealthCheck(lbName, vip string, externals map[string]string) error
+	AddLoadBalancerHealthCheck(lbName, vip string, externals, options map[string]string) error
 	CreateLoadBalancerHealthCheck(lbName, vip string, lbhc *ovnnb.LoadBalancerHealthCheck) error
 	DeleteLoadBalancerHealthCheck(lbName, vip string) error
 	DeleteLoadBalancerHealthChecks(filter func(lbhc *ovnnb.LoadBalancerHealthCheck) bool) error

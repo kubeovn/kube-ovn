@@ -40,6 +40,31 @@ type SwitchLBRuleSpec struct {
 	// Bounded for the static endpoint CEL rule.
 	// +kubebuilder:validation:MaxItems=200000
 	Ports []SwitchLBRulePort `json:"ports"`
+	// Health check options of the OVN load balancer health check created for the rule VIP
+	// +optional
+	HealthCheck *LBRuleHealthCheck `json:"healthCheck,omitempty"`
+}
+
+// LBRuleHealthCheck configures the OVN load balancer health check of a SwitchLBRule or RouterLBRule
+type LBRuleHealthCheck struct {
+	// Interval in seconds between two health checks
+	// +kubebuilder:default=5
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3600
+	Interval int32 `json:"interval,omitempty"`
+	// Timeout in seconds of a health check
+	// +kubebuilder:default=20
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3600
+	Timeout int32 `json:"timeout,omitempty"`
+	// Number of successful checks after which a backend is considered online
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	SuccessCount int32 `json:"successCount,omitempty"`
+	// Number of failed checks after which a backend is considered offline
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	FailureCount int32 `json:"failureCount,omitempty"`
 }
 
 type SwitchLBRulePort struct {

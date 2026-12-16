@@ -54,7 +54,7 @@ func TestServiceNodePortGCCommutesWithConcurrentCleanup(t *testing.T) {
 			require.NoError(t, writer.CreateLoadBalancer("other-service", "tcp"))
 			if mutation == "same Service deletion with health check" {
 				name := serviceScopedLBNameForTrafficClass(svc, "TCP", serviceLBNodePortTraffic)
-				require.NoError(t, writer.AddLoadBalancerHealthCheck(name, "192.0.2.10:30080", map[string]string{"subnet": "subnet"}))
+				require.NoError(t, writer.AddLoadBalancerHealthCheck(name, "192.0.2.10:30080", map[string]string{"subnet": "subnet"}, nil))
 			}
 			if strings.Contains(mutation, "chassis variables") {
 				variables := map[string]string{"unrelated": "before"}
