@@ -63,8 +63,8 @@ github.com/containerd/errdefs/pkg v0.3.0 h1:9IKJ06FvyNlexW690DXuQNx2KA2cUJXx151X
 github.com/containerd/errdefs/pkg v0.3.0/go.mod h1:NJw6s9HwNuRhnjJhM7pylWwMyAkmCQvQ4GpJHEqRLVk=
 github.com/containerd/log v0.2.0 h1:BewD/umNgVnoczglOpX8eRMyEy5t5iPlu5AIpnWDONc=
 github.com/containerd/log v0.2.0/go.mod h1:/M7L7CXKcPTfNC74XzaK+5H5KbO5+4lJVpuVI6vRLoM=
-github.com/containerd/nerdctl/v2 v2.4.3 h1:jZvI6MMAmnnopuK6gnxPWSRt2L6BlBhvj9bDmn22Gz4=
-github.com/containerd/nerdctl/v2 v2.4.3/go.mod h1:OfKKxbCyHzSfOA9os7HzF2BMbab29FM2s+ZcGYgSg28=
+github.com/containerd/nerdctl/v2 v2.4.4 h1:8L2zU4JQdcEzXdtv1IF8L6/z5NXRd35JqTMZisJG/tg=
+github.com/containerd/nerdctl/v2 v2.4.4/go.mod h1:yHdpwCPkXztJHL9wOc1W4XmJPzjXIFntd8QHh+oYLcs=
 github.com/containerd/ttrpc v1.2.10 h1:qQvy3mokhoXON7FXiOOc05O7Up6nrNj6amJF8urNvDc=
 github.com/containerd/ttrpc v1.2.10/go.mod h1:YrmEQKkMbBA4EM26AzVAIwHGIYgptkL4CJ/yVTaDyBE=
 github.com/containerd/typeurl/v2 v2.3.0 h1:HZHPhRWo5XMy3QGQoPrUzbW/2ckwjfweHmOwlkIrPAQ=
