@@ -68,6 +68,12 @@ read_capture() {
     --mount "type=volume,src=$overlay_capture_volume,dst=/capture,readonly" \
     "$overlay_capture_image" tcpdump -Z root -n -r "/capture/$pcap.pcap" "$@"
 }
+# Counts the ESP states whose reqid lies in [base, base+span). Only the count
+# leaves the container: the XFRM key material is never printed.
+owned_range_awk='{ for (i = 1; i < NF; i++) if ($i == "reqid" && $(i + 1) + 0 >= base && $(i + 1) + 0 < base + span) n++ } END { print n + 0 }'
+count_owned_states() {
+  docker exec "$1" bash -o pipefail -c 'ip xfrm state | awk -v base="$1" -v span="$2" "$3"' owned-states "${overlay_reqid[$1]}" "${overlay_span[$1]}" "$owned_range_awk"
+}
 diagnose() {
   kubectl get pods -A -o wide || true
   kubectl get events -A --sort-by=.lastTimestamp | tail -60 || true
@@ -226,7 +232,7 @@ assert int(status["CapEff"],16)&~((1<<12)|(1<<10)|(1<<23))==0, "IKE must stay wi
 assert os.getpriority(os.PRIO_PROCESS,pid)==-5, "IPsec must own the configured process priority"
 print("Deployed IPsec: IKE nice -5, effective capabilities restricted")'
 done
-declare -A overlay_mark overlay_reqid overlay_guard
+declare -A overlay_mark overlay_reqid overlay_span overlay_guard
   # Read public production leases only; no fixture may overwrite the owner.
   for node in "$overlay_control_plane" "$overlay_worker"; do
     cni_pod=$(kubectl -n kube-system get pod -l app=kube-ovn-cni --field-selector "spec.nodeName=$node" -o name)
@@ -235,12 +241,13 @@ import json,sys
 with open("/etc/ovs_ipsec_keys/protection.json") as f:
     lease=json.load(f)
 assert lease["required"] and lease["mark"] > 0 and lease["reqid"] > 0
-print(lease["nodeUID"],lease["mark"],lease["reqid"],lease["indexes"][int(sys.argv[1]=="IPv6")])' "$overlay_family")
-    read -r lease_uid lease_mark lease_reqid lease_guard <<<"$lease_public"
+print(lease["nodeUID"],lease["mark"],lease["reqid"],lease.get("reqidSpan") or 1,lease["indexes"][int(sys.argv[1]=="IPv6")])' "$overlay_family")
+    read -r lease_uid lease_mark lease_reqid lease_span lease_guard <<<"$lease_public"
     [[ "$lease_uid" == "$(kubectl get node "$node" -o jsonpath='{.metadata.uid}')" ]]
-    [[ "$lease_mark" =~ ^[0-9]+$ && "$lease_reqid" =~ ^[0-9]+$ && "$lease_guard" =~ ^[0-9]+$ ]]
+    [[ "$lease_mark" =~ ^[0-9]+$ && "$lease_reqid" =~ ^[0-9]+$ && "$lease_span" =~ ^[0-9]+$ && "$lease_guard" =~ ^[0-9]+$ ]]
     overlay_mark[$node]=$lease_mark
     overlay_reqid[$node]=$lease_reqid
+    overlay_span[$node]=$lease_span
     overlay_guard[$node]=$lease_guard
     ovs_pod=$(kubectl -n kube-system get pod -l app=ovs --field-selector "spec.nodeName=$node" -o name)
     for attempt in {1..60}; do
@@ -321,7 +328,7 @@ fi
 if [[ "$overlay_protection" == true ]]; then
   for node in "$overlay_control_plane" "$overlay_worker"; do
     # Do not dump XFRM key material; print only the counted owned reqid headers.
-    owned_states=$(docker exec "$node" bash -o pipefail -c 'ip xfrm state | awk "/reqid $1 /{n++} END{print n+0}"' owned-states "${overlay_reqid[$node]}")
+    owned_states=$(count_owned_states "$node")
     if [[ "$owned_states" == 0 ]]; then
       echo 'No ESP SA uses the production protection reservation' >&2
       exit 1
@@ -339,7 +346,7 @@ if [[ "$overlay_protection" == true ]]; then
     [[ -n "$ipsec_id" && "$ipsec_id" != *$'\n'* ]]
     docker exec "$node" crictl stop --timeout 10 "$ipsec_id"
     for attempt in {1..30}; do
-      owned_states=$(docker exec "$node" bash -o pipefail -c 'ip xfrm state | awk "/reqid $1 /{n++} END{print n+0}"' owned-states "${overlay_reqid[$node]}")
+      owned_states=$(count_owned_states "$node")
       if [[ "$owned_states" == 0 ]]; then
         break
       fi
