@@ -322,6 +322,8 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		_, vpc, internalSubnet := createMacvlanVpc()
 		external := subnetClient.Get(externalSubnetName)
 		externalIPv4, _ := util.SplitStringIP(external.Spec.CIDRBlock)
+		internalCIDR := subnetClient.Get(internalSubnet).Spec.CIDRBlock
+		internalIPv4, _ := util.SplitStringIP(internalCIDR)
 		vipAddresses := framework.RandomIPPool(externalIPv4, 1)
 		external.Spec.ExcludeIps = append(external.Spec.ExcludeIps, vipAddresses...)
 		subnetClient.UpdateSync(external, metav1.UpdateOptions{}, 30*time.Second)
@@ -361,14 +363,21 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		gw.Spec.EvpnConf = evpn.Name
 		gw.Spec.PodAntiAffinity = apiv1.PodAntiAffinityRequired
 		gw.Spec.ExternalVIPs = vipAddresses
-		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{SNAT: true, Subnets: []string{internalSubnet}}}
+		// This case configures only IPv4 EVPN transport, so keep the SNAT policy on that family as well.
+		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{SNAT: true, IPBlocks: []string{internalIPv4}}}
 		gw.Spec.ConntrackSync = &apiv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true}
 		gw = gwClient.CreateSync(gw)
 		ginkgo.DeferCleanup(gwClient.DeleteSync, gw.Name)
 
 		ginkgo.By("Waiting for EVPN and conntrack synchronization to become ready")
+		lastReason := ""
 		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
 			current := gwClient.Get(gw.Name)
+			condition := current.Status.Conditions.GetCondition(apiv1.ConntrackSyncReady)
+			if condition != nil && condition.Reason != lastReason {
+				framework.Logf("EVPN conntrack synchronization condition: %s: %s", condition.Reason, condition.Message)
+				lastReason = condition.Reason
+			}
 			return current.Status.Conditions.IsConditionTrue(apiv1.ConntrackSyncReady, current.Generation), nil
 		}, "conntrack synchronization ready")
 
