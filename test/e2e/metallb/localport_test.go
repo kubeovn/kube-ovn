@@ -193,9 +193,6 @@ func (t *localportTestEnvironment) checkTraffic() string {
 	var vipNode string
 	// The legacy helper identifies the leader by its physical NIC MAC. This
 	// mode uses an independent MAC, so verify the leader and local backend here.
-	for _, vip := range vips {
-		checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
-	}
 	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
 		if err != nil {
@@ -224,6 +221,9 @@ func (t *localportTestEnvironment) checkTraffic() string {
 		}
 		return true, nil
 	}, "external client should learn the single announcing speaker's MAC")
+	for _, vip := range vips {
+		checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
+	}
 	for _, vip := range vips {
 		framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
 			address := net.JoinHostPort(vip, "80")
