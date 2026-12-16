@@ -1361,7 +1361,7 @@ func TestGetDistributedIPPortMapping(t *testing.T) {
 	}
 	portName := ovs.PodNameToPortName("backend", "default", util.OvnProvider)
 	fake.mockOvnClient.EXPECT().GetLogicalSwitchPort(portName, true).Return(&ovnnb.LogicalSwitchPort{Name: portName}, nil)
-	mapping, err := ctrl.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, servicePort, "10.96.0.10", true), service)
+	mapping, err := ctrl.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, servicePort, "10.96.0.10"), service)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1371,7 +1371,7 @@ func TestGetDistributedIPPortMapping(t *testing.T) {
 
 	endpoint.TargetRef = nil
 	endpointSlice.Endpoints = []discoveryv1.Endpoint{endpoint}
-	if _, err := ctrl.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, servicePort, "10.96.0.10", true), service); err == nil {
+	if _, err := ctrl.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, servicePort, "10.96.0.10"), service); err == nil {
 		t.Fatal("expected ready endpoint without target to fail")
 	}
 }
@@ -1418,7 +1418,7 @@ func TestGetDistributedIPPortMappingHostNetwork(t *testing.T) {
 					TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: pod.Namespace, Name: pod.Name},
 				}},
 			}
-			mapping, err := fake.fakeController.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, corev1.ServicePort{Port: 80}, tt.serviceIP, true), service)
+			mapping, err := fake.fakeController.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, corev1.ServicePort{Port: 80}, tt.serviceIP), service)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("getDistributedIPPortMapping() error = %v, want %q", err, tt.wantErr)
@@ -1489,7 +1489,7 @@ func TestGetDistributedIPPortMappingHostNetworkCacheSkew(t *testing.T) {
 			if tt.endpointUID == "old" {
 				endpointSlice.Endpoints[0].Addresses = []string{"192.0.2.10"}
 			}
-			mapping, err := fake.fakeController.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, corev1.ServicePort{Port: 80}, "10.96.0.10", true), svc)
+			mapping, err := fake.fakeController.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, corev1.ServicePort{Port: 80}, "10.96.0.10"), svc)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("cache skew must retry instead of installing mapping %v: error = %v, want %q", mapping, err, tt.wantErr)
 			}
@@ -1503,7 +1503,7 @@ func TestGetDistributedIPPortMappingHostNetworkCacheSkew(t *testing.T) {
 			endpointSlice.Endpoints[0].TargetRef.UID = pod.UID
 			endpointSlice.Endpoints[0].NodeName = new(pod.Spec.NodeName)
 			endpointSlice.Endpoints[0].Addresses = []string{"192.0.2.20"}
-			mapping, err = fake.fakeController.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, corev1.ServicePort{Port: 80}, "10.96.0.10", true), svc)
+			mapping, err = fake.fakeController.getDistributedIPPortMapping(serviceEndpointCandidates([]*discoveryv1.EndpointSlice{endpointSlice}, corev1.ServicePort{Port: 80}, "10.96.0.10"), svc)
 			if err != nil {
 				t.Fatalf("retry after cache convergence: %v", err)
 			}
@@ -1533,16 +1533,17 @@ func TestServiceEndpointCandidatesTerminatingFallback(t *testing.T) {
 		},
 	}
 
-	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10", true)); !slices.Equal(got, []string{"10.0.0.3:8080"}) {
+	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10")); !slices.Equal(got, []string{"10.0.0.3:8080"}) {
 		t.Fatalf("backends with a ready endpoint = %v, want ready endpoint only", got)
 	}
 
 	endpointSlices[0].Endpoints[1].Conditions.Ready = &notReady
-	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10", true)); !slices.Equal(got, []string{"10.0.0.2:8080"}) {
+	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10")); !slices.Equal(got, []string{"10.0.0.2:8080"}) {
 		t.Fatalf("backends without a ready endpoint = %v, want serving and terminating fallback", got)
 	}
-	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10", false)); len(got) != 0 {
-		t.Fatalf("non-Local backends = %v, want no terminating fallback", got)
+	endpointSlices[0].Endpoints[0].Conditions.Serving = new(false)
+	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10")); len(got) != 0 {
+		t.Fatalf("backends without a ready or serving terminating endpoint = %v, want none", got)
 	}
 }
 

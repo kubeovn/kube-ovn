@@ -594,7 +594,7 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 			state.lb = serviceScopedLBNameForTrafficClassAndFamily(svc, port.Protocol, serviceLBInternalTraffic, family)
 		}
 	}
-	candidates := serviceEndpointCandidates(reconcileCtx.endpointSlices, port, lbVip, state.distributed)
+	candidates := serviceEndpointCandidates(reconcileCtx.endpointSlices, port, lbVip)
 	state.backends = endpointBackends(candidates)
 	if len(state.backends) == 0 && !serviceRejectsEmptyBackends(svc, state.trafficClass) {
 		return c.deleteServiceEndpointVIP(reconcileCtx, state)
@@ -1217,7 +1217,7 @@ func endpointSlicePort(endpointSlice *discoveryv1.EndpointSlice, servicePort v1.
 
 func topologyBackends(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) []topologyBackend {
 	var backends []topologyBackend
-	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP, false) {
+	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP) {
 		for _, address := range candidate.addresses {
 			backends = append(backends, topologyBackend{
 				backend: util.JoinHostPort(address, candidate.targetPort),
@@ -1228,7 +1228,7 @@ func topologyBackends(endpointSlices []*discoveryv1.EndpointSlice, servicePort v
 	return backends
 }
 
-func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string, allowTerminatingFallback bool) []serviceEndpointCandidate {
+func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) []serviceEndpointCandidate {
 	protocol := util.CheckProtocol(serviceIP)
 	var ready, terminating []serviceEndpointCandidate
 	for _, endpointSlice := range endpointSlices {
@@ -1254,7 +1254,7 @@ func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, serv
 			}
 		}
 	}
-	if len(ready) != 0 || !allowTerminatingFallback {
+	if len(ready) != 0 {
 		return ready
 	}
 	return terminating
@@ -1331,7 +1331,7 @@ func serviceEndpointBackendsOnNode(endpointSlices []*discoveryv1.EndpointSlice, 
 		return nil
 	}
 	var backends []string
-	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP, true) {
+	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP) {
 		if endpointNodeName(candidate.endpoint) != nodeName {
 			continue
 		}
