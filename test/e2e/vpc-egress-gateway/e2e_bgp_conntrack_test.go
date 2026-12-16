@@ -82,10 +82,43 @@ func addHTTPServerToPod(pod *corev1.Pod, port string) {
 	})
 }
 
-func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName string, gateways []corev1.Pod, vip, backend string) {
+func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName, peerIP string, gateways []corev1.Pod, vip, backend string) {
 	ginkgo.GinkgoHelper()
-	ginkgo.By("Verifying both gateway and external VRF routes for " + backend + " and shared VIP " + vip)
+	ginkgo.By("Waiting for both gateways and the external peer to establish BGP")
+	attempt := 0
 	framework.WaitUntil(3*time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
+		attempt++
+		for _, gateway := range gateways {
+			stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, gateway.Name, "frr",
+				"vtysh", "-c", "show bgp summary")
+			if err != nil {
+				framework.Logf("show BGP summary on %s: %v: %s", gateway.Name, err, stderr)
+				return false, nil
+			}
+			if attempt%10 == 0 {
+				framework.Logf("BGP summary on %s:\n%s", gateway.Name, stdout)
+			}
+			if !strings.Contains(stdout, peerIP) || strings.Contains(stdout, "Active") ||
+				strings.Contains(stdout, "Connect") || strings.Contains(stdout, "Idle") {
+				return false, nil
+			}
+		}
+		stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, peerName, frrPeerContainerName,
+			"vtysh", "-c", "show bgp summary")
+		if err != nil {
+			framework.Logf("show BGP summary on %s: %v: %s", peerName, err, stderr)
+			return false, nil
+		}
+		if attempt%10 == 0 {
+			framework.Logf("BGP summary on %s:\n%s", peerName, stdout)
+		}
+		return !strings.Contains(stdout, "Active") && !strings.Contains(stdout, "Connect") && !strings.Contains(stdout, "Idle"), nil
+	}, "BGP sessions for EVPN shared SNAT")
+
+	ginkgo.By("Verifying both gateway and external VRF routes for " + backend + " and shared VIP " + vip)
+	attempt = 0
+	framework.WaitUntil(3*time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
+		attempt++
 		for _, gateway := range gateways {
 			stdout, stderr, err := framework.ExecCommandInContainer(f, f.Namespace.Name, gateway.Name, "frr",
 				"vtysh", "-c", "show ip route vrf vrf-vpn")
@@ -94,6 +127,9 @@ func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName string, gateways [
 				return false, nil
 			}
 			if !strings.Contains(stdout, backend) {
+				if attempt%10 == 0 {
+					framework.Logf("VRF routes on %s do not contain %s yet:\n%s", gateway.Name, backend, stdout)
+				}
 				return false, nil
 			}
 		}
@@ -102,6 +138,9 @@ func waitSharedVIPEVPNRoutes(f *framework.Framework, peerName string, gateways [
 		if err != nil {
 			framework.Logf("show VRF routes on %s: %v: %s", peerName, err, stderr)
 			return false, nil
+		}
+		if attempt%10 == 0 {
+			framework.Logf("VRF routes on %s:\n%s", peerName, stdout)
 		}
 		return strings.Contains(stdout, vip), nil
 	}, "EVPN routes for the shared VIP and backend")
