@@ -435,17 +435,11 @@ func podTLSFileHashes(pod corev1.Pod, deadline time.Time) (map[string]string, er
 	defer timer.Stop()
 	output, err := e2ekubectl.NewKubectlCommand(
 		pod.Namespace,
-		"exec",
-		pod.Name,
-		"--",
-		"/bin/sh",
-		"-x",
-		"-c",
-		`set -eu
+		tlsExecArgs(pod, "/bin/sh", "-x", "-c", `set -eu
 for file in cacert cert key; do
   test -s "/var/run/tls/${file}"
   printf "%s %s\n" "${file}" "$(sha256sum "/var/run/tls/${file}" | awk '{print $1}')"
-done`,
+done`)...,
 	).WithTimeout(timer.C).Exec()
 	if err != nil {
 		return nil, err
@@ -525,12 +519,32 @@ func podListTLSHashFilesMatch(pods *corev1.PodList, hashFile, name string) (bool
 }
 
 func runTLSCommand(pod corev1.Pod, command string) (string, error) {
+	var output string
+	var err error
+	if tlsCommandContainer(pod) != "" {
+		output, err = e2ekubectl.RunKubectl(pod.Namespace, tlsExecArgs(pod, "/bin/sh", "-c", command)...)
+	} else {
+		output, err = e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, command)
+	}
+	return strings.TrimSpace(output), err
+}
+
+func tlsCommandContainer(pod corev1.Pod) string {
 	if slices.ContainsFunc(pod.Spec.Containers, func(container corev1.Container) bool {
 		return container.Name == "ovn-controller"
 	}) {
-		return e2ekubectl.RunKubectl(pod.Namespace, "exec", pod.Name, "-c", "ovn-controller", "--", "/bin/sh", "-c", command)
+		return "ovn-controller"
 	}
-	return e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, command)
+	return ""
+}
+
+func tlsExecArgs(pod corev1.Pod, command ...string) []string {
+	args := []string{"exec", pod.Name}
+	if container := tlsCommandContainer(pod); container != "" {
+		args = append(args, "-c", container)
+	}
+	args = append(args, "--")
+	return append(args, command...)
 }
 
 func ovsOVNPods(f *framework.Framework) []corev1.Pod {
