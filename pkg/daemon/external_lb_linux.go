@@ -255,9 +255,9 @@ func configureExternalLBHostInterface(name string, mac net.HardwareAddr, protoco
 	if err := protectExternalLBInterface(link, protocol); err != nil {
 		return err
 	}
-	return reconcileExternalLBLink(link, mac, externalLBLinkOperations{
+	return reconcileExternalLBLink(link, mac, protocol, externalLBLinkOperations{
 		setMAC: netlink.LinkSetHardwareAddr, listAddresses: netlink.AddrList,
-		deleteAddress: netlink.AddrDel, setUp: netlink.LinkSetUp,
+		deleteAddress: netlink.AddrDel, addAddress: netlink.AddrAdd, setUp: netlink.LinkSetUp,
 	})
 }
 
@@ -276,10 +276,11 @@ type externalLBLinkOperations struct {
 	setMAC        func(netlink.Link, net.HardwareAddr) error
 	listAddresses func(netlink.Link, int) ([]netlink.Addr, error)
 	deleteAddress func(netlink.Link, *netlink.Addr) error
+	addAddress    func(netlink.Link, *netlink.Addr) error
 	setUp         func(netlink.Link) error
 }
 
-func reconcileExternalLBLink(link netlink.Link, mac net.HardwareAddr, ops externalLBLinkOperations) error {
+func reconcileExternalLBLink(link netlink.Link, mac net.HardwareAddr, protocol string, ops externalLBLinkOperations) error {
 	if !bytes.Equal(link.Attrs().HardwareAddr, mac) {
 		if err := ops.setMAC(link, mac); err != nil {
 			return err
@@ -289,12 +290,45 @@ func reconcileExternalLBLink(link netlink.Link, mac net.HardwareAddr, ops extern
 	if err != nil {
 		return err
 	}
+	var linkLocal *net.IPNet
+	if externalLBUsesIPv6(protocol) {
+		linkLocal = externalLBLinkLocalAddress(mac)
+		if linkLocal == nil {
+			return errors.New("external LB interface needs a 6-byte hardware address")
+		}
+	}
+	linkLocalPresent := false
 	for _, address := range addresses {
+		if linkLocal != nil && address.IP != nil && address.IP.Equal(linkLocal.IP) {
+			linkLocalPresent = true
+			continue
+		}
 		if err := ops.deleteAddress(link, &address); err != nil {
 			return err
 		}
 	}
+	if linkLocal != nil && !linkLocalPresent {
+		// MetalLB's NDP responder uses a link-local source address. It is
+		// scoped to mlb0 and is not a Service or routing address.
+		address := &netlink.Addr{IPNet: linkLocal, Flags: unix.IFA_F_NODAD}
+		if err := ops.addAddress(link, address); err != nil {
+			return err
+		}
+	}
 	return ops.setUp(link)
+}
+
+func externalLBLinkLocalAddress(mac net.HardwareAddr) *net.IPNet {
+	if len(mac) != 6 {
+		return nil
+	}
+	ip := make(net.IP, net.IPv6len)
+	ip[0], ip[1] = 0xfe, 0x80
+	ip[8] = mac[0] ^ 0x02 // Universal/local bit inversion for an EUI-64 interface identifier.
+	ip[9], ip[10] = mac[1], mac[2]
+	ip[11], ip[12] = 0xff, 0xfe
+	copy(ip[13:16], mac[3:6])
+	return &net.IPNet{IP: ip, Mask: net.CIDRMask(64, 128)}
 }
 
 func externalLBUsesIPv4(protocol string) bool {

@@ -1,7 +1,7 @@
 # MetalLB underlay localport interfaces
 
-`Subnet.spec.externalLBInterface` opts an IPv4, IPv6, or dual-stack underlay subnet into an
-addressless L2 speaker interface. An empty value retains the existing MetalLB
+`Subnet.spec.externalLBInterface` opts an IPv4, IPv6, or dual-stack underlay subnet into a
+service-addressless L2 speaker interface. An empty value retains the existing MetalLB
 integration and its per-Service provider bridge flows.
 
 ```text
@@ -46,11 +46,13 @@ eligible node.
   dual-stack subnets, and `net.ipv6.conf.all.proxy_ndp` at zero for IPv6 and
   dual-stack subnets. The daemon refuses to bind an interface when host-wide
   proxy resolution is enabled for an address family in use.
-- Do not assign any IPv4 or IPv6 address to this interface or let a host network
-  manager configure it. The daemon removes addresses during reconciliation and
-  disables automatic IPv6 link-local address generation. The OVN port carries
-  only ARP and IPv6 Neighbor Solicitation/Advertisement; other IPv4 and IPv6
-  traffic is dropped in both directions.
+- Do not assign an IPv4 or global IPv6 address to this interface or let a host
+  network manager configure it. For IPv6 and dual-stack subnets the daemon adds
+  one stable `fe80::/64` link-local address derived from the interface's unique
+  MAC because MetalLB's NDP responder requires it. The daemon removes every
+  other address and disables automatic IPv6 address generation. The OVN port
+  carries only ARP and IPv6 Neighbor Solicitation/Advertisement; other IPv4 and
+  IPv6 traffic is dropped in both directions.
 
 ## Configuration
 
@@ -91,8 +93,9 @@ provider network exclusions and readiness also determine which nodes get mlb0.
 
 For IPv4 and dual-stack subnets, the internal interface has `arp_ignore=8` and
 IPv4 proxy resolution and forwarding disabled. For IPv6 and dual-stack subnets,
-it disables automatic address generation and the daemon refuses to publish
-readiness unless global and interface `proxy_ndp` are zero. It keeps ARP enabled
+it adds only the NDP link-local address, disables automatic address generation,
+and refuses to publish readiness unless global and interface `proxy_ndp` are
+zero. It keeps ARP enabled
 at the link level because MetalLB excludes NOARP interfaces. These settings
 suppress kernel replies for addresses on other host interfaces, including IPVS
 VIPs, while allowing MetalLB's raw ARP and ICMPv6 replies. The patched OVN
@@ -111,7 +114,8 @@ for the target Subnet as described in the standard MetalLB underlay guide.
 ## Lifecycle and rollback
 
 The daemon reconciles every three seconds. It creates missing owned interfaces,
-repairs their configuration, removes accidentally assigned addresses, and removes
+repairs their configuration, restores the IPv6 NDP link-local address, removes
+other accidentally assigned addresses, and removes
 stale interfaces and readiness labels after rename, disable, Subnet deletion or
 provider exclusion. New interfaces remain unbound until host isolation succeeds;
 failed host configuration unbinds an existing interface. Changes are eventually
@@ -143,7 +147,7 @@ The same test runs in the scheduled base-image workflows, including normal
 multi-architecture builds.
 
 The MetalLB E2E suite runs the localport case using the rebuilt image from
-the PR build. It checks unique addressless interfaces and kernel isolation,
+the PR build. It checks unique service-addressless interfaces and kernel isolation,
 external access without source NAT, a local backend on the advertising node,
 absence of provider Service flows, VIP migration between two backend nodes,
 accidental address removal, internal port recreation, CNI daemon restart,

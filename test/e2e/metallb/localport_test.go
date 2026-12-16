@@ -102,7 +102,15 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 			return false, nil
 		}
 		output, err := exec("ip", "-o", "addr", "show", "dev", localportInterface)
-		if err != nil || output != "" {
+		if err != nil {
+			return false, nil
+		}
+		if t.f.IsIPv6() {
+			addresses := strings.Split(output, "\n")
+			if len(addresses) != 1 || !strings.Contains(addresses[0], "inet6 fe80:") || !strings.Contains(addresses[0], "scope link") {
+				return false, nil
+			}
+		} else if output != "" {
 			return false, nil
 		}
 		settings := map[string]string{}
@@ -127,7 +135,7 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		}
 		mac, err = exec("cat", "/sys/class/net/mlb0/address")
 		return err == nil && mac != "", nil
-	}, "addressless protected speaker interface on "+nodeName)
+	}, "service-addressless protected speaker interface on "+nodeName)
 	if previous := t.macs[nodeName]; previous != "" {
 		framework.ExpectEqual(mac, previous, "speaker MAC should survive repair on "+nodeName)
 	}

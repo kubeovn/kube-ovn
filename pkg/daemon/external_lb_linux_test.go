@@ -86,13 +86,55 @@ func TestExternalLBAddressRemoval(t *testing.T) {
 		},
 		setUp: func(netlink.Link) error { calls = append(calls, "up"); return nil },
 	}
-	require.NoError(t, reconcileExternalLBLink(link, mac, ops))
+	require.NoError(t, reconcileExternalLBLink(link, mac, kubeovnv1.ProtocolIPv4, ops))
 	require.Equal(t, []string{"mac", "192.0.2.1", "fe80::1", "up"}, calls)
 	calls = nil
 	denied := errors.New("address deletion denied")
 	ops.deleteAddress = func(netlink.Link, *netlink.Addr) error { return denied }
-	require.ErrorIs(t, reconcileExternalLBLink(link, mac, ops), denied)
+	require.ErrorIs(t, reconcileExternalLBLink(link, mac, kubeovnv1.ProtocolIPv4, ops), denied)
 	require.Equal(t, []string{"mac"}, calls, "never mark up after failing to remove an address")
+}
+
+func TestExternalLBIPv6NDPLinkLocalAddress(t *testing.T) {
+	mac := net.HardwareAddr{0x02, 0x33, 0xad, 0x8d, 0x94, 0xbd}
+	linkLocal := externalLBLinkLocalAddress(mac)
+	require.Equal(t, "fe80::33:adff:fe8d:94bd/64", linkLocal.String())
+
+	link := &netlink.Dummy{Name: "mlb0"}
+	unrelated := netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP("198.51.100.1"), Mask: net.CIDRMask(32, 32)}}
+	extraLinkLocal := netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP("fe80::1"), Mask: net.CIDRMask(64, 128)}}
+	expected := netlink.Addr{IPNet: linkLocal}
+	addresses := []netlink.Addr{unrelated, expected, extraLinkLocal}
+	var deleted []string
+	var added []string
+	var setup bool
+	ops := externalLBLinkOperations{
+		setMAC: func(netlink.Link, net.HardwareAddr) error { return nil },
+		listAddresses: func(netlink.Link, int) ([]netlink.Addr, error) {
+			return addresses, nil
+		},
+		deleteAddress: func(_ netlink.Link, address *netlink.Addr) error {
+			deleted = append(deleted, address.IP.String())
+			return nil
+		},
+		addAddress: func(_ netlink.Link, address *netlink.Addr) error {
+			added = append(added, address.IPNet.String())
+			return nil
+		},
+		setUp: func(netlink.Link) error { setup = true; return nil },
+	}
+
+	require.NoError(t, reconcileExternalLBLink(link, mac, kubeovnv1.ProtocolIPv6, ops))
+	require.Equal(t, []string{"198.51.100.1", "fe80::1"}, deleted)
+	require.Empty(t, added, "an existing Stable NDP link-local address should not be replaced")
+	require.True(t, setup)
+
+	addresses = nil
+	deleted, setup = nil, false
+	require.NoError(t, reconcileExternalLBLink(link, mac, kubeovnv1.ProtocolDual, ops))
+	require.Empty(t, deleted)
+	require.Equal(t, []string{"fe80::33:adff:fe8d:94bd/64"}, added)
+	require.True(t, setup)
 }
 
 func TestExternalLBNodeEligibility(t *testing.T) {
