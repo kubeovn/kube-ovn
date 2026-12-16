@@ -1518,13 +1518,14 @@ func TestServiceEndpointCandidatesTerminatingFallback(t *testing.T) {
 	ready, notReady := true, false
 	terminating := true
 	httpName, otherName := "http", "other"
+	localNode, remoteNode := "local", "remote"
 	servicePort := corev1.ServicePort{Name: httpName, Port: 80}
 	endpointSlices := []*discoveryv1.EndpointSlice{
 		{
 			Ports: []discoveryv1.EndpointPort{{Name: &httpName, Port: new(int32(8080))}},
 			Endpoints: []discoveryv1.Endpoint{
-				{Addresses: []string{"10.0.0.2", "fd00::2"}, Conditions: discoveryv1.EndpointConditions{Ready: &notReady, Terminating: &terminating}},
-				{Addresses: []string{"10.0.0.3"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
+				{Addresses: []string{"10.0.0.2", "fd00::2"}, NodeName: &localNode, Conditions: discoveryv1.EndpointConditions{Ready: &notReady, Terminating: &terminating}},
+				{Addresses: []string{"10.0.0.3"}, NodeName: &remoteNode, Conditions: discoveryv1.EndpointConditions{Ready: &ready}},
 			},
 		},
 		{
@@ -1535,6 +1536,9 @@ func TestServiceEndpointCandidatesTerminatingFallback(t *testing.T) {
 
 	if got := endpointBackends(serviceEndpointCandidates(endpointSlices, servicePort, "10.96.0.10")); !slices.Equal(got, []string{"10.0.0.3:8080"}) {
 		t.Fatalf("backends with a ready endpoint = %v, want ready endpoint only", got)
+	}
+	if got := serviceEndpointBackendsOnNode(endpointSlices, servicePort, "10.96.0.10", localNode); !slices.Equal(got, []string{"10.0.0.2:8080"}) {
+		t.Fatalf("local backends with only a remote ready endpoint = %v, want local serving and terminating fallback", got)
 	}
 
 	endpointSlices[0].Endpoints[1].Conditions.Ready = &notReady

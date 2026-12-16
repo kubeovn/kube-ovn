@@ -107,10 +107,12 @@ func TestServiceTerminatingBackendsRemainRoutable(t *testing.T) {
 			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
 			internal, err = nb.GetLoadBalancer(internalName, false)
 			require.NoError(t, err)
-			require.Empty(t, internal.Vips["10.96.0.10:80"])
+			backends, ok := internal.Vips["10.96.0.10:80"]
+			require.True(t, ok, "VIP must remain present to reject traffic without eligible backends")
+			require.Empty(t, backends)
 			nodePort, err = nb.GetLoadBalancer(nodePortName, false)
 			require.NoError(t, err)
-			require.Empty(t, nodePort.Vips["192.0.2.10:30080"])
+			require.NotContains(t, nodePort.Vips, "192.0.2.10:30080")
 		})
 	}
 }
