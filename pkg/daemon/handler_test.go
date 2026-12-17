@@ -522,7 +522,7 @@ func TestHandleWatchInterfaceReturnsWhenOVNInstallationIsRemoved(t *testing.T) {
 
 func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
-	provider := cniEventProvider{}
+	provider := &cniEventProvider{interfaces: []vswitch.Interface{{Name: "host-eth0"}}}
 	handler.Controller.vswitchTables = provider
 	handler.Config.VswitchTables = provider
 
@@ -540,13 +540,17 @@ func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		handler.Controller.interfaceWatchMutex.Lock()
-		watching := len(handler.Controller.interfaceInstallWatchers) != 0
+		watching := len(handler.Controller.interfaceStateWatchers["host-eth0"]) != 0
 		handler.Controller.interfaceWatchMutex.Unlock()
 		if watching {
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
+	provider.interfaces = []vswitch.Interface{{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}}
 	handler.Controller.notifyCNIInterfaceInstalled("host-eth0")
 	select {
 	case <-done:
@@ -554,6 +558,44 @@ func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
 		t.Fatal("interface wait request did not return")
 	}
 	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
+func TestHandleWaitInterfaceInstalledReturnsGoneWhenOVNInterfaceIsRemoved(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	provider := cniEventProvider{interfaces: []vswitch.Interface{{
+		Name: "host-eth0",
+	}}}
+	handler.Controller.vswitchTables = provider
+	handler.Config.VswitchTables = provider
+
+	body, err := json.Marshal(request.InterfaceWatchRequest{InterfaceName: "host-eth0"})
+	require.NoError(t, err)
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/v1/wait-interface-installed", bytes.NewReader(body))
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		createHandler(handler).ServeHTTP(response, httpRequest)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		handler.Controller.interfaceWatchMutex.Lock()
+		watching := len(handler.Controller.interfaceStateWatchers["host-eth0"]) != 0
+		handler.Controller.interfaceWatchMutex.Unlock()
+		if watching {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	handler.Controller.notifyCNIInterfaceRemoved("host-eth0")
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("interface wait request did not return after removal")
+	}
+	require.Equal(t, http.StatusGone, response.Code)
 }
 
 func TestHandleHealth(t *testing.T) {

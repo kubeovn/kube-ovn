@@ -1020,14 +1020,18 @@ func (csh cniServerHandler) handleWaitInterfaceInstalled(req *restful.Request, r
 		return
 	}
 
-	installed, stop, err := csh.Controller.waitCNIInterfaceInstalled(watchRequest.InterfaceName)
+	installed, stop, err := csh.Controller.watchCNIInterfaceState(watchRequest.InterfaceName)
 	if err != nil {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
 	}
 	defer stop()
 	select {
-	case <-installed:
+	case installed := <-installed:
+		if !installed {
+			_ = resp.WriteHeaderAndEntity(http.StatusGone, request.CniResponse{Err: request.ErrCNIInterfaceRemoved.Error()})
+			return
+		}
 		resp.WriteHeader(http.StatusNoContent)
 	case <-req.Request.Context().Done():
 		resp.WriteHeader(http.StatusNoContent)

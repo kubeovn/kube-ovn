@@ -77,6 +77,7 @@ type Controller struct {
 	interfaceWatchMutex      sync.Mutex
 	interfaceInstallWatchers map[string]map[chan struct{}]struct{}
 	interfaceRemoveWatchers  map[string]map[chan struct{}]struct{}
+	interfaceStateWatchers   map[string]map[chan bool]struct{}
 
 	nodesLister     listerv1.NodeLister
 	nodesSynced     cache.InformerSynced
@@ -169,6 +170,7 @@ func NewController(config *Configuration,
 
 		interfaceInstallWatchers: make(map[string]map[chan struct{}]struct{}),
 		interfaceRemoveWatchers:  make(map[string]map[chan struct{}]struct{}),
+		interfaceStateWatchers:   make(map[string]map[chan bool]struct{}),
 
 		nodesLister:     nodeInformer.Lister(),
 		nodesSynced:     nodeInformer.Informer().HasSynced,
@@ -974,18 +976,68 @@ func (c *Controller) watchCNIInterfaceRemoved(name string) (<-chan struct{}, fun
 }
 
 func (c *Controller) isCNIInterfaceInstalled(name string) (bool, error) {
+	_, installed, err := c.cniInterfaceState(name)
+	return installed, err
+}
+
+func (c *Controller) cniInterfaceState(name string) (present, installed bool, err error) {
 	if c.vswitchTables == nil {
-		return false, errors.New("OVS table provider is not configured")
+		return false, false, errors.New("OVS table provider is not configured")
 	}
 	var interfaces []vswitch.Interface
 	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(context.Background(), func(iface *vswitch.Interface) bool {
 		return iface.Name == name
 	}, &interfaces); err != nil {
-		return false, fmt.Errorf("read OVS interface %s from cache: %w", name, err)
+		return false, false, fmt.Errorf("read OVS interface %s from cache: %w", name, err)
 	}
-	return slices.ContainsFunc(interfaces, func(iface vswitch.Interface) bool {
+	installed = slices.ContainsFunc(interfaces, func(iface vswitch.Interface) bool {
 		return cniInterfaceInstalled(&iface)
-	}), nil
+	})
+	return len(interfaces) != 0, installed, nil
+}
+
+func (c *Controller) watchCNIInterfaceState(name string) (<-chan bool, func(), error) {
+	ch := make(chan bool, 1)
+
+	c.interfaceWatchMutex.Lock()
+	defer c.interfaceWatchMutex.Unlock()
+
+	present, installed, err := c.cniInterfaceState(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if installed {
+		ch <- true
+		close(ch)
+		return ch, func() {}, nil
+	}
+	if !present {
+		ch <- false
+		close(ch)
+		return ch, func() {}, nil
+	}
+	if c.interfaceStateWatchers == nil {
+		c.interfaceStateWatchers = make(map[string]map[chan bool]struct{})
+	}
+	watchers := c.interfaceStateWatchers[name]
+	if watchers == nil {
+		watchers = make(map[chan bool]struct{})
+		c.interfaceStateWatchers[name] = watchers
+	}
+	watchers[ch] = struct{}{}
+
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			c.interfaceWatchMutex.Lock()
+			defer c.interfaceWatchMutex.Unlock()
+			watchers := c.interfaceStateWatchers[name]
+			delete(watchers, ch)
+			if len(watchers) == 0 {
+				delete(c.interfaceStateWatchers, name)
+			}
+		})
+	}, nil
 }
 
 func (c *Controller) notifyCNIInterfaceInstalled(name string) {
@@ -998,14 +1050,29 @@ func (c *Controller) notifyCNIInterfaceRemoved(name string) {
 
 func (c *Controller) notifyCNIInterfaceWatchers(name string, installed bool) {
 	c.interfaceWatchMutex.Lock()
-	watchersByInterface := c.interfaceRemoveWatchers
-	if installed {
-		watchersByInterface = c.interfaceInstallWatchers
-	}
-	watchers := watchersByInterface[name]
-	delete(watchersByInterface, name)
-	for ch := range watchers {
+	stateWatchers := c.interfaceStateWatchers[name]
+	delete(c.interfaceStateWatchers, name)
+	for ch := range stateWatchers {
+		ch <- installed
 		close(ch)
+	}
+	if installed {
+		watchers := c.interfaceInstallWatchers[name]
+		delete(c.interfaceInstallWatchers, name)
+		for ch := range watchers {
+			close(ch)
+		}
+	} else {
+		for _, watchersByInterface := range []map[string]map[chan struct{}]struct{}{
+			c.interfaceInstallWatchers,
+			c.interfaceRemoveWatchers,
+		} {
+			watchers := watchersByInterface[name]
+			delete(watchersByInterface, name)
+			for ch := range watchers {
+				close(ch)
+			}
+		}
 	}
 	c.interfaceWatchMutex.Unlock()
 }
@@ -1031,11 +1098,11 @@ func (c *Controller) monitorCNIInterfaces() {
 				c.notifyCNIInterfaceInstalled(iface.Name)
 			}
 		},
-		UpdateFunc: func(_ string, _, newModel model.Model) {
+		UpdateFunc: func(_ string, oldModel, newModel model.Model) {
 			if iface, ok := newModel.(*vswitch.Interface); ok {
 				if cniInterfaceInstalled(iface) {
 					c.notifyCNIInterfaceInstalled(iface.Name)
-				} else {
+				} else if oldIface, ok := oldModel.(*vswitch.Interface); ok && cniInterfaceInstalled(oldIface) {
 					c.notifyCNIInterfaceRemoved(iface.Name)
 				}
 			}
