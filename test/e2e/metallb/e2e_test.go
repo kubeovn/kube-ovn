@@ -737,8 +737,8 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		framework.ExpectNoError(err)
 		for _, vip := range localport.vipAddresses() {
 			waitUnderlayServiceFlowOnAnyNode(nodeNames, providerNetworkName, vip, 80, 30*time.Second)
-			checkReachable(f, containerID, clientIPv4, clientIPv6, vip, "80", clusterName, true, false)
 		}
+		localport.waitReachable()
 	})
 
 	framework.ConformanceIt("should support MetalLB underlay service lifecycle", func() {

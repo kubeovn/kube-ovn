@@ -2,6 +2,7 @@ package kubevirt
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"strings"
 	"time"
@@ -103,16 +104,36 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		if node.Labels[util.ExternalLBReadyLabel(localportInterface)] != "true" {
 			return false, nil
 		}
-		output, err := exec("ip", "-o", "addr", "show", "dev", localportInterface)
+		output, err := exec("ip", "-j", "address", "show", "dev", localportInterface)
 		if err != nil {
 			return false, nil
 		}
-		if t.f.IsIPv6() {
-			addresses := strings.Split(output, "\n")
-			if len(addresses) != 1 || !strings.Contains(addresses[0], "inet6 fe80:") || !strings.Contains(addresses[0], "scope link") {
-				return false, nil
+		var links []struct {
+			Addresses []struct {
+				Family    string `json:"family"`
+				Local     string `json:"local"`
+				PrefixLen int    `json:"prefixlen"`
+				Scope     string `json:"scope"`
+			} `json:"addr_info"`
+		}
+		if err := json.Unmarshal([]byte(output), &links); err != nil {
+			return false, nil
+		}
+		addressCount := 0
+		for _, link := range links {
+			for _, address := range link.Addresses {
+				addressCount++
+				if !t.f.IsIPv6() || address.Family != "inet6" || address.Scope != "link" ||
+					address.PrefixLen != 64 || !strings.HasPrefix(address.Local, "fe80:") {
+					return false, nil
+				}
 			}
-		} else if output != "" {
+		}
+		expectedAddresses := 0
+		if t.f.IsIPv6() {
+			expectedAddresses = 1
+		}
+		if addressCount != expectedAddresses {
 			return false, nil
 		}
 		settings := map[string]string{}
@@ -320,4 +341,16 @@ func (t *localportTestEnvironment) checkProviderExclusion(nodeName string) {
 	}()
 	t.waitInterfaceRemoved(nodeName)
 	t.checkTraffic()
+}
+
+func (t *localportTestEnvironment) waitReachable() {
+	ginkgo.GinkgoHelper()
+	for _, vip := range t.vipAddresses() {
+		address := net.JoinHostPort(vip, "80")
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			_, _, err := docker.Exec(t.containerID, nil, "curl", "-q", "-s", "-g", "--connect-timeout", "2", "--max-time", "2", address+"/hostname")
+			return err == nil, nil
+		}, "health probe should be reachable for "+vip)
+		checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
+	}
 }
