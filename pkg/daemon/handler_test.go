@@ -522,7 +522,7 @@ func TestHandleWatchInterfaceReturnsWhenOVNInstallationIsRemoved(t *testing.T) {
 
 func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
-	provider := &cniEventProvider{interfaces: []vswitch.Interface{{Name: "host-eth0"}}}
+	provider := &cniEventProvider{}
 	handler.Controller.vswitchTables = provider
 	handler.Config.VswitchTables = provider
 
@@ -562,9 +562,7 @@ func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
 
 func TestHandleWaitInterfaceInstalledReturnsGoneWhenOVNInterfaceIsRemoved(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
-	provider := cniEventProvider{interfaces: []vswitch.Interface{{
-		Name: "host-eth0",
-	}}}
+	provider := cniEventProvider{}
 	handler.Controller.vswitchTables = provider
 	handler.Config.VswitchTables = provider
 

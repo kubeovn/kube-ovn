@@ -1002,17 +1002,12 @@ func (c *Controller) watchCNIInterfaceState(name string) (<-chan bool, func(), e
 	c.interfaceWatchMutex.Lock()
 	defer c.interfaceWatchMutex.Unlock()
 
-	present, installed, err := c.cniInterfaceState(name)
+	_, installed, err := c.cniInterfaceState(name)
 	if err != nil {
 		return nil, nil, err
 	}
 	if installed {
 		ch <- true
-		close(ch)
-		return ch, func() {}, nil
-	}
-	if !present {
-		ch <- false
 		close(ch)
 		return ch, func() {}, nil
 	}
