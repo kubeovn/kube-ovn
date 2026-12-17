@@ -2781,6 +2781,15 @@ false
 			<td>Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.</td>
 		</tr>
 		<tr>
+			<td>networking.tlsCurvePreferences</td>
+			<td>list</td>
+			<td><pre lang="json">
+[]
+</pre>
+</td>
+			<td>TLS key exchange group names. Set this to a single value to require one group, for example X25519MLKEM768.</td>
+		</tr>
+		<tr>
 			<td>networking.tlsMaxVersion</td>
 			<td>string</td>
 			<td><pre lang="json">

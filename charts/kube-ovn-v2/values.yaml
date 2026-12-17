@@ -148,6 +148,9 @@ networking:
   # -- Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.
   # @section -- Network parameters of the CNI
   tlsCipherSuites: []
+  # -- TLS key exchange group names. Set this to a single value to require one group, for example X25519MLKEM768.
+  # @section -- Network parameters of the CNI
+  tlsCurvePreferences: []
   # -- How often kube-ovn-controller checks kube-ovn-tls for renewal. Set to 0 to disable.
   # @section -- Network parameters of the CNI
   kubeOvnTlsRotationInterval: "8760h"

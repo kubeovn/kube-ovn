@@ -50,6 +50,8 @@ ADD patches/ovsdb-raft-delay-join-completion.patch $SRC_DIR
 ADD patches/increase-the-default-probe-to-60s.patch $SRC_DIR
 ADD patches/update-ovs-sandbox-for-docker-run.patch $SRC_DIR
 ADD patches/ovs-monitor-ipsec-owned-runtime.patch $SRC_DIR
+ADD patches/ovs-support-tls-groups.patch $SRC_DIR
+ADD patches/ovn-support-tls-groups.patch $SRC_DIR
 ADD patches/modify-src-route-priority.patch $SRC_DIR
 ADD patches/ovn-northd-skip-conntrack.patch $SRC_DIR
 ADD patches/ovn-northd-dnat-lsp.patch $SRC_DIR
@@ -94,6 +96,8 @@ RUN cd /usr/src/ && \
     git apply --unidiff-zero $SRC_DIR/update-ovs-sandbox-for-docker-run.patch && \
     # scope IPsec connections and acknowledge configuration in the packaged monitor
     git apply $SRC_DIR/ovs-monitor-ipsec-owned-runtime.patch && \
+    # expose OpenSSL key exchange group selection to OVS/OVN daemons
+    git apply $SRC_DIR/ovs-support-tls-groups.patch && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
@@ -123,6 +127,8 @@ RUN cd /usr/src/ && git clone -b branch-26.03 --depth=1 https://github.com/ovn-o
     git apply --unidiff-zero $SRC_DIR/northd-bcast-arp-nd-req-flood-default-false.patch && \
     # retain marked IPsec output protection through IKE and SB transitions
     git apply $SRC_DIR/ovn-controller-propagate-ipsec-protection.patch && \
+    # expose OpenSSL key exchange group selection through ovn-ctl
+    git apply $SRC_DIR/ovn-support-tls-groups.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 

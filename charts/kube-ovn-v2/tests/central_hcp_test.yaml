@@ -102,6 +102,18 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
 
+  - it: renders a fixed TLS key exchange group
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - 10.0.0.1
+      networking.tlsCurvePreferences:
+        - X25519MLKEM768
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519MLKEM768
+
   - it: preserves user node affinity for HCP ovn-central
     template: central/central-deployment.yaml
     set:
