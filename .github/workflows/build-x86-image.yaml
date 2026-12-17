@@ -3900,6 +3900,7 @@ jobs:
           TLS_MIN_VERSION: "${{ matrix.ssl == 'true' && 'TLS12' || '' }}"
           TLS_MAX_VERSION: "${{ matrix.ssl == 'true' && 'TLS13' || '' }}"
           TLS_CIPHER_SUITES: "${{ matrix.ssl == 'true' && 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_AES_256_GCM_SHA384' || '' }}"
+          TLS_CURVE_PREFERENCES: "${{ matrix.ssl == 'true' && 'X25519MLKEM768,X25519' || '' }}"
         run: make kind-install-chart
 
       - name: Run E2E
