@@ -724,7 +724,12 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		localport.checkRecovery(newVIPNode)
 		localport.checkProviderExclusion(vipNode)
 
-		ginkgo.By("Restoring the legacy mode and removing the local interfaces")
+		ginkgo.By("Restoring the legacy advertisement before removing the local interfaces")
+		env.l2Advertisement.Spec = legacyAdvertisement.Spec
+		_, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
+		framework.ExpectNoError(err)
+
+		ginkgo.By("Clearing the localport mode")
 		modified = env.subnet.DeepCopy()
 		modified.Spec.ExternalLBInterface = ""
 		_ = subnetClient.PatchSync(env.subnet, modified)
@@ -732,9 +737,6 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 			localport.waitInterfaceRemoved(nodeName)
 		}
 		localport.checkLogicalPort(subnetName, false)
-		env.l2Advertisement.Spec = legacyAdvertisement.Spec
-		_, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
-		framework.ExpectNoError(err)
 		for _, vip := range localport.vipAddresses() {
 			waitUnderlayServiceFlowOnAllNodes(nodeNames, providerNetworkName, vip, 80, 2*time.Minute)
 		}
