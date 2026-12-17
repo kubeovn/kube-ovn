@@ -8,7 +8,8 @@ IMAGE_PULL_POLICY="IfNotPresent"
 addresses=$(kubectl get no -lkube-ovn/role=master --no-headers -o wide | awk '{print $6}' | tr \\n ',' | sed 's/,$//')
 count=$(kubectl get no -lkube-ovn/role=master --no-headers | wc -l)
 OVN_LEADER_PROBE_INTERVAL=${OVN_LEADER_PROBE_INTERVAL:-5}
-TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-}
+ENABLE_SSL=${ENABLE_SSL:-false}
+TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-X25519MLKEM768}
 
 cat <<EOF > ovn-ic-server.yaml
 ---
@@ -94,7 +95,7 @@ spec:
                 - SYS_NICE
           env:
             - name: ENABLE_SSL
-              value: "false"
+              value: "$ENABLE_SSL"
             - name: TLS_CURVE_PREFERENCES
               value: "$TLS_CURVE_PREFERENCES"
             - name: TS_NUM
