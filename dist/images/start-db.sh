@@ -55,12 +55,17 @@ if [[ $ENABLE_BIND_LOCAL_IP == "true" ]]; then
     DB_ADDRESSES="$POD_IPS"
 fi
 
+. /kube-ovn/ovn-db-ssl-options.sh
+
 SSL_OPTIONS=
 if [ "$ENABLE_SSL" != "false" ]; then
+    ssl_group_option=$(ovn_db_ssl_group_option) || exit 1
     SSL_OPTIONS="-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert"
+    if [[ -n "$ssl_group_option" ]]; then
+        SSL_OPTIONS+=" $ssl_group_option"
+    fi
 fi
 
-. /kube-ovn/ovn-db-ssl-options.sh
 . /usr/share/openvswitch/scripts/ovs-lib || exit 1
 
 function random_str {

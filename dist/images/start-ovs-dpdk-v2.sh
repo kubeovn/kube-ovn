@@ -4,8 +4,7 @@ set -euo pipefail
 OVN_REMOTE_PROBE_INTERVAL=${OVN_REMOTE_PROBE_INTERVAL:-10000}
 OVN_REMOTE_OPENFLOW_INTERVAL=${OVN_REMOTE_OPENFLOW_INTERVAL:-180}
 ENABLE_SSL=${ENABLE_SSL:-false}
-TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-}
-TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES//,/:}
+. /kube-ovn/ovn-db-ssl-options.sh
 OVN_SB_ADDR=${OVN_SB_ADDR:-}
 
 echo "OVN_REMOTE_PROBE_INTERVAL is set to $OVN_REMOTE_PROBE_INTERVAL"
@@ -204,8 +203,9 @@ ovs-vsctl set open . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
 # Start ovn-controller
 if [[ "$ENABLE_SSL" == "true" ]]; then
   ovn_controller_ssl_groups=()
-  if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
-    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$TLS_CURVE_PREFERENCES")
+  ssl_groups=$(ovn_db_ssl_groups) || exit 1
+  if [[ -n "$ssl_groups" ]]; then
+    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$ssl_groups")
   fi
   ovn-ctl --ovn-controller-ssl-key=/var/run/tls/key --ovn-controller-ssl-cert=/var/run/tls/cert --ovn-controller-ssl-ca-cert=/var/run/tls/cacert "${ovn_controller_ssl_groups[@]}" restart_controller
   bash /kube-ovn/kube-ovn-tls-reload.sh ovs &

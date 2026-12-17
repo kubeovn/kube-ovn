@@ -16,6 +16,11 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --tls-curve-preferences=X25519MLKEM768
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TLS_CURVE_PREFERENCES
+            value: X25519MLKEM768
 
   - it: preserves controller replica override outside dataPlaneOnly
     set:

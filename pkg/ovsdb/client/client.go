@@ -185,6 +185,11 @@ func NewOvsDbClient(
 }
 
 func newKubeOVNTLSConfig() (*tls.Config, error) {
+	curvePreferences, err := tlsCurvePreferencesFromEnv()
+	if err != nil {
+		return nil, err
+	}
+
 	caCert, err := os.ReadFile(util.SslCACert)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read ca cert: %w", err)
@@ -202,5 +207,22 @@ func newKubeOVNTLSConfig() (*tls.Config, error) {
 		},
 		RootCAs:            certPool,
 		InsecureSkipVerify: true, // #nosec G402
+		CurvePreferences:   curvePreferences,
 	}, nil
+}
+
+func tlsCurvePreferencesFromEnv() ([]tls.CurveID, error) {
+	value := strings.TrimSpace(os.Getenv("TLS_CURVE_PREFERENCES"))
+	if value == "" {
+		return nil, nil
+	}
+
+	names := strings.Split(value, ",")
+	for i := range names {
+		names[i] = strings.TrimSpace(names[i])
+		if names[i] == "" {
+			return nil, fmt.Errorf("TLS_CURVE_PREFERENCES contains an empty value")
+		}
+	}
+	return util.CurvePreferencesFromNames(names)
 }

@@ -9038,6 +9038,8 @@ spec:
               value: "$ENABLE_OVN_IPSEC"
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -9203,6 +9205,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -9774,6 +9778,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
               value: "$KUBE_OVN_TLS_ROTATION_INTERVAL"
             - name: POD_SERVICE_ACCOUNT
@@ -10004,6 +10010,8 @@ ${CNI_SERVER_CAPABILITIES}
         env:
           - name: ENABLE_SSL
             value: "$ENABLE_SSL"
+          - name: TLS_CURVE_PREFERENCES
+            value: "$TLS_CURVE_PREFERENCES"
           - name: POD_IP
             valueFrom:
               fieldRef:
@@ -10239,6 +10247,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -10450,6 +10460,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -10622,6 +10634,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:

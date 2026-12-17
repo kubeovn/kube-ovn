@@ -68,7 +68,7 @@ esac
                                     capture_output=True, text=True, timeout=10)
             return result, log.read_text()
 
-    def run_start(self, addresses, ssl=False, databases=None):
+    def run_start(self, addresses, ssl=False, databases=None, extra_env=None):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -133,10 +133,20 @@ esac
                        OVN_LEADER_PROBE_INTERVAL="5", ENABLE_SSL=str(ssl).lower(),
                        DEBUG_WRAPPER="valgrind",
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
+            env.update(extra_env or {})
             result = subprocess.run(["bash", str(startup)], env=env,
                                     capture_output=True, text=True, timeout=10)
             after = {p.name: p.read_text() for p in db_dir.iterdir()}
             return result, log.read_text(), after
+
+    def test_tls_groups_are_forwarded_to_servers_and_clients(self):
+        result, commands, _ = self.run_start("", ssl=True,
+                                             extra_env={"TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--ovn-nb-db-ssl-groups=X25519:X25519MLKEM768", commands)
+        self.assertIn("--ovn-sb-db-ssl-groups=X25519:X25519MLKEM768", commands)
+        self.assertIn("--ovn-northd-ssl-groups=X25519:X25519MLKEM768", commands)
+        self.assertIn("--ssl-groups=X25519:X25519MLKEM768", commands)
 
     def test_new_single_instance_uses_standalone(self):
         for address in ("", "192.0.2.1", "fd00::1", "ovn-central-0.ovn-central.hcp.svc"):
