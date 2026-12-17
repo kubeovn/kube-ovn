@@ -11,6 +11,22 @@ templates:
   - ovs-ovn/ovs-ovn-dpdk-daemonset.yaml
   - hooks/upgrade-ovs-ovn.yaml
 tests:
+  - it: renders the fixed default TLS settings
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - 10.0.0.1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-max-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519MLKEM768
+
   - it: renders ovn-central as a PVC-backed StatefulSet in the HCP namespace
     template: central/central-deployment.yaml
     set:

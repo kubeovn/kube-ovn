@@ -2,6 +2,21 @@ suite: Kube-OVN controller data plane deployment
 templates:
   - controller-deploy.yaml
 tests:
+  - it: renders the fixed default TLS settings
+    set:
+      installMode: full
+      MASTER_NODES: "10.0.0.1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-max-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519MLKEM768
+
   - it: preserves controller replica override outside dataPlaneOnly
     set:
       installMode: full

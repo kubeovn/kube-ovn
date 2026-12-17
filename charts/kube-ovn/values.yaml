@@ -55,13 +55,14 @@ networking:
   NET_STACK: ipv4
   ENABLE_SSL: false
   # Minimum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints.
-  TLS_MIN_VERSION: ""
+  TLS_MIN_VERSION: TLS13
   # Maximum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints.
-  TLS_MAX_VERSION: ""
+  TLS_MAX_VERSION: TLS13
   # Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.
   TLS_CIPHER_SUITES: []
   # TLS key exchange group names. Set this to a single value to require one group, for example X25519MLKEM768.
-  TLS_CURVE_PREFERENCES: []
+  TLS_CURVE_PREFERENCES:
+    - X25519MLKEM768
   KUBE_OVN_TLS_ROTATION_INTERVAL: "8760h"
   # network type could be geneve or vlan
   NETWORK_TYPE: geneve
