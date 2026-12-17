@@ -251,7 +251,8 @@ func (r *runtimeManager) runPair(ctx context.Context) error {
 		"--connection-owner-boot-id="+session.BootID,
 		"--connection-owner-lease="+session.Lease, "--connection-intent="+session.intentPath(r.store),
 		"--connection-owner-mark="+strconv.FormatUint(uint64(session.Mark), 10),
-		"--connection-owner-reqid="+strconv.FormatUint(uint64(session.Reqid), 10))
+		"--connection-owner-reqid="+strconv.FormatUint(uint64(session.Reqid), 10),
+		"--connection-owner-reqid-span="+strconv.FormatUint(uint64(session.ReqidSpan), 10))
 	if err != nil {
 		return err
 	}

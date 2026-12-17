@@ -16,17 +16,45 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/fileutil"
 )
 
+// protectionReqidSpan is the number of reqids a lease reserves. strongSwan
+// maps a kernel ACQUIRE to the first trap with the same reqid, and a fixed
+// reqid is only sound when each CHILD_SA configuration is instantiated once.
+// Every owned connection therefore gets its own reqid inside the range: the
+// in connection base+2n, the out connection base+2n+1.
+const protectionReqidSpan = 1 << 16
+
 // protectionReservation is an exclusive node-local mark/reqid lease. It is
 // not an SA ownership ledger: an SA using these values alone is not deletable.
+// Reqid is the base of the range [Reqid, Reqid+span). A lease written before
+// ranges has ReqidSpan 0 and owns only Reqid itself.
 type protectionReservation struct {
-	Version  int    `json:"version"`
-	NodeUID  string `json:"nodeUID"`
-	Lease    string `json:"lease"`
-	Mark     uint32 `json:"mark"`
-	Reqid    uint32 `json:"reqid"`
-	Required bool   `json:"required,omitzero"`
-	Released bool   `json:"released,omitzero"`
-	Indexes  [2]int `json:"indexes"`
+	Version   int    `json:"version"`
+	NodeUID   string `json:"nodeUID"`
+	Lease     string `json:"lease"`
+	Mark      uint32 `json:"mark"`
+	Reqid     uint32 `json:"reqid"`
+	ReqidSpan uint32 `json:"reqidSpan,omitzero"`
+	Required  bool   `json:"required,omitzero"`
+	Released  bool   `json:"released,omitzero"`
+	Indexes   [2]int `json:"indexes"`
+}
+
+func (r protectionReservation) span() uint32 {
+	if r.ReqidSpan == 0 {
+		return 1
+	}
+	return r.ReqidSpan
+}
+
+// ownsReqid reports whether a kernel reqid belongs to this lease's range.
+func (r protectionReservation) ownsReqid(reqid int) bool {
+	return int64(reqid) >= int64(r.Reqid) && int64(reqid) < int64(r.Reqid)+int64(r.span())
+}
+
+// validRange accepts the legacy single-reqid lease and the current range, and
+// never a range that leaves the 31-bit reqid space.
+func (r protectionReservation) validRange() bool {
+	return (r.ReqidSpan == 0 || r.ReqidSpan == protectionReqidSpan) && uint64(r.Reqid)+uint64(r.span()) <= 1<<31
 }
 
 type protectionOwner struct {
@@ -47,7 +75,7 @@ func (s store) loadProtection(nodeUID string) (*protectionReservation, error) {
 	if err := json.Unmarshal(data, &reservation); err != nil {
 		return nil, err
 	}
-	if reservation.Version != 1 || reservation.NodeUID == "" || reservation.NodeUID != nodeUID || reservation.Lease == "" || reservation.Mark == 0 || reservation.Reqid == 0 || reservation.Reqid > 1<<31-1 || reservation.Required && reservation.Released {
+	if reservation.Version != 1 || reservation.NodeUID == "" || reservation.NodeUID != nodeUID || reservation.Lease == "" || reservation.Mark == 0 || reservation.Reqid == 0 || !reservation.validRange() || reservation.Required && reservation.Released {
 		return nil, errors.New("IPsec protection reservation is invalid or belongs to a different Node UID")
 	}
 	for _, index := range reservation.Indexes {
@@ -69,6 +97,8 @@ func (p *protectionOwner) save() error {
 // prepareProtection requires the existing node owner lock. A fresh lease must
 // be disjoint from the kernel inventory before its intent is persisted. Other
 // privileged writers must not reuse a lease; they are outside the owner lock.
+// It never widens a legacy lease: only the enable path does, through
+// extendLegacyRange, so cleanup and disable keep working on a single reqid.
 func prepareProtection(s store, nodeUID string, kernel *netlink.Handle) (*protectionOwner, error) {
 	if nodeUID == "" || kernel == nil {
 		return nil, errors.New("IPsec protection requires a Node UID and kernel handle")
@@ -78,48 +108,108 @@ func prepareProtection(s store, nodeUID string, kernel *netlink.Handle) (*protec
 		return nil, err
 	}
 	p := &protectionOwner{store: s, kernel: kernel}
-	if reservation != nil {
+	if reservation != nil && !replacesReleasedLegacy(*reservation) {
 		p.reservation = *reservation
 		return p, nil
 	}
+	policies, states, err := inventoryXFRM(kernel)
+	if err != nil {
+		return nil, fmt.Errorf("inventory XFRM before protection reservation: %w", err)
+	}
+	fresh, err := newProtectionReservation(nodeUID, policies, states)
+	if err != nil {
+		return nil, err
+	}
+	p.reservation = fresh
+	if err := p.save(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// replacesReleasedLegacy reports a released lease written before reqid ranges.
+// Its guards and SAs are gone, so the next enable reserves a fresh range lease.
+func replacesReleasedLegacy(reservation protectionReservation) bool {
+	return reservation.ReqidSpan == 0 && reservation.Released && !reservation.Required
+}
+
+// newProtectionReservation draws a mark and a reqid range that are free in the
+// kernel inventory. The caller persists the result.
+func newProtectionReservation(nodeUID string, policies []netlink.XfrmPolicy, states []netlink.XfrmState) (protectionReservation, error) {
+	for range 64 {
+		var data [8]byte
+		if _, err := rand.Read(data[:]); err != nil {
+			return protectionReservation{}, err
+		}
+		mark := binary.BigEndian.Uint32(data[:4])
+		// Base in [1, 2^31-span]: the whole range stays inside 31 bits.
+		reqid := 1 + binary.BigEndian.Uint32(data[4:])%(1<<31-protectionReqidSpan)
+		if !protectionAvailable(mark, reqid, protectionReqidSpan, policies, states) {
+			continue
+		}
+		return protectionReservation{Version: 1, NodeUID: nodeUID, Lease: rand.Text(), Mark: mark, Reqid: reqid, ReqidSpan: protectionReqidSpan}, nil
+	}
+	return protectionReservation{}, errors.New("cannot reserve IPsec protection without conflicting with existing XFRM resources")
+}
+
+func inventoryXFRM(kernel *netlink.Handle) ([]netlink.XfrmPolicy, []netlink.XfrmState, error) {
 	policies, err := kernel.XfrmPolicyList(netlink.FAMILY_ALL)
 	if err != nil {
-		return nil, fmt.Errorf("inventory XFRM policies before protection reservation: %w", err)
+		return nil, nil, err
 	}
 	// State key material stays transient and is never logged or persisted.
 	states, err := kernel.XfrmStateList(netlink.FAMILY_ALL)
 	if err != nil {
-		return nil, fmt.Errorf("inventory XFRM state before protection reservation: %w", err)
+		return nil, nil, err
 	}
-	for range 64 {
-		var data [8]byte
-		if _, err := rand.Read(data[:]); err != nil {
-			return nil, err
-		}
-		mark := binary.BigEndian.Uint32(data[:4])
-		reqid := binary.BigEndian.Uint32(data[4:]) & (1<<31 - 1)
-		if !protectionAvailable(mark, reqid, policies, states) {
-			continue
-		}
-		p.reservation = protectionReservation{Version: 1, NodeUID: nodeUID, Lease: rand.Text(), Mark: mark, Reqid: reqid}
-		if err := p.save(); err != nil {
-			return nil, err
-		}
-		return p, nil
-	}
-	return nil, errors.New("cannot reserve IPsec protection without conflicting with existing XFRM resources")
+	return policies, states, nil
 }
 
-func protectionAvailable(mark, reqid uint32, policies []netlink.XfrmPolicy, states []netlink.XfrmState) bool {
-	if mark == 0 || reqid == 0 || reqid > 1<<31-1 {
-		return false
+// reqidRangeBusy reports whether a policy template or a state uses a reqid in
+// [base, base+span), other than allowed. Zero is never a reserved reqid.
+func reqidRangeBusy(base, span uint32, allowed int, policies []netlink.XfrmPolicy, states []netlink.XfrmState) bool {
+	busy := func(reqid int) bool {
+		return reqid != allowed && int64(reqid) >= int64(base) && int64(reqid) < int64(base)+int64(span)
 	}
 	for _, policy := range policies {
 		for _, template := range policy.Tmpls {
-			if template.Reqid == int(reqid) {
-				return false
+			if busy(template.Reqid) {
+				return true
 			}
 		}
+	}
+	for _, state := range states {
+		if busy(state.Reqid) {
+			return true
+		}
+	}
+	return false
+}
+
+// extendLegacyRange widens a lease written before reqid ranges. It runs only on
+// the enable path. The legacy connections still use the base reqid, so only the
+// rest of the new range must be free. A refused extension leaves the lease
+// unchanged: disabling IPsec still works on it, and the next enable replaces the
+// released lease with a fresh range. The Lease token is unchanged while the
+// lease is extended, so receipts stay valid.
+func (p *protectionOwner) extendLegacyRange(policies []netlink.XfrmPolicy, states []netlink.XfrmState) error {
+	base := p.reservation.Reqid
+	if uint64(base)+protectionReqidSpan > 1<<31 {
+		return errors.New("IPsec protection lease has no room for a reqid range: disable IPsec, then enable it again")
+	}
+	if reqidRangeBusy(base, protectionReqidSpan, int(base), policies, states) {
+		return errors.New("IPsec protection reqid range is busy: disable IPsec, then enable it again")
+	}
+	p.reservation.ReqidSpan = protectionReqidSpan
+	return p.save()
+}
+
+// protectionAvailable requires the whole range [base, base+span) to be free.
+func protectionAvailable(mark, base, span uint32, policies []netlink.XfrmPolicy, states []netlink.XfrmState) bool {
+	if mark == 0 || base == 0 || span == 0 || uint64(base)+uint64(span) > 1<<31 || reqidRangeBusy(base, span, 0, policies, states) {
+		return false
+	}
+	for _, policy := range policies {
 		if policy.Mark != nil {
 			if mark&policy.Mark.Mask == policy.Mark.Value&policy.Mark.Mask {
 				return false
@@ -131,7 +221,7 @@ func protectionAvailable(mark, reqid uint32, policies []netlink.XfrmPolicy, stat
 		}
 	}
 	for _, state := range states {
-		if state.Reqid == int(reqid) || state.Mark != nil && mark&state.Mark.Mask == state.Mark.Value&state.Mark.Mask {
+		if state.Mark != nil && mark&state.Mark.Mask == state.Mark.Value&state.Mark.Mask {
 			return false
 		}
 		if state.OutputMark != nil {
