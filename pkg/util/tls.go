@@ -10,14 +10,32 @@ import (
 )
 
 var curveIDsByName = map[string]tls.CurveID{
-	tls.CurveP256.String():          tls.CurveP256,
-	tls.CurveP384.String():          tls.CurveP384,
-	tls.CurveP521.String():          tls.CurveP521,
+	"CurveP256":                     tls.CurveP256,
+	"P-256":                         tls.CurveP256,
+	"prime256v1":                    tls.CurveP256,
+	"secp256r1":                     tls.CurveP256,
+	"CurveP384":                     tls.CurveP384,
+	"P-384":                         tls.CurveP384,
+	"secp384r1":                     tls.CurveP384,
+	"CurveP521":                     tls.CurveP521,
+	"P-521":                         tls.CurveP521,
+	"secp521r1":                     tls.CurveP521,
 	tls.X25519.String():             tls.X25519,
 	tls.X25519MLKEM768.String():     tls.X25519MLKEM768,
 	tls.SecP256r1MLKEM768.String():  tls.SecP256r1MLKEM768,
 	tls.SecP384r1MLKEM1024.String(): tls.SecP384r1MLKEM1024,
 	tls.MLKEM1024.String():          tls.MLKEM1024,
+}
+
+var opensslCurveNames = map[tls.CurveID]string{
+	tls.CurveP256:          "P-256",
+	tls.CurveP384:          "P-384",
+	tls.CurveP521:          "P-521",
+	tls.X25519:             tls.X25519.String(),
+	tls.X25519MLKEM768:     tls.X25519MLKEM768.String(),
+	tls.SecP256r1MLKEM768:  tls.SecP256r1MLKEM768.String(),
+	tls.SecP384r1MLKEM1024: tls.SecP384r1MLKEM1024.String(),
+	tls.MLKEM1024:          tls.MLKEM1024.String(),
 }
 
 func CurveIDFromName(name string) (tls.CurveID, error) {
@@ -55,9 +73,11 @@ func CurveNamesFromString(value string) ([]string, error) {
 		if names[i] == "" {
 			return nil, errors.New("empty TLS key exchange group")
 		}
-		if _, err := CurveIDFromName(names[i]); err != nil {
+		curve, err := CurveIDFromName(names[i])
+		if err != nil {
 			return nil, err
 		}
+		names[i] = opensslCurveNames[curve]
 	}
 	return names, nil
 }

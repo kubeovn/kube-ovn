@@ -27,8 +27,9 @@ func TestTLSCurvePreferencesFromEnv(t *testing.T) {
 		{name: "unset"},
 		{name: "hybrid", value: "X25519MLKEM768", want: []tls.CurveID{tls.X25519MLKEM768}},
 		{name: "ordered list", value: "X25519, X25519MLKEM768", want: []tls.CurveID{tls.X25519, tls.X25519MLKEM768}},
+		{name: "OpenSSL NIST name", value: "P-256", want: []tls.CurveID{tls.CurveP256}},
 		{name: "empty item", value: "X25519,,X25519MLKEM768", wantErr: true},
-		{name: "unsupported", value: "P-256", wantErr: true},
+		{name: "unsupported", value: "not-a-group", wantErr: true},
 	}
 
 	for _, tt := range tests {
