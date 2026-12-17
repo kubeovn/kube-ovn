@@ -93,6 +93,19 @@ class DatabaseModeTest(unittest.TestCase):
                         shutdown = f"/ovn_ic_{component}_db.ctl exit"
                         self.assertLess(commands.index(shutdown), commands.index(f"start_ic_{component}_ovsdb"))
 
+    def test_clustered_startup_queries_use_all_tls_options(self):
+        result, commands, _ = self.run_start(
+            "192.0.2.2,192.0.2.3", ssl=True, component="nb", pod_ip="192.0.2.1",
+            previous_socket_ready=True,
+            extra_env={"TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768"},
+        )
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertIn(
+            "ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert "
+            "--ssl-groups=X25519:X25519MLKEM768 query ssl:[192.0.2.2]:6641",
+            commands,
+        )
+
     def test_ic_manager_waits_for_the_nb_socket(self):
         for socket_ready in (False, True):
             with self.subTest(socket_ready=socket_ready):

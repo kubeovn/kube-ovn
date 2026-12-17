@@ -41,7 +41,7 @@ function query_ic_leader {
     esac
     query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["leader"],"op":"select"}]'
     if [[ "$ENABLE_SSL" == "true" ]]; then
-        ovsdb-client $SSL_OPTIONS query "$(gen_conn_addr "$address" "$port")" "$query"
+        ovsdb-client "${SSL_OPTIONS[@]}" query "$(gen_conn_addr "$address" "$port")" "$query"
     else
         ovsdb-client query "$(gen_conn_addr "$address" "$port")" "$query"
     fi

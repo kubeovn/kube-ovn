@@ -92,6 +92,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," .Values.networking.tlsCurvePreferences }}"
             - name: POD_IP
               valueFrom:
                 fieldRef:
