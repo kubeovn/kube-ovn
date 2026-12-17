@@ -5,7 +5,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     helm.sh/resource-policy: keep
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: dnsnameresolvers.kubeovn.io
 spec:
   group: kubeovn.io
@@ -87,6 +87,7 @@ spec:
                             format: date-time
                             type: string
                           message:
+                            default: ""
                             description: |-
                               message is a human readable message indicating details about the transition.
                               This may be an empty string.
@@ -126,7 +127,6 @@ spec:
                             type: string
                         required:
                         - lastTransitionTime
-                        - message
                         - reason
                         - status
                         - type
