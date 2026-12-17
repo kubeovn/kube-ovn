@@ -1,11 +1,14 @@
 package cni
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/stretchr/testify/require"
@@ -96,14 +99,71 @@ func TestConfigureCustomPodRoutesReturnsUnreachableGateway(t *testing.T) {
 func TestGatewayCheckPreservesARPWithIngressDeny(t *testing.T) {
 	original := waitGatewayNetworkReady
 	t.Cleanup(func() { waitGatewayNetworkReady = original })
-	waitGatewayNetworkReady = func(_, _, _ string, preferARP, _ bool, maxRetry int, _ chan struct{}) error {
+	waitGatewayNetworkReady = func(_, _, _ string, preferARP, _ bool, maxRetry int, _ <-chan struct{}) error {
 		require.Equal(t, gatewayCheckMaxRetry, maxRetry)
 		if !preferARP {
 			return errors.New("ingress policy denies ICMP")
 		}
 		return nil
 	}
-	require.NoError(t, (executionHandler{}).checkGatewayReady("pod", "ns", gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true))
+	require.NoError(t, (executionHandler{}).checkGatewayReady(context.Background(), "host-eth0", nil, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true))
+}
+
+func TestCNIInterfaceMonitorCancelsWhenOVNPortIsRemoved(t *testing.T) {
+	var checks atomic.Int32
+	handler := executionHandler{isCNIInterfaceInstalled: func(string) (bool, error) {
+		return checks.Add(1) == 1, nil
+	}}
+	ctx, removed, stop := handler.watchCNIInterface("host-eth0")
+	require.NotNil(t, stop)
+	defer stop()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("address conflict detection context was not canceled")
+	}
+	select {
+	case <-removed:
+	default:
+		t.Fatal("interface removal was not reported")
+	}
+	require.Equal(t, int32(2), checks.Load())
+}
+
+func TestGatewayCheckDoesNotWaitForRemovedOVNInterface(t *testing.T) {
+	original := waitGatewayNetworkReady
+	t.Cleanup(func() { waitGatewayNetworkReady = original })
+
+	waitCalled := false
+	waitGatewayNetworkReady = func(_, _, _ string, _, _ bool, _ int, _ <-chan struct{}) error {
+		waitCalled = true
+		return nil
+	}
+	removed := make(chan struct{}, 1)
+	removed <- struct{}{}
+	err := (executionHandler{}).checkGatewayReady(context.Background(), "host-eth0", removed, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
+	require.ErrorContains(t, err, "logical switch port for OVS interface host-eth0 is no longer installed")
+	require.False(t, waitCalled)
+}
+
+func TestGatewayCheckPropagatesCanceledContext(t *testing.T) {
+	original := waitGatewayNetworkReady
+	t.Cleanup(func() { waitGatewayNetworkReady = original })
+
+	waitGatewayNetworkReady = func(_, _, _ string, _, _ bool, _ int, done <-chan struct{}) error {
+		select {
+		case <-done:
+			return errors.New("operation canceled")
+		default:
+			return errors.New("gateway check was called with an open cancellation channel")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := (executionHandler{}).checkGatewayReady(ctx, "host-eth0", nil, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
+	require.ErrorContains(t, err, "operation canceled")
 }
 
 type fakeReleaseVfNetNS struct {

@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -12,21 +13,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
-func ArpResolve(nic, dstIP string, timeout time.Duration, maxRetry int, done chan struct{}) (net.HardwareAddr, int, error) {
+func ArpResolve(nic, dstIP string, timeout time.Duration, maxRetry int, done <-chan struct{}) (net.HardwareAddr, int, error) {
 	target, err := netip.ParseAddr(dstIP)
 	if err != nil {
 		klog.Error(err)
 		return nil, 0, fmt.Errorf("failed to parse target address %s: %w", dstIP, err)
-	}
-
-	if done != nil {
-		defer func() {
-			select {
-			case done <- struct{}{}:
-			default:
-				// do nothing
-			}
-		}()
 	}
 
 	count := 1
@@ -103,6 +94,10 @@ func macEqual(a, b net.HardwareAddr) bool {
 // https://www.ietf.org/rfc/rfc5227.txt
 // returns MAC of the host if the ip address is in use
 func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr, error) {
+	return ArpDetectIPConflictWithContext(context.Background(), nic, ip, mac)
+}
+
+func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net.HardwareAddr) (net.HardwareAddr, error) {
 	const (
 		probeWait        = 1 * time.Second // initial random delay
 		probeNum         = 3               // number of probe packets
@@ -112,6 +107,10 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 		announceNum      = 2               // number of Announcement packets
 		announceInterval = 2 * time.Second // time between Announcement packets
 	)
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	tpa, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -139,7 +138,6 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 		klog.Error(err)
 		return nil, err
 	}
-	defer client.Close()
 
 	deadline := time.Now()
 	durations := make([]time.Duration, probeNum)
@@ -159,6 +157,10 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 	ch := make(chan net.HardwareAddr, 1)
 	wg.Go(func() {
 		for !time.Now().After(deadline) {
+			if err := ctx.Err(); err != nil {
+				readErr = err
+				return
+			}
 			if readErr = client.SetReadDeadline(deadline); readErr != nil {
 				klog.Error(readErr)
 				return
@@ -196,16 +198,33 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 			}
 		}
 	})
+	var closeOnce sync.Once
+	closeClient := func() {
+		closeOnce.Do(func() { _ = client.Close() })
+	}
+	defer func() {
+		closeClient()
+		wg.Wait()
+	}()
 
 	dstMac := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	for i := range probeNum {
-		time.Sleep(durations[i])
+		timer := time.NewTimer(durations[i])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 
 		select {
 		case mac := <-ch:
 			// the IPv4 address is in use by another host
 			return mac, nil
 		default:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		if err = client.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
@@ -218,7 +237,16 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 		}
 	}
 
-	wg.Wait()
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-waitDone:
+	}
 
 	if readErr != nil {
 		klog.Error(readErr)
@@ -230,7 +258,7 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 	// Announcement is identical to the ARP Probe described above,
 	// except that now the sender and target IP addresses are both
 	// set to the host's newly selected IPv4 address.
-	if err = AnnounceArpAddress(nic, ip, mac, announceNum, announceInterval); err != nil {
+	if err = announceArpAddress(ctx, nic, ip, mac, announceNum, announceInterval); err != nil {
 		klog.Error(err)
 		return nil, err
 	}
@@ -239,6 +267,13 @@ func ArpDetectIPConflict(nic, ip string, mac net.HardwareAddr) (net.HardwareAddr
 }
 
 func AnnounceArpAddress(nic, ip string, mac net.HardwareAddr, announceNum int, announceInterval time.Duration) error {
+	return announceArpAddress(context.Background(), nic, ip, mac, announceNum, announceInterval)
+}
+
+func announceArpAddress(ctx context.Context, nic, ip string, mac net.HardwareAddr, announceNum int, announceInterval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	klog.Infof("announce arp address nic %s, ip %s, with mac %v", nic, ip, mac)
 	netInterface, err := net.InterfaceByName(nic)
 	if err != nil {
@@ -267,6 +302,9 @@ func AnnounceArpAddress(nic, ip string, mac net.HardwareAddr, announceNum int, a
 
 	dstMac := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	for i := range announceNum {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		c := time.NewTimer(announceInterval)
 		if err = client.SetDeadline(time.Now().Add(announceInterval)); err != nil {
 			klog.Error(err)
@@ -280,7 +318,12 @@ func AnnounceArpAddress(nic, ip string, mac net.HardwareAddr, announceNum int, a
 			// the last one, no need to wait
 			c.Stop()
 		} else {
-			<-c.C
+			select {
+			case <-ctx.Done():
+				c.Stop()
+				return ctx.Err()
+			case <-c.C:
+			}
 		}
 	}
 

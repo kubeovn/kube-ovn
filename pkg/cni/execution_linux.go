@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -34,8 +36,9 @@ import (
 type (
 	executionConfig  struct{ EnableArpDetectIPConflict bool }
 	executionHandler struct {
-		Config    *executionConfig
-		ovsClient *ovs.VswitchClient
+		Config                  *executionConfig
+		ovsClient               *ovs.VswitchClient
+		isCNIInterfaceInstalled func(string) (bool, error)
 	}
 )
 
@@ -54,20 +57,114 @@ const (
 	gatewayCheckModePingNotConcerned
 	gatewayCheckModeArpingNotConcerned
 )
-const gatewayCheckMaxRetry = 200
 
-func (csh executionHandler) checkGatewayReady(_, _ string, gwCheckMode int, intr, ipAddr, gateway string, verbose bool) error {
+const (
+	gatewayCheckMaxRetry     = 200
+	cniInterfacePollInterval = 500 * time.Millisecond
+)
+
+func (csh executionHandler) checkGatewayReady(ctx context.Context, hostNicName string, removed <-chan struct{}, gwCheckMode int, intr, ipAddr, gateway string, verbose bool) error {
+	if err := removedCNIInterfaceError(hostNicName, removed); err != nil {
+		return err
+	}
 	if gwCheckMode == gatewayCheckModeArpingNotConcerned || gwCheckMode == gatewayCheckModePingNotConcerned {
 		_ = waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, 1, nil)
 		return nil
 	}
+
 	// Preserve the daemon's ARP-first check. ICMP can be denied by a network
 	// policy before the Pod sandbox is ready; ARP still confirms IPv4 routing.
 	// waitNetworkReady uses ICMP for IPv6 regardless of this preference.
-	return waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, gatewayCheckMaxRetry, nil)
+	err := waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, gatewayCheckMaxRetry, ctx.Done())
+	if err != nil {
+		select {
+		case <-removed:
+			return fmt.Errorf("logical switch port for OVS interface %s was removed while waiting for gateway %s: %w", hostNicName, gateway, err)
+		default:
+		}
+	}
+	return err
 }
 
-func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName, ifName, ipAddr, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, macAddr net.HardwareAddr, netns ns.NetNS, mtu, gwCheckMode int, u2oInterconnectionIP string, routedSubnet bool) ([]request.Route, error) {
+func removedCNIInterfaceError(hostNicName string, removed <-chan struct{}) error {
+	select {
+	case <-removed:
+		return fmt.Errorf("logical switch port for OVS interface %s is no longer installed", hostNicName)
+	default:
+		return nil
+	}
+}
+
+func (csh executionHandler) watchCNIInterface(hostNicName string) (ctx context.Context, removed <-chan struct{}, stop func()) {
+	if csh.ovsClient == nil && csh.isCNIInterfaceInstalled == nil {
+		return context.Background(), nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	installed, err := csh.cniInterfaceInstalled(hostNicName)
+	if err != nil {
+		klog.Errorf("failed to check OVN installation for OVS interface %s: %v", hostNicName, err)
+	}
+
+	removedCh := make(chan struct{}, 1)
+	removed = removedCh
+	if err == nil && !installed {
+		removedCh <- struct{}{}
+		cancel()
+		return ctx, removed, func() { cancel() }
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(cniInterfacePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			installed, err := csh.cniInterfaceInstalled(hostNicName)
+			if err != nil {
+				klog.Errorf("failed to check OVN installation for OVS interface %s: %v", hostNicName, err)
+				continue
+			}
+			if installed {
+				continue
+			}
+
+			select {
+			case removedCh <- struct{}{}:
+			default:
+			}
+			cancel()
+			return
+		}
+	})
+
+	stop = func() {
+		cancel()
+		wg.Wait()
+	}
+	return ctx, removed, stop
+}
+
+func (csh executionHandler) cniInterfaceInstalled(hostNicName string) (bool, error) {
+	if csh.isCNIInterfaceInstalled != nil {
+		return csh.isCNIInterfaceInstalled(hostNicName)
+	}
+	if csh.ovsClient == nil {
+		return false, errors.New("OVS client is not initialized")
+	}
+	iface, err := csh.ovsClient.CNIInterface(hostNicName)
+	if err != nil {
+		return false, err
+	}
+	return iface != nil && iface.ExternalIDs["ovn-installed"] == "true", nil
+}
+
+func (csh executionHandler) configureContainerNic(ctx context.Context, podName, podNamespace, hostNicName, nicName, ifName, ipAddr, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, macAddr net.HardwareAddr, netns ns.NetNS, mtu, gwCheckMode int, u2oInterconnectionIP string, routedSubnet bool, removed <-chan struct{}) ([]request.Route, error) {
 	containerLink, err := netlink.LinkByName(nicName)
 	if err != nil {
 		return nil, fmt.Errorf("can not find container nic %s: %w", nicName, err)
@@ -92,7 +189,7 @@ func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName
 			return err
 		}
 
-		if err = csh.configureLink(ifName, ipAddr, macAddr, mtu, detectIPv4Conflict, ipv6DAD, true, false); err != nil {
+		if err = csh.configureLink(ctx, ifName, ipAddr, macAddr, mtu, detectIPv4Conflict, ipv6DAD, true, false); err != nil {
 			klog.Error(err)
 			return err
 		}
@@ -198,12 +295,12 @@ func (csh executionHandler) configureContainerNic(podName, podNamespace, nicName
 			}
 
 			if u2oInterconnectionIP != "" {
-				if err = csh.checkGatewayReady(podName, podNamespace, gwCheckMode, ifName, ipAddr, u2oInterconnectionIP, true); err != nil {
+				if err = csh.checkGatewayReady(ctx, hostNicName, removed, gwCheckMode, ifName, ipAddr, u2oInterconnectionIP, true); err != nil {
 					klog.Error(err)
 					return err
 				}
 			}
-			if err = csh.checkGatewayReady(podName, podNamespace, gwCheckMode, ifName, ipAddr, gateway, true); err != nil {
+			if err = csh.checkGatewayReady(ctx, hostNicName, removed, gwCheckMode, ifName, ipAddr, gateway, true); err != nil {
 				klog.Error(err)
 				return err
 			}
@@ -316,7 +413,10 @@ func configureHostNic(nicName string) error {
 	return nil
 }
 
-func (csh executionHandler) configureLink(link, ip string, macAddr net.HardwareAddr, mtu int, detectIPv4Conflict, ipv6DAD, setUfoOff, ipv6LinkLocalOn bool) error {
+func (csh executionHandler) configureLink(ctx context.Context, link, ip string, macAddr net.HardwareAddr, mtu int, detectIPv4Conflict, ipv6DAD, setUfoOff, ipv6LinkLocalOn bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	nodeLink, err := netlink.LinkByName(link)
 	if err != nil {
 		klog.Error(err)
@@ -405,7 +505,7 @@ func (csh executionHandler) configureLink(link, ip string, macAddr net.HardwareA
 		if addr.IP.To4() != nil {
 			if detectIPv4Conflict {
 				ip := addr.IP.String()
-				mac, err := util.ArpDetectIPConflict(link, ip, macAddr)
+				mac, err := util.ArpDetectIPConflictWithContext(ctx, link, ip, macAddr)
 				if err != nil {
 					err = fmt.Errorf("failed to detect address conflict for %s on link %s: %w", ip, link, err)
 					klog.Error(err)
@@ -597,6 +697,15 @@ func (csh executionHandler) configureNic(podName, podNamespace, provider, netns,
 		}
 	}
 
+	ctx, removed, stop := csh.watchCNIInterface(hostNicName)
+	if stop != nil {
+		defer stop()
+	}
+	if err := removedCNIInterfaceError(hostNicName, removed); err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+
 	podNS, err := ns.GetNS(netns)
 	if err != nil {
 		err = fmt.Errorf("failed to open netns %q: %w", netns, err)
@@ -604,7 +713,7 @@ func (csh executionHandler) configureNic(podName, podNamespace, provider, netns,
 		return nil, err
 	}
 	defer podNS.Close()
-	finalRoutes, err := csh.configureContainerNic(podName, podNamespace, containerNicName, ifName, ip, gateway, isDefaultRoute, vmMigration, routes, macAddr, podNS, mtu, gwCheckMode, u2oInterconnectionIP, routedSubnet)
+	finalRoutes, err := csh.configureContainerNic(ctx, podName, podNamespace, hostNicName, containerNicName, ifName, ip, gateway, isDefaultRoute, vmMigration, routes, macAddr, podNS, mtu, gwCheckMode, u2oInterconnectionIP, routedSubnet, removed)
 	if err != nil {
 		klog.Error(err)
 		return nil, err
@@ -1082,7 +1191,7 @@ func waitIPv6AddressPreferred(interfaceName string, maxRetry int, retryInterval 
 	return ret, nil
 }
 
-func waitNetworkReady(nic, ipAddr, gateway string, preferARP, verbose bool, maxRetry int, done chan struct{}) error {
+func waitNetworkReady(nic, ipAddr, gateway string, preferARP, verbose bool, maxRetry int, done <-chan struct{}) error {
 	ips := util.SplitTrimmed(ipAddr, ",")
 	gws := util.SplitTrimmed(gateway, ",")
 	if len(ips) != len(gws) {
@@ -1112,7 +1221,7 @@ func waitNetworkReady(nic, ipAddr, gateway string, preferARP, verbose bool, maxR
 	return nil
 }
 
-func pingGateway(gw, src string, verbose bool, maxRetry int, done chan struct{}) (count int, err error) {
+func pingGateway(gw, src string, verbose bool, maxRetry int, done <-chan struct{}) (count int, err error) {
 	pinger, err := goping.NewPinger(gw)
 	if err != nil {
 		return 0, fmt.Errorf("failed to init pinger: %w", err)
@@ -1133,13 +1242,6 @@ func pingGateway(gw, src string, verbose bool, maxRetry int, done chan struct{})
 	}
 
 	if done != nil {
-		defer func() {
-			select {
-			case done <- struct{}{}:
-			default:
-			}
-		}()
-
 		finish := make(chan struct{}, 1)
 		pinger.OnFinish = func(_ *goping.Statistics) {
 			finish <- struct{}{}
