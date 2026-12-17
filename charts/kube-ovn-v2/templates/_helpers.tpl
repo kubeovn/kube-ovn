@@ -146,9 +146,7 @@ TLS arguments for kube-ovn components that expose HTTPS endpoints.
 {{- end }}
 {{- end }}
 {{- if .Values.networking.tlsCurvePreferences }}
-{{- range .Values.networking.tlsCurvePreferences }}
-- --tls-curve-preferences={{ . }}
-{{- end }}
+- --tls-curve-preferences={{ join "," .Values.networking.tlsCurvePreferences }}
 {{- end }}
 {{- end -}}
 
