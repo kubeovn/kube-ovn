@@ -93,10 +93,12 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		}
 		return strings.TrimSpace(string(output)), err
 	}
-	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		node, err := t.f.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		if err != nil {
-			framework.ExpectNoError(err, "getting node %s", nodeName)
+			return false, nil
 		}
 		if node.Labels[util.ExternalLBReadyLabel(localportInterface)] != "true" {
 			return false, nil
@@ -156,10 +158,12 @@ func (t *localportTestEnvironment) waitAllInterfaces() {
 
 func (t *localportTestEnvironment) waitInterfaceRemoved(nodeName string) {
 	ginkgo.GinkgoHelper()
-	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		node, err := t.f.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		if err != nil {
-			return false, err
+			return false, nil
 		}
 		output, stderr, err := t.nodes[nodeName].Exec("find", "/sys/class/net", "-maxdepth", "1", "-name", localportInterface)
 		if err != nil {
