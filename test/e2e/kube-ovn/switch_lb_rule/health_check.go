@@ -1,6 +1,7 @@
 package switch_lb_rule
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -16,11 +17,11 @@ import (
 	"github.com/kubeovn/kube-ovn/test/e2e/framework"
 )
 
-// healthCheckBackendCommand runs an HTTP server that can be stopped and
-// started again without restarting the container: the server is not
+// healthCheckBackendCommand runs an HTTP and UDP server that can be stopped
+// and started again without restarting the container: the server is not
 // (re)started while /tmp/down exists.
 var healthCheckBackendCommand = []string{"sh", "-c", "trap 'exit 0' TERM; while true; do " +
-	"if [ ! -e /tmp/down ]; then /agnhost netexec --http-port 80 & wait $!; fi; sleep 1; done"}
+	"if [ ! -e /tmp/down ]; then /agnhost netexec --http-port 80 --udp-port 80 & wait $!; fi; sleep 1; done"}
 
 // setBackendServing starts or stops the HTTP server of a health check backend pod.
 func setBackendServing(namespace, pod string, serving bool) {
@@ -67,6 +68,67 @@ func expectStableBackend(namespace, client, address string, port int32, expected
 	}
 }
 
+// udpRequestBackend sends a UDP request from a fixed source port of the client
+// pod, so that all requests belong to the same conntrack entry, and returns the
+// hostname of the backend that answered it.
+func udpRequestBackend(namespace, client, address string, port, sourcePort int32) (string, error) {
+	cmd := fmt.Sprintf("echo hostname | nc -u -w 1 -p %d %s %d", sourcePort, address, port)
+	output, err := e2epodoutput.RunHostCmd(namespace, client, cmd)
+	return strings.TrimSpace(output), err
+}
+
+// udpBackendMatches reports whether backend is one of backends and, if
+// expected is not empty, whether it is the expected one.
+func udpBackendMatches(backend, expected string, backends map[string]string) bool {
+	_, ok := backends[backend]
+	return ok && cmp.Or(expected, backend) == backend
+}
+
+// tryUDPBackend sends one UDP request from the fixed source port of the client
+// pod and returns the backend that answered it, and whether that backend is
+// an acceptable one. Errors are expected while a backend is down, so the
+// caller retries instead of failing.
+func tryUDPBackend(namespace, client, address string, port, sourcePort int32, expected string, backends map[string]string) (string, bool) {
+	backend, err := udpRequestBackend(namespace, client, address, port, sourcePort)
+	if err != nil {
+		return "", false
+	}
+	return backend, udpBackendMatches(backend, expected, backends)
+}
+
+// waitForUDPBackend waits until a UDP request from the fixed source port of the
+// client pod is answered by the expected backend, or by any backend of
+// backends if expected is empty, and returns that backend.
+func waitForUDPBackend(namespace, client, address string, port, sourcePort int32, expected string, backends map[string]string, timeout time.Duration) string {
+	ginkgo.GinkgoHelper()
+
+	target := cmp.Or(expected, "any backend")
+	ginkgo.By(fmt.Sprintf("Waiting for UDP requests from %s:%d to %s to be answered by %s", client, sourcePort, util.JoinHostPort(address, port), target))
+	var answered string
+	framework.WaitUntil(time.Second, timeout, func(_ context.Context) (bool, error) {
+		backend, ok := tryUDPBackend(namespace, client, address, port, sourcePort, expected, backends)
+		if ok {
+			answered = backend
+		}
+		return ok, nil
+	}, "UDP requests are answered by "+target)
+	return answered
+}
+
+// expectStableUDPBackend checks that every UDP request from the fixed source
+// port of the client pod sent during the given duration is answered by the
+// expected backend.
+func expectStableUDPBackend(namespace, client, address string, port, sourcePort int32, expected string, duration time.Duration) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By(fmt.Sprintf("Checking that UDP requests from %s:%d to %s stay on %s for %v", client, sourcePort, util.JoinHostPort(address, port), expected, duration))
+	for deadline := time.Now().Add(duration); time.Now().Before(deadline); time.Sleep(time.Second) {
+		backend, err := udpRequestBackend(namespace, client, address, port, sourcePort)
+		framework.ExpectNoError(err)
+		framework.ExpectEqual(backend, expected)
+	}
+}
+
 // createVip creates a ClusterIP service to allocate a VIP for a SwitchLBRule and returns the VIP.
 func createVip(serviceClient *framework.ServiceClient, name string, targetPort int32) string {
 	ginkgo.GinkgoHelper()
@@ -81,34 +143,214 @@ func createVip(serviceClient *framework.ServiceClient, name string, targetPort i
 	return svc.Spec.ClusterIPs[0]
 }
 
+// tryPinnedBackend sends one HTTP request from the client pod and returns the
+// backend that served it, and whether that backend is one of backends.
+// Errors are expected until the SwitchLBRule is ready, so the caller retries
+// instead of failing.
+func tryPinnedBackend(namespace, client, address string, port int32, backends map[string]string) (string, bool) {
+	backend, err := requestBackend(namespace, client, address, port)
+	if err != nil {
+		return "", false
+	}
+	_, ok := backends[backend]
+	return backend, ok
+}
+
+// waitForPinnedBackend waits until HTTP requests from the client pod are
+// served by one of backends and returns that backend.
+func waitForPinnedBackend(namespace, client, address string, port int32, backends map[string]string) string {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Waiting for the client to be pinned to a backend")
+	var pinned string
+	framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+		backend, ok := tryPinnedBackend(namespace, client, address, port, backends)
+		if ok {
+			pinned = backend
+		}
+		return ok, nil
+	}, "the switch lb rule is reachable")
+	return pinned
+}
+
+// otherBackend returns the backend of the two backendNames that is not current.
+func otherBackend(backendNames []string, current string) string {
+	if current == backendNames[0] {
+		return backendNames[1]
+	}
+	return backendNames[0]
+}
+
+// healthCheckSuite holds the clients and the per-test names shared by the
+// SwitchLBRule health check tests.
+type healthCheckSuite struct {
+	switchLBRuleClient *framework.SwitchLBRuleClient
+	podClient          *framework.PodClient
+	serviceClient      *framework.ServiceClient
+
+	namespace, suffix string
+	annotations       map[string]string
+}
+
+// createBackends creates the health check backend pods and returns their IPs by pod name.
+func (s *healthCheckSuite) createBackends(names []string) map[string]string {
+	ginkgo.GinkgoHelper()
+
+	backendIPs := make(map[string]string, len(names))
+	for _, name := range names {
+		ginkgo.By("Creating backend pod " + name)
+		pod := framework.MakePod(s.namespace, name, nil, s.annotations, framework.AgnhostImage, healthCheckBackendCommand, nil)
+		pod = s.podClient.CreateSync(pod)
+		backendIPs[name] = pod.Status.PodIP
+		ginkgo.DeferCleanup(s.podClient.DeleteSync, name)
+	}
+	return backendIPs
+}
+
+// createClient creates the client pod that sends requests to the SwitchLBRules.
+func (s *healthCheckSuite) createClient(name string) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Creating client pod " + name)
+	_ = s.podClient.CreateSync(framework.MakePod(s.namespace, name, nil, s.annotations, framework.AgnhostImage, nil, nil))
+	ginkgo.DeferCleanup(s.podClient.DeleteSync, name)
+}
+
+// createSwitchLBRule creates a SwitchLBRule and deletes it when the test ends.
+func (s *healthCheckSuite) createSwitchLBRule(name, vip string, affinity corev1.ServiceAffinity, endpoints []string, ports []kubeovnv1.SwitchLBRulePort) {
+	ginkgo.GinkgoHelper()
+
+	slr := framework.MakeSwitchLBRule(name, s.namespace, vip, affinity, s.annotations, nil, endpoints, ports)
+	_ = s.switchLBRuleClient.Create(slr)
+	ginkgo.DeferCleanup(s.switchLBRuleClient.DeleteSync, name)
+}
+
+// createUDPProbeRules creates, for each backend, a SwitchLBRule without
+// affinity whose only endpoint is that backend. It shares the backend's
+// health monitor, so it answers only while OVN considers the backend online.
+func (s *healthCheckSuite) createUDPProbeRules(clientName string, backendNames []string, backendIPs map[string]string, ports []kubeovnv1.SwitchLBRulePort, sourcePort int32) {
+	ginkgo.GinkgoHelper()
+
+	for i, name := range backendNames {
+		probeSlrName := fmt.Sprintf("slr-hc-udp-probe-%d-%s", i, s.suffix)
+		probeVip := createVip(s.serviceClient, fmt.Sprintf("vip-udp-probe-%d-%s", i, s.suffix), ports[0].TargetPort)
+		ginkgo.By("Creating SwitchLBRule " + probeSlrName + " without session affinity for backend " + name)
+		s.createSwitchLBRule(probeSlrName, probeVip, corev1.ServiceAffinityNone, []string{backendIPs[name]}, ports)
+		_ = waitForUDPBackend(s.namespace, clientName, probeVip, ports[0].Port, sourcePort+int32(i)+1, name, backendIPs, 3*time.Minute)
+	}
+}
+
+// testStickyClientFailover checks that a client pinned by ClientIP session
+// affinity moves to the healthy backend when its backend fails its health
+// check, and stays there after the backend recovers.
+func (s *healthCheckSuite) testStickyClientFailover() {
+	ginkgo.GinkgoHelper()
+
+	slrName := "slr-hc-" + s.suffix
+	clientName := "client-" + s.suffix
+	backendNames := []string{"backend-a-" + s.suffix, "backend-b-" + s.suffix}
+	const slrPort, backendPort int32 = 8090, 80
+
+	backendIPs := s.createBackends(backendNames)
+	s.createClient(clientName)
+	vip := createVip(s.serviceClient, "vip-"+s.suffix, backendPort)
+
+	ginkgo.By("Creating SwitchLBRule " + slrName + " with ClientIP session affinity")
+	slrPorts := []kubeovnv1.SwitchLBRulePort{{Name: "http", Port: slrPort, TargetPort: backendPort, Protocol: "TCP"}}
+	endpoints := []string{backendIPs[backendNames[0]], backendIPs[backendNames[1]]}
+	s.createSwitchLBRule(slrName, vip, corev1.ServiceAffinityClientIP, endpoints, slrPorts)
+
+	pinned := waitForPinnedBackend(s.namespace, clientName, vip, slrPort, backendIPs)
+	expectStableBackend(s.namespace, clientName, vip, slrPort, pinned, 10*time.Second)
+	healthy := otherBackend(backendNames, pinned)
+
+	// A SwitchLBRule without affinity whose only endpoint is the pinned
+	// backend shares its health monitor, so after recovery it answers
+	// only once OVN considers the backend online again.
+	probeSlrName := "slr-hc-probe-" + s.suffix
+	probeVip := createVip(s.serviceClient, "vip-probe-"+s.suffix, backendPort)
+	ginkgo.By("Creating SwitchLBRule " + probeSlrName + " without session affinity for backend " + pinned)
+	s.createSwitchLBRule(probeSlrName, probeVip, corev1.ServiceAffinityNone, []string{backendIPs[pinned]}, slrPorts)
+	waitForBackend(s.namespace, clientName, probeVip, slrPort, pinned, 2*time.Minute)
+
+	ginkgo.By("Making the pinned backend " + pinned + " fail its health check")
+	setBackendServing(s.namespace, pinned, false)
+	waitForBackend(s.namespace, clientName, vip, slrPort, healthy, 2*time.Minute)
+	expectStableBackend(s.namespace, clientName, vip, slrPort, healthy, 10*time.Second)
+
+	ginkgo.By("Recovering backend " + pinned)
+	setBackendServing(s.namespace, pinned, true)
+	waitForBackend(s.namespace, clientName, probeVip, slrPort, pinned, 2*time.Minute)
+	// The sticky client keeps its affinity to the replacement backend.
+	expectStableBackend(s.namespace, clientName, vip, slrPort, healthy, 30*time.Second)
+}
+
+// testUDPFlowFailover checks that a UDP flow from a fixed source port, whose
+// conntrack entry never expires, moves to the healthy backend when its
+// backend fails its health check.
+func (s *healthCheckSuite) testUDPFlowFailover(affinity corev1.ServiceAffinity) {
+	ginkgo.GinkgoHelper()
+
+	slrName := "slr-hc-udp-" + s.suffix
+	clientName := "client-" + s.suffix
+	backendNames := []string{"backend-a-" + s.suffix, "backend-b-" + s.suffix}
+	const slrPort, backendPort, sourcePort int32 = 8090, 80, 40053
+
+	backendIPs := s.createBackends(backendNames)
+	s.createClient(clientName)
+	slrPorts := []kubeovnv1.SwitchLBRulePort{{Name: "dns", Port: slrPort, TargetPort: backendPort, Protocol: "UDP"}}
+	s.createUDPProbeRules(clientName, backendNames, backendIPs, slrPorts, sourcePort)
+
+	vip := createVip(s.serviceClient, "vip-udp-"+s.suffix, backendPort)
+	ginkgo.By(fmt.Sprintf("Creating SwitchLBRule %s with UDP port and session affinity %s", slrName, affinity))
+	endpoints := []string{backendIPs[backendNames[0]], backendIPs[backendNames[1]]}
+	s.createSwitchLBRule(slrName, vip, affinity, endpoints, slrPorts)
+
+	current := waitForUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, "", backendIPs, 3*time.Minute)
+	expectStableUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, current, 10*time.Second)
+	healthy := otherBackend(backendNames, current)
+
+	// The flow keeps sending from the same source port, so its
+	// conntrack entry never expires: only the conntrack flush of the
+	// offline backend lets it reach the healthy backend.
+	ginkgo.By("Making backend " + current + " of the UDP flow fail its health check")
+	setBackendServing(s.namespace, current, false)
+	_ = waitForUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, healthy, backendIPs, 2*time.Minute)
+	expectStableUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, healthy, 10*time.Second)
+}
+
 var _ = framework.Describe("[group:slr-health-check]", func() {
 	f := framework.NewDefaultFramework("slr-health-check")
 
 	var (
-		switchLBRuleClient *framework.SwitchLBRuleClient
-		podClient          *framework.PodClient
-		subnetClient       *framework.SubnetClient
-		vpcClient          *framework.VpcClient
-		serviceClient      *framework.ServiceClient
+		subnetClient *framework.SubnetClient
+		vpcClient    *framework.VpcClient
+		suite        *healthCheckSuite
 
-		namespaceName, suffix, vpcName, subnetName string
+		vpcName, subnetName string
 	)
 
 	ginkgo.BeforeEach(func() {
+		f.SkipVersionPriorTo(1, 18, "SwitchLBRule health check handling of offline backends was introduced in v1.18")
 		if !f.IsIPv4() {
 			ginkgo.Skip("SwitchLBRule health checks only support IPv4")
 		}
 
-		switchLBRuleClient = f.SwitchLBRuleClient()
-		podClient = f.PodClient()
 		subnetClient = f.SubnetClient()
 		vpcClient = f.VpcClient()
-		serviceClient = f.ServiceClient()
 
-		suffix = framework.RandomSuffix()
-		namespaceName = f.Namespace.Name
+		suffix := framework.RandomSuffix()
+		namespaceName := f.Namespace.Name
 		vpcName = generateVpcName(suffix)
 		subnetName = generateSubnetName(suffix)
+		suite = &healthCheckSuite{
+			switchLBRuleClient: f.SwitchLBRuleClient(),
+			podClient:          f.PodClient(),
+			serviceClient:      f.ServiceClient(),
+			namespace:          namespaceName,
+			suffix:             suffix,
+			annotations:        map[string]string{util.LogicalSwitchAnnotation: subnetName},
+		}
 
 		ginkgo.DeferCleanup(func() {
 			ginkgo.By("Deleting subnet " + subnetName)
@@ -126,71 +368,12 @@ var _ = framework.Describe("[group:slr-health-check]", func() {
 	})
 
 	ginkgo.It("should move sticky clients away from a backend that fails its health check", func() {
-		slrName := "slr-hc-" + suffix
-		svcName := "vip-" + suffix
-		clientName := "client-" + suffix
-		backendNames := []string{"backend-a-" + suffix, "backend-b-" + suffix}
-		annotations := map[string]string{util.LogicalSwitchAnnotation: subnetName}
-		const slrPort, backendPort int32 = 8090, 80
-
-		backendIPs := make(map[string]string, len(backendNames))
-		for _, name := range backendNames {
-			ginkgo.By("Creating backend pod " + name)
-			pod := framework.MakePod(namespaceName, name, nil, annotations, framework.AgnhostImage, healthCheckBackendCommand, nil)
-			pod = podClient.CreateSync(pod)
-			backendIPs[name] = pod.Status.PodIP
-			ginkgo.DeferCleanup(podClient.DeleteSync, name)
-		}
-
-		ginkgo.By("Creating client pod " + clientName)
-		_ = podClient.CreateSync(framework.MakePod(namespaceName, clientName, nil, annotations, framework.AgnhostImage, nil, nil))
-		ginkgo.DeferCleanup(podClient.DeleteSync, clientName)
-
-		vip := createVip(serviceClient, svcName, backendPort)
-
-		ginkgo.By("Creating SwitchLBRule " + slrName + " with ClientIP session affinity")
-		slrPorts := []kubeovnv1.SwitchLBRulePort{{Name: "http", Port: slrPort, TargetPort: backendPort, Protocol: "TCP"}}
-		endpoints := []string{backendIPs[backendNames[0]], backendIPs[backendNames[1]]}
-		slr := framework.MakeSwitchLBRule(slrName, namespaceName, vip, corev1.ServiceAffinityClientIP, annotations, nil, endpoints, slrPorts)
-		_ = switchLBRuleClient.Create(slr)
-		ginkgo.DeferCleanup(switchLBRuleClient.DeleteSync, slrName)
-
-		ginkgo.By("Waiting for the client to be pinned to a backend")
-		var pinned string
-		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
-			backend, err := requestBackend(namespaceName, clientName, vip, slrPort)
-			if _, ok := backendIPs[backend]; err == nil && ok {
-				pinned = backend
-				return true, nil
-			}
-			return false, nil
-		}, "the switch lb rule is reachable")
-		expectStableBackend(namespaceName, clientName, vip, slrPort, pinned, 10*time.Second)
-		healthy := backendNames[0]
-		if pinned == healthy {
-			healthy = backendNames[1]
-		}
-
-		// A SwitchLBRule without affinity whose only endpoint is the pinned
-		// backend shares its health monitor, so after recovery it answers
-		// only once OVN considers the backend online again.
-		probeSlrName, probeSvcName := "slr-hc-probe-"+suffix, "vip-probe-"+suffix
-		probeVip := createVip(serviceClient, probeSvcName, backendPort)
-		ginkgo.By("Creating SwitchLBRule " + probeSlrName + " without session affinity for backend " + pinned)
-		probeSlr := framework.MakeSwitchLBRule(probeSlrName, namespaceName, probeVip, corev1.ServiceAffinityNone, annotations, nil, []string{backendIPs[pinned]}, slrPorts)
-		_ = switchLBRuleClient.Create(probeSlr)
-		ginkgo.DeferCleanup(switchLBRuleClient.DeleteSync, probeSlrName)
-		waitForBackend(namespaceName, clientName, probeVip, slrPort, pinned, 2*time.Minute)
-
-		ginkgo.By("Making the pinned backend " + pinned + " fail its health check")
-		setBackendServing(namespaceName, pinned, false)
-		waitForBackend(namespaceName, clientName, vip, slrPort, healthy, 2*time.Minute)
-		expectStableBackend(namespaceName, clientName, vip, slrPort, healthy, 10*time.Second)
-
-		ginkgo.By("Recovering backend " + pinned)
-		setBackendServing(namespaceName, pinned, true)
-		waitForBackend(namespaceName, clientName, probeVip, slrPort, pinned, 2*time.Minute)
-		// The sticky client keeps its affinity to the replacement backend.
-		expectStableBackend(namespaceName, clientName, vip, slrPort, healthy, 30*time.Second)
+		suite.testStickyClientFailover()
 	})
+
+	for _, affinity := range []corev1.ServiceAffinity{corev1.ServiceAffinityNone, corev1.ServiceAffinityClientIP} {
+		ginkgo.It(fmt.Sprintf("should move a fixed source port UDP flow away from a backend that fails its health check with session affinity %s", affinity), func() {
+			suite.testUDPFlowFailover(affinity)
+		})
+	}
 })
