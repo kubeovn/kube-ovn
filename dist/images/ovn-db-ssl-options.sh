@@ -110,15 +110,28 @@ function ovn_db_ssl_groups {
   fi
 
   local curves=()
-  local preferences=()
-  IFS=, read -ra preferences <<< "$TLS_CURVE_PREFERENCES"
-  for preference in "${preferences[@]}"; do
+  local preference
+  local remaining=$TLS_CURVE_PREFERENCES
+  local last=false
+  while [[ "$last" == "false" ]]; do
+    if [[ "$remaining" == *,* ]]; then
+      preference=${remaining%%,*}
+      remaining=${remaining#*,}
+    else
+      preference=$remaining
+      last=true
+    fi
     preference="${preference#"${preference%%[![:space:]]*}"}"
     preference="${preference%"${preference##*[![:space:]]}"}"
     if [[ -z "$preference" ]]; then
       echo "TLS_CURVE_PREFERENCES contains an empty value" >&2
       return 1
     fi
+    case "$preference" in
+      CurveP256 | P-256 | prime256v1 | secp256r1) preference=P-256 ;;
+      CurveP384 | P-384 | secp384r1) preference=P-384 ;;
+      CurveP521 | P-521 | secp521r1) preference=P-521 ;;
+    esac
     curves+=("$preference")
   done
 

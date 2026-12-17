@@ -148,6 +148,22 @@ esac
         self.assertIn("--ovn-northd-ssl-groups=X25519:X25519MLKEM768", commands)
         self.assertIn("--ssl-groups=X25519:X25519MLKEM768", commands)
 
+    def test_tls_groups_reject_trailing_empty_item(self):
+        result, _, _ = self.run_start("", ssl=True, extra_env={"TLS_CURVE_PREFERENCES": "X25519,"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TLS_CURVE_PREFERENCES contains an empty value", result.stderr)
+
+    def test_nist_curve_names_are_normalized_for_openssl(self):
+        for input_value in ("CurveP256", "P-256", "secp256r1"):
+            with self.subTest(input_value=input_value):
+                result, commands, _ = self.run_start("", ssl=True,
+                                                     extra_env={"TLS_CURVE_PREFERENCES": input_value})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("--ovn-nb-db-ssl-groups=P-256", commands)
+                self.assertIn("--ovn-sb-db-ssl-groups=P-256", commands)
+                self.assertIn("--ovn-northd-ssl-groups=P-256", commands)
+                self.assertIn("--ssl-groups=P-256", commands)
+
     def test_new_single_instance_uses_standalone(self):
         for address in ("", "192.0.2.1", "fd00::1", "ovn-central-0.ovn-central.hcp.svc"):
             for ssl in (False, True):
