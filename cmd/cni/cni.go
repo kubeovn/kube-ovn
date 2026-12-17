@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -76,9 +78,24 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return types.NewError(types.ErrTryAgainLater, "RPC failed", "daemon returned no CNI plan")
 	}
 	executor := cniexec.NewExecutor(cniexec.ExecutorConfig{EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict})
-	execution, err := executor.Add(response.Plan)
+	watchCtx, cancelWatch := context.WithCancelCause(context.Background())
+	watchErrCh := make(chan error, 1)
+	go func() {
+		watchErr := client.WatchPod(watchCtx, podName, podNamespace)
+		if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+			cancelWatch(watchErr)
+		}
+		watchErrCh <- watchErr
+	}()
+
+	execution, err := executor.AddContext(watchCtx, response.Plan)
+	cancelWatch(nil)
+	watchErr := <-watchErrCh
 	if err != nil {
 		return types.NewError(types.ErrTryAgainLater, "CNI execution failed", err.Error())
+	}
+	if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+		return types.NewError(types.ErrTryAgainLater, "CNI Pod watch failed", watchErr.Error())
 	}
 	if err = client.Commit(request.CniRequest{Plan: response.Plan, Execution: execution}); err != nil {
 		return types.NewError(types.ErrTryAgainLater, "CNI commit failed", err.Error())

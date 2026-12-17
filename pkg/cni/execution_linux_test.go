@@ -106,7 +106,7 @@ func TestGatewayCheckPreservesARPWithIngressDeny(t *testing.T) {
 		}
 		return nil
 	}
-	require.NoError(t, (executionHandler{}).checkGatewayReady(context.Background(), "host-eth0", nil, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true))
+	require.NoError(t, (executionHandler{}).checkGatewayReady(context.Background(), gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true))
 }
 
 func TestCNIInterfaceMonitorCancelsWhenOVNPortIsRemoved(t *testing.T) {
@@ -114,7 +114,7 @@ func TestCNIInterfaceMonitorCancelsWhenOVNPortIsRemoved(t *testing.T) {
 	handler := executionHandler{isCNIInterfaceInstalled: func(string) (bool, error) {
 		return checks.Add(1) == 1, nil
 	}}
-	ctx, removed, stop := handler.watchCNIInterface("host-eth0")
+	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
 	require.NotNil(t, stop)
 	defer stop()
 
@@ -123,11 +123,7 @@ func TestCNIInterfaceMonitorCancelsWhenOVNPortIsRemoved(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("address conflict detection context was not canceled")
 	}
-	select {
-	case <-removed:
-	default:
-		t.Fatal("interface removal was not reported")
-	}
+	require.ErrorContains(t, cniWatchFailure(ctx), "logical switch port for OVS interface host-eth0 is no longer installed")
 	require.Equal(t, int32(2), checks.Load())
 }
 
@@ -140,9 +136,9 @@ func TestGatewayCheckDoesNotWaitForRemovedOVNInterface(t *testing.T) {
 		waitCalled = true
 		return nil
 	}
-	removed := make(chan struct{}, 1)
-	removed <- struct{}{}
-	err := (executionHandler{}).checkGatewayReady(context.Background(), "host-eth0", removed, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errors.New("logical switch port for OVS interface host-eth0 is no longer installed"))
+	err := (executionHandler{}).checkGatewayReady(ctx, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
 	require.ErrorContains(t, err, "logical switch port for OVS interface host-eth0 is no longer installed")
 	require.False(t, waitCalled)
 }
@@ -162,8 +158,30 @@ func TestGatewayCheckPropagatesCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := (executionHandler{}).checkGatewayReady(ctx, "host-eth0", nil, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
+	err := (executionHandler{}).checkGatewayReady(ctx, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
 	require.ErrorContains(t, err, "operation canceled")
+}
+
+func TestCNIInterfaceMonitorCancelsWhenOVNControllerIsUnhealthy(t *testing.T) {
+	var checks atomic.Int32
+	handler := executionHandler{
+		isCNIInterfaceInstalled: func(string) (bool, error) { return true, nil },
+		isOVNControllerHealthy: func(context.Context) error {
+			checks.Add(1)
+			return errors.New("controller is not responding")
+		},
+	}
+	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
+	require.NotNil(t, stop)
+	defer stop()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("controller health failure did not cancel CNI setup")
+	}
+	require.ErrorContains(t, cniWatchFailure(ctx), "ovn-controller on OVS interface host-eth0 is unhealthy")
+	require.GreaterOrEqual(t, checks.Load(), int32(cniControllerHealthFailureLimit))
 }
 
 type fakeReleaseVfNetNS struct {

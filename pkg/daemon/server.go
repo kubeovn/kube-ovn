@@ -66,6 +66,11 @@ func createHandler(csh *cniServerHandler) http.Handler {
 			To(csh.handleCommit).
 			Reads(request.CniRequest{}),
 	)
+	ws.Route(
+		ws.POST("/watch").
+			To(csh.handleWatch).
+			Reads(request.PodWatchRequest{}),
+	)
 
 	ws.Filter(requestAndResponseLogger)
 

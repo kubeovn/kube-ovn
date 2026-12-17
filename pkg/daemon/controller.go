@@ -65,6 +65,8 @@ type Controller struct {
 	podsLister     listerv1.PodLister
 	podsSynced     cache.InformerSynced
 	updatePodQueue workqueue.TypedRateLimitingInterface[string]
+	podWatchMutex  sync.Mutex
+	podWatchers    map[string]map[chan struct{}]struct{}
 
 	nodesLister     listerv1.NodeLister
 	nodesSynced     cache.InformerSynced
@@ -153,6 +155,7 @@ func NewController(config *Configuration,
 		podsLister:     podInformer.Lister(),
 		podsSynced:     podInformer.Informer().HasSynced,
 		updatePodQueue: newTypedRateLimitingQueue[string]("UpdatePod", nil),
+		podWatchers:    make(map[string]map[chan struct{}]struct{}),
 
 		nodesLister:     nodeInformer.Lister(),
 		nodesSynced:     nodeInformer.Informer().HasSynced,
@@ -258,7 +261,13 @@ func NewController(config *Configuration,
 	}
 
 	if _, err = podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		UpdateFunc: controller.enqueueUpdatePod,
+		UpdateFunc: func(oldObj, newObj any) {
+			controller.enqueueUpdatePod(oldObj, newObj)
+			if pod, ok := newObj.(*v1.Pod); ok && !pod.DeletionTimestamp.IsZero() {
+				controller.notifyPodDeleted(pod)
+			}
+		},
+		DeleteFunc: controller.notifyPodDeleted,
 	}); err != nil {
 		return nil, err
 	}
@@ -813,6 +822,83 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 				c.updatePodQueue.Add(key)
 			}
 		}
+	}
+}
+
+func podWatchKey(namespace, name string) string {
+	return namespace + "/" + name
+}
+
+// watchPod registers a short-lived watcher for a CNI operation. Registration
+// and the lister check are protected by the same mutex used by informer event
+// callbacks, so a deletion cannot slip between the check and registration.
+func (c *Controller) watchPod(namespace, name string) (<-chan struct{}, func()) {
+	ch := make(chan struct{})
+	key := podWatchKey(namespace, name)
+
+	c.podWatchMutex.Lock()
+	defer c.podWatchMutex.Unlock()
+
+	pod, err := c.podsLister.Pods(namespace).Get(name)
+	if err != nil || !pod.DeletionTimestamp.IsZero() {
+		close(ch)
+		return ch, func() {}
+	}
+	watchers := c.podWatchers[key]
+	if watchers == nil {
+		watchers = make(map[chan struct{}]struct{})
+		if c.podWatchers == nil {
+			c.podWatchers = make(map[string]map[chan struct{}]struct{})
+		}
+		c.podWatchers[key] = watchers
+	}
+	watchers[ch] = struct{}{}
+
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			c.podWatchMutex.Lock()
+			defer c.podWatchMutex.Unlock()
+			watchers := c.podWatchers[key]
+			delete(watchers, ch)
+			if len(watchers) == 0 {
+				delete(c.podWatchers, key)
+			}
+		})
+	}
+}
+
+// notifyPodDeleted wakes all CNI operations waiting on a Pod that has entered
+// termination or disappeared from the informer cache.
+func (c *Controller) notifyPodDeleted(obj any) {
+	namespace, name, ok := podIdentity(obj)
+	if !ok {
+		return
+	}
+
+	key := podWatchKey(namespace, name)
+	c.podWatchMutex.Lock()
+	watchers := c.podWatchers[key]
+	delete(c.podWatchers, key)
+	for ch := range watchers {
+		close(ch)
+	}
+	c.podWatchMutex.Unlock()
+}
+
+func podIdentity(obj any) (namespace, name string, ok bool) {
+	switch pod := obj.(type) {
+	case *v1.Pod:
+		return pod.Namespace, pod.Name, true
+	case cache.DeletedFinalStateUnknown:
+		return podIdentity(pod.Obj)
+	case *cache.DeletedFinalStateUnknown:
+		return podIdentity(pod.Obj)
+	case string:
+		namespace, name, err := cache.SplitMetaNamespaceKey(pod)
+		return namespace, name, err == nil
+	default:
+		return "", "", false
 	}
 }
 

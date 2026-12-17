@@ -11,8 +11,9 @@ import (
 // NewCniServerClient returns a new cniserver client
 func NewCniServerClient(socketAddress string) CniServerClient {
 	request := gorequest.New()
-	request.Transport = &http.Transport{DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+	transport := &http.Transport{DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 		return net.Dial("unix", socketAddress)
 	}}
-	return CniServerClient{request}
+	request.Transport = transport
+	return CniServerClient{SuperAgent: request, httpClient: &http.Client{Transport: transport}}
 }

@@ -20,7 +20,6 @@ import (
 	sriovutilfs "github.com/k8snetworkplumbingwg/sriovnet/pkg/utils/filesystem"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 
 	goping "github.com/prometheus-community/pro-bing"
@@ -39,6 +38,7 @@ type (
 		Config                  *executionConfig
 		ovsClient               *ovs.VswitchClient
 		isCNIInterfaceInstalled func(string) (bool, error)
+		isOVNControllerHealthy  func(context.Context) error
 	}
 )
 
@@ -59,16 +59,21 @@ const (
 )
 
 const (
-	gatewayCheckMaxRetry     = 200
-	cniInterfacePollInterval = 500 * time.Millisecond
+	gatewayCheckMaxRetry            = 200
+	cniInterfacePollInterval        = 500 * time.Millisecond
+	cniControllerHealthTimeout      = time.Second
+	cniControllerHealthFailureLimit = 5
 )
 
-func (csh executionHandler) checkGatewayReady(ctx context.Context, hostNicName string, removed <-chan struct{}, gwCheckMode int, intr, ipAddr, gateway string, verbose bool) error {
-	if err := removedCNIInterfaceError(hostNicName, removed); err != nil {
+func (csh executionHandler) checkGatewayReady(ctx context.Context, gwCheckMode int, intr, ipAddr, gateway string, verbose bool) error {
+	if err := cniWatchFailure(ctx); err != nil {
 		return err
 	}
 	if gwCheckMode == gatewayCheckModeArpingNotConcerned || gwCheckMode == gatewayCheckModePingNotConcerned {
-		_ = waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, 1, nil)
+		_ = waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, 1, ctx.Done())
+		if err := cniWatchFailure(ctx); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -77,44 +82,44 @@ func (csh executionHandler) checkGatewayReady(ctx context.Context, hostNicName s
 	// waitNetworkReady uses ICMP for IPv6 regardless of this preference.
 	err := waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, gatewayCheckMaxRetry, ctx.Done())
 	if err != nil {
-		select {
-		case <-removed:
-			return fmt.Errorf("logical switch port for OVS interface %s was removed while waiting for gateway %s: %w", hostNicName, gateway, err)
-		default:
+		if watchErr := cniWatchFailure(ctx); watchErr != nil {
+			return fmt.Errorf("%w while waiting for gateway %s: %w", watchErr, gateway, err)
 		}
 	}
 	return err
 }
 
-func removedCNIInterfaceError(hostNicName string, removed <-chan struct{}) error {
-	select {
-	case <-removed:
-		return fmt.Errorf("logical switch port for OVS interface %s is no longer installed", hostNicName)
-	default:
+func cniWatchFailure(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if cause == nil || errors.Is(cause, context.Canceled) {
 		return nil
 	}
+	return cause
 }
 
-func (csh executionHandler) watchCNIInterface(hostNicName string) (ctx context.Context, removed <-chan struct{}, stop func()) {
-	if csh.ovsClient == nil && csh.isCNIInterfaceInstalled == nil {
-		return context.Background(), nil, nil
+func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicName string) (ctx context.Context, stop func()) {
+	if csh.ovsClient == nil && csh.isCNIInterfaceInstalled == nil && csh.isOVNControllerHealthy == nil {
+		return parent, nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(parent)
 	installed, err := csh.cniInterfaceInstalled(hostNicName)
 	if err != nil {
 		klog.Errorf("failed to check OVN installation for OVS interface %s: %v", hostNicName, err)
 	}
 
-	removedCh := make(chan struct{}, 1)
-	removed = removedCh
 	if err == nil && !installed {
-		removedCh <- struct{}{}
-		cancel()
-		return ctx, removed, func() { cancel() }
+		cancel(fmt.Errorf("logical switch port for OVS interface %s is no longer installed", hostNicName))
+		return ctx, func() { cancel(nil) }
+	}
+	if err == nil {
+		if healthErr := csh.checkOVNController(ctx); healthErr != nil {
+			klog.Errorf("ovn-controller health check failed for OVS interface %s: %v", hostNicName, healthErr)
+		}
 	}
 
 	var wg sync.WaitGroup
+	var healthFailures int
 	wg.Go(func() {
 		ticker := time.NewTicker(cniInterfacePollInterval)
 		defer ticker.Stop()
@@ -130,24 +135,42 @@ func (csh executionHandler) watchCNIInterface(hostNicName string) (ctx context.C
 				klog.Errorf("failed to check OVN installation for OVS interface %s: %v", hostNicName, err)
 				continue
 			}
-			if installed {
-				continue
+			if !installed {
+				cancel(fmt.Errorf("logical switch port for OVS interface %s is no longer installed", hostNicName))
+				return
 			}
 
-			select {
-			case removedCh <- struct{}{}:
-			default:
+			healthCtx, cancelHealth := context.WithTimeout(ctx, cniControllerHealthTimeout)
+			healthErr := csh.checkOVNController(healthCtx)
+			cancelHealth()
+			if healthErr != nil {
+				healthFailures++
+				if healthFailures >= cniControllerHealthFailureLimit {
+					cancel(fmt.Errorf("ovn-controller on OVS interface %s is unhealthy: %w", hostNicName, healthErr))
+					return
+				}
+				continue
 			}
-			cancel()
-			return
+			healthFailures = 0
 		}
 	})
 
 	stop = func() {
-		cancel()
+		cancel(nil)
 		wg.Wait()
 	}
-	return ctx, removed, stop
+	return ctx, stop
+}
+
+func (csh executionHandler) checkOVNController(ctx context.Context) error {
+	if csh.isOVNControllerHealthy != nil {
+		return csh.isOVNControllerHealthy(ctx)
+	}
+	if csh.ovsClient == nil {
+		return nil
+	}
+	_, err := ovs.AppctlContext(ctx, ovs.OvnController, "-T", "1", "version")
+	return err
 }
 
 func (csh executionHandler) cniInterfaceInstalled(hostNicName string) (bool, error) {
@@ -164,7 +187,7 @@ func (csh executionHandler) cniInterfaceInstalled(hostNicName string) (bool, err
 	return iface != nil && iface.ExternalIDs["ovn-installed"] == "true", nil
 }
 
-func (csh executionHandler) configureContainerNic(ctx context.Context, podName, podNamespace, hostNicName, nicName, ifName, ipAddr, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, macAddr net.HardwareAddr, netns ns.NetNS, mtu, gwCheckMode int, u2oInterconnectionIP string, routedSubnet bool, removed <-chan struct{}) ([]request.Route, error) {
+func (csh executionHandler) configureContainerNic(ctx context.Context, podName, podNamespace, hostNicName, nicName, ifName, ipAddr, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, macAddr net.HardwareAddr, netns ns.NetNS, mtu, gwCheckMode int, u2oInterconnectionIP string, routedSubnet bool) ([]request.Route, error) {
 	containerLink, err := netlink.LinkByName(nicName)
 	if err != nil {
 		return nil, fmt.Errorf("can not find container nic %s: %w", nicName, err)
@@ -295,12 +318,12 @@ func (csh executionHandler) configureContainerNic(ctx context.Context, podName, 
 			}
 
 			if u2oInterconnectionIP != "" {
-				if err = csh.checkGatewayReady(ctx, hostNicName, removed, gwCheckMode, ifName, ipAddr, u2oInterconnectionIP, true); err != nil {
+				if err = csh.checkGatewayReady(ctx, gwCheckMode, ifName, ipAddr, u2oInterconnectionIP, true); err != nil {
 					klog.Error(err)
 					return err
 				}
 			}
-			if err = csh.checkGatewayReady(ctx, hostNicName, removed, gwCheckMode, ifName, ipAddr, gateway, true); err != nil {
+			if err = csh.checkGatewayReady(ctx, gwCheckMode, ifName, ipAddr, gateway, true); err != nil {
 				klog.Error(err)
 				return err
 			}
@@ -414,6 +437,9 @@ func configureHostNic(nicName string) error {
 }
 
 func (csh executionHandler) configureLink(ctx context.Context, link, ip string, macAddr net.HardwareAddr, mtu int, detectIPv4Conflict, ipv6DAD, setUfoOff, ipv6LinkLocalOn bool) error {
+	if err := cniWatchFailure(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -544,7 +570,7 @@ func (csh executionHandler) configureLink(ctx context.Context, link, ip string, 
 	return nil
 }
 
-func (csh executionHandler) configureNic(podName, podNamespace, provider, netns, containerID, vfDriver, ifName, mac string, mtu int, ip, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, _, _ []string, ingress, egress, ingressBurst, egressBurst, deviceID, latency, limit, loss, jitter string, gwCheckMode int, u2oInterconnectionIP, _, encapIP, localnetSubnet string, appendIfName, routedSubnet bool, execution *request.CNIExecutionResult) ([]request.Route, error) {
+func (csh executionHandler) configureNic(ctx context.Context, podName, podNamespace, provider, netns, containerID, vfDriver, ifName, mac string, mtu int, ip, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, _, _ []string, ingress, egress, ingressBurst, egressBurst, deviceID, latency, limit, loss, jitter string, gwCheckMode int, u2oInterconnectionIP, _, encapIP, localnetSubnet string, appendIfName, routedSubnet bool, execution *request.CNIExecutionResult) ([]request.Route, error) {
 	var err error
 	var hostNicName, containerNicName, pfPci string
 	var vfID int
@@ -664,26 +690,27 @@ func (csh executionHandler) configureNic(podName, podNamespace, provider, netns,
 	}
 
 	// wait for the ovs interface to be ready
-	var ready bool
-	ch := make(chan struct{}, 1)
 	timeout := 30 * time.Second
 	deadline := time.Now().Add(timeout)
-	wait.Until(func() {
-		if time.Now().After(deadline) {
-			ch <- struct{}{}
-			return
+	ready := false
+	ticker := time.NewTicker(cniInterfacePollInterval)
+	defer ticker.Stop()
+	for !ready && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, cniWatchFailure(ctx)
+		case <-ticker.C:
 		}
-		iface, err := csh.ovsClient.CNIInterface(hostNicName)
-		if err != nil {
-			klog.Errorf("failed to read OVS interface %s: %v", hostNicName, err)
-			return
+		iface, interfaceErr := csh.ovsClient.CNIInterface(hostNicName)
+		if interfaceErr != nil {
+			klog.Errorf("failed to read OVS interface %s: %v", hostNicName, interfaceErr)
+			continue
 		}
 		if iface != nil && iface.ExternalIDs["ovn-installed"] == "true" {
 			klog.Infof("ovs interface %s is ready", hostNicName)
-			ch <- struct{}{}
 			ready = true
 		}
-	}, 500*time.Millisecond, ch)
+	}
 	if !ready {
 		err = fmt.Errorf("ovs interface %s is not ready after %s", hostNicName, timeout.String())
 		klog.Error(err)
@@ -691,17 +718,17 @@ func (csh executionHandler) configureNic(podName, podNamespace, provider, netns,
 	}
 
 	if localnetSubnet != "" {
-		if err := csh.waitForLocalnetPatchPort(localnetSubnet); err != nil {
+		if err := csh.waitForLocalnetPatchPort(ctx, localnetSubnet); err != nil {
 			klog.Error(err)
 			return nil, err
 		}
 	}
 
-	ctx, removed, stop := csh.watchCNIInterface(hostNicName)
+	ctx, stop := csh.watchCNIInterface(ctx, hostNicName)
 	if stop != nil {
 		defer stop()
 	}
-	if err := removedCNIInterfaceError(hostNicName, removed); err != nil {
+	if err := cniWatchFailure(ctx); err != nil {
 		klog.Error(err)
 		return nil, err
 	}
@@ -713,7 +740,7 @@ func (csh executionHandler) configureNic(podName, podNamespace, provider, netns,
 		return nil, err
 	}
 	defer podNS.Close()
-	finalRoutes, err := csh.configureContainerNic(ctx, podName, podNamespace, hostNicName, containerNicName, ifName, ip, gateway, isDefaultRoute, vmMigration, routes, macAddr, podNS, mtu, gwCheckMode, u2oInterconnectionIP, routedSubnet, removed)
+	finalRoutes, err := csh.configureContainerNic(ctx, podName, podNamespace, hostNicName, containerNicName, ifName, ip, gateway, isDefaultRoute, vmMigration, routes, macAddr, podNS, mtu, gwCheckMode, u2oInterconnectionIP, routedSubnet)
 	if err != nil {
 		klog.Error(err)
 		return nil, err
@@ -1120,7 +1147,7 @@ func setupVethPair(containerID, ifName string, mtu int) (string, string, error) 
 	return hostNicName, containerNicName, nil
 }
 
-func (csh executionHandler) waitForLocalnetPatchPort(subnetName string) error {
+func (csh executionHandler) waitForLocalnetPatchPort(ctx context.Context, subnetName string) error {
 	patchPort := fmt.Sprintf("patch-localnet.%s-to-br-int", subnetName)
 	klog.Infof("waiting for localnet patch port %s to be ready", patchPort)
 	deadline := time.Now().Add(30 * time.Second)
@@ -1135,7 +1162,14 @@ func (csh executionHandler) waitForLocalnetPatchPort(subnetName string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("localnet patch port %s not ready after 30s", patchPort)
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			if err := cniWatchFailure(ctx); err != nil {
+				return err
+			}
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	klog.Infof("localnet patch port %s is ready", patchPort)
 	return nil

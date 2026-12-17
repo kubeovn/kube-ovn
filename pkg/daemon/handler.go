@@ -906,6 +906,10 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
 	}
+	if !plan.Delete && (pod == nil || !pod.DeletionTimestamp.IsZero()) {
+		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})
+		return
+	}
 
 	shouldUpdateEgress := plan.Subnet != "" && strings.HasSuffix(plan.Provider, util.OvnProvider)
 	if plan.Delete && plan.Subnet != "" && (util.IsOvnProvider(plan.Provider) || plan.CniType == util.CniTypeName) {
@@ -955,4 +959,26 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		csh.recordCNIPodEvent(pod, &requestCopy, v1.EventTypeNormal, reason, message)
 	}
 	resp.WriteHeader(http.StatusNoContent)
+}
+
+func (csh cniServerHandler) handleWatch(req *restful.Request, resp *restful.Response) {
+	var watchRequest request.PodWatchRequest
+	if err := req.ReadEntity(&watchRequest); err != nil || watchRequest.PodName == "" || watchRequest.PodNamespace == "" {
+		errMsg := "watch requires pod_name and pod_namespace"
+		if err != nil {
+			errMsg = fmt.Sprintf("parse watch request failed: %v", err)
+		}
+		_ = resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg})
+		return
+	}
+
+	deleted, stop := csh.Controller.watchPod(watchRequest.PodNamespace, watchRequest.PodName)
+	defer stop()
+	select {
+	case <-deleted:
+		_ = resp.WriteHeaderAndEntity(http.StatusGone, request.CniResponse{Err: request.ErrPodDeleted.Error()})
+	case <-req.Request.Context().Done():
+		// The CNI process normally reaches this branch after it has completed
+		// execution and cancels its watch request.
+	}
 }

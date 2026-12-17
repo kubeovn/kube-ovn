@@ -46,6 +46,34 @@ func TestInitVswitchUsesConfiguredProvider(t *testing.T) {
 	require.Equal(t, provider, qosOperations.provider)
 }
 
+func TestWatchPodStopsOnTerminationOrDelete(t *testing.T) {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}}
+	require.NoError(t, indexer.Add(pod))
+	c := &Controller{podsLister: listerv1.NewPodLister(indexer)}
+
+	deleted, stop := c.watchPod("ns", "pod")
+	c.notifyPodDeleted(pod)
+	select {
+	case <-deleted:
+	default:
+		t.Fatal("pod watcher was not notified")
+	}
+	stop()
+
+	terminating := pod.DeepCopy()
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	require.NoError(t, indexer.Update(terminating))
+	deleted, stop = c.watchPod("ns", "pod")
+	defer stop()
+	select {
+	case <-deleted:
+	default:
+		t.Fatal("terminating pod did not immediately notify watcher")
+	}
+}
+
 func TestIsVMLauncherPodAlive(t *testing.T) {
 	t.Parallel()
 
