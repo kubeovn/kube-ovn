@@ -85,7 +85,52 @@ func (a *Agent) bootstrapProtection(ctx context.Context, online bool) error {
 	} else if required, err := a.protectionRequired(nodeUID, row.ExternalIDs); err != nil || !required {
 		return errors.Join(err, errors.New("initial IPsec preparation needs the controller"))
 	}
+	return a.ensureEnabledProtection(nodeUID, chassis)
+}
+
+// ensureEnabledProtection is the only path that widens a legacy lease. Cleanup
+// and disable call ensureProtection directly and keep the single-reqid lease.
+func (a *Agent) ensureEnabledProtection(nodeUID, chassis string) error {
+	if err := a.extendLegacyLease(nodeUID); err != nil {
+		return err
+	}
 	return a.ensureProtection(nodeUID, chassis)
+}
+
+// extendLegacyLease widens a lease written before reqid ranges, if it is still
+// in use. A refused extension returns an error and leaves the lease unchanged.
+func (a *Agent) extendLegacyLease(nodeUID string) error {
+	a.protectionMu.Lock()
+	defer a.protectionMu.Unlock()
+	if a.protection != nil && replacesReleasedLegacy(a.protection.owner.reservation) {
+		// A released legacy owner is replaced by a fresh range lease on enable.
+		a.protection.owner.kernel.Close()
+		a.protection = nil
+	}
+	reservation, err := a.store.loadProtection(nodeUID)
+	if err != nil || reservation == nil || reservation.ReqidSpan != 0 || replacesReleasedLegacy(*reservation) {
+		return err
+	}
+	kernel, err := netlink.NewHandle(unix.NETLINK_XFRM)
+	if err != nil {
+		return err
+	}
+	defer kernel.Close()
+	if err := kernel.SetSocketTimeout(3 * time.Second); err != nil {
+		return err
+	}
+	policies, states, err := inventoryXFRM(kernel)
+	if err != nil {
+		return fmt.Errorf("inventory XFRM before extending protection reqid range: %w", err)
+	}
+	owner := &protectionOwner{store: a.store, reservation: *reservation, kernel: kernel}
+	if err := owner.extendLegacyRange(policies, states); err != nil {
+		return err
+	}
+	if a.protection != nil && a.protection.owner.reservation.Lease == owner.reservation.Lease {
+		a.protection.owner.reservation.ReqidSpan = owner.reservation.ReqidSpan
+	}
+	return nil
 }
 
 // ensureProtection requires the node owner lock held by Run. Guards are read

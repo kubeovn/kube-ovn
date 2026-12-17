@@ -51,12 +51,32 @@ Each supervised IKE/monitor pair now gets a fresh random connection namespace,
 bound to the current Node UID and protection lease. The private persistent
 `connections/<namespace>/session.json` is committed before starting IKE;
 `intent.json` records exact generated connection names, Interface UUIDs,
-underlay addresses, tunnel type, reqid and output mark before configuration is
-loaded. Older sessions and obsolete versions remain recorded, so a restart
-cannot silently reuse names or overwrite earlier evidence. The monitor refuses
-connection selectors from a different lease. These files contain no PEM,
-private-key paths, PSKs or SA keys. Intent alone cannot authorize an orphaned SA
-deletion.
+underlay addresses, tunnel type, per-connection reqid and output mark before
+configuration is loaded. Older sessions and obsolete versions remain recorded,
+so a restart cannot silently reuse names or overwrite earlier evidence. The
+monitor refuses connection selectors from a different lease. These files contain
+no PEM, private-key paths, PSKs or SA keys. Intent alone cannot authorize an
+orphaned SA deletion.
+
+The lease reserves a range of 65536 reqids, not one value. Each owned tunnel
+takes a slot in its monitor session: its in connection uses `base + 2n` and its
+out connection `base + 2n + 1`, and the same slot is kept across versions of
+that tunnel. Slots are never reused within a session: a session has at most
+32768 tunnel additions (a new tunnel, or a tunnel re-added after deletion). When
+the range is exhausted the monitor raises an error before configuring the
+connection, fails closed, and the runtime restarts the pair in a new session
+with new slots. The common section of the generated configuration carries no
+reqid.
+
+Leases are extended only on the enable path. A lease written by 1.17 (one reqid,
+`ReqidSpan` 0) is widened in place under the owner lock when the rest of the
+range is free. If it is busy the enable is refused and nothing is written; the
+lease then keeps its single reqid, so disabling IPsec still works. The next
+enable replaces a released single-reqid lease with a fresh range lease. Cleanup
+and disable never widen a lease. The `Lease` token of an extended lease does not
+change, so cleanup receipts stay valid. Downgrading to 1.17 is supported only
+after IPsec has been disabled: the 1.17 drain checks the base reqid alone, so
+range reqids of a still-enabled node would not be seen by it.
 
 The supervisor also records a private `sa-ledger.json` per runtime session.
 It brackets a kernel snapshot with two private IKE status reads and accepts
@@ -73,14 +93,15 @@ safe. This draft does not yet delete kernel SAs based on the ledger.
 
 After stopping both process groups of a supervised pair, the runtime checks the
 live kernel before recording a private `drain.json` observation. Both unchanged
-guards must remain installed. Remaining SAs or policies using the lease's reqid
-or an overlapping mark block the observation, including installations missed
-by periodic IKE snapshots. A current-boot historical endpoint/SPI collision also
-blocks completion even when AddTime or key material has changed. A previous
-boot's tuple cannot identify the new kernel; live lease conflicts still count.
-These checks never delete an SA or policy. Disjoint foreign resources remain
-untouched. The observation is historical evidence, not a cleanup receipt or
-authorization to remove protection: coordinated disable must repeat live checks.
+guards must remain installed. Remaining SAs or policies using any reqid of the
+lease's range or an overlapping mark block the observation, including
+installations missed by periodic IKE snapshots. A current-boot historical
+endpoint/SPI collision also blocks completion even when AddTime or key material
+has changed. A previous boot's tuple cannot identify the new kernel; live lease
+conflicts still count. These checks never delete an SA or policy. Disjoint
+foreign resources remain untouched. The observation is historical evidence, not
+a cleanup receipt or authorization to remove protection: coordinated disable
+must repeat live checks.
 
 The strongSwan status parser also matches complete connection suffixes. Its
 previous greedy interface match could classify `ovn-peer-in-3{11}` as interface
@@ -380,19 +401,20 @@ policy; the node does not receive delete privileges or delete requests by name.
 
 The kernel protection module now journals a node-local, Node-UID-bound random
 mark/reqid lease and installs independent IPv4 and IPv6 outbound block guards.
-Fresh reservations reject existing masked mark aliases, reqid aliases and
-potentially overlapping unmarked tunnel bypass policies. Arm persists required
-intent first and verifies actual kernel selectors/action/priority/mark/index. It
-rechecks preempting tunnel bypass policies on every Arm, including recovery, and
-recovers interrupted insertion or lost policies without replacing a conflicting
-entry. Its isolated runtime probe exercises both IP families and both tunnel UDP
-ports. Normal exit does not delete these guards. The candidate runtime test uses
-this module and checks lease recovery, Node replacement rejection, conflict
-preservation and policy restoration in its isolated namespace. The production
-Agent now uses the module; global Prepare/Arm/Enable coordination, durable
-cluster-generation receipts and disable cleanup remain incomplete. The new
-integrated runtime/gate acceptance is pending. A lease alone never authorizes deleting an SA;
-connection/SA ownership and coordinated disable remain separate requirements.
+Fresh reservations reject existing masked mark aliases, reqid aliases anywhere
+in the reserved range and potentially overlapping unmarked tunnel bypass
+policies. Arm persists required intent first and verifies actual kernel
+selectors/action/priority/mark/index. It rechecks preempting tunnel bypass
+policies on every Arm, including recovery, and recovers interrupted insertion or
+lost policies without replacing a conflicting entry. Its isolated runtime probe
+exercises both IP families and both tunnel UDP ports. Normal exit does not
+delete these guards. The candidate runtime test uses this module and checks
+lease recovery, Node replacement rejection, conflict preservation and policy
+restoration in its isolated namespace. The production Agent now uses the module;
+global Prepare/Arm/Enable coordination, durable cluster-generation receipts and
+disable cleanup remain incomplete. The new integrated runtime/gate acceptance is
+pending. A lease alone never authorizes deleting an SA; connection/SA ownership
+and coordinated disable remain separate requirements.
 
 
 After local release, the cleanup init retains an inactive private reservation
