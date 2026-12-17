@@ -515,7 +515,7 @@ func (csh executionHandler) configureLink(ctx context.Context, link, ip string, 
 					return fmt.Errorf("IP address %s has already been used by host with MAC %s", ip, mac)
 				}
 			} else {
-				if err := util.AnnounceArpAddress(link, addr.IP.String(), macAddr, 1, 1*time.Second); err != nil {
+				if err := util.AnnounceArpAddressWithContext(ctx, link, addr.IP.String(), macAddr, 1, 1*time.Second); err != nil {
 					klog.Warningf("failed to broadcast free arp with err %v", err)
 				}
 			}

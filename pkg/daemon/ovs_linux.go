@@ -694,6 +694,7 @@ func (csh cniServerHandler) checkGatewayReady(podName, podNamespace string, gwCh
 			if err != nil {
 				if !k8serrors.IsNotFound(err) {
 					klog.Errorf("failed to get pod %s/%s: %v", podNamespace, podName, err)
+					timer.Reset(interval)
 					continue
 				}
 				pod = nil
@@ -710,6 +711,13 @@ func (csh cniServerHandler) checkGatewayReady(podName, podNamespace string, gwCh
 		}
 	}()
 
+	defer func() {
+		select {
+		case <-done:
+		default:
+			done <- struct{}{}
+		}
+	}()
 	return waitNetworkReady(intr, ipAddr, gateway, true, verbose, gatewayCheckMaxRetry, done)
 }
 

@@ -227,6 +227,14 @@ func TestDetectIPConflictWithCanceledContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestAnnounceArpAddressWithCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := AnnounceArpAddressWithContext(ctx, "", "192.0.2.1", net.HardwareAddr{0x02, 0, 0, 0, 0, 1}, 1, time.Second)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestAnnounceArpAddress(t *testing.T) {
 	// get the default route gw and nic
 	routes, err := netlink.RouteList(nil, unix.AF_UNSPEC)

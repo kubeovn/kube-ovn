@@ -258,7 +258,7 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 	// Announcement is identical to the ARP Probe described above,
 	// except that now the sender and target IP addresses are both
 	// set to the host's newly selected IPv4 address.
-	if err = announceArpAddress(ctx, nic, ip, mac, announceNum, announceInterval); err != nil {
+	if err = AnnounceArpAddressWithContext(ctx, nic, ip, mac, announceNum, announceInterval); err != nil {
 		klog.Error(err)
 		return nil, err
 	}
@@ -267,10 +267,10 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 }
 
 func AnnounceArpAddress(nic, ip string, mac net.HardwareAddr, announceNum int, announceInterval time.Duration) error {
-	return announceArpAddress(context.Background(), nic, ip, mac, announceNum, announceInterval)
+	return AnnounceArpAddressWithContext(context.Background(), nic, ip, mac, announceNum, announceInterval)
 }
 
-func announceArpAddress(ctx context.Context, nic, ip string, mac net.HardwareAddr, announceNum int, announceInterval time.Duration) error {
+func AnnounceArpAddressWithContext(ctx context.Context, nic, ip string, mac net.HardwareAddr, announceNum int, announceInterval time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
