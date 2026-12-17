@@ -195,13 +195,14 @@ const (
 	ifNameSuffixNotRequired ifNameSuffixDecision = iota
 	ifNameSuffixRequired
 	ifNameSuffixUndetermined
+	ifNameSuffixRejected
 )
 
-func resolveIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffixDecision, error) {
+func resolveIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffset int) (ifNameSuffixDecision, error) {
 	if appendIfNameForAnnotations(pod.Annotations, provider, ifName) {
 		return ifNameSuffixRequired, nil
 	}
-	return podIfNameSuffixDecision(pod, provider, ifName)
+	return podIfNameSuffixDecision(pod, provider, ifName, delegateOffset)
 }
 
 func parsePodNetworkAttachments(pod *v1.Pod, annotation string) ([]*nadv1.NetworkSelectionElement, error) {
@@ -223,7 +224,7 @@ func parsePodNetworkAttachments(pod *v1.Pod, annotation string) ([]*nadv1.Networ
 // yet show the requested attachment and already references this NAD, the
 // required provider key is not determinable yet and the caller must wait for
 // the selection or interface-scoped allocation to arrive.
-func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffixDecision, error) {
+func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffset int) (ifNameSuffixDecision, error) {
 	if pod == nil || ifName == "" || strings.HasSuffix(provider, "."+ifName) || !util.IsOvnProvider(provider) {
 		return ifNameSuffixNotRequired, nil
 	}
@@ -243,6 +244,7 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffix
 	nadKey := fmt.Sprintf("%s/%s", providerNadNamespace, providerNadName)
 	var (
 		nadCount     int
+		baseCount    int
 		requestSeen  bool
 		ordinalMatch bool
 	)
@@ -251,6 +253,9 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffix
 			continue
 		}
 		nadCount++
+		if attach.InterfaceRequest == "" {
+			baseCount++
+		}
 		if attach.InterfaceRequest == ifName {
 			requestSeen = true
 		}
@@ -261,7 +266,8 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffix
 		}
 		nadCount++
 		if attach.InterfaceRequest == "" {
-			if util.MultusDefaultInterfaceName(idx) == ifName {
+			baseCount++
+			if util.MultusDefaultInterfaceName(idx, delegateOffset) == ifName {
 				ordinalMatch = true
 			}
 			continue
@@ -270,13 +276,16 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffix
 			requestSeen = true
 		}
 	}
-	if requestSeen || ordinalMatch {
+	if nadCount > 1 && baseCount > 1 {
+		return ifNameSuffixRejected, fmt.Errorf("multiple interfaces reference NAD %s without explicit interface names; specify interface in %s", nadKey, nadv1.NetworkAttachmentAnnot)
+	}
+	if requestSeen {
 		if nadCount > 1 {
 			return ifNameSuffixRequired, nil
 		}
 		return ifNameSuffixNotRequired, nil
 	}
-	if ifName == "eth0" {
+	if ordinalMatch || ifName == "eth0" {
 		return ifNameSuffixNotRequired, nil
 	}
 	if nadCount > 0 {
@@ -358,7 +367,15 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		// Match the effective annotation key used below when building the plan.
 		// This must happen before providerExists so stale interface-specific
 		// annotations cannot select a different subnet for validation.
-		decision, decisionErr := resolveIfNameSuffixDecision(pod, podRequest.Provider, podRequest.IfName)
+		decision, decisionErr := resolveIfNameSuffixDecision(pod, podRequest.Provider, podRequest.IfName, csh.Config.multusDelegateOffsetValue())
+		if decision == ifNameSuffixRejected {
+			klog.Error(decisionErr)
+			recordFailure("shared-nad-interface", decisionErr)
+			if err := resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: decisionErr.Error()}); err != nil {
+				klog.Errorf("failed to write response, %v", err)
+			}
+			return
+		}
 		if decisionErr != nil {
 			klog.Errorf("failed to determine interface-scoped annotations for pod %s/%s provider %s interface %s: %v",
 				pod.Namespace, pod.Name, podRequest.Provider, podRequest.IfName, decisionErr)

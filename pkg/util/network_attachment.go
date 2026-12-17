@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -24,10 +26,83 @@ func IsOvnNetwork(netCfg *types.DelegateNetConf) bool {
 }
 
 // MultusDefaultInterfaceName mirrors Multus' getIfname for a non-master
-// delegate without an explicit interface request. The default network delegate
-// occupies index 0, so secondary attachments start at net1.
-func MultusDefaultInterfaceName(attachIndex int) string {
-	return fmt.Sprintf("net%d", attachIndex+1)
+// delegate without an explicit interface request. delegateOffset is the number
+// of delegates Multus processes before the pod's secondary networks: the
+// primary/default delegate plus any configured defaultNetworks.
+func MultusDefaultInterfaceName(attachIndex, delegateOffset int) string {
+	return fmt.Sprintf("net%d", delegateOffset+attachIndex)
+}
+
+type multusNetConf struct {
+	Type            string   `json:"type"`
+	DefaultNetworks []string `json:"defaultNetworks"`
+}
+
+func isMultusNetConf(name string, conf *multusNetConf) bool {
+	if strings.Contains(strings.ToLower(name), "multus") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(conf.Type), "multus")
+}
+
+func readMultusDelegateOffset(confDir string) (int, bool, error) {
+	entries, err := os.ReadDir(confDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+
+	found := false
+	offset := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".conf") && !strings.HasSuffix(name, ".conflist") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(confDir, name))
+		if err != nil {
+			return 0, false, err
+		}
+		var conf multusNetConf
+		if err := json.Unmarshal(data, &conf); err != nil || !isMultusNetConf(name, &conf) {
+			continue
+		}
+		if found {
+			return 0, false, fmt.Errorf("multiple Multus CNI configurations found in %s", confDir)
+		}
+		found = true
+		// The primary/default delegate occupies index 0 and configured
+		// defaultNetworks delegates follow it before Pod secondary networks.
+		offset = 1 + len(conf.DefaultNetworks)
+	}
+	return offset, found, nil
+}
+
+// MultusDelegateOffset returns the number of delegates Multus processes before
+// the pod's secondary networks, derived from the Multus CNI configuration in
+// confDir. When the directory is not mounted into the CNI daemon pod, fall back
+// to the host root through /proc/1/root (the CNI daemon runs with hostPID).
+func MultusDelegateOffset(confDir string) (int, error) {
+	offset, found, err := readMultusDelegateOffset(confDir)
+	if err != nil {
+		return 0, err
+	}
+	if !found && filepath.IsAbs(confDir) {
+		hostDir := filepath.Join("/proc/1/root", strings.TrimPrefix(filepath.Clean(confDir), "/"))
+		offset, found, err = readMultusDelegateOffset(hostDir)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if !found {
+		return 0, fmt.Errorf("no Multus CNI configuration found in %s", confDir)
+	}
+	return offset, nil
 }
 
 func IsDefaultNet(defaultNetAnnotation string, attach *nadv1.NetworkSelectionElement) bool {

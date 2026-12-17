@@ -67,6 +67,9 @@ func main() {
 	if err = config.Init(nicBridgeMappings); err != nil {
 		util.LogFatalAndExit(err, "failed to initialize config")
 	}
+	if err = config.InitMultusDelegateOffset(); err != nil {
+		klog.Warningf("failed to initialize Multus delegate offset: %v", err)
+	}
 
 	if err := Retry(util.ChassisRetryMaxTimes, util.ChassisCniDaemonRetryInterval, initChassisAnno, config); err != nil {
 		util.LogFatalAndExit(err, "failed to initialize ovn chassis annotation")

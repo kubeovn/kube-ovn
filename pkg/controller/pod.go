@@ -2435,16 +2435,27 @@ type kubeovnNet struct {
 	InterfaceName      string
 }
 
-type podAttachment struct {
-	*nadv1.NetworkSelectionElement
-	// attachIndex is the index in the secondary networks annotation. Default
-	// network attachments use -1 because Multus assigns them the master plugin
-	// interface instead of an ordinal netN name.
-	attachIndex int
+func validateSharedNADBaseProviders(attachments []*nadv1.NetworkSelectionElement) error {
+	totals := make(map[string]int)
+	baseRefs := make(map[string]int)
+	for _, attach := range attachments {
+		key := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
+		totals[key]++
+		if attach.InterfaceRequest == "" {
+			baseRefs[key]++
+		}
+	}
+	for _, attach := range attachments {
+		key := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
+		if totals[key] > 1 && baseRefs[key] > 1 {
+			return fmt.Errorf("multiple interfaces reference NAD %s without explicit interface names; specify interface in %s", key, nadv1.NetworkAttachmentAnnot)
+		}
+	}
+	return nil
 }
 
 func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
-	var multusNets []*podAttachment
+	var multusNets []*nadv1.NetworkSelectionElement
 	defaultAttachNetworks := pod.Annotations[util.DefaultNetworkAnnotation]
 	if defaultAttachNetworks != "" {
 		attachments, err := nadutils.ParseNetworkAnnotation(defaultAttachNetworks, pod.Namespace)
@@ -2452,9 +2463,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			klog.Errorf("failed to parse default attach net for pod '%s', %v", pod.Name, err)
 			return nil, err
 		}
-		for _, attach := range attachments {
-			multusNets = append(multusNets, &podAttachment{NetworkSelectionElement: attach, attachIndex: -1})
-		}
+		multusNets = attachments
 	}
 
 	attachNetworks := pod.Annotations[nadv1.NetworkAttachmentAnnot]
@@ -2464,8 +2473,12 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 			klog.Errorf("failed to parse attach net for pod '%s', %v", pod.Name, err)
 			return nil, err
 		}
-		for idx, attach := range attachments {
-			multusNets = append(multusNets, &podAttachment{NetworkSelectionElement: attach, attachIndex: idx})
+		multusNets = append(multusNets, attachments...)
+	}
+	if pod.DeletionTimestamp.IsZero() {
+		if err := validateSharedNADBaseProviders(multusNets); err != nil {
+			klog.Errorf("pod %s/%s has ambiguous shared-NAD interfaces: %v", pod.Namespace, pod.Name, err)
+			return nil, err
 		}
 	}
 	// only pods with attachment networks need the full subnet list; skip the
@@ -2492,14 +2505,6 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 	result := make([]*kubeovnNet, 0, len(multusNets))
 	for _, attach := range multusNets {
 		nadKey := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
-		interfaceName := attach.InterfaceRequest
-		if interfaceName == "" && attach.attachIndex >= 0 && nadCounts[nadKey] > 1 {
-			// Multus assigns deterministic netN names to secondary attachments
-			// without an explicit interface request. Use that name for the
-			// shared-NAD provider suffix so Kube-OVN allocates a distinct
-			// address per interface instead of reusing the base provider.
-			interfaceName = util.MultusDefaultInterfaceName(attach.attachIndex)
-		}
 		network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
 		if err != nil {
 			klog.Errorf("failed to get net-attach-def %s, %v", attach.Name, err)
@@ -2508,8 +2513,8 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				providerName := fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
 				// k8s.v1.cni.cncf.io/networks: '[{"name": "vm-overlay", "namespace": "default", "interface": "net1"}, {"name": "vm-overlay", "namespace": "default", "interface": "net2"}]'
 				// will make providerName to be "vm-overlay.default.ovn.net1" and "vm-overlay.default.ovn.net2", but the subnet annotation is "vm-overlay.default.ovn"
-				if nadCounts[nadKey] > 1 && interfaceName != "" {
-					providerName = fmt.Sprintf("%s.%s", providerName, interfaceName)
+				if nadCounts[nadKey] > 1 && attach.InterfaceRequest != "" {
+					providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
 				}
 
 				// IPAM-only attachments (e.g. ipvlan/macvlan with ipam.type kube-ovn) bind to a
@@ -2525,12 +2530,8 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				// interfaceName is included in the name
 				subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
 				if subnetName == "" {
-					subnetProviderName := providerName
-					if interfaceName != "" {
-						subnetProviderName, _ = strings.CutSuffix(providerName, "."+interfaceName)
-					}
 					for _, subnet := range subnets {
-						if subnet.Spec.Provider == providerName || subnet.Spec.Provider == subnetProviderName || subnet.Spec.Provider == ipamProviderName {
+						if subnet.Spec.Provider == providerName || subnet.Spec.Provider == ipamProviderName {
 							subnetName = subnet.Name
 							// use the subnet's real provider so the released IP CR name
 							// (pod.namespace.provider) matches what was allocated
@@ -2560,10 +2561,10 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 					Type:          providerTypeIPAM,
 					ProviderName:  providerName,
 					Subnet:        subnet,
-					IsDefault:     util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach.NetworkSelectionElement),
+					IsDefault:     util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach),
 					NadName:       attach.Name,
 					NadNamespace:  attach.Namespace,
-					InterfaceName: interfaceName,
+					InterfaceName: attach.InterfaceRequest,
 				})
 				continue
 			}
@@ -2584,16 +2585,16 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		var providerName string
 		if util.IsOvnNetwork(netCfg) {
 			allowLiveMigration := false
-			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach.NetworkSelectionElement)
+			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
 			// same logic as above we adding ifName in providerName
 
 			// vm-overlay.default.ovn
 			providerName = fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
-			if nadCounts[nadKey] > 1 && interfaceName != "" {
+			if nadCounts[nadKey] > 1 && attach.InterfaceRequest != "" {
 				// due to interface name in request this becomes
 				// vm-overlay.default.ovn.net1
-				providerName = fmt.Sprintf("%s.%s", providerName, interfaceName)
+				providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
 			}
 			if pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] != "" {
 				allowLiveMigration = true
@@ -2621,7 +2622,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				// when ifName is provided in request, the `provider` in subnet spec will not match
 				// since it does not contain substring for interface name and wrong subnet will be selected
 				for _, subnet := range subnets {
-					if subnetMatches(subnet, providerName, interfaceName) {
+					if subnetMatches(subnet, providerName, attach.InterfaceRequest) {
 						subnetName = subnet.Name
 						break
 					}
@@ -2663,7 +2664,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				IPRequest:          strings.Join(attach.IPRequest, ","),
 				NadName:            attach.Name,
 				NadNamespace:       attach.Namespace,
-				InterfaceName:      interfaceName,
+				InterfaceName:      attach.InterfaceRequest,
 			}
 			result = append(result, ret)
 		} else {
@@ -2682,7 +2683,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 						IPRequest:     strings.Join(attach.IPRequest, ","),
 						NadName:       attach.Name,
 						NadNamespace:  attach.Namespace,
-						InterfaceName: interfaceName,
+						InterfaceName: attach.InterfaceRequest,
 					})
 					foundSubnet = true
 					break

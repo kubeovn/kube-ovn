@@ -1,6 +1,8 @@
 package util
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
@@ -230,4 +232,73 @@ func TestGetNadInterfaceFromNetworkStatusAnnotation(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMultusDefaultInterfaceName(t *testing.T) {
+	tests := []struct {
+		name           string
+		attachIndex    int
+		delegateOffset int
+		want           string
+	}{
+		{name: "default offset first secondary", attachIndex: 0, delegateOffset: 1, want: "net1"},
+		{name: "default offset second secondary", attachIndex: 1, delegateOffset: 1, want: "net2"},
+		{name: "configured defaultNetworks offset", attachIndex: 0, delegateOffset: 2, want: "net2"},
+		{name: "configured defaultNetworks offset second secondary", attachIndex: 1, delegateOffset: 3, want: "net4"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MultusDefaultInterfaceName(tt.attachIndex, tt.delegateOffset); got != tt.want {
+				t.Fatalf("MultusDefaultInterfaceName(%d, %d) = %q, want %q", tt.attachIndex, tt.delegateOffset, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMultusDelegateOffset(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   string
+		fileName string
+		want     int
+		wantErr  bool
+	}{
+		{
+			name: "no configured defaultNetworks", fileName: "00-multus.conf", want: 1,
+			config: `{"type":"multus-shim","clusterNetwork":"/host/etc/cni/net.d/01-kube-ovn.conflist"}`,
+		},
+		{
+			name: "one configured defaultNetwork", fileName: "00-multus.conf", want: 2,
+			config: `{"type":"multus-shim","clusterNetwork":"/host/etc/cni/net.d/01-kube-ovn.conflist","defaultNetworks":["extra"]}`,
+		},
+		{
+			name: "two configured defaultNetworks", fileName: "00-multus.conf", want: 3,
+			config: `{"type":"multus-shim","defaultNetworks":["extra1","extra2"]}`,
+		},
+		{
+			name: "ignores non-multus cni config", fileName: "01-kube-ovn.conflist", wantErr: true,
+			config: `{"name":"kube-ovn","cniVersion":"0.3.1","plugins":[{"type":"kube-ovn"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tt.fileName), []byte(tt.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := MultusDelegateOffset(dir)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("MultusDelegateOffset() = %d, nil; want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MultusDelegateOffset() error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("MultusDelegateOffset() = %d, want %d", got, tt.want)
+			}
+		})
+	}
 }
