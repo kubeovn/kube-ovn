@@ -218,6 +218,11 @@ func (t *localportTestEnvironment) checkTraffic() string {
 		}
 		vipNode = announcingNodes[0]
 		for _, vip := range vips {
+			// Trigger neighbor discovery without making reachability part of
+			// the announcement wait. The connection may time out until the
+			// chosen speaker has installed the VIP on its localport.
+			address := net.JoinHostPort(vip, "80")
+			_, _, _ = docker.Exec(t.containerID, nil, "curl", "-q", "-s", "-g", "--connect-timeout", "1", "--max-time", "1", address)
 			output, stderr, err := docker.Exec(t.containerID, nil, "ip", "neigh", "show", vip)
 			if err != nil {
 				framework.Logf("Reading the neighbor entry for %s: %v (%s)", vip, err, stderr)
