@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
 func TestUint32ToIPv4(t *testing.T) {
@@ -84,7 +84,7 @@ func TestIPv6ToLabelValue(t *testing.T) {
 		if result != tt.expected {
 			t.Errorf("IPv6ToLabelValue(%s) = %s; want %s", tt.input, result, tt.expected)
 		}
-		if errs := validation.IsValidLabelValue(result); len(errs) != 0 {
+		if errs := content.IsLabelValue(result); len(errs) != 0 {
 			t.Errorf("IPv6ToLabelValue(%s) = %s is not a valid label value: %v", tt.input, result, errs)
 		}
 	}

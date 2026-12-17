@@ -11,7 +11,7 @@ import (
 	nad "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
 	"github.com/onsi/ginkgo/v2"
 	"go.podman.io/image/v5/docker/reference"
-	extClientSet "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	extClientSet "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	versionutil "k8s.io/apimachinery/pkg/util/version"
 	restclient "k8s.io/client-go/rest"

@@ -3,7 +3,7 @@ package util
 import (
 	"fmt"
 
-	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
 const (
@@ -13,11 +13,11 @@ const (
 // NormalizeLabelValue returns a deterministic label value that always satisfies
 // Kubernetes label value length limits. If the input already fits, it is returned unchanged.
 func NormalizeLabelValue(value string) string {
-	if len(value) <= validation.LabelValueMaxLength {
+	if len(value) <= content.LabelValueMaxLength {
 		return value
 	}
 
 	hash := Sha256Hash([]byte(value))[:labelValueHashLength]
-	prefixLen := validation.LabelValueMaxLength - labelValueHashLength - 1
+	prefixLen := content.LabelValueMaxLength - labelValueHashLength - 1
 	return fmt.Sprintf("%s-%s", value[:prefixLen], hash)
 }

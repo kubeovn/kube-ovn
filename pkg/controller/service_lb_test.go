@@ -43,7 +43,7 @@ func TestCreateLbSvcPodSecurity(t *testing.T) {
 					util.LogicalSwitchAnnotation: "tenant-primary",
 				},
 				Spec: corev1.ServiceSpec{
-					Type: corev1.ServiceTypeLoadBalancer, LoadBalancerIP: "192.0.2.10",
+					Type: corev1.ServiceTypeLoadBalancer, LoadBalancerIP: "192.0.2.10", //nolint:staticcheck // Exercise the legacy field supported by Kube-OVN.
 				},
 			}
 			nad := &nadv1.NetworkAttachmentDefinition{}
@@ -88,7 +88,7 @@ func TestCreateLbSvcPodSecurity(t *testing.T) {
 			require.Equal(t, "external.kube-system", getAttachNetworkProvider(svc))
 			require.Equal(t, "kube-system/external", dp.Spec.Template.Annotations[nadv1.NetworkAttachmentAnnot])
 			require.Equal(t, "tenant-primary", dp.Spec.Template.Annotations[util.LogicalSwitchAnnotation])
-			require.Equal(t, svc.Spec.LoadBalancerIP, dp.Spec.Template.Annotations["external.kube-system.kubernetes.io/ip_address"])
+			require.Equal(t, serviceLoadBalancerIP(svc), dp.Spec.Template.Annotations["external.kube-system.kubernetes.io/ip_address"])
 
 			// Reconciliation must converge after the template has been hardened.
 			require.Nil(t, c.updateLbSvcDeployment(svc, dp.DeepCopy()))

@@ -312,8 +312,8 @@ func TestGenGatewayDeploymentStrategy(t *testing.T) {
 
 	assert.Equal(t, appsv1.RollingUpdateDeploymentStrategyType, strategy.Type)
 	assert.NotNil(t, strategy.RollingUpdate)
-	assert.Equal(t, intstr.FromInt(1), *strategy.RollingUpdate.MaxUnavailable)
-	assert.Equal(t, intstr.FromInt(0), *strategy.RollingUpdate.MaxSurge)
+	assert.Equal(t, intstr.FromInt32(1), *strategy.RollingUpdate.MaxUnavailable)
+	assert.Equal(t, intstr.FromInt32(0), *strategy.RollingUpdate.MaxSurge)
 }
 
 func TestMergeGatewayAffinity(t *testing.T) {

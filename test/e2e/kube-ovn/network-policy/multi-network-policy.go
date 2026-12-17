@@ -218,7 +218,7 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		_ = podClient.CreateSync(clientPod)
 
 		ginkgo.By("Creating service " + serviceName)
-		ports := []corev1.ServicePort{{Name: "http", Port: int32(port), TargetPort: intstr.FromInt(port)}}
+		ports := []corev1.ServicePort{{Name: "http", Port: int32(port), TargetPort: intstr.FromInt32(int32(port))}}
 		svc := framework.MakeService(serviceName, corev1.ServiceTypeClusterIP, nil, serverLabels, ports, corev1.ServiceAffinityNone)
 		svc = serviceClient.Create(svc)
 
@@ -261,7 +261,7 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		_ = podClient.CreateSync(clientPod)
 
 		ginkgo.By("Creating service " + serviceName)
-		ports := []corev1.ServicePort{{Name: "http", Port: int32(port), TargetPort: intstr.FromInt(port)}}
+		ports := []corev1.ServicePort{{Name: "http", Port: int32(port), TargetPort: intstr.FromInt32(int32(port))}}
 		svc := framework.MakeService(serviceName, corev1.ServiceTypeClusterIP, nil, serverLabels, ports, corev1.ServiceAffinityNone)
 		svc = serviceClient.Create(svc)
 
@@ -318,7 +318,7 @@ var _ = framework.SerialDescribe("[group:multi-network-policy]", func() {
 		_ = podClient.CreateSync(clientPod)
 
 		ginkgo.By("Creating service " + serviceName)
-		ports := []corev1.ServicePort{{Name: "http", Port: int32(port), TargetPort: intstr.FromInt(port)}}
+		ports := []corev1.ServicePort{{Name: "http", Port: int32(port), TargetPort: intstr.FromInt32(int32(port))}}
 		svc := framework.MakeService(serviceName, corev1.ServiceTypeClusterIP, nil, serverLabels, ports, corev1.ServiceAffinityNone)
 		svc = serviceClient.Create(svc)
 

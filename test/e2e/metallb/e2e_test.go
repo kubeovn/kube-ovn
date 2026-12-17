@@ -491,7 +491,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		ports := []corev1.ServicePort{{
 			Name:       "http",
 			Port:       80,
-			TargetPort: intstr.FromInt(80),
+			TargetPort: intstr.FromInt32(80),
 			Protocol:   corev1.ProtocolTCP,
 		}}
 		service := framework.MakeService(externalServiceName, corev1.ServiceTypeLoadBalancer, nil, internalPodLabels, ports, "")
@@ -701,7 +701,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 			{
 				Name:       "http",
 				Port:       80,
-				TargetPort: intstr.FromInt(80),
+				TargetPort: intstr.FromInt32(80),
 				Protocol:   corev1.ProtocolTCP,
 			},
 		}

@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -129,7 +129,7 @@ func TestReconcileVpcEgressGatewayBGPConntrackWorkload(t *testing.T) {
 
 func TestIPv6GatewayConntrackChannelLabel(t *testing.T) {
 	channel := gatewayConntrackChannel{"internal", "ff15::42", 3780}
-	require.Empty(t, validation.IsValidLabelValue(channel.labelValue()))
+	require.Empty(t, content.IsLabelValue(channel.labelValue()))
 	equivalent := gatewayConntrackChannel{"internal", "FF15:0::42", 3780}
 	require.Equal(t, channel.labelValue(), equivalent.labelValue())
 }

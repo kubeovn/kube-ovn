@@ -9,8 +9,8 @@ import (
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
@@ -29,7 +29,7 @@ const (
 	// StatefulSet controller appends "-<10-char-hash>" to controller-revision-hash label value.
 	statefulSetRevisionHashSuffixLength = 11
 	// To keep controller-revision-hash valid, statefulset name must not exceed 52 chars.
-	NatGwStatefulSetNameMaxLength = validation.LabelValueMaxLength - statefulSetRevisionHashSuffixLength
+	NatGwStatefulSetNameMaxLength = content.LabelValueMaxLength - statefulSetRevisionHashSuffixLength
 )
 
 // NftableLbSvcOwnerKey returns the owning Service key (namespace/name) encoded in an nftable

@@ -303,7 +303,7 @@ var _ = framework.SerialDescribe("[group:lb-svc]", func() {
 		base := util.IP2BigInt(gateway)
 		lbIP := util.BigInt2Ip(base.Add(base, big.NewInt(50+rand.Int64N(50))))
 		service := framework.MakeService(serviceName, corev1.ServiceTypeLoadBalancer, annotations, labels, ports, corev1.ServiceAffinityNone)
-		service.Spec.LoadBalancerIP = lbIP
+		service.Spec.LoadBalancerIP = lbIP //nolint:staticcheck // Exercise the legacy field supported by Kube-OVN.
 		service.Spec.AllocateLoadBalancerNodePorts = new(false)
 		_ = serviceClient.Create(service)
 
