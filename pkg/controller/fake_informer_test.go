@@ -1,13 +1,14 @@
 package controller
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
 	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
-	nadinformers "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,6 +26,34 @@ import (
 )
 
 const fakeInformerTimeout = 5 * time.Second
+
+type watchListUnsupportedListWatch struct {
+	*cache.ListWatch
+}
+
+func (*watchListUnsupportedListWatch) IsWatchListSemanticsUnSupported() bool {
+	return true
+}
+
+func newTestNADInformer(client nadclient.Interface) cache.SharedIndexInformer {
+	clientV1 := client.K8sCniCncfIoV1().NetworkAttachmentDefinitions(metav1.NamespaceAll)
+	return cache.NewSharedIndexInformer(
+		&watchListUnsupportedListWatch{ListWatch: &cache.ListWatch{
+			ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+				options.Watch = true
+				options.AllowWatchBookmarks = true
+				return clientV1.List(ctx, options)
+			},
+			WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+				options.Watch = true
+				options.AllowWatchBookmarks = true
+				return clientV1.Watch(ctx, options)
+			},
+		}},
+		&nadv1.NetworkAttachmentDefinition{}, 0,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+	)
+}
 
 type fakeInformerWatchKey struct {
 	resource  schema.GroupVersionResource
@@ -102,7 +131,7 @@ func TestFakeInformerWatchSync(t *testing.T) {
 				)
 				require.NoError(t, err)
 				client = &c.Fake
-				informer = nadinformers.NewSharedInformerFactory(c, 0).K8sCniCncfIo().V1().NetworkAttachmentDefinitions().Informer()
+				informer = newTestNADInformer(c)
 				remove = func() error {
 					return c.K8sCniCncfIoV1().NetworkAttachmentDefinitions(metav1.NamespaceDefault).Delete(t.Context(), "audit", metav1.DeleteOptions{})
 				}

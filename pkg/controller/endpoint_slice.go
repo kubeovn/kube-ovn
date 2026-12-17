@@ -1281,6 +1281,9 @@ func filterServiceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice
 	return terminating
 }
 
+// PreferClose is the legacy Service traffic distribution value for PreferSameZone.
+const legacyTrafficDistributionPreferClose = "PreferClose"
+
 func topologyBackendSubset(backends []topologyBackend, nodeName, zoneName, trafficDistribution string) []string {
 	all := make([]string, 0, len(backends))
 	allForNodes := true
@@ -1295,7 +1298,7 @@ func topologyBackendSubset(backends []topologyBackend, nodeName, zoneName, traff
 		}
 	}
 	preferNode := trafficDistribution == v1.ServiceTrafficDistributionPreferSameNode
-	preferZone := preferNode || trafficDistribution == v1.ServiceTrafficDistributionPreferSameZone || trafficDistribution == v1.ServiceTrafficDistributionPreferClose
+	preferZone := preferNode || trafficDistribution == v1.ServiceTrafficDistributionPreferSameZone || trafficDistribution == legacyTrafficDistributionPreferClose
 	if preferNode && allForNodes && nodeName != "" {
 		matched := make([]string, 0, len(backends))
 		for _, backend := range backends {

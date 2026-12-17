@@ -330,7 +330,7 @@ func TrimPodForController(obj any) (any, error) {
 	pod.Spec.RuntimeClassName = nil
 	pod.Spec.SchedulerName = ""
 	pod.Spec.ServiceAccountName = ""
-	pod.Spec.DeprecatedServiceAccount = ""
+	pod.Spec.DeprecatedServiceAccount = "" //nolint:staticcheck // Older supported clusters may still populate this legacy field.
 	pod.Spec.AutomountServiceAccountToken = nil
 	pod.Spec.Subdomain = ""
 	pod.Spec.Hostname = ""
@@ -346,7 +346,7 @@ func TrimPodForController(obj any) (any, error) {
 	pod.Status.StartTime = nil
 	pod.Status.Message = ""
 	pod.Status.NominatedNodeName = ""
-	pod.Status.Resize = ""
+	pod.Status.Resize = "" //nolint:staticcheck // Older supported clusters may still populate this legacy field.
 
 	trimPodContainerStatuses(pod.Status.ContainerStatuses)
 	trimPodConditions(pod.Status.Conditions)

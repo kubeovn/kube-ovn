@@ -31,6 +31,10 @@ const (
 	attachmentNs   = metav1.NamespaceSystem
 )
 
+func serviceLoadBalancerIP(svc *corev1.Service) string {
+	return svc.Spec.LoadBalancerIP //nolint:staticcheck // The field has been deprecated since Kubernetes v1.24, but Kube-OVN still supports it.
+}
+
 func genLbSvcDpName(name string) string {
 	return "lb-svc-" + name
 }
@@ -104,12 +108,13 @@ func (c *Controller) genLbSvcDeployment(svc *corev1.Service, nad *nadv1.NetworkA
 	providerName := getAttachNetworkProvider(svc)
 	attachSubnetAnnotation := fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)
 	attachIPAnnotation := fmt.Sprintf(util.IPAddressAnnotationTemplate, providerName)
+	loadBalancerIP := serviceLoadBalancerIP(svc)
 	podAnnotations := map[string]string{
 		nadv1.NetworkAttachmentAnnot: fmt.Sprintf("%s/%s", attachmentNs, attachmentName),
 		attachSubnetAnnotation:       svc.Annotations[attachSubnetAnnotation],
 	}
-	if svc.Spec.LoadBalancerIP != "" {
-		podAnnotations[attachIPAnnotation] = svc.Spec.LoadBalancerIP
+	if loadBalancerIP != "" {
+		podAnnotations[attachIPAnnotation] = loadBalancerIP
 	}
 	if v, ok := svc.Annotations[util.LogicalSwitchAnnotation]; ok {
 		podAnnotations[util.LogicalSwitchAnnotation] = v
@@ -166,12 +171,13 @@ func (c *Controller) updateLbSvcDeployment(svc *corev1.Service, dp *v1.Deploymen
 	providerName := getAttachNetworkProvider(svc)
 	attachSubnetAnnotation := fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)
 	attachIPAnnotation := fmt.Sprintf(util.IPAddressAnnotationTemplate, providerName)
+	loadBalancerIP := serviceLoadBalancerIP(svc)
 	podAnnotations := map[string]string{
 		nadv1.NetworkAttachmentAnnot: fmt.Sprintf("%s/%s", attachmentNs, attachmentName),
 		attachSubnetAnnotation:       svc.Annotations[attachSubnetAnnotation],
 	}
-	if svc.Spec.LoadBalancerIP != "" {
-		podAnnotations[attachIPAnnotation] = svc.Spec.LoadBalancerIP
+	if loadBalancerIP != "" {
+		podAnnotations[attachIPAnnotation] = loadBalancerIP
 	}
 	if v, ok := svc.Annotations[util.LogicalSwitchAnnotation]; ok {
 		podAnnotations[util.LogicalSwitchAnnotation] = v
@@ -267,10 +273,11 @@ func (c *Controller) getLbSvcPod(svcName, svcNamespace string) (*corev1.Pod, err
 func (c *Controller) validateSvc(svc *corev1.Service) error {
 	providerName := getAttachNetworkProvider(svc)
 	attachSubnetAnnotation := fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)
+	loadBalancerIP := serviceLoadBalancerIP(svc)
 
-	if svc.Spec.LoadBalancerIP != "" {
-		if ip := net.ParseIP(svc.Spec.LoadBalancerIP); ip == nil {
-			return fmt.Errorf("invalid static loadbalancerIP %s for svc %s", svc.Spec.LoadBalancerIP, svc.Name)
+	if loadBalancerIP != "" {
+		if ip := net.ParseIP(loadBalancerIP); ip == nil {
+			return fmt.Errorf("invalid static loadbalancerIP %s for svc %s", loadBalancerIP, svc.Name)
 		}
 	}
 
@@ -281,8 +288,8 @@ func (c *Controller) validateSvc(svc *corev1.Service) error {
 			return err
 		}
 
-		if svc.Spec.LoadBalancerIP != "" && !util.CIDRContainIP(subnet.Spec.CIDRBlock, svc.Spec.LoadBalancerIP) {
-			return fmt.Errorf("the loadbalancer IP %s is not in the range of subnet %s, cidr %v", svc.Spec.LoadBalancerIP, subnet.Name, subnet.Spec.CIDRBlock)
+		if loadBalancerIP != "" && !util.CIDRContainIP(subnet.Spec.CIDRBlock, loadBalancerIP) {
+			return fmt.Errorf("the loadbalancer IP %s is not in the range of subnet %s, cidr %v", loadBalancerIP, subnet.Name, subnet.Spec.CIDRBlock)
 		}
 	}
 	return nil

@@ -15,14 +15,12 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"testing"
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
-	nadinformers "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions"
+	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
@@ -46,17 +44,6 @@ import (
 	ovnipam "github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
-
-func TestMain(m *testing.M) {
-	// Disable WatchListClient feature gate because the NAD fake client doesn't
-	// implement IsWatchListSemanticsUnSupported(), causing informer reflectors
-	// to hang with WatchList (enabled by default since k8s 1.35).
-	if err := os.Setenv("KUBE_FEATURE_WatchListClient", "false"); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to set KUBE_FEATURE_WatchListClient: %v\n", err)
-		os.Exit(1)
-	}
-	os.Exit(m.Run())
-}
 
 func TestDBStatusFailureWindowAllowsTLSRotation(t *testing.T) {
 	if got := (dbStatusMaxFailures - 1) * dbStatusInterval; got < 2*time.Minute {
@@ -364,14 +351,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	statefulSetInformer := kubeInformerFactory.Apps().V1().StatefulSets()
 	deploymentInformer := kubeInformerFactory.Apps().V1().Deployments()
 
-	nadInformerFactory := nadinformers.NewSharedInformerFactoryWithOptions(
-		nadClient, 0,
-		nadinformers.WithTweakListOptions(func(options *metav1.ListOptions) {
-			options.Watch = true
-			options.AllowWatchBookmarks = true
-		}),
-	)
-	nadInformer := nadInformerFactory.K8sCniCncfIo().V1().NetworkAttachmentDefinitions()
+	nadInformer := newTestNADInformer(nadClient)
 
 	kubeovnInformerFactory := kubeovninformerfactory.NewSharedInformerFactoryWithOptions(
 		kubeovnClient, 0,
@@ -414,7 +394,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		nodeInformer:         nodeInformer,
 		podInformer:          podInformer,
 		iptablesEipInformer:  iptablesEipInformer,
-		netAttachInformer:    nadInformer.Informer(),
+		netAttachInformer:    nadInformer,
 		switchLBRuleInformer: switchLBRuleInformer,
 	}
 
@@ -456,7 +436,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		ovnSnatRuleSynced:             alwaysReady,
 		virtualIpsLister:              vipInformer.Lister(),
 		virtualIpsSynced:              alwaysReady,
-		netAttachLister:               nadInformer.Lister(),
+		netAttachLister:               nadlisters.NewNetworkAttachmentDefinitionLister(nadInformer.GetIndexer()),
 		netAttachSynced:               alwaysReady,
 		vpcNatGatewayLister:           vpcNatGwInformer.Lister(),
 		vpcEgressGatewayLister:        kubeovnInformerFactory.Kubeovn().V1().VpcEgressGateways().Lister(),
@@ -525,11 +505,11 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	t.Cleanup(func() { close(stopCh) })
 
 	kubeInformerFactory.Start(stopCh)
-	nadInformerFactory.Start(stopCh)
+	go nadInformer.Run(stopCh)
 	kubeovnInformerFactory.Start(stopCh)
 
 	kubeInformerFactory.WaitForCacheSync(stopCh)
-	nadInformerFactory.WaitForCacheSync(stopCh)
+	cache.WaitForCacheSync(stopCh, nadInformer.HasSynced)
 	kubeovnInformerFactory.WaitForCacheSync(stopCh)
 	// Initial cache sync can finish before the fake tracker registers WATCH.
 	// Wait for all three clients so subsequent mutations cannot lose events.

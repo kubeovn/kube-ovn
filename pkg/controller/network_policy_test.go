@@ -26,7 +26,7 @@ import (
 func TestNetworkPolicyPortVariants(t *testing.T) {
 	tcp := corev1.ProtocolTCP
 	endPort := int32(90)
-	numericPort := intstr.FromInt(80)
+	numericPort := intstr.FromInt32(80)
 	namedPort := intstr.FromString("http")
 	namedRange := intstr.FromString("https")
 	numeric, named := networkPolicyPortVariants([]netv1.NetworkPolicyPort{

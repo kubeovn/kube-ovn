@@ -5,7 +5,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     helm.sh/resource-policy: keep
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: vpc-egress-gateways.kubeovn.io
 spec:
   group: kubeovn.io
@@ -311,16 +311,17 @@ spec:
                           that relates the key and values.
                         properties:
                           key:
-                            description: The label key that the selector applies to.
+                            description: key is the label key that the selector applies
+                              to.
                             type: string
                           operator:
                             description: |-
-                              Represents a key's relationship to a set of values.
+                              operator represents a key's relationship to a set of values.
                               Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
                             type: string
                           values:
                             description: |-
-                              An array of string values. If the operator is In or NotIn,
+                              values is an array of string values. If the operator is In or NotIn,
                               the values array must be non-empty. If the operator is Exists or DoesNotExist,
                               the values array must be empty. If the operator is Gt or Lt, the values
                               array must have a single element, which will be interpreted as an integer.
@@ -341,13 +342,14 @@ spec:
                           that relates the key and values.
                         properties:
                           key:
-                            description: The label key that the selector applies to.
+                            description: key is the label key that the selector applies
+                              to.
                             enum:
                             - metadata.name
                             type: string
                           operator:
                             description: |-
-                              Represents a key's relationship to a set of values.
+                              operator represents a key's relationship to a set of values.
                               Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
                             enum:
                             - In
@@ -355,7 +357,7 @@ spec:
                             type: string
                           values:
                             description: |-
-                              An array of string values. If the operator is In or NotIn,
+                              values is an array of string values. If the operator is In or NotIn,
                               the values array must be non-empty. If the operator is Exists or DoesNotExist,
                               the values array must be empty. If the operator is Gt or Lt, the values
                               array must have a single element, which will be interpreted as an integer.
@@ -770,11 +772,8 @@ spec:
                     properties:
                       claims:
                         description: |-
-                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          claims lists the names of resources, defined in spec.resourceClaims,
                           that are used by this container.
-
-                          This field depends on the
-                          DynamicResourceAllocation feature gate.
 
                           This field is immutable. It can only be set for containers.
                         items:
@@ -782,13 +781,13 @@ spec:
                           properties:
                             name:
                               description: |-
-                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                name must match the name of one entry in pod.spec.resourceClaims of
                                 the Pod where this field is used. It makes that resource available
                                 inside a container.
                               type: string
                             request:
                               description: |-
-                                Request is the name chosen for a request in the referenced claim.
+                                request is the name chosen for a request in the referenced claim.
                                 If empty, everything from the claim is made available, otherwise
                                 only the result of this request.
                               type: string
@@ -807,8 +806,12 @@ spec:
                           pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                           x-kubernetes-int-or-string: true
                         description: |-
-                          Limits describes the maximum amount of compute resources allowed.
-                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                          limits describes the maximum amount of compute resources allowed.
+                          For kubelet cgroup enforcement:
+                          - cpu and memory: a limit of 0 is treated the same as an unspecified limit. If
+                            neither the container nor the pod specifies a limit, the resource is not limited.
+                          - hugepages: an unspecified limit is treated the same as a limit of 0.
+                          More details: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                       requests:
                         additionalProperties:
@@ -818,7 +821,7 @@ spec:
                           pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                           x-kubernetes-int-or-string: true
                         description: |-
-                          Requests describes the minimum amount of compute resources required.
+                          requests describes the minimum amount of compute resources required.
                           If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
                           otherwise to an implementation-defined value. Requests cannot exceed Limits.
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
@@ -912,11 +915,8 @@ spec:
                 properties:
                   claims:
                     description: |-
-                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      claims lists the names of resources, defined in spec.resourceClaims,
                       that are used by this container.
-
-                      This field depends on the
-                      DynamicResourceAllocation feature gate.
 
                       This field is immutable. It can only be set for containers.
                     items:
@@ -924,13 +924,13 @@ spec:
                       properties:
                         name:
                           description: |-
-                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            name must match the name of one entry in pod.spec.resourceClaims of
                             the Pod where this field is used. It makes that resource available
                             inside a container.
                           type: string
                         request:
                           description: |-
-                            Request is the name chosen for a request in the referenced claim.
+                            request is the name chosen for a request in the referenced claim.
                             If empty, everything from the claim is made available, otherwise
                             only the result of this request.
                           type: string
@@ -949,8 +949,12 @@ spec:
                       pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       x-kubernetes-int-or-string: true
                     description: |-
-                      Limits describes the maximum amount of compute resources allowed.
-                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                      limits describes the maximum amount of compute resources allowed.
+                      For kubelet cgroup enforcement:
+                      - cpu and memory: a limit of 0 is treated the same as an unspecified limit. If
+                        neither the container nor the pod specifies a limit, the resource is not limited.
+                      - hugepages: an unspecified limit is treated the same as a limit of 0.
+                      More details: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                   requests:
                     additionalProperties:
@@ -960,7 +964,7 @@ spec:
                       pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       x-kubernetes-int-or-string: true
                     description: |-
-                      Requests describes the minimum amount of compute resources required.
+                      requests describes the minimum amount of compute resources required.
                       If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
                       otherwise to an implementation-defined value. Requests cannot exceed Limits.
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
@@ -1094,7 +1098,7 @@ spec:
                   properties:
                     effect:
                       description: |-
-                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        effect indicates the taint effect to match. Empty means match all taint effects.
                         When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
                       enum:
                       - ""
@@ -1104,12 +1108,12 @@ spec:
                       type: string
                     key:
                       description: |-
-                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        key is the taint key that the toleration applies to. Empty means match all taint keys.
                         If the key is empty, operator must be Exists; this combination means to match all values and all keys.
                       type: string
                     operator:
                       description: |-
-                        Operator represents a key's relationship to the value.
+                        operator represents a key's relationship to the value.
                         Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
                         Exists is equivalent to wildcard for value, so that a pod can
                         tolerate all taints of a particular category.
@@ -1123,7 +1127,7 @@ spec:
                       type: string
                     tolerationSeconds:
                       description: |-
-                        TolerationSeconds represents the period of time the toleration (which must be
+                        tolerationSeconds represents the period of time the toleration (which must be
                         of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
                         it is not set, which means tolerate the taint forever (do not evict). Zero and
                         negative values will be treated as 0 (evict immediately) by the system.
@@ -1131,7 +1135,7 @@ spec:
                       type: integer
                     value:
                       description: |-
-                        Value is the taint value the toleration matches to.
+                        value is the taint value the toleration matches to.
                         If the operator is Exists, the value should be empty, otherwise just a regular string.
                       type: string
                   type: object

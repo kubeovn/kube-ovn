@@ -22,7 +22,7 @@ func ipsecPodContainerDefaults(container corev1.Container, hostNetwork bool) cor
 		}
 		for key, value := range c.Resources.Limits {
 			if _, exists := c.Resources.Requests[key]; !exists {
-				c.Resources.Requests[key] = value.DeepCopy()
+				c.Resources.Requests[key] = value
 			}
 		}
 	}

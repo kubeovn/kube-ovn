@@ -1381,7 +1381,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 			Name:       "tcp",
 			Protocol:   corev1.ProtocolTCP,
 			Port:       curlListenPort,
-			TargetPort: intstr.FromInt(curlListenPort),
+			TargetPort: intstr.FromInt32(curlListenPort),
 		}}, corev1.ServiceAffinityNone)
 		service = f.ServiceClientNS(namespaceName).CreateSync(service, func(s *corev1.Service) (bool, error) {
 			return len(util.ServiceClusterIPs(*s)) != 0, nil
@@ -1422,7 +1422,7 @@ var _ = framework.SerialDescribe("[group:underlay]", func() {
 			Name:       "tcp",
 			Protocol:   corev1.ProtocolTCP,
 			Port:       curlListenPort,
-			TargetPort: intstr.FromInt(curlListenPort),
+			TargetPort: intstr.FromInt32(curlListenPort),
 		}}, corev1.ServiceAffinityNone)
 		overlayService = f.ServiceClientNS(namespaceName).CreateSync(overlayService, func(s *corev1.Service) (bool, error) {
 			return len(util.ServiceClusterIPs(*s)) != 0, nil
