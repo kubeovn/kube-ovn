@@ -39,6 +39,7 @@ var opensslCurveNames = map[tls.CurveID]string{
 }
 
 func CurveIDFromName(name string) (tls.CurveID, error) {
+	name = strings.TrimSpace(name)
 	if curve, ok := curveIDsByName[name]; ok {
 		return curve, nil
 	}
@@ -62,7 +63,6 @@ func CurvePreferencesFromNames(names []string) ([]tls.CurveID, error) {
 }
 
 func CurveNamesFromString(value string) ([]string, error) {
-	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, nil
 	}

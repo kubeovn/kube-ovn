@@ -123,6 +123,8 @@ func TestCurvePreferencesFromNames(t *testing.T) {
 		{[]string{}, nil, false},
 		{[]string{"X25519MLKEM768"}, []tls.CurveID{tls.X25519MLKEM768}, false},
 		{[]string{"X25519", "X25519MLKEM768"}, []tls.CurveID{tls.X25519, tls.X25519MLKEM768}, false},
+		{[]string{" X25519 "}, []tls.CurveID{tls.X25519}, false},
+		{[]string{"X25519", ""}, nil, true},
 		{[]string{""}, nil, true},
 		{[]string{"foobar"}, nil, true},
 	}

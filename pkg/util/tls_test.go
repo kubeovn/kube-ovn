@@ -47,3 +47,16 @@ func TestNormalizeCurvePreferences(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "P-256:X25519MLKEM768", groups)
 }
+
+func TestCurveValidationTrimsNamesButRejectsEmptyEntries(t *testing.T) {
+	curve, err := CurveIDFromName(" P-256 ")
+	require.NoError(t, err)
+	require.Equal(t, tls.CurveP256, curve)
+
+	names, err := CurveNamesFromString(" X25519, X25519MLKEM768 ")
+	require.NoError(t, err)
+	require.Equal(t, []string{"X25519", "X25519MLKEM768"}, names)
+
+	_, err = CurveNamesFromString("   ")
+	require.Error(t, err)
+}
