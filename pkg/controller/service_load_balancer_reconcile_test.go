@@ -110,17 +110,26 @@ func serviceLBReconcileFixture(t *testing.T, serviceType corev1.ServiceType, tem
 
 func routerLBRuleHealthCheckReconcileFixture(t *testing.T, vips string) (*Controller, *ovs.OVNNbClient, *corev1.Service, []*discoveryv1.EndpointSlice) {
 	t.Helper()
+	return ruleHealthCheckReconcileFixture(t, routerLBRuleLBOwnerKind, vips)
+}
 
+func ruleHealthCheckReconcileFixture(t *testing.T, kind, vips string) (*Controller, *ovs.OVNNbClient, *corev1.Service, []*discoveryv1.EndpointSlice) {
+	t.Helper()
+
+	rule, name, annotation := "rlr1", generateRlrSvcName("rlr1"), util.RouterLBRuleVipsAnnotation
+	if kind == switchLBRuleLBOwnerKind {
+		rule, name, annotation = "slr1", generateSvcName("slr1"), util.SwitchLBRuleVipsAnnotation
+	}
 	svc := &corev1.Service{
 		Namespace: "default",
-		Name:      generateRlrSvcName("rlr1"),
+		Name:      name,
 		UID:       "service-uid",
 		Annotations: map[string]string{
-			util.LogicalRouterAnnotation:    "vpc",
-			util.VpcAnnotation:              "vpc",
-			util.LogicalSwitchAnnotation:    "subnet",
-			util.RouterLBRuleVipsAnnotation: vips,
-			util.ServiceHealthCheck:         "true",
+			util.LogicalRouterAnnotation: "vpc",
+			util.VpcAnnotation:           "vpc",
+			util.LogicalSwitchAnnotation: "subnet",
+			annotation:                   vips,
+			util.ServiceHealthCheck:      "true",
 		},
 		Spec: corev1.ServiceSpec{
 			Type:      corev1.ServiceTypeClusterIP,
@@ -133,7 +142,7 @@ func routerLBRuleHealthCheckReconcileFixture(t *testing.T, vips string) (*Contro
 			Selector: map[string]string{"app": "backend"},
 		},
 	}
-	setServiceScopedLBOwner(svc, routerLBRuleLBOwnerKind, "rlr1", "rlr-uid")
+	setServiceScopedLBOwner(svc, kind, rule, rule+"-uid")
 
 	hasIPv4, hasIPv6 := false, false
 	for vip := range strings.SplitSeq(vips, ",") {
@@ -190,7 +199,15 @@ func routerLBRuleHealthCheckReconcileFixture(t *testing.T, vips string) (*Contro
 	require.NoError(t, nbClient.CreateBareLogicalSwitch("subnet"))
 	require.NoError(t, nbClient.CreateLogicalRouter("vpc"))
 
-	targetRef := &corev1.ObjectReference{Kind: util.KindPod, Namespace: "default", Name: pod.Name}
+	endpoints := ruleHealthCheckEndpointSlices(pod.Name, hasIPv4, hasIPv6)
+	portNameForOVN := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
+	require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", portNameForOVN, strings.Join(addresses, ","), "00:00:00:00:00:02"))
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	return ctrl, nbClient, svc, endpoints
+}
+
+func ruleHealthCheckEndpointSlices(podName string, hasIPv4, hasIPv6 bool) []*discoveryv1.EndpointSlice {
+	targetRef := &corev1.ObjectReference{Kind: util.KindPod, Namespace: "default", Name: podName}
 	portName := "web"
 	protocol := corev1.ProtocolTCP
 	port := int32(8080)
@@ -209,10 +226,7 @@ func routerLBRuleHealthCheckReconcileFixture(t *testing.T, vips string) (*Contro
 			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"fd00::2"}, TargetRef: targetRef}},
 		})
 	}
-	portNameForOVN := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
-	require.NoError(t, nbClient.CreateBareLogicalSwitchPort("subnet", portNameForOVN, strings.Join(addresses, ","), "00:00:00:00:00:02"))
-	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
-	return ctrl, nbClient, svc, endpoints
+	return endpoints
 }
 
 func TestRouterLBRuleHealthCheckReconcileUsesIPv6SourceBrackets(t *testing.T) {
@@ -295,6 +309,64 @@ func TestRouterLBRuleHealthCheckReconcileDisablesAndPrunesFamilyMappings(t *test
 	require.Len(t, healthChecks, 1)
 	require.Equal(t, "[fd00::100]:80", healthChecks[0].Vip)
 	require.Equal(t, lb.HealthCheck[0], healthChecks[0].UUID)
+}
+
+func TestRuleServiceLoadBalancerCTFlushOffline(t *testing.T) {
+	for _, kind := range []string{switchLBRuleLBOwnerKind, routerLBRuleLBOwnerKind} {
+		t.Run(kind, func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := ruleHealthCheckReconcileFixture(t, kind, "10.96.0.20")
+			lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+			assertCTFlushOffline := func(want bool) {
+				t.Helper()
+				lb, err := nbClient.GetLoadBalancer(lbName, false)
+				require.NoError(t, err)
+				require.Equal(t, want, len(lb.HealthCheck) != 0, "health checks: %v", lb.HealthCheck)
+				if want {
+					require.Equal(t, "true", lb.Options[serviceLBCTFlushOfflineOption])
+				} else {
+					require.NotContains(t, lb.Options, serviceLBCTFlushOfflineOption)
+				}
+				require.NotContains(t, lb.Options, "ct_flush")
+			}
+			assertCTFlushOffline(true)
+
+			svc.Annotations[util.ServiceHealthCheck] = "false"
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			assertCTFlushOffline(false)
+
+			svc.Annotations[util.ServiceHealthCheck] = "true"
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			assertCTFlushOffline(true)
+
+			// A load balancer created before the option existed gets it on
+			// the next reconciliation.
+			lb, err := nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			delete(lb.Options, serviceLBCTFlushOfflineOption)
+			require.NoError(t, nbClient.UpdateLoadBalancer(lb, &lb.Options))
+			lb, err = nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			require.NotContains(t, lb.Options, serviceLBCTFlushOfflineOption)
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			assertCTFlushOffline(true)
+		})
+	}
+}
+
+func TestServiceLoadBalancersNeverSetCTFlushOffline(t *testing.T) {
+	for _, serviceType := range []corev1.ServiceType{corev1.ServiceTypeClusterIP, corev1.ServiceTypeLoadBalancer} {
+		t.Run(string(serviceType), func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := serviceLBReconcileFixture(t, serviceType, false)
+			svc.Annotations[util.ServiceHealthCheck] = "true"
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+			lbs, err := nbClient.ListLoadBalancers(serviceScopedLBOwner(svc).ownsLoadBalancer)
+			require.NoError(t, err)
+			require.NotEmpty(t, lbs)
+			for _, lb := range lbs {
+				require.NotContains(t, lb.Options, serviceLBCTFlushOfflineOption, lb.Name)
+			}
+		})
+	}
 }
 
 func TestServiceLoadBalancersReconcileAtomically(t *testing.T) {

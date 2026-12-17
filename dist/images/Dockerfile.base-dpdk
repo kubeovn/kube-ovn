@@ -19,6 +19,7 @@ ADD patches/ovsdb-raft-delay-join-completion.patch $SRC_DIR
 ADD patches/increase-the-default-probe-to-60s.patch $SRC_DIR
 ADD patches/ovn-controller-do-not-send-garp-on-localnet-for-kube-ovn-ports.patch $SRC_DIR
 ADD patches/ovn-controller-scope-virtual-port-neighbor-discovery.patch $SRC_DIR
+ADD patches/ovn-controller-lb-ct-flush-offline-backends.patch $SRC_DIR
 ADD patches/ovs-support-tls-groups.patch $SRC_DIR
 ADD patches/ovn-support-tls-groups.patch $SRC_DIR
 
@@ -55,6 +56,8 @@ RUN cd /usr/src/ && git clone -b branch-26.09 --depth=1 https://github.com/ovn-o
     git apply --unidiff-zero $SRC_DIR/ovn-controller-do-not-send-garp-on-localnet-for-kube-ovn-ports.patch && \
     # scope virtual port neighbor discovery by localnet availability
     git apply --unidiff-zero $SRC_DIR/ovn-controller-scope-virtual-port-neighbor-discovery.patch && \
+    # ovn-controller: flush ct of offline lb backends
+    git apply --unidiff-zero $SRC_DIR/ovn-controller-lb-ct-flush-offline-backends.patch && \
     # expose OpenSSL key exchange group selection through ovn-ctl
     git apply $SRC_DIR/ovn-support-tls-groups.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \

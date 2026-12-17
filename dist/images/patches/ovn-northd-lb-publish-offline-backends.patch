@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bogdan Christescu <bogdan.christescu@swisscom.com>
+Date: Thu, 17 Dec 2026 00:00:00 +0000
+Subject: [PATCH] northd: publish offline lb backends for ct flush
+
+Load balancers with the "ct_flush_offline" option ask ovn-controller to
+flush the conntrack entries of backends that their health check reports
+as offline, so that existing flows (UDP flows with a fixed source port,
+established TCP connections) leave the dead backend.  The flush must not
+happen before the logical flows that leave the backend out of the load
+balancer are installed, or the next packet of the flow could be balanced
+to the dead backend again.
+
+For such load balancers, add the "offline_backends" option to the
+Southbound Load_Balancer row: the sorted list of "VIP=BACKEND" pairs of
+the health checked backends that backend_is_available() reports as not
+available, the same backends that build_lb_vip_actions() leaves out of
+the LB action.  A Service_Monitor change recomputes en_northd, which
+recomputes both en_sync_to_sb_lb and en_lflow, so the option is written
+in the same Southbound transaction as the rewritten logical flows.  The
+option is omitted when no backend is offline and for load balancers
+without "ct_flush_offline".
+
+Signed-off-by: Bogdan Christescu <bogdan.christescu@swisscom.com>
+---
+ northd/en-sync-sb.c      | 54 ++++++++++++++++++++++++-------
+ northd/inc-proc-northd.c |  4 +++
+ northd/northd.c          | 70 ++++++++++++++++++++++++++++++++++++++++
+ northd/northd.h          |  5 ++++
+ 4 files changed, 121 insertions(+), 12 deletions(-)
+
+diff --git a/northd/en-sync-sb.c b/northd/en-sync-sb.c
+index d7535f7..d86ea86 100644
+--- a/northd/en-sync-sb.c
++++ b/northd/en-sync-sb.c
+@@ -253,19 +253,37 @@ static void sb_lb_table_build_and_sync(struct sb_lb_table *,
+                                 const struct sbrec_load_balancer_table *,
+                                 const struct sbrec_logical_dp_group_table *,
+                                 struct hmap *lb_dps_map,
+-                                const struct ovn_synced_datapaths dps[DP_MAX]);
++                                const struct ovn_synced_datapaths dps[DP_MAX],
++                                const struct svc_monitors_map_data *);
+ static bool sync_sb_lb_record(struct sb_lb_record *,
+                               const struct sbrec_load_balancer *,
+                               const struct sbrec_logical_dp_group_table *,
+                               struct sb_lb_table *,
+                               struct ovsdb_idl_txn *ovnsb_txn,
+-                              const struct ovn_synced_datapaths dps[DP_MAX]);
++                              const struct ovn_synced_datapaths dps[DP_MAX],
++                              const struct svc_monitors_map_data *);
+ static bool sync_changed_lbs(struct sb_lb_table *,
+                              struct ovsdb_idl_txn *ovnsb_txn,
+                              const struct sbrec_load_balancer_table *,
+                              const struct sbrec_logical_dp_group_table *,
+                              struct tracked_lbs *,
+-                             const struct ovn_synced_datapaths dps[DP_MAX]);
++                             const struct ovn_synced_datapaths dps[DP_MAX],
++                             const struct svc_monitors_map_data *);
++
++/* Service monitors used to build the SB load balancer "offline_backends"
++ * option, the same ones that the LB logical flows are built from. */
++static struct svc_monitors_map_data
++sync_to_sb_lb_svc_mons_data(struct engine_node *node)
++{
++    struct northd_data *northd_data = engine_get_input_data("northd", node);
++    struct ic_learned_svc_monitors_data *ic_learned_svc_monitors_data =
++        engine_get_input_data("ic_learned_svc_monitors", node);
++
++    return svc_monitors_map_data_init(
++        &northd_data->local_svc_monitors_map,
++        &ic_learned_svc_monitors_data->ic_learned_svc_monitors_map,
++        NULL);
++}
+ 
+ void *
+ en_sync_to_sb_lb_init(struct engine_node *node OVS_UNUSED,
+@@ -289,13 +307,15 @@ en_sync_to_sb_lb_run(struct engine_node *node, void *data_)
+         engine_get_input_data("datapath_sync", node);
+     const struct engine_context *eng_ctx = engine_get_context();
+     struct ed_type_sync_to_sb_lb_data *data = data_;
++    struct svc_monitors_map_data svc_mons_data =
++        sync_to_sb_lb_svc_mons_data(node);
+ 
+     sb_lb_table_clear(&data->sb_lbs);
+     sb_lb_table_build_and_sync(&data->sb_lbs, eng_ctx->ovnsb_idl_txn,
+                                sb_load_balancer_table,
+                                sb_dpgrp_table,
+                                &northd_data->lb_datapaths_map,
+-                               all_dps->synced_dps);
++                               all_dps->synced_dps, &svc_mons_data);
+ 
+     return EN_UPDATED;
+ }
+@@ -329,10 +349,12 @@ sync_to_sb_lb_northd_handler(struct engine_node *node, void *data_)
+     const struct all_synced_datapaths *all_dps =
+         engine_get_input_data("datapath_sync", node);
+     struct ed_type_sync_to_sb_lb_data *data = data_;
++    struct svc_monitors_map_data svc_mons_data =
++        sync_to_sb_lb_svc_mons_data(node);
+ 
+     if (!sync_changed_lbs(&data->sb_lbs, eng_ctx->ovnsb_idl_txn, sb_lb_table,
+                           sb_dpgrp_table, &nd->trk_data.trk_lbs,
+-                          all_dps->synced_dps)) {
++                          all_dps->synced_dps, &svc_mons_data)) {
+         return EN_UNHANDLED;
+     }
+ 
+@@ -694,7 +716,8 @@ sb_lb_table_build_and_sync(
+     const struct sbrec_load_balancer_table *sb_lb_table,
+     const struct sbrec_logical_dp_group_table *sb_dpgrp_table,
+     struct hmap *lb_dps_map,
+-    const struct ovn_synced_datapaths dps[DP_MAX])
++    const struct ovn_synced_datapaths dps[DP_MAX],
++    const struct svc_monitors_map_data *svc_mons_data)
+ {
+     struct hmap tmp_sb_lbs = HMAP_INITIALIZER(&tmp_sb_lbs);
+     struct ovn_lb_datapaths *lb_dps;
+@@ -719,7 +742,8 @@ sb_lb_table_build_and_sync(
+         if (sb_lb) {
+             sb_lb->sbrec_lb = sbrec_lb;
+             bool success = sync_sb_lb_record(sb_lb, sbrec_lb, sb_dpgrp_table,
+-                                             sb_lbs, ovnsb_txn, dps);
++                                             sb_lbs, ovnsb_txn, dps,
++                                             svc_mons_data);
+             /* Since we are rebuilding and syncing,  sync_sb_lb_record should
+              * not return false. */
+             ovs_assert(success);
+@@ -734,7 +758,7 @@ sb_lb_table_build_and_sync(
+ 
+     HMAP_FOR_EACH_POP (sb_lb, key_node, &tmp_sb_lbs) {
+         bool success = sync_sb_lb_record(sb_lb, NULL, sb_dpgrp_table, sb_lbs,
+-                                         ovnsb_txn, dps);
++                                         ovnsb_txn, dps, svc_mons_data);
+         /* Since we are rebuilding and syncing,  sync_sb_lb_record should not
+          * return false. */
+         ovs_assert(success);
+@@ -752,7 +776,8 @@ sync_sb_lb_record(struct sb_lb_record *sb_lb,
+                   const struct sbrec_logical_dp_group_table *sb_dpgrp_table,
+                   struct sb_lb_table *sb_lbs,
+                   struct ovsdb_idl_txn *ovnsb_txn,
+-                  const struct ovn_synced_datapaths dps[DP_MAX])
++                  const struct ovn_synced_datapaths dps[DP_MAX],
++                  const struct svc_monitors_map_data *svc_mons_data)
+ {
+     struct sbrec_logical_dp_group *sbrec_ls_dp_group = NULL;
+     struct sbrec_logical_dp_group *sbrec_lr_dp_group = NULL;
+@@ -882,7 +907,11 @@ sync_sb_lb_record(struct sb_lb_record *sb_lb,
+     sbrec_load_balancer_set_vips(sbrec_lb,
+                                  ovn_northd_lb_get_vips(lb_dps->lb));
+     sbrec_load_balancer_set_protocol(sbrec_lb, lb_dps->lb->nlb->protocol);
+-    sbrec_load_balancer_set_options(sbrec_lb, &lb_dps->lb->nlb->options);
++    struct smap options;
++    smap_clone(&options, &lb_dps->lb->nlb->options);
++    ovn_northd_lb_add_offline_backends(lb_dps->lb, svc_mons_data, &options);
++    sbrec_load_balancer_set_options(sbrec_lb, &options);
++    smap_destroy(&options);
+     /* Clearing 'datapaths' column, since 'dp_group' is in use. */
+     sbrec_load_balancer_set_datapaths(sbrec_lb, NULL, 0);
+ 
+@@ -895,7 +924,8 @@ sync_changed_lbs(struct sb_lb_table *sb_lbs,
+                  const struct sbrec_load_balancer_table *sb_lb_table,
+                  const struct sbrec_logical_dp_group_table *sb_dpgrp_table,
+                  struct tracked_lbs *trk_lbs,
+-                 const struct ovn_synced_datapaths dps[DP_MAX])
++                 const struct ovn_synced_datapaths dps[DP_MAX],
++                 const struct svc_monitors_map_data *svc_mons_data)
+ {
+     struct ovn_lb_datapaths *lb_dps;
+     struct hmapx_node *hmapx_node;
+@@ -954,7 +984,7 @@ sync_changed_lbs(struct sb_lb_table *sb_lbs,
+         }
+ 
+         if (!sync_sb_lb_record(sb_lb, sb_lb->sbrec_lb, sb_dpgrp_table, sb_lbs,
+-                               ovnsb_txn, dps)) {
++                               ovnsb_txn, dps, svc_mons_data)) {
+             return false;
+         }
+     }
+diff --git a/northd/inc-proc-northd.c b/northd/inc-proc-northd.c
+index d2f2866..3163428 100644
+--- a/northd/inc-proc-northd.c
++++ b/northd/inc-proc-northd.c
+@@ -461,6 +461,10 @@ void inc_proc_northd_init(struct ovsdb_idl_loop *nb,
+     engine_add_input(&en_sync_to_sb_lb, &en_sb_load_balancer,
+                      sync_to_sb_lb_sb_load_balancer);
+     engine_add_input(&en_sync_to_sb_lb, &en_sb_logical_dp_group, NULL);
++    /* Service monitor changes recompute en_northd, which recomputes this
++     * node, so no handler is needed to refresh "offline_backends". */
++    engine_add_input(&en_sync_to_sb_lb, &en_ic_learned_svc_monitors,
++                     engine_noop_handler);
+ 
+     engine_add_input(&en_sync_to_sb_pb, &en_northd,
+                      sync_to_sb_pb_northd_handler);
+diff --git a/northd/northd.c b/northd/northd.c
+index 8a18059..c34e379 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -3605,6 +3605,76 @@ lb_affinity_backend_is_available(
+            backend_is_available(lb, backend, backend_nb, svc_mons_data);
+ }
+ 
++/* Adds to 'options' the "offline_backends" option of the SB load balancer
++ * built for 'lb' if 'lb' has the "ct_flush_offline" option set.  The value
++ * is the sorted, comma separated list of "VIP=BACKEND" pairs of the health
++ * checked backends that backend_is_available() reports as not available,
++ * i.e. the backends that build_lb_vip_actions() leaves out of the LB action
++ * of the logical flows built in the same northd run.  ovn-controller
++ * flushes the conntrack entries of backends that newly appear in the
++ * list.  VIPs and backends use the load balancer notation, e.g.
++ * "10.0.0.10:80=10.0.0.2:8080" or "[fd00::10]:80=[fd00::2]:8080".  The
++ * option is omitted when the list is empty. */
++void
++ovn_northd_lb_add_offline_backends(
++    const struct ovn_northd_lb *lb,
++    const struct svc_monitors_map_data *svc_mons_data,
++    struct smap *options)
++{
++    smap_remove(options, "offline_backends");
++    if (lb->template ||
++        !smap_get_bool(&lb->nlb->options, "ct_flush_offline", false)) {
++        return;
++    }
++
++    struct sset offline = SSET_INITIALIZER(&offline);
++    struct ds entry = DS_EMPTY_INITIALIZER;
++    for (size_t i = 0; i < lb->n_vips; i++) {
++        const struct ovn_lb_vip *lb_vip = &lb->vips[i];
++        const struct ovn_northd_lb_vip *lb_vip_nb = &lb->vips_nb[i];
++        bool brackets = lb_vip->address_family == AF_INET6 &&
++                        lb_vip->port_str;
++
++        if (!lb_vip_nb->lb_health_check) {
++            continue;
++        }
++
++        size_t idx = 0;
++        const struct ovn_lb_backend *backend;
++        VECTOR_FOR_EACH_PTR (&lb_vip->backends, backend) {
++            const struct ovn_northd_lb_backend *backend_nb =
++                &lb_vip_nb->backends_nb[idx++];
++
++            if (!backend_nb->health_check ||
++                backend_is_available(lb, backend, backend_nb,
++                                     svc_mons_data)) {
++                continue;
++            }
++
++            ds_clear(&entry);
++            ovn_lb_vip_format(lb_vip, &entry, false);
++            ds_put_format(&entry, brackets ? "=[%s]" : "=%s",
++                          backend->ip_str);
++            if (backend->port_str) {
++                ds_put_format(&entry, ":%s", backend->port_str);
++            }
++            sset_add(&offline, ds_cstr(&entry));
++        }
++    }
++
++    if (!sset_is_empty(&offline)) {
++        ds_clear(&entry);
++        const char **names = sset_sort(&offline);
++        for (size_t i = 0; i < sset_count(&offline); i++) {
++            ds_put_format(&entry, "%s%s", i ? "," : "", names[i]);
++        }
++        free(names);
++        smap_add(options, "offline_backends", ds_cstr(&entry));
++    }
++    ds_destroy(&entry);
++    sset_destroy(&offline);
++}
++
+ static bool
+ build_lb_vip_actions(const struct ovn_northd_lb *lb,
+                      const struct ovn_lb_vip *lb_vip,
+diff --git a/northd/northd.h b/northd/northd.h
+index de5c955..f9326a8 100644
+--- a/northd/northd.h
++++ b/northd/northd.h
+@@ -924,6 +924,11 @@ struct svc_monitors_map_data {
+     struct lflow_ref *lflow_ref;
+ };
+ 
++void ovn_northd_lb_add_offline_backends(
++    const struct ovn_northd_lb *,
++    const struct svc_monitors_map_data *,
++    struct smap *options);
++
+ bool
+ find_route_outport(const struct hmap *lr_ports, const char *output_port,
+                    const char *route_type, const char *route_desc,

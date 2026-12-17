@@ -157,6 +157,15 @@ jobs:
             "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
             -B /ovn-lb-affinity-offline-backends.py
 
+      - name: Test OVN LB conntrack flush of offline backends
+        if: steps.check.outputs.build-base == 1 && hashFiles('dist/images/tests/ovn-lb-ct-flush-offline-backends.py') != ''
+        run: |
+          docker run --rm --network=none --read-only --tmpfs /tmp --cap-add NET_ADMIN \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovn-lb-ct-flush-offline-backends.py,target=/ovn-lb-ct-flush-offline-backends.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
+            -B /ovn-lb-ct-flush-offline-backends.py
+
       - name: Upload base images to artifact
         if: steps.check.outputs.build-base == 1
         uses: actions/upload-artifact@v7
