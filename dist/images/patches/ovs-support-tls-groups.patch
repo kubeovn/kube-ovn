@@ -41,8 +41,8 @@ index de5cb27..5611015 100644
 +        return;
 +    }
 +    if (SSL_CTX_set1_groups_list(ctx, arg) == 0) {
-+        VLOG_ERR("SSL_CTX_set1_groups_list: %s",
-+                 ERR_error_string(ERR_get_error(), NULL));
++        ovs_fatal(0, "SSL_CTX_set1_groups_list(%s): %s", arg,
++                  ERR_error_string(ERR_get_error(), NULL));
 +    }
 +    ssl_groups = xstrdup(arg);
 +}

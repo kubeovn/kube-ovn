@@ -4,7 +4,9 @@ package util
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"strings"
 )
 
 var curveIDsByName = map[string]tls.CurveID{
@@ -39,4 +41,31 @@ func CurvePreferencesFromNames(names []string) ([]tls.CurveID, error) {
 		curves = append(curves, curve)
 	}
 	return curves, nil
+}
+
+func CurveNamesFromString(value string) ([]string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+
+	names := strings.Split(value, ",")
+	for i := range names {
+		names[i] = strings.TrimSpace(names[i])
+		if names[i] == "" {
+			return nil, errors.New("empty TLS key exchange group")
+		}
+		if _, err := CurveIDFromName(names[i]); err != nil {
+			return nil, err
+		}
+	}
+	return names, nil
+}
+
+func NormalizeCurvePreferences(value string) (string, error) {
+	names, err := CurveNamesFromString(value)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(names, ":"), nil
 }

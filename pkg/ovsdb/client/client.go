@@ -212,17 +212,9 @@ func newKubeOVNTLSConfig() (*tls.Config, error) {
 }
 
 func tlsCurvePreferencesFromEnv() ([]tls.CurveID, error) {
-	value := strings.TrimSpace(os.Getenv("TLS_CURVE_PREFERENCES"))
-	if value == "" {
-		return nil, nil
-	}
-
-	names := strings.Split(value, ",")
-	for i := range names {
-		names[i] = strings.TrimSpace(names[i])
-		if names[i] == "" {
-			return nil, fmt.Errorf("TLS_CURVE_PREFERENCES contains an empty value")
-		}
+	names, err := util.CurveNamesFromString(os.Getenv("TLS_CURVE_PREFERENCES"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid TLS_CURVE_PREFERENCES: %w", err)
 	}
 	return util.CurvePreferencesFromNames(names)
 }

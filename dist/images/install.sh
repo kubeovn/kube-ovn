@@ -105,6 +105,21 @@ function ovn_central_tls_env {
 EOF
 }
 
+function component_tls_args {
+  if [[ -n "$TLS_MIN_VERSION" ]]; then
+    printf '          - --tls-min-version=%s\n' "$TLS_MIN_VERSION"
+  fi
+  if [[ -n "$TLS_MAX_VERSION" ]]; then
+    printf '          - --tls-max-version=%s\n' "$TLS_MAX_VERSION"
+  fi
+  if [[ -n "$TLS_CIPHER_SUITES" ]]; then
+    printf '          - --tls-cipher-suites=%s\n' "$TLS_CIPHER_SUITES"
+  fi
+  if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
+    printf '          - --tls-curve-preferences=%s\n' "$TLS_CURVE_PREFERENCES"
+  fi
+}
+
 # Single-replica ovn-central mode: deploy a single Deployment-managed pod with
 # OVN DB stored on a PVC, so the pod can drift to another node on host failure.
 # When enabled, NODE_IPS/OVN_DB_IPS are passed empty so clients fall back to the
@@ -9762,6 +9777,7 @@ spec:
           - --cert-manager-ipsec-cert=$CERT_MANAGER_IPSEC_CERT
           - --cert-manager-issuer-name=$CERT_MANAGER_ISSUER_NAME
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --enable-anp=$ENABLE_ANP
           - --enable-dns-name-resolver=$ENABLE_DNS_NAME_RESOLVER
           - --ovsdb-con-timeout=$OVSDB_CON_TIMEOUT
@@ -9989,6 +10005,7 @@ ${IPSEC_CLEANUP_INIT}
           - --enable-nm-helper=$ENABLE_NM_HELPER
           - --enable-recompute=$ENABLE_RECOMPUTE
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --mac-learning-fallback=$MAC_LEARNING_FALLBACK
           - --set-geneve-tx-off=$SET_GENEVE_TX_OFF
           - --set-vxlan-tx-off=$SET_VXLAN_TX_OFF
@@ -10233,6 +10250,7 @@ spec:
           command: ["/kube-ovn/start-ovn-monitor.sh"]
           args:
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --log_file=/var/log/kube-ovn/kube-ovn-monitor.log
           - --logtostderr=false
           - --alsologtostderr=true
