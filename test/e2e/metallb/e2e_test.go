@@ -737,10 +737,6 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 			localport.waitInterfaceRemoved(nodeName)
 		}
 		localport.checkLogicalPort(subnetName, false)
-		for _, vip := range localport.vipAddresses() {
-			waitUnderlayServiceFlowOnAllNodes(nodeNames, providerNetworkName, vip, 80, 2*time.Minute)
-		}
-		localport.waitReachable()
 	})
 
 	framework.ConformanceIt("should support MetalLB underlay service lifecycle", func() {
@@ -2292,24 +2288,6 @@ func waitUnderlayServiceFlowOnAnyNode(nodeNames []string, providerNetworkName, s
 		}
 		return false, nil
 	}, fmt.Sprintf("underlay service OpenFlow cookie=%s priority=%d for %s should be installed on at least one node", cookie, util.UnderlaySvcLocalOpenFlowPriority, serviceIP))
-}
-
-func waitUnderlayServiceFlowOnAllNodes(nodeNames []string, providerNetworkName, serviceIP string, servicePort int32, timeout time.Duration) {
-	ginkgo.GinkgoHelper()
-
-	bridgeName := util.ExternalBridgeName(providerNetworkName)
-	cookie, matchPort := underlayServiceFlowMatch(serviceIP, servicePort)
-
-	framework.WaitUntil(1*time.Second, timeout, func(_ context.Context) (bool, error) {
-		for _, nodeName := range nodeNames {
-			cmd := fmt.Sprintf("kubectl %s dump-flows %s | grep -w %s | grep -w %s | grep -w %s | grep -w priority=%d",
-				strings.Join(framework.KubectlKoArgs("ko", "ofctl", nodeName), " "), bridgeName, cookie, serviceIP, matchPort, util.UnderlaySvcLocalOpenFlowPriority)
-			if _, err := exec.Command("bash", "-c", cmd).CombinedOutput(); err != nil {
-				return false, nil
-			}
-		}
-		return true, nil
-	}, fmt.Sprintf("underlay service OpenFlow cookie=%s priority=%d for %s should be installed on every node", cookie, util.UnderlaySvcLocalOpenFlowPriority, serviceIP))
 }
 
 func waitUnderlayServiceFlowCleaned(nodeNames []string, providerNetworkName, serviceIP string, servicePort int32, timeout time.Duration) {

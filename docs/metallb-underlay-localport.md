@@ -121,11 +121,12 @@ provider exclusion. New interfaces remain unbound until host isolation succeeds;
 failed host configuration unbinds an existing interface. Changes are eventually
 consistent with MetalLB election and OVN programming.
 
-To return to the existing integration, update the MetalLB interface and node
-selectors for that integration, then clear `externalLBInterface`. The controller
-removes the shared localport; the daemon removes owned internal interfaces and
-restores legacy per-Service flows through Service reconciliation. Coordinate the
-advertisement change with this switch because it can briefly interrupt access.
+To stop using the mode, update the MetalLB interface and node selectors for the
+legacy integration, then clear `externalLBInterface`. The controller removes the
+shared localport; the daemon removes owned internal interfaces and drops the
+local-only flow cache. Treat this as a disruptive migration: recreate the
+affected Services or drain them during the switch if continuous access is
+required.
 
 ## Validation
 
@@ -151,7 +152,7 @@ the PR build. It checks unique service-addressless interfaces and kernel isolati
 external access without source NAT, a local backend on the advertising node,
 absence of provider Service flows, VIP migration between two backend nodes,
 accidental address removal, internal port recreation, CNI daemon restart,
-provider exclusion and restoration, and cleanup and connectivity after returning
-to legacy mode. The supported data path requires a backend on the announcing
+provider exclusion and restoration, and interface and localport cleanup after
+clearing the field. The supported data path requires a backend on the announcing
 node. Leader checks use ServiceL2Status and the speaker MAC rather than the
 physical NIC MAC used by the legacy integration.

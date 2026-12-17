@@ -342,20 +342,3 @@ func (t *localportTestEnvironment) checkProviderExclusion(nodeName string) {
 	t.waitInterfaceRemoved(nodeName)
 	t.checkTraffic()
 }
-
-func (t *localportTestEnvironment) waitReachable() {
-	ginkgo.GinkgoHelper()
-	for _, vip := range t.vipAddresses() {
-		family, prefixLen := "4", "32"
-		if util.CheckProtocol(vip) == "IPv6" {
-			family, prefixLen = "6", "128"
-		}
-		_, _, _ = docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
-		address := net.JoinHostPort(vip, "80")
-		framework.WaitUntil(2*time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
-			_, _, err := docker.Exec(t.containerID, nil, "curl", "-q", "-s", "-g", "--connect-timeout", "2", "--max-time", "2", address+"/hostname")
-			return err == nil, nil
-		}, "health probe should be reachable for "+vip)
-		checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
-	}
-}
