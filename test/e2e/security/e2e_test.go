@@ -275,9 +275,11 @@ check_handshake() {
 check nb protocols
 check nb ciphers
 check nb ciphersuites
+check nb groups
 check sb protocols
 check sb ciphers
 check sb ciphersuites
+check sb groups
 check_handshake nb "${NB_PORT:-6641}"
 check_handshake sb "${SB_PORT:-6642}"
 check_handshake nb "${NB_CLUSTER_PORT:-6643}" false
@@ -318,7 +320,7 @@ var _ = framework.Describe("[group:security]", func() {
 		if envs["ENABLE_SSL"] != "true" {
 			ginkgo.Skip("kube-ovn TLS is disabled")
 		}
-		if envs["TLS_MIN_VERSION"] == "" && envs["TLS_MAX_VERSION"] == "" && envs["TLS_CIPHER_SUITES"] == "" {
+		if envs["TLS_MIN_VERSION"] == "" && envs["TLS_MAX_VERSION"] == "" && envs["TLS_CIPHER_SUITES"] == "" && envs["TLS_CURVE_PREFERENCES"] == "" {
 			ginkgo.Skip("OVN DB server TLS options are not configured")
 		}
 

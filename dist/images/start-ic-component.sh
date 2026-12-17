@@ -24,6 +24,11 @@ function component_ssl_args {
             "--ovn-ic-sb-db-ssl-key=/var/run/tls/key" \
             "--ovn-ic-sb-db-ssl-cert=/var/run/tls/cert" \
             "--ovn-ic-sb-db-ssl-ca-cert=/var/run/tls/cacert"
+        if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
+            printf '%s\n' \
+                "--ovn-ic-nb-db-ssl-groups=$TLS_CURVE_PREFERENCES" \
+                "--ovn-ic-sb-db-ssl-groups=$TLS_CURVE_PREFERENCES"
+        fi
     fi
 }
 

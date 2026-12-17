@@ -1,0 +1,156 @@
+diff --git a/lib/stream-nossl.c b/lib/stream-nossl.c
+index c0a6bf9..28b6445 100644
+--- a/lib/stream-nossl.c
++++ b/lib/stream-nossl.c
+@@ -97,6 +97,13 @@ stream_ssl_set_ciphersuites(const char *arg OVS_UNUSED)
+      * SSL/TLS won't be used. */
+ }
+
++void
++stream_ssl_set_groups(const char *arg OVS_UNUSED)
++{
++    /* Ignore this option since it seems harmless to set TLS groups if
++     * SSL/TLS won't be used. */
++}
++
+ void
+ stream_ssl_set_server_name(const char *server_name OVS_UNUSED)
+ {
+diff --git a/lib/stream-ssl.c b/lib/stream-ssl.c
+index de5cb27..5611015 100644
+--- a/lib/stream-ssl.c
++++ b/lib/stream-ssl.c
+@@ -158,6 +158,7 @@ static struct ssl_config_file ca_cert;
+ static char *ssl_protocols = "TLSv1.2+";
+ static char *ssl_ciphers = "DEFAULT:@SECLEVEL=2";
+ static char *ssl_ciphersuites = ""; /* Using default ones, unless specified. */
++static char *ssl_groups = ""; /* Using default ones, unless specified. */
+
+ /* Server name override for SNI (Server Name Indication).
+  * If set, this name will be used for SNI instead of the hostname
+@@ -1331,6 +1332,21 @@ stream_ssl_set_ciphersuites(const char *arg)
+     ssl_ciphersuites = xstrdup(arg);
+ }
+
++/* Sets TLS key exchange groups based on string input.
++ * Aborts with an error message if 'arg' is not valid. */
++void
++stream_ssl_set_groups(const char *arg)
++{
++    if (ssl_init() || !arg || !strcmp(ssl_groups, arg)) {
++        return;
++    }
++    if (SSL_CTX_set1_groups_list(ctx, arg) == 0) {
++        VLOG_ERR("SSL_CTX_set1_groups_list: %s",
++                 ERR_error_string(ERR_get_error(), NULL));
++    }
++    ssl_groups = xstrdup(arg);
++}
++
+ /* Sets the server name override for SNI (Server Name Indication).
+  * If 'server_name' is NULL, clears any existing override and SNI will
+  * use the hostname from the connection string. */
+diff --git a/lib/stream-ssl.h b/lib/stream-ssl.h
+index 6127d6f..1dd57b8 100644
+--- a/lib/stream-ssl.h
++++ b/lib/stream-ssl.h
+@@ -28,12 +28,14 @@ void stream_ssl_set_key_and_cert(const char *private_key_file,
+ void stream_ssl_set_protocols(const char *arg);
+ void stream_ssl_set_ciphers(const char *arg);
+ void stream_ssl_set_ciphersuites(const char *arg);
++void stream_ssl_set_groups(const char *arg);
+ void stream_ssl_set_server_name(const char *server_name);
+
+ #define SSL_OPTION_ENUMS \
+         OPT_SSL_PROTOCOLS, \
+         OPT_SSL_CIPHERS, \
+         OPT_SSL_CIPHERSUITES, \
++        OPT_SSL_GROUPS, \
+         OPT_SSL_SERVER_NAME
+
+ #define STREAM_SSL_LONG_OPTIONS                     \
+@@ -43,6 +45,7 @@ void stream_ssl_set_server_name(const char *server_name);
+         {"ssl-protocols", required_argument, NULL, OPT_SSL_PROTOCOLS}, \
+         {"ssl-ciphers", required_argument, NULL, OPT_SSL_CIPHERS}, \
+         {"ssl-ciphersuites", required_argument, NULL, OPT_SSL_CIPHERSUITES}, \
++        {"ssl-groups", required_argument, NULL, OPT_SSL_GROUPS}, \
+         {"ssl-server-name", required_argument, NULL, OPT_SSL_SERVER_NAME}
+
+ #define STREAM_SSL_OPTION_HANDLERS                      \
+@@ -70,12 +73,16 @@ void stream_ssl_set_server_name(const char *server_name);
+             stream_ssl_set_ciphersuites(optarg);        \
+             break;                                      \
+                                                         \
++        case OPT_SSL_GROUPS:                            \
++            stream_ssl_set_groups(optarg);              \
++            break;                                      \
++                                                        \
+         case OPT_SSL_SERVER_NAME:                       \
+             stream_ssl_set_server_name(optarg);         \
+             break;
+
+ #define STREAM_SSL_CASES \
+     case 'p': case 'c': case 'C': case OPT_SSL_PROTOCOLS: \
+-    case OPT_SSL_CIPHERS: case OPT_SSL_CIPHERSUITES: case OPT_SSL_SERVER_NAME:
++    case OPT_SSL_CIPHERS: case OPT_SSL_CIPHERSUITES: case OPT_SSL_GROUPS: case OPT_SSL_SERVER_NAME:
+
+ #endif /* stream-ssl.h */
+diff --git a/lib/stream.c b/lib/stream.c
+index 0d7e526..04eca92 100644
+--- a/lib/stream.c
++++ b/lib/stream.c
+@@ -159,6 +159,7 @@ stream_usage(const char *name, bool active, bool passive,
+            "                            with TLSv1.2\n"
+            "  --ssl-ciphersuites=SUITES list of SSL/TLS ciphersuites to\n"
+            "                            enable with TLSv1.3 and later\n"
++           "  --ssl-groups=GROUPS        list of TLS key exchange groups to enable\n"
+            "  --ssl-server-name=NAME    server name for TLS Server Name\n"
+            "                            Indication (SNI)\n");
+ #endif
+diff --git a/ovsdb/ovsdb-server.c b/ovsdb/ovsdb-server.c
+index a7f89e1..9fcdff8 100644
+--- a/ovsdb/ovsdb-server.c
++++ b/ovsdb/ovsdb-server.c
+@@ -74,6 +74,7 @@ static char *ca_cert_file;
+ static char *ssl_protocols;
+ static char *ssl_ciphers;
+ static char *ssl_ciphersuites;
++static char *ssl_groups;
+ static char *ssl_server_name;
+ static bool bootstrap_ca_cert;
+
+@@ -1803,6 +1804,7 @@ reconfigure_ssl(const struct shash *all_dbs)
+     const char *resolved_ssl_protocols;
+     const char *resolved_ssl_ciphers;
+     const char *resolved_ssl_ciphersuites;
++    const char *resolved_ssl_groups;
+     const char *resolved_ssl_server_name;
+
+     resolved_private_key = query_db_string(all_dbs, private_key_file, &errors);
+@@ -1812,6 +1814,7 @@ reconfigure_ssl(const struct shash *all_dbs)
+     resolved_ssl_ciphers = query_db_string(all_dbs, ssl_ciphers, &errors);
+     resolved_ssl_ciphersuites = query_db_string(all_dbs, ssl_ciphersuites,
+                                                 &errors);
++    resolved_ssl_groups = query_db_string(all_dbs, ssl_groups, &errors);
+     resolved_ssl_server_name = query_db_string(all_dbs, ssl_server_name,
+                                                &errors);
+
+@@ -1820,6 +1823,7 @@ reconfigure_ssl(const struct shash *all_dbs)
+     stream_ssl_set_protocols(resolved_ssl_protocols);
+     stream_ssl_set_ciphers(resolved_ssl_ciphers);
+     stream_ssl_set_ciphersuites(resolved_ssl_ciphersuites);
++    stream_ssl_set_groups(resolved_ssl_groups);
+     stream_ssl_set_server_name(resolved_ssl_server_name);
+
+     return errors.string;
+@@ -2725,6 +2729,10 @@ parse_options(int argc, char *argv[],
+             ssl_ciphersuites = optarg;
+             break;
+
++        case OPT_SSL_GROUPS:
++            ssl_groups = optarg;
++            break;
++
+         case OPT_SSL_SERVER_NAME:
+             ssl_server_name = optarg;
+             break;

@@ -112,3 +112,27 @@ func TestCipherSuitesFromNames(t *testing.T) {
 		}
 	}
 }
+
+func TestCurvePreferencesFromNames(t *testing.T) {
+	tests := []struct {
+		input   []string
+		want    []tls.CurveID
+		wantErr bool
+	}{
+		{nil, nil, false},
+		{[]string{}, nil, false},
+		{[]string{"X25519MLKEM768"}, []tls.CurveID{tls.X25519MLKEM768}, false},
+		{[]string{"X25519", "X25519MLKEM768"}, []tls.CurveID{tls.X25519, tls.X25519MLKEM768}, false},
+		{[]string{""}, nil, true},
+		{[]string{"foobar"}, nil, true},
+	}
+	for _, tt := range tests {
+		curves, err := CurvePreferencesFromNames(tt.input)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("CurvePreferencesFromNames(%v) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+		}
+		if !slices.Equal(curves, tt.want) {
+			t.Errorf("CurvePreferencesFromNames(%v) = %v, want %v", tt.input, curves, tt.want)
+		}
+	}
+}

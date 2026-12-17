@@ -9,6 +9,7 @@ addresses=$(kubectl get no -lkube-ovn/role=master --no-headers -o wide | awk '{p
 count=$(kubectl get no -lkube-ovn/role=master --no-headers | wc -l)
 OVN_LEADER_PROBE_INTERVAL=${OVN_LEADER_PROBE_INTERVAL:-5}
 ENABLE_SSL=${ENABLE_SSL:-false}
+TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-}
 
 cat <<EOF > ovn-ic-server.yaml
 ---
@@ -98,6 +99,8 @@ spec:
               value: "manager"
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS
@@ -152,6 +155,8 @@ spec:
               value: "nb"
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS
@@ -206,6 +211,8 @@ spec:
               value: "sb"
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: TS_NUM
               value: "$TS_NUM"
             - name: NODE_IPS

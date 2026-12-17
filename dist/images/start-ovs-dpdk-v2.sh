@@ -201,7 +201,11 @@ ovs-vsctl set open . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
 
 # Start ovn-controller
 if [[ "$ENABLE_SSL" == "true" ]]; then
-  ovn-ctl --ovn-controller-ssl-key=/var/run/tls/key --ovn-controller-ssl-cert=/var/run/tls/cert --ovn-controller-ssl-ca-cert=/var/run/tls/cacert restart_controller
+  ovn_controller_ssl_groups=()
+  if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
+    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$TLS_CURVE_PREFERENCES")
+  fi
+  ovn-ctl --ovn-controller-ssl-key=/var/run/tls/key --ovn-controller-ssl-cert=/var/run/tls/cert --ovn-controller-ssl-ca-cert=/var/run/tls/cacert "${ovn_controller_ssl_groups[@]}" restart_controller
   bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
 else
   ovn-ctl restart_controller

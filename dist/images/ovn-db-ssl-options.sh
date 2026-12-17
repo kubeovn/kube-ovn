@@ -104,12 +104,37 @@ function ovn_db_cipher_suite_args {
   fi
 }
 
+function ovn_db_curve_preference_args {
+  if [[ -z "${TLS_CURVE_PREFERENCES:-}" ]]; then
+    return 0
+  fi
+
+  local curves=()
+  local preferences=()
+  IFS=, read -ra preferences <<< "$TLS_CURVE_PREFERENCES"
+  for preference in "${preferences[@]}"; do
+    preference="${preference#"${preference%%[![:space:]]*}"}"
+    preference="${preference%"${preference##*[![:space:]]}"}"
+    if [[ -z "$preference" ]]; then
+      echo "TLS_CURVE_PREFERENCES contains an empty value" >&2
+      return 1
+    fi
+    curves+=("$preference")
+  done
+
+  local IFS=:
+  echo "--ovn-nb-db-ssl-groups=${curves[*]}"
+  echo "--ovn-sb-db-ssl-groups=${curves[*]}"
+}
+
 function ovn_db_ssl_args {
   local tls_dir=${1:-/var/run/tls}
   local protocols
   protocols=$(ovn_db_ssl_protocols) || return 1
   local cipher_args
   cipher_args=$(ovn_db_cipher_suite_args) || return 1
+  local curve_args
+  curve_args=$(ovn_db_curve_preference_args) || return 1
 
   printf "%s\n" \
     "--ovn-nb-db-ssl-key=${tls_dir}/key" \
@@ -128,5 +153,8 @@ function ovn_db_ssl_args {
   fi
   if [[ -n "$cipher_args" ]]; then
     echo "$cipher_args"
+  fi
+  if [[ -n "$curve_args" ]]; then
+    echo "$curve_args"
   fi
 }

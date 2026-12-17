@@ -30,6 +30,17 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
 
+  - it: renders a fixed TLS key exchange group
+    set:
+      installMode: full
+      MASTER_NODES: "10.0.0.1"
+      networking.TLS_CURVE_PREFERENCES:
+        - X25519MLKEM768
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519MLKEM768
+
   - it: uses one dataPlaneOnly controller replica for one node
     set:
       installMode: dataPlaneOnly

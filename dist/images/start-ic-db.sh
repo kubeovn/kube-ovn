@@ -4,6 +4,11 @@ set -eo pipefail
 LOCAL_IP=${LOCAL_IP:-$POD_IP}
 ENABLE_BIND_LOCAL_IP=${ENABLE_BIND_LOCAL_IP:-true}
 ENABLE_OVN_LEADER_CHECK=${ENABLE_OVN_LEADER_CHECK:-true}
+IC_DB_SSL_GROUP_ARGS=()
+if [[ -n "${TLS_CURVE_PREFERENCES:-}" ]]; then
+    IC_DB_SSL_GROUP_ARGS+=(--ovn-ic-nb-db-ssl-groups="$TLS_CURVE_PREFERENCES")
+    IC_DB_SSL_GROUP_ARGS+=(--ovn-ic-sb-db-ssl-groups="$TLS_CURVE_PREFERENCES")
+fi
 readonly UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
 DB_ADDR=::
@@ -325,6 +330,7 @@ else
         --db-ic-nb-cluster-local-addr="[${LOCAL_IP}]" \
         --ovn-ic-nb-db="$(gen_conn_str 6647)" \
         --ovn-ic-sb-db="$(gen_conn_str 6648)" \
+        "${IC_DB_SSL_GROUP_ARGS[@]}" \
         --db-ic-nb-addr=[$DB_ADDR] \
         --db-ic-sb-addr=[$DB_ADDR] \
         start_ic_ovsdb
@@ -363,6 +369,7 @@ else
         --db-ic-sb-cluster-remote-addr="[${ic_sb_leader_addr}]" \
         --ovn-ic-nb-db="$(gen_conn_str 6647)" \
         --ovn-ic-sb-db="$(gen_conn_str 6648)" \
+        "${IC_DB_SSL_GROUP_ARGS[@]}" \
         --db-ic-nb-addr=[$DB_ADDR] \
         --db-ic-sb-addr=[$DB_ADDR] \
         start_ic_ovsdb
