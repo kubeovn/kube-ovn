@@ -980,5 +980,10 @@ func (csh cniServerHandler) handleWatch(req *restful.Request, resp *restful.Resp
 	case <-req.Request.Context().Done():
 		// The CNI process normally reaches this branch after it has completed
 		// execution and cancels its watch request.
+		resp.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func (csh cniServerHandler) handleHealth(_ *restful.Request, resp *restful.Response) {
+	resp.WriteHeader(http.StatusNoContent)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
@@ -17,6 +18,11 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 	"github.com/kubeovn/kube-ovn/versions"
+)
+
+const (
+	cniDaemonHeartbeatInterval = 2 * time.Second
+	cniDaemonHeartbeatTimeout  = time.Second
 )
 
 func main() {
@@ -87,10 +93,32 @@ func cmdAdd(args *skel.CmdArgs) error {
 		}
 		watchErrCh <- watchErr
 	}()
+	healthDone := make(chan struct{})
+	go func() {
+		defer close(healthDone)
+		ticker := time.NewTicker(cniDaemonHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			healthCtx, cancelHealth := context.WithTimeout(watchCtx, cniDaemonHeartbeatTimeout)
+			healthErr := client.Health(healthCtx)
+			cancelHealth()
+			if healthErr != nil && !errors.Is(healthErr, context.Canceled) {
+				cancelWatch(fmt.Errorf("CNI daemon became unavailable: %w", healthErr))
+				return
+			}
+		}
+	}()
 
 	execution, err := executor.AddContext(watchCtx, response.Plan)
 	cancelWatch(nil)
 	watchErr := <-watchErrCh
+	<-healthDone
 	if err != nil {
 		return types.NewError(types.ErrTryAgainLater, "CNI execution failed", err.Error())
 	}

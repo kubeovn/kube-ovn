@@ -215,3 +215,26 @@ func (csc CniServerClient) WatchPod(ctx context.Context, podName, podNamespace s
 	}
 	return nil
 }
+
+// Health verifies that the daemon is still servicing requests on the CNI
+// socket. It is intentionally separate from WatchPod because a live HTTP
+// connection does not prove that the daemon is making progress.
+func (csc CniServerClient) Health(ctx context.Context) error {
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://dummy/api/v1/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("CNI daemon health check returned status %d", resp.StatusCode)
+	}
+	return nil
+}

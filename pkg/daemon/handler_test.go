@@ -480,6 +480,48 @@ func TestHandleWatchReturnsWhenPodIsDeleted(t *testing.T) {
 	require.Equal(t, http.StatusGone, response.Code)
 }
 
+func TestHandleHealth(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	response := httptest.NewRecorder()
+	createHandler(handler).ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
+func TestHandleWatchReturnsNoContentWhenCanceled(t *testing.T) {
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}}
+	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
+	body, err := json.Marshal(request.PodWatchRequest{PodName: pod.Name, PodNamespace: pod.Namespace})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/v1/watch", bytes.NewReader(body)).WithContext(ctx)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		createHandler(handler).ServeHTTP(response, httpRequest)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		handler.Controller.podWatchMutex.Lock()
+		watching := len(handler.Controller.podWatchers) != 0
+		handler.Controller.podWatchMutex.Unlock()
+		if watching {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled Pod watch request did not return")
+	}
+	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
 func TestHandleAddAndDelInvalidRequestHaveNoEvent(t *testing.T) {
 	for _, path := range []string{"/api/v1/add", "/api/v1/del"} {
 		t.Run(path, func(t *testing.T) {

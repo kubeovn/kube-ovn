@@ -71,6 +71,10 @@ func createHandler(csh *cniServerHandler) http.Handler {
 			To(csh.handleWatch).
 			Reads(request.PodWatchRequest{}),
 	)
+	ws.Route(
+		ws.GET("/health").
+			To(csh.handleHealth),
+	)
 
 	ws.Filter(requestAndResponseLogger)
 
