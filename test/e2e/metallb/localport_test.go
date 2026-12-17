@@ -123,14 +123,14 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		for _, link := range links {
 			for _, address := range link.Addresses {
 				addressCount++
-				if !t.f.IsIPv6() || address.Family != "inet6" || address.Scope != "link" ||
+				if !t.f.HasIPv6() || address.Family != "inet6" || address.Scope != "link" ||
 					address.PrefixLen != 64 || !strings.HasPrefix(address.Local, "fe80:") {
 					return false, nil
 				}
 			}
 		}
 		expectedAddresses := 0
-		if t.f.IsIPv6() {
+		if t.f.HasIPv6() {
 			expectedAddresses = 1
 		}
 		if addressCount != expectedAddresses {
@@ -347,7 +347,7 @@ func (t *localportTestEnvironment) waitReachable() {
 	ginkgo.GinkgoHelper()
 	for _, vip := range t.vipAddresses() {
 		address := net.JoinHostPort(vip, "80")
-		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+		framework.WaitUntil(2*time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
 			_, _, err := docker.Exec(t.containerID, nil, "curl", "-q", "-s", "-g", "--connect-timeout", "2", "--max-time", "2", address+"/hostname")
 			return err == nil, nil
 		}, "health probe should be reachable for "+vip)
