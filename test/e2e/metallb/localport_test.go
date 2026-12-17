@@ -226,6 +226,13 @@ func (t *localportTestEnvironment) checkTraffic() string {
 	var vipNode string
 	// The legacy helper identifies the leader by its physical NIC MAC. This
 	// mode uses an independent MAC, so verify the leader and local backend here.
+	for _, vip := range vips {
+		family, prefixLen := "4", "32"
+		if util.CheckProtocol(vip) == "IPv6" {
+			family, prefixLen = "6", "128"
+		}
+		_, _, _ = docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
+	}
 	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
 		if err != nil {
