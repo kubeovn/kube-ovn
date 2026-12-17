@@ -32,6 +32,24 @@ type connectionIntent struct {
 	Connections map[string]connectionClaim `json:"connections"`
 }
 
+// connectionReqidOwned reports whether a connection's reqid is one this session
+// assigned. A session without a range (ReqidSpan 0) used the base reqid for
+// every connection. Otherwise the in connection takes an even offset from the
+// base and the out connection an odd one.
+func (session connectionSession) connectionReqidOwned(reqid uint32, out bool) bool {
+	if session.ReqidSpan == 0 {
+		return reqid == session.Reqid
+	}
+	if reqid < session.Reqid || reqid-session.Reqid >= session.ReqidSpan {
+		return false
+	}
+	var parity uint32
+	if out {
+		parity = 1
+	}
+	return (reqid-session.Reqid)%2 == parity
+}
+
 func (session connectionSession) loadIntent(owner store) (*connectionIntent, error) {
 	data, err := readRegularFile(session.intentPath(owner))
 	if err != nil {
@@ -46,8 +64,9 @@ func (session connectionSession) loadIntent(owner store) (*connectionIntent, err
 		return nil, errors.New("connection intent does not bind the current runtime session")
 	}
 	for name, claim := range intent.Connections {
-		if !strings.HasPrefix(name, session.Prefix) || !connectionName.MatchString(name) || !ovsdb.IsValidUUID(claim.InterfaceUUID) ||
-			claim.Reqid != session.Reqid || claim.MarkOut != fmt.Sprintf("%d/0xffffffff", session.Mark) ||
+		direction := connectionName.FindStringSubmatch(name)
+		if !strings.HasPrefix(name, session.Prefix) || direction == nil || !ovsdb.IsValidUUID(claim.InterfaceUUID) ||
+			!session.connectionReqidOwned(claim.Reqid, direction[1] == "out") || claim.MarkOut != fmt.Sprintf("%d/0xffffffff", session.Mark) ||
 			(claim.TunnelType != "geneve" && claim.TunnelType != "vxlan") ||
 			net.ParseIP(claim.LocalIP) == nil || net.ParseIP(claim.RemoteIP) == nil {
 			return nil, errors.New("invalid owned connection intent")
@@ -57,7 +76,7 @@ func (session connectionSession) loadIntent(owner store) (*connectionIntent, err
 }
 
 var (
-	connectionName = regexp.MustCompile(`^ko[A-Za-z0-9]{20,64}-.+-(?:in|out)-[1-9][0-9]*$`)
+	connectionName = regexp.MustCompile(`^ko[A-Za-z0-9]{20,64}-.+-(in|out)-[1-9][0-9]*$`)
 	installedChild = regexp.MustCompile(`^(.+)\{([1-9][0-9]*)\}:\s+INSTALLED, TRANSPORT, reqid ([0-9]+), ESP( in UDP)? SPIs: ([0-9a-fA-F]{8})_i ([0-9a-fA-F]{8})_o$`)
 )
 
@@ -190,7 +209,7 @@ func (intent *connectionIntent) bindChild(child childAssociation, direction stri
 		if stateSPI(state) != spi || !state.Src.Equal(sourceIP) || !state.Dst.Equal(destinationIP) {
 			continue
 		}
-		if state.Proto != netlink.XFRM_PROTO_ESP || state.Mode != netlink.XFRM_MODE_TRANSPORT || state.Reqid != int(intent.Reqid) || state.Ifid != 0 || state.Statistics.AddTime == 0 || (state.Encap != nil) != child.UDPEncap {
+		if state.Proto != netlink.XFRM_PROTO_ESP || state.Mode != netlink.XFRM_MODE_TRANSPORT || state.Reqid != int(claim.Reqid) || state.Ifid != 0 || state.Statistics.AddTime == 0 || (state.Encap != nil) != child.UDPEncap {
 			return saBinding{}, errors.New("CHILD_SA has conflicting kernel metadata")
 		}
 		if state.Encap != nil && (state.Encap.Type != netlink.XFRM_ENCAP_ESPINUDP || state.Encap.SrcPort <= 0 || state.Encap.SrcPort > 65535 || state.Encap.DstPort <= 0 || state.Encap.DstPort > 65535) {

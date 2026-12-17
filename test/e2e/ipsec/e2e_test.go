@@ -101,6 +101,16 @@ func checkXfrmState(f *framework.Framework, pods []corev1.Pod, node1IP, node2IP 
 	}
 }
 
+func checkAllNodePairsXfrmState(f *framework.Framework, pods []corev1.Pod, nodeIPs []string) {
+	ginkgo.GinkgoHelper()
+
+	for i := range nodeIPs {
+		for j := i + 1; j < len(nodeIPs); j++ {
+			checkXfrmState(f, pods, nodeIPs[i], nodeIPs[j])
+		}
+	}
+}
+
 func checkPodCACert(f *framework.Framework, pod corev1.Pod, expectedCACerts []string) (bool, error) {
 	ginkgo.GinkgoHelper()
 
@@ -238,7 +248,7 @@ var _ = framework.OrderedDescribe("[group:ipsec]", func() {
 		framework.ExpectHaveLen(nodeIPs, len(nodeList.Items))
 
 		ginkgo.By("Checking ip xfrm state")
-		checkXfrmState(f, podList.Items, nodeIPs[0], nodeIPs[1])
+		checkAllNodePairsXfrmState(f, podList.Items, nodeIPs)
 
 		ginkgo.By("Restarting ds kube-ovn-cni")
 		daemonSetClient.RestartSync(ds)
@@ -249,14 +259,14 @@ var _ = framework.OrderedDescribe("[group:ipsec]", func() {
 		framework.ExpectHaveLen(podList.Items, len(nodeList.Items))
 
 		ginkgo.By("Checking ip xfrm state")
-		checkXfrmState(f, podList.Items, nodeIPs[0], nodeIPs[1])
+		checkAllNodePairsXfrmState(f, podList.Items, nodeIPs)
 
 		ginkgo.By("Restarting ds ovs-ovn")
 		ds = daemonSetClient.Get("ovs-ovn")
 		daemonSetClient.RestartSync(ds)
 
 		ginkgo.By("Checking ip xfrm state")
-		checkXfrmState(f, podList.Items, nodeIPs[0], nodeIPs[1])
+		checkAllNodePairsXfrmState(f, podList.Items, nodeIPs)
 	})
 
 	framework.ConformanceIt("Should keep working when rotating CA", ginkgo.Label("cert-manager"), func() {
