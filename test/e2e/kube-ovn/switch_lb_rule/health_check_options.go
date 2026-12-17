@@ -31,6 +31,7 @@ var _ = framework.Describe("[group:slr-health-check-options]", func() {
 	)
 
 	ginkgo.BeforeEach(func() {
+		f.SkipVersionPriorTo(1, 18, "Configurable SwitchLBRule health check options were introduced in v1.18")
 		if !f.IsIPv4() {
 			ginkgo.Skip("IPv6 is not supported for SwitchLBRule healthchecks yet")
 		}

@@ -608,6 +608,7 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 	})
 
 	framework.ConformanceIt("should apply, update in place and reset the OVN health check options", func() {
+		f.SkipVersionPriorTo(1, 18, "Configurable RouterLBRule health check options were introduced in v1.18")
 		_, eipIPs, _ := setupRouterLBRuleBackends()
 
 		ginkgo.By("Creating RouterLBRule " + selRlrName + " with health check options")
