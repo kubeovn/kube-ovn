@@ -73,26 +73,7 @@ var _ = framework.Describe("[group:slr-health-check-options]", func() {
 	})
 
 	framework.ConformanceIt("should apply, update in place and reset the OVN health check options", func() {
-		ginkgo.By("Creating statefulset " + stsName)
-		labels := map[string]string{"app": label}
-		sts := framework.MakeStatefulSet(stsName, stsName, 1, labels, framework.AgnhostImage)
-		sts.Spec.Template.Annotations = map[string]string{util.LogicalSwitchAnnotation: subnetName}
-		sts.Spec.Template.Spec.Containers[0].Command = []string{"/agnhost", "netexec", "--http-port", "80"}
-		_ = stsClient.CreateSync(sts)
-
-		ginkgo.By("Creating service to get VIP")
-		ports := []corev1.ServicePort{{
-			Name:       "http",
-			Protocol:   corev1.ProtocolTCP,
-			Port:       8080,
-			TargetPort: intstr.FromInt32(80),
-		}}
-		svc := framework.MakeService(svcName, corev1.ServiceTypeClusterIP,
-			map[string]string{util.LogicalSwitchAnnotation: subnetName},
-			labels, ports, corev1.ServiceAffinityNone)
-		svc = serviceClient.CreateSync(svc, func(s *corev1.Service) (bool, error) {
-			return len(s.Spec.ClusterIPs) != 0, nil
-		}, "cluster ips are not empty")
+		svc := createHealthCheckBackends(stsClient, serviceClient, stsName, svcName, subnetName, label)
 		vipEndpoint := util.JoinHostPort(svc.Spec.ClusterIPs[0], 8080)
 
 		ginkgo.By("Creating SwitchLBRule " + slrName + " with health check options")
@@ -111,19 +92,18 @@ var _ = framework.Describe("[group:slr-health-check-options]", func() {
 		framework.ExpectHaveKeyWithValue(svc.Annotations, util.ServiceHealthCheckIntervalAnnotation, "7")
 
 		ginkgo.By("Updating the failure count of SwitchLBRule " + slrName)
-		slr = switchLBRuleClient.Get(slrName)
-		modified := slr.DeepCopy()
-		modified.Spec.HealthCheck.FailureCount = 6
-		_ = switchLBRuleClient.Patch(slr, modified)
+		patchSwitchLBRuleHealthCheck(switchLBRuleClient, slrName, func(hc *kubeovnv1.LBRuleHealthCheck) *kubeovnv1.LBRuleHealthCheck {
+			hc.FailureCount = 6
+			return hc
+		})
 		configured.FailureCount = 6
 		updated := framework.WaitForLoadBalancerHealthCheckOptions(vipEndpoint, framework.LBRuleHealthCheckOptions(configured))
 		framework.ExpectEqual(updated.UUID, created.UUID, "health check must be updated in place")
 
 		ginkgo.By("Removing the health check options of SwitchLBRule " + slrName)
-		slr = switchLBRuleClient.Get(slrName)
-		modified = slr.DeepCopy()
-		modified.Spec.HealthCheck = nil
-		_ = switchLBRuleClient.Patch(slr, modified)
+		patchSwitchLBRuleHealthCheck(switchLBRuleClient, slrName, func(*kubeovnv1.LBRuleHealthCheck) *kubeovnv1.LBRuleHealthCheck {
+			return nil
+		})
 		restored := framework.WaitForLoadBalancerHealthCheckOptions(vipEndpoint, framework.LBRuleHealthCheckOptions(framework.DefaultLBRuleHealthCheck()))
 		framework.ExpectEqual(restored.UUID, created.UUID, "health check must be reset in place")
 
@@ -134,3 +114,39 @@ var _ = framework.Describe("[group:slr-health-check-options]", func() {
 		}
 	})
 })
+
+// createHealthCheckBackends creates the backend StatefulSet and the Service that provides the VIP.
+func createHealthCheckBackends(stsClient *framework.StatefulSetClient, serviceClient *framework.ServiceClient,
+	stsName, svcName, subnetName, label string,
+) *corev1.Service {
+	ginkgo.By("Creating statefulset " + stsName)
+	labels := map[string]string{"app": label}
+	sts := framework.MakeStatefulSet(stsName, stsName, 1, labels, framework.AgnhostImage)
+	sts.Spec.Template.Annotations = map[string]string{util.LogicalSwitchAnnotation: subnetName}
+	sts.Spec.Template.Spec.Containers[0].Command = []string{"/agnhost", "netexec", "--http-port", "80"}
+	_ = stsClient.CreateSync(sts)
+
+	ginkgo.By("Creating service to get VIP")
+	ports := []corev1.ServicePort{{
+		Name:       "http",
+		Protocol:   corev1.ProtocolTCP,
+		Port:       8080,
+		TargetPort: intstr.FromInt32(80),
+	}}
+	svc := framework.MakeService(svcName, corev1.ServiceTypeClusterIP,
+		map[string]string{util.LogicalSwitchAnnotation: subnetName},
+		labels, ports, corev1.ServiceAffinityNone)
+	return serviceClient.CreateSync(svc, func(s *corev1.Service) (bool, error) {
+		return len(s.Spec.ClusterIPs) != 0, nil
+	}, "cluster ips are not empty")
+}
+
+// patchSwitchLBRuleHealthCheck replaces the health check of a SwitchLBRule with the result of mutate.
+func patchSwitchLBRuleHealthCheck(client *framework.SwitchLBRuleClient, name string,
+	mutate func(*kubeovnv1.LBRuleHealthCheck) *kubeovnv1.LBRuleHealthCheck,
+) {
+	slr := client.Get(name)
+	modified := slr.DeepCopy()
+	modified.Spec.HealthCheck = mutate(modified.Spec.HealthCheck)
+	_ = client.Patch(slr, modified)
+}
