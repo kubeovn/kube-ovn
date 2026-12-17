@@ -573,7 +573,12 @@ func (c *Controller) InitIPAM() error {
 	}
 	for _, eip := range eips {
 		externalNetwork := util.GetExternalNetwork(eip.Spec.ExternalSubnet)
-		if _, _, _, err = c.ipam.GetStaticAddress(eip.Name, eip.Name, eip.Status.IP, &eip.Spec.MacAddress, externalNetwork, true); err != nil {
+		ip := allocatedIptablesEipIP(eip)
+		if ip == "" {
+			continue
+		}
+		portName := ovs.PodNameToPortName(eip.Name, eip.Namespace, subnetProviderMaps[externalNetwork])
+		if _, _, _, err = c.ipam.GetStaticAddress(eip.Name, portName, ip, &eip.Spec.MacAddress, externalNetwork, true); err != nil {
 			klog.Errorf("failed to init ipam from iptables eip cr %s: %v", eip.Name, err)
 		}
 	}

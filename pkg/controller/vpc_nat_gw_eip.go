@@ -14,7 +14,6 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -101,25 +100,21 @@ func (c *Controller) natEipNamespace(eip *kubeovnv1.IptablesEIP) string {
 }
 
 func (c *Controller) handleAddIptablesEip(key string) error {
-	cachedEip, err := c.iptablesEipsLister.Get(key)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
-		return err
-	}
+	// Serialize the live read with cleanup. An informer add can outlive the EIP.
+	c.vpcNatGwKeyMutex.LockKey(key)
+	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
 
+	cachedEip, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(context.Background(), key, metav1.GetOptions{})
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !cachedEip.DeletionTimestamp.IsZero() || eipNeedsReplay(cachedEip) {
+		c.updateIptablesEipQueue.Add(key)
+		return nil
+	}
 	if vpcNatEnabled != "true" {
 		return errors.New("iptables nat gw not enable")
 	}
-
-	if !cachedEip.DeletionTimestamp.IsZero() || eipNeedsReplay(cachedEip) {
-		return c.handleUpdateIptablesEip(key)
-	}
-
-	c.vpcNatGwKeyMutex.LockKey(key)
-	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
 	klog.Infof("handle add iptables eip %s", key)
 
 	if cachedEip.Status.Ready && cachedEip.Status.IP != "" {
@@ -139,6 +134,13 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 		err := fmt.Errorf("eip %s v6 ip address %s can not contain upper case", cachedEip.Name, cachedEip.Spec.V6ip)
 		klog.Error(err)
 		return err
+	}
+
+	// A concurrent DELETE must either win the resourceVersion check or leave
+	// this generation available to the update worker for cleanup.
+	cachedEip, err = c.ensureIptablesEipFinalizer(cachedEip)
+	if err != nil {
+		return client.IgnoreNotFound(err)
 	}
 
 	var v4ip, v6ip, mac string
@@ -168,28 +170,31 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 		return err
 	}
 
-	if err = c.createEipInPod(cachedEip.Spec.NatGwDp, addrV4, c.natEipNamespace(cachedEip)); err != nil {
-		klog.Errorf("failed to create eip '%s' in pod, %v", key, err)
+	// Persist the allocation before the first gateway command. A partial
+	// install must be recoverable even if the controller restarts before Ready.
+	gwNamespace := c.natGwNamespaceByName(cachedEip.Spec.NatGwDp)
+	allocated, err := c.updateEipAllocation(cachedEip, v4ip, v6ip, mac, subnet.Name, gwNamespace)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			c.ipam.ReleaseAddressByPod(key, subnet.Name)
+			return nil
+		}
 		return err
 	}
-
-	if cachedEip.Spec.QoSPolicy != "" {
-		if err = c.addEipQoS(cachedEip, v4ip); err != nil {
-			klog.Errorf("failed to add qos '%s' in pod, %v", key, err)
+	if err = c.createEipInPod(allocated.Spec.NatGwDp, addrV4, c.natEipNamespace(allocated)); err != nil {
+		return fmt.Errorf("failed to create eip %s in pod: %w", key, err)
+	}
+	if allocated.Spec.QoSPolicy != "" {
+		if err = c.addEipQoS(allocated, v4ip); err != nil {
 			return err
 		}
 	}
-	// Resolve the gateway namespace for spec.namespace backfill inside updateEipAllocation.
-	gwNamespace := c.natGwNamespaceByName(cachedEip.Spec.NatGwDp)
-	if err = c.updateEipAllocation(cachedEip, v4ip, v6ip, mac, subnet.Name, gwNamespace); err != nil {
-		klog.Errorf("failed to update eip %s, %v", key, err)
-		return err
+	if err = c.recordEipAllocation(allocated, v4ip, allocated.Spec.QoSPolicy); err != nil {
+		return fmt.Errorf("failed to record allocation for eip %s: %w", key, err)
 	}
-	c.enqueueNatGwActiveBackup(cachedEip.Spec.NatGwDp)
-
-	// Trigger subnet status update after all operations complete
-	// At this point: IPAM allocated, IptablesEIP CR created with labels+status+finalizer
+	c.enqueueNatGwActiveBackup(allocated.Spec.NatGwDp)
 	c.enqueueSubnetStatus(subnet.Name, "NAT")
+	c.enqueueSubnetStatusAfter(subnet.Name, "NAT", 300*time.Millisecond)
 	return nil
 }
 
@@ -214,84 +219,21 @@ func (c *Controller) handleResetIptablesEip(key string) error {
 }
 
 func (c *Controller) handleUpdateIptablesEip(key string) error {
-	cachedEip, err := c.iptablesEipsLister.Get(key)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
-		return err
-	}
-
 	c.vpcNatGwKeyMutex.LockKey(key)
 	defer func() { _ = c.vpcNatGwKeyMutex.UnlockKey(key) }()
+
+	// A queued deletion can refer to an older allocation or a previous UID.
+	cachedEip, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(context.Background(), key, metav1.GetOptions{})
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
 	klog.Infof("handle update iptables eip %s", key)
 
 	if !cachedEip.DeletionTimestamp.IsZero() {
-		// Deletion must not depend on the external Subnet still being present. A forced or
-		// independently completed Subnet deletion must not strand the EIP finalizer.
-		subnetName := util.GetExternalNetwork(cachedEip.Spec.ExternalSubnet)
-		subnet, subnetErr := c.subnetsLister.Get(subnetName)
-		v4Cidr := ""
-		if subnetErr == nil {
-			v4Cidr, _ = util.SplitStringIP(subnet.Spec.CIDRBlock)
-		}
-
-		klog.Infof("clean eip %q in pod", key)
-
-		// Check if EIP is still being used by any NAT rules (FIP/DNAT/SNAT)
-		// Only remove finalizer when no NAT rules are using it
-		// Note: We query NAT rules directly instead of relying on cachedEip.Status.Nat
-		// to avoid cache staleness issues
-		nat, err := c.getIptablesEipNat(cachedEip)
-		if err != nil {
-			klog.Errorf("failed to get eip %s nat rules, %v", key, err)
-			return err
-		}
-		if nat != "" {
-			// The rules are deleted by their own controllers, and a rule that releases this EIP
-			// notifies it. That notification can be lost: the delaying queue keeps the earliest
-			// deadline for an item, so a reset scheduled while the rule was still being programmed
-			// swallows the one scheduled when it was deleted. Keep converging from here instead of
-			// depending on an event that may never come, otherwise the EIP terminates forever.
-			klog.Infof("eip %s is still being used by NAT rules: %s, waiting for them to be deleted", key, nat)
-			c.updateIptablesEipQueue.AddAfter(key, 3*time.Second)
-			return nil
-		}
-
-		if vpcNatEnabled == "true" && v4Cidr != "" && cachedEip.Status.IP != "" {
-			v4ipCidr, err := util.GetIPAddrWithMask(cachedEip.Status.IP, v4Cidr)
-			if err != nil {
-				err = fmt.Errorf("failed to get eip %s with mask by cidr %s: %w", cachedEip.Status.IP, v4Cidr, err)
-				klog.Error(err)
-				return err
-			}
-			if err = c.deleteEipInPod(cachedEip.Spec.NatGwDp, v4ipCidr, c.natEipNamespace(cachedEip)); err != nil {
-				klog.Errorf("failed to clean eip '%s' in pod, %v", key, err)
-				return err
-			}
-		}
-		if cachedEip.Status.QoSPolicy != "" {
-			if err = c.delEipQoS(cachedEip, cachedEip.Status.IP); err != nil {
-				klog.Errorf("failed to del qos '%s' in pod, %v", key, err)
-				return err
-			}
-		}
-		// Release IP from IPAM before removing finalizer. If the subnet is gone, the API object
-		// cannot be repaired; releasing the EIP is safer than retaining a permanent finalizer.
-		if subnetErr == nil {
-			c.ipam.ReleaseAddressByPod(key, cachedEip.Spec.ExternalSubnet)
-		} else if !k8serrors.IsNotFound(subnetErr) {
-			return subnetErr
-		}
-
-		// Now remove finalizer, which will trigger subnet status update.
-		// QoS reconcile is re-triggered from the EIP DeleteFunc after the cache drops this EIP.
-		if err = c.handleDelIptablesEipFinalizer(key); err != nil {
-			klog.Errorf("failed to handle del finalizer for eip %s, %v", key, err)
-			return err
-		}
-
+		return c.releaseIptablesEip(cachedEip)
+	}
+	if cachedEip.Status.IP == "" {
+		// The add worker owns the initial install, including QoS.
 		return nil
 	}
 
@@ -391,10 +333,93 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 		}
 		c.enqueueNatGwActiveBackup(cachedEip.Spec.NatGwDp)
 	}
-	if err = c.handleAddIptablesEipFinalizer(key); err != nil {
-		klog.Errorf("failed to handle add finalizer for eip, %v", err)
+	_, err = c.ensureIptablesEipFinalizer(cachedEip)
+	return client.IgnoreNotFound(err)
+}
+
+// A static request alone is not evidence of an allocation. Until status is
+// published, use the allocation written together with the MAC and labels.
+func allocatedIptablesEipIP(eip *kubeovnv1.IptablesEIP) string {
+	if eip.Status.IP != "" {
+		return eip.Status.IP
+	}
+	if controllerutil.ContainsFinalizer(eip, util.KubeOVNControllerFinalizer) &&
+		eip.Spec.MacAddress != "" && eip.Labels[util.EipV4IpLabel] == eip.Spec.V4ip &&
+		eip.Labels[util.SubnetNameLabel] == util.GetExternalNetwork(eip.Spec.ExternalSubnet) &&
+		eip.Labels[util.VpcNatGatewayNameLabel] == eip.Spec.NatGwDp {
+		return eip.Spec.V4ip
+	}
+	return ""
+}
+
+func (c *Controller) releaseIptablesEip(eip *kubeovnv1.IptablesEIP) error {
+	if !controllerutil.ContainsFinalizer(eip, util.KubeOVNControllerFinalizer) &&
+		!controllerutil.ContainsFinalizer(eip, util.DeprecatedFinalizerName) {
+		return nil
+	}
+	key := eip.Name
+	subnetName := util.GetExternalNetwork(eip.Spec.ExternalSubnet)
+	subnet, err := c.subnetsLister.Get(subnetName)
+	if err != nil && !k8serrors.IsNotFound(err) {
 		return err
 	}
+	// The cached NAT status may lag behind the rules that still claim this UID.
+	nat, err := c.getIptablesEipNat(eip)
+	if err != nil {
+		klog.Errorf("failed to get eip %s nat rules, %v", key, err)
+		return err
+	}
+	if nat != "" {
+		// The rules are deleted by their own controllers, and a rule that releases this EIP
+		// notifies it. That notification can be lost: the delaying queue keeps the earliest
+		// deadline for an item, so a reset scheduled while the rule was still being programmed
+		// swallows the one scheduled when it was deleted. Keep converging from here instead of
+		// depending on an event that may never come, otherwise the EIP terminates forever.
+		klog.Infof("eip %s is still being used by NAT rules: %s, waiting for them to be deleted", key, nat)
+		c.updateIptablesEipQueue.AddAfter(key, 3*time.Second)
+		return nil
+	}
+
+	ip := allocatedIptablesEipIP(eip)
+	if ip != "" && eip.Status.IP == "" {
+		// Even a rejected static request may carry allocation labels copied by a client.
+		if _, other := c.ipam.IsIPAssignedToOtherPod(ip, subnetName, key); other {
+			ip = ""
+		}
+	}
+	// An independently deleted subnet must not strand the finalizer.
+	if vpcNatEnabled == "true" && subnet != nil && ip != "" {
+		if cidr, _ := util.SplitStringIP(subnet.Spec.CIDRBlock); cidr != "" {
+			addr, err := util.GetIPAddrWithMask(ip, cidr)
+			if err != nil {
+				return err
+			}
+			if err = c.deleteEipInPod(eip.Spec.NatGwDp, addr, c.natEipNamespace(eip)); err != nil {
+				return fmt.Errorf("failed to clean eip %s in pod: %w", key, err)
+			}
+		}
+	}
+	// QoS may also have been partially applied before the first status write.
+	qos := eip
+	if ip != "" && eip.Status.IP == "" && eip.Labels[util.QoSLabel] != "" {
+		qos = eip.DeepCopy()
+		qos.Status.QoSPolicy = eip.Labels[util.QoSLabel]
+	}
+	if ip != "" && qos.Status.QoSPolicy != "" {
+		if err := c.delEipQoS(qos, ip); err != nil {
+			return err
+		}
+	}
+
+	// Retain the reservation across conflicts: a retry can run eip-del again.
+	controllerutil.RemoveFinalizer(eip, util.DeprecatedFinalizerName)
+	controllerutil.RemoveFinalizer(eip, util.KubeOVNControllerFinalizer)
+	_, err = c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Update(context.Background(), eip, metav1.UpdateOptions{})
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	c.ipam.ReleaseAddressByPod(key, subnetName)
+	c.enqueueSubnetStatusAfter(subnetName, "NAT", 300*time.Millisecond)
 	return nil
 }
 
@@ -821,26 +846,22 @@ func (c *Controller) qosPolicyUID(name string) (string, error) {
 	return string(qosPolicy.UID), nil
 }
 
-func (c *Controller) updateEipAllocation(expected *kubeovnv1.IptablesEIP, v4ip, v6ip, mac, externalNet, gwNamespace string) error {
+func (c *Controller) updateEipAllocation(expected *kubeovnv1.IptablesEIP, v4ip, v6ip, mac, externalNet, gwNamespace string) (*kubeovnv1.IptablesEIP, error) {
 	key, natGwDp, qos := expected.Name, expected.Spec.NatGwDp, expected.Spec.QoSPolicy
 	qosUID, err := c.qosPolicyUID(qos)
 	if err != nil {
-		return fmt.Errorf("failed to get qos policy %s: %w", qos, err)
+		return nil, fmt.Errorf("failed to get qos policy %s: %w", qos, err)
 	}
 	// The informer may lag behind status updates made by replay workers. Read the live
 	// object before the full update so stale status fields cannot be written back.
 	eip, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(context.Background(), key, metav1.GetOptions{})
 	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		errMsg := fmt.Errorf("failed to get live eip crd %s, %w", key, err)
-		klog.Error(errMsg)
-		return errMsg
+		return nil, err
 	}
 
-	if eip.UID != expected.UID || eip.Spec != expected.Spec || !eip.DeletionTimestamp.IsZero() {
-		return fmt.Errorf("eip %s changed during allocation", key)
+	if eip.UID != expected.UID || eip.Spec != expected.Spec || !eip.DeletionTimestamp.IsZero() ||
+		(controllerutil.ContainsFinalizer(expected, util.KubeOVNControllerFinalizer) && !controllerutil.ContainsFinalizer(eip, util.KubeOVNControllerFinalizer)) {
+		return nil, fmt.Errorf("eip %s changed during allocation", key)
 	}
 
 	// Ensure labels are set correctly before any update
@@ -854,31 +875,13 @@ func (c *Controller) updateEipAllocation(expected *kubeovnv1.IptablesEIP, v4ip, 
 	eip.Labels[util.QoSLabel] = qos
 	eip.Labels[util.QoSPolicyUIDLabel] = qosUID
 
-	if v4ip != "" {
-		klog.V(3).Infof("update eip cr %s", key)
-		eip.Spec.V4ip = v4ip
-		eip.Spec.V6ip = v6ip
-		eip.Spec.NatGwDp = natGwDp
-		eip.Spec.MacAddress = mac
-		// Auto-populate spec.namespace from VpcNatGateway for NAMESPACE column visibility.
-		if eip.Spec.Namespace == "" && gwNamespace != "" {
-			eip.Spec.Namespace = gwNamespace
-		}
-		// Update with labels and spec in one call
-		updated, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Update(context.Background(), eip, metav1.UpdateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to update eip %s: %w", key, err)
-		}
-		if err := c.recordEipAllocation(updated, v4ip, qos); err != nil {
-			return fmt.Errorf("failed to record allocation for eip %s: %w", key, err)
-		}
+	eip.Spec.V4ip = v4ip
+	eip.Spec.V6ip = v6ip
+	eip.Spec.MacAddress = mac
+	if eip.Spec.Namespace == "" {
+		eip.Spec.Namespace = gwNamespace
 	}
-	if err := c.handleAddIptablesEipFinalizer(key); err != nil {
-		return fmt.Errorf("failed to add finalizer for eip %s: %w", key, err)
-	}
-	// Trigger subnet status update after all operations complete
-	c.enqueueSubnetStatusAfter(externalNet, "NAT", 300*time.Millisecond)
-	return nil
+	return c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Update(context.Background(), eip, metav1.UpdateOptions{})
 }
 
 func (c *Controller) recordEipAllocation(expected *kubeovnv1.IptablesEIP, v4ip, qos string) error {
@@ -916,78 +919,12 @@ func (c *Controller) syncIptablesEipFinalizer(cl client.Client) error {
 	})
 }
 
-func (c *Controller) handleAddIptablesEipFinalizer(key string) error {
-	cachedIptablesEip, err := c.iptablesEipsLister.Get(key)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
-		return err
+func (c *Controller) ensureIptablesEipFinalizer(eip *kubeovnv1.IptablesEIP) (*kubeovnv1.IptablesEIP, error) {
+	removed := controllerutil.RemoveFinalizer(eip, util.DeprecatedFinalizerName)
+	if !controllerutil.AddFinalizer(eip, util.KubeOVNControllerFinalizer) && !removed {
+		return eip, nil
 	}
-	if !cachedIptablesEip.DeletionTimestamp.IsZero() {
-		return nil
-	}
-	newIptablesEip := cachedIptablesEip.DeepCopy()
-	controllerutil.RemoveFinalizer(newIptablesEip, util.DeprecatedFinalizerName)
-	controllerutil.AddFinalizer(newIptablesEip, util.KubeOVNControllerFinalizer)
-	patch, err := util.GenerateMergePatchPayload(cachedIptablesEip, newIptablesEip)
-	if err != nil {
-		klog.Errorf("failed to generate patch payload for iptables eip '%s', %v", cachedIptablesEip.Name, err)
-		return err
-	}
-	if _, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Patch(context.Background(), cachedIptablesEip.Name,
-		types.MergePatchType, patch, metav1.PatchOptions{}, ""); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Errorf("failed to add finalizer for iptables eip '%s', %v", cachedIptablesEip.Name, err)
-		return err
-	}
-
-	// Trigger subnet status update after finalizer is processed as a fallback
-	// This handles cases where finalizer was not added during creation
-	// AddFinalizer is idempotent, so this is safe even if finalizer already exists
-	externalNetwork := util.GetExternalNetwork(cachedIptablesEip.Spec.ExternalSubnet)
-	c.enqueueSubnetStatus(externalNetwork, "NAT")
-	return nil
-}
-
-func (c *Controller) handleDelIptablesEipFinalizer(key string) error {
-	cachedIptablesEip, err := c.iptablesEipsLister.Get(key)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
-		return err
-	}
-	if len(cachedIptablesEip.GetFinalizers()) == 0 {
-		return nil
-	}
-	newIptablesEip := cachedIptablesEip.DeepCopy()
-	controllerutil.RemoveFinalizer(newIptablesEip, util.DeprecatedFinalizerName)
-	controllerutil.RemoveFinalizer(newIptablesEip, util.KubeOVNControllerFinalizer)
-	patch, err := util.GenerateMergePatchPayload(cachedIptablesEip, newIptablesEip)
-	if err != nil {
-		klog.Errorf("failed to generate patch payload for iptables eip '%s', %v", cachedIptablesEip.Name, err)
-		return err
-	}
-	if _, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Patch(context.Background(), cachedIptablesEip.Name,
-		types.MergePatchType, patch, metav1.PatchOptions{}, ""); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Errorf("failed to remove finalizer from iptables eip '%s', %v", cachedIptablesEip.Name, err)
-		return err
-	}
-
-	// Trigger subnet status update after finalizer is removed
-	// This ensures subnet status reflects the IP release
-	// Add delay to ensure API server completes the finalizer removal
-	externalNetwork := util.GetExternalNetwork(cachedIptablesEip.Spec.ExternalSubnet)
-	c.enqueueSubnetStatusAfter(externalNetwork, "NAT", 300*time.Millisecond)
-	return nil
+	return c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Update(context.Background(), eip, metav1.UpdateOptions{})
 }
 
 func (c *Controller) patchEipQoSStatus(key, qos string) error {
