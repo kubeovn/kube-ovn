@@ -191,3 +191,73 @@ index 559fffd..fa13fc6 100755
    --ovn-ic-sb-db-ssl-server-name=NAME OVN IC Southbound DB TLS server name for SNI
    --ovn-user="user[:group]"      pass the --user flag to the ovn daemons
    --ovsdb-nb-wrapper=WRAPPER     run with a wrapper like valgrind for debugging
+diff --git a/br-controller/ovn-br-controller.c b/br-controller/ovn-br-controller.c
+index ca6db7d..449b0df 100644
+--- a/br-controller/ovn-br-controller.c
++++ b/br-controller/ovn-br-controller.c
+@@ -405,5 +405,8 @@ parse_options(int argc, char *argv[])
+         case OPT_SSL_CIPHERSUITES:
+             stream_ssl_set_ciphersuites(optarg);
+             break;
+-
++        case OPT_SSL_GROUPS:
++            stream_ssl_set_groups(optarg);
++            break;
++
+         case OPT_PEER_CA_CERT:
+diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
+index c213d5b..ebb19cc 100644
+--- a/controller/ovn-controller.c
++++ b/controller/ovn-controller.c
+@@ -8977,5 +8977,8 @@ parse_options(int argc, char *argv[])
+         case OPT_SSL_CIPHERSUITES:
+             stream_ssl_set_ciphersuites(optarg);
+             break;
+-
++        case OPT_SSL_GROUPS:
++            stream_ssl_set_groups(optarg);
++            break;
++
+         case OPT_SSL_SERVER_NAME:
+diff --git a/ic/ovn-ic.c b/ic/ovn-ic.c
+index 2a2664e..07ae8b1 100644
+--- a/ic/ovn-ic.c
++++ b/ic/ovn-ic.c
+@@ -3865,5 +3865,8 @@ parse_options(int argc OVS_UNUSED, char *argv[] OVS_UNUSED)
+         case OPT_SSL_CIPHERSUITES:
+             stream_ssl_set_ciphersuites(optarg);
+             break;
+-
++        case OPT_SSL_GROUPS:
++            stream_ssl_set_groups(optarg);
++            break;
++
+         case OPT_SSL_SERVER_NAME:
+diff --git a/northd/ovn-northd.c b/northd/ovn-northd.c
+index b7bf310..10f7619 100644
+--- a/northd/ovn-northd.c
++++ b/northd/ovn-northd.c
+@@ -697,5 +697,8 @@ parse_options(int argc OVS_UNUSED, char *argv[] OVS_UNUSED,
+         case OPT_SSL_CIPHERSUITES:
+             stream_ssl_set_ciphersuites(optarg);
+             break;
+-
++        case OPT_SSL_GROUPS:
++            stream_ssl_set_groups(optarg);
++            break;
++
+         case OPT_SSL_SERVER_NAME:
+diff --git a/utilities/ovn-dbctl.c b/utilities/ovn-dbctl.c
+index 44aaad2..9373ec1 100644
+--- a/utilities/ovn-dbctl.c
++++ b/utilities/ovn-dbctl.c
+@@ -621,5 +621,8 @@ apply_options_direct(const struct ovn_dbctl_options *dbctl_options,
+         case OPT_SSL_CIPHERSUITES:
+             stream_ssl_set_ciphersuites(optarg);
+             break;
+-
++        case OPT_SSL_GROUPS:
++            stream_ssl_set_groups(optarg);
++            break;
++
+         case OPT_SSL_SERVER_NAME:
