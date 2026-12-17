@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,21 +109,23 @@ func TestGatewayCheckPreservesARPWithIngressDeny(t *testing.T) {
 }
 
 func TestCNIInterfaceMonitorCancelsWhenOVNPortIsRemoved(t *testing.T) {
-	var checks atomic.Int32
-	handler := executionHandler{isCNIInterfaceInstalled: func(string) (bool, error) {
-		return checks.Add(1) == 1, nil
-	}}
+	removed := make(chan struct{})
+	handler := executionHandler{Config: &executionConfig{WatchCNIInterface: func(_ context.Context, name string) error {
+		require.Equal(t, "host-eth0", name)
+		<-removed
+		return request.ErrCNIInterfaceRemoved
+	}}}
 	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
 	require.NotNil(t, stop)
 	defer stop()
+	close(removed)
 
 	select {
 	case <-ctx.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("address conflict detection context was not canceled")
 	}
-	require.ErrorContains(t, cniWatchFailure(ctx), "logical switch port for OVS interface host-eth0 is no longer installed")
-	require.Equal(t, int32(2), checks.Load())
+	require.ErrorContains(t, cniWatchFailure(ctx), request.ErrCNIInterfaceRemoved.Error())
 }
 
 func TestGatewayCheckDoesNotWaitForRemovedOVNInterface(t *testing.T) {
@@ -160,28 +161,6 @@ func TestGatewayCheckPropagatesCanceledContext(t *testing.T) {
 
 	err := (executionHandler{}).checkGatewayReady(ctx, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
 	require.ErrorContains(t, err, "operation canceled")
-}
-
-func TestCNIInterfaceMonitorCancelsWhenOVNControllerIsUnhealthy(t *testing.T) {
-	var checks atomic.Int32
-	handler := executionHandler{
-		isCNIInterfaceInstalled: func(string) (bool, error) { return true, nil },
-		isOVNControllerHealthy: func(context.Context) error {
-			checks.Add(1)
-			return errors.New("controller is not responding")
-		},
-	}
-	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
-	require.NotNil(t, stop)
-	defer stop()
-
-	select {
-	case <-ctx.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("controller health failure did not cancel CNI setup")
-	}
-	require.ErrorContains(t, cniWatchFailure(ctx), "ovn-controller on OVS interface host-eth0 is unhealthy")
-	require.GreaterOrEqual(t, checks.Load(), int32(cniControllerHealthFailureLimit))
 }
 
 type fakeReleaseVfNetNS struct {

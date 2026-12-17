@@ -1,7 +1,6 @@
 package ovs
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,18 +23,14 @@ const (
 	ovnSBCtlSocket = ovnRunDir + "/ovnsb_db.ctl"
 )
 
-func appctlByTargetContext(ctx context.Context, appctlCmd, target, command string, args ...string) (string, error) {
+func appctlByTarget(appctlCmd, target, command string, args ...string) (string, error) {
 	args = slices.Insert(args, 0, "-t", target, command)
-	cmd := exec.CommandContext(ctx, appctlCmd, args...)
+	cmd := exec.Command(appctlCmd, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("failed to run command %q: %w", cmd.String(), err)
 	}
 	return string(output), nil
-}
-
-func appctlByTarget(appctlCmd, target, command string, args ...string) (string, error) {
-	return appctlByTargetContext(context.Background(), appctlCmd, target, command, args...)
 }
 
 // componentRunDir maps a component to the runtime directory holding its pid file and
@@ -103,11 +98,6 @@ func OvnDatabaseControl(db, command string, args ...string) (string, error) {
 // path of a control socket, or the name of a component whose control socket is
 // resolved from its pid file.
 func Appctl(target, command string, args ...string) (string, error) {
-	return AppctlContext(context.Background(), target, command, args...)
-}
-
-// AppctlContext sends a command to an ovs/ovn daemon and stops waiting when ctx is canceled.
-func AppctlContext(ctx context.Context, target, command string, args ...string) (string, error) {
 	if !filepath.IsAbs(target) {
 		socket, err := ctlSocketPath(target)
 		if err != nil {
@@ -121,5 +111,5 @@ func AppctlContext(ctx context.Context, target, command string, args ...string) 
 		cmd = cmdOvnAppctl
 	}
 
-	return appctlByTargetContext(ctx, cmd, target, command, args...)
+	return appctlByTarget(cmd, target, command, args...)
 }

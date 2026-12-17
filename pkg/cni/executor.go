@@ -17,6 +17,8 @@ import (
 // CNI process after the daemon has returned a validated plan.
 type ExecutorConfig struct {
 	EnableArpDetectIPConflict bool
+	WaitCNIInterfaceInstalled func(context.Context, string) error
+	WatchCNIInterface         func(context.Context, string) error
 }
 
 // Executor applies Pod network plans in the process that the runtime starts.
@@ -25,7 +27,11 @@ type Executor struct {
 }
 
 func NewExecutor(config ExecutorConfig) *Executor {
-	return &Executor{handler: executionHandler{Config: &executionConfig{EnableArpDetectIPConflict: config.EnableArpDetectIPConflict}}}
+	return &Executor{handler: executionHandler{Config: &executionConfig{
+		EnableArpDetectIPConflict: config.EnableArpDetectIPConflict,
+		WaitCNIInterfaceInstalled: config.WaitCNIInterfaceInstalled,
+		WatchCNIInterface:         config.WatchCNIInterface,
+	}}}
 }
 
 // Add applies a prepared plan and returns facts observed after configuration.

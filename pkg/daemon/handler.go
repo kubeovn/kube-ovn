@@ -984,6 +984,56 @@ func (csh cniServerHandler) handleWatch(req *restful.Request, resp *restful.Resp
 	}
 }
 
+func (csh cniServerHandler) handleWatchInterface(req *restful.Request, resp *restful.Response) {
+	var watchRequest request.InterfaceWatchRequest
+	if err := req.ReadEntity(&watchRequest); err != nil || watchRequest.InterfaceName == "" {
+		errMsg := "watch interface requires interface_name"
+		if err != nil {
+			errMsg = fmt.Sprintf("parse interface watch request failed: %v", err)
+		}
+		_ = resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg})
+		return
+	}
+
+	removed, stop, err := csh.Controller.watchCNIInterfaceRemoved(watchRequest.InterfaceName)
+	if err != nil {
+		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
+		return
+	}
+	defer stop()
+	select {
+	case <-removed:
+		_ = resp.WriteHeaderAndEntity(http.StatusGone, request.CniResponse{Err: request.ErrCNIInterfaceRemoved.Error()})
+	case <-req.Request.Context().Done():
+		resp.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (csh cniServerHandler) handleWaitInterfaceInstalled(req *restful.Request, resp *restful.Response) {
+	var watchRequest request.InterfaceWatchRequest
+	if err := req.ReadEntity(&watchRequest); err != nil || watchRequest.InterfaceName == "" {
+		errMsg := "interface wait requires interface_name"
+		if err != nil {
+			errMsg = fmt.Sprintf("parse interface wait request failed: %v", err)
+		}
+		_ = resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg})
+		return
+	}
+
+	installed, stop, err := csh.Controller.waitCNIInterfaceInstalled(watchRequest.InterfaceName)
+	if err != nil {
+		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
+		return
+	}
+	defer stop()
+	select {
+	case <-installed:
+		resp.WriteHeader(http.StatusNoContent)
+	case <-req.Request.Context().Done():
+		resp.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (csh cniServerHandler) handleHealth(_ *restful.Request, resp *restful.Response) {
 	resp.WriteHeader(http.StatusNoContent)
 }

@@ -18,13 +18,20 @@ type CniServerClient struct {
 	httpClient *http.Client
 }
 
-var ErrPodDeleted = errors.New("pod was deleted or is terminating")
+var (
+	ErrPodDeleted          = errors.New("pod was deleted or is terminating")
+	ErrCNIInterfaceRemoved = errors.New("CNI interface was removed from OVN")
+)
 
 // PodWatchRequest identifies a Pod whose lifecycle must remain valid while a
 // prepared CNI plan is being executed.
 type PodWatchRequest struct {
 	PodName      string `json:"pod_name"`
 	PodNamespace string `json:"pod_namespace"`
+}
+
+type InterfaceWatchRequest struct {
+	InterfaceName string `json:"interface_name"`
 }
 
 // Route represents a requested route
@@ -212,6 +219,63 @@ func (csc CniServerClient) WatchPod(ctx context.Context, podName, podNamespace s
 	}
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("watch Pod %s/%s returned status %d", podNamespace, podName, resp.StatusCode)
+	}
+	return nil
+}
+
+// WatchInterface blocks until the daemon observes the OVS interface losing
+// ovn-installed or disappearing from OVSDB.
+func (csc CniServerClient) WatchInterface(ctx context.Context, interfaceName string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dummy/api/v1/watch-interface", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("watch OVS interface %s: %w", interfaceName, ErrCNIInterfaceRemoved)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("watch OVS interface %s returned status %d", interfaceName, resp.StatusCode)
+	}
+	return nil
+}
+
+// WaitInterfaceInstalled blocks until the daemon observes ovn-installed on the
+// OVS interface in its monitored cache.
+func (csc CniServerClient) WaitInterfaceInstalled(ctx context.Context, interfaceName string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dummy/api/v1/wait-interface-installed", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("wait for OVS interface %s to be installed returned status %d", interfaceName, resp.StatusCode)
 	}
 	return nil
 }

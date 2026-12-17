@@ -83,7 +83,11 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if response.Plan == nil {
 		return types.NewError(types.ErrTryAgainLater, "RPC failed", "daemon returned no CNI plan")
 	}
-	executor := cniexec.NewExecutor(cniexec.ExecutorConfig{EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict})
+	executor := cniexec.NewExecutor(cniexec.ExecutorConfig{
+		EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict,
+		WaitCNIInterfaceInstalled: client.WaitInterfaceInstalled,
+		WatchCNIInterface:         client.WatchInterface,
+	})
 	watchCtx, cancelWatch := context.WithCancelCause(context.Background())
 	watchErrCh := make(chan error, 1)
 	go func() {

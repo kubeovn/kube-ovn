@@ -12,6 +12,7 @@ import (
 	"time"
 
 	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
+	"github.com/ovn-kubernetes/libovsdb/model"
 	"golang.org/x/exp/collection/set"
 	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -41,6 +42,11 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
+type podWatchKey struct {
+	namespace string
+	name      string
+}
+
 // Controller watch pod and namespace changes to update iptables, ipset and ovs qos
 type Controller struct {
 	config *Configuration
@@ -66,7 +72,11 @@ type Controller struct {
 	podsSynced     cache.InformerSynced
 	updatePodQueue workqueue.TypedRateLimitingInterface[string]
 	podWatchMutex  sync.Mutex
-	podWatchers    map[string]map[chan struct{}]struct{}
+	podWatchers    map[podWatchKey]map[chan struct{}]struct{}
+
+	interfaceWatchMutex      sync.Mutex
+	interfaceInstallWatchers map[string]map[chan struct{}]struct{}
+	interfaceRemoveWatchers  map[string]map[chan struct{}]struct{}
 
 	nodesLister     listerv1.NodeLister
 	nodesSynced     cache.InformerSynced
@@ -155,7 +165,10 @@ func NewController(config *Configuration,
 		podsLister:     podInformer.Lister(),
 		podsSynced:     podInformer.Informer().HasSynced,
 		updatePodQueue: newTypedRateLimitingQueue[string]("UpdatePod", nil),
-		podWatchers:    make(map[string]map[chan struct{}]struct{}),
+		podWatchers:    make(map[podWatchKey]map[chan struct{}]struct{}),
+
+		interfaceInstallWatchers: make(map[string]map[chan struct{}]struct{}),
+		interfaceRemoveWatchers:  make(map[string]map[chan struct{}]struct{}),
 
 		nodesLister:     nodeInformer.Lister(),
 		nodesSynced:     nodeInformer.Informer().HasSynced,
@@ -299,6 +312,7 @@ func (c *Controller) initVswitch() error {
 	if vswitchClient, ok := provider.(ovs.Vswitch); ok {
 		c.vswitchClient = vswitchClient
 	}
+	c.monitorCNIInterfaces()
 	c.podQoSOps = ovsPodQoSOperations{provider: provider}
 	return nil
 }
@@ -825,16 +839,12 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 	}
 }
 
-func podWatchKey(namespace, name string) string {
-	return namespace + "/" + name
-}
-
 // watchPod registers a short-lived watcher for a CNI operation. Registration
 // and the lister check are protected by the same mutex used by informer event
 // callbacks, so a deletion cannot slip between the check and registration.
 func (c *Controller) watchPod(namespace, name string) (<-chan struct{}, func()) {
 	ch := make(chan struct{})
-	key := podWatchKey(namespace, name)
+	key := podWatchKey{namespace: namespace, name: name}
 
 	c.podWatchMutex.Lock()
 	defer c.podWatchMutex.Unlock()
@@ -848,7 +858,7 @@ func (c *Controller) watchPod(namespace, name string) (<-chan struct{}, func()) 
 	if watchers == nil {
 		watchers = make(map[chan struct{}]struct{})
 		if c.podWatchers == nil {
-			c.podWatchers = make(map[string]map[chan struct{}]struct{})
+			c.podWatchers = make(map[podWatchKey]map[chan struct{}]struct{})
 		}
 		c.podWatchers[key] = watchers
 	}
@@ -871,12 +881,11 @@ func (c *Controller) watchPod(namespace, name string) (<-chan struct{}, func()) 
 // notifyPodDeleted wakes all CNI operations waiting on a Pod that has entered
 // termination or disappeared from the informer cache.
 func (c *Controller) notifyPodDeleted(obj any) {
-	namespace, name, ok := podIdentity(obj)
+	key, ok := podIdentity(obj)
 	if !ok {
 		return
 	}
 
-	key := podWatchKey(namespace, name)
 	c.podWatchMutex.Lock()
 	watchers := c.podWatchers[key]
 	delete(c.podWatchers, key)
@@ -886,20 +895,157 @@ func (c *Controller) notifyPodDeleted(obj any) {
 	c.podWatchMutex.Unlock()
 }
 
-func podIdentity(obj any) (namespace, name string, ok bool) {
+func podIdentity(obj any) (podWatchKey, bool) {
 	switch pod := obj.(type) {
 	case *v1.Pod:
-		return pod.Namespace, pod.Name, true
+		return podWatchKey{namespace: pod.Namespace, name: pod.Name}, true
 	case cache.DeletedFinalStateUnknown:
 		return podIdentity(pod.Obj)
 	case *cache.DeletedFinalStateUnknown:
 		return podIdentity(pod.Obj)
 	case string:
 		namespace, name, err := cache.SplitMetaNamespaceKey(pod)
-		return namespace, name, err == nil
+		return podWatchKey{namespace: namespace, name: name}, err == nil
 	default:
-		return "", "", false
+		return podWatchKey{}, false
 	}
+}
+
+func cniInterfaceInstalled(iface *vswitch.Interface) bool {
+	return iface != nil && iface.ExternalIDs["ovn-installed"] == "true"
+}
+
+// watchCNIInterface must read the cache and register under the same mutex as
+// monitor callbacks, so an installation transition cannot be missed.
+func (c *Controller) watchCNIInterface(name string, wantInstalled bool) (<-chan struct{}, func(), error) {
+	ch := make(chan struct{})
+
+	c.interfaceWatchMutex.Lock()
+	defer c.interfaceWatchMutex.Unlock()
+
+	installed, err := c.isCNIInterfaceInstalled(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if installed == wantInstalled {
+		close(ch)
+		return ch, func() {}, nil
+	}
+
+	watchersByInterface := c.interfaceRemoveWatchers
+	if wantInstalled {
+		watchersByInterface = c.interfaceInstallWatchers
+	}
+	watchers := watchersByInterface[name]
+	if watchers == nil {
+		watchers = make(map[chan struct{}]struct{})
+		if watchersByInterface == nil {
+			watchersByInterface = make(map[string]map[chan struct{}]struct{})
+			if wantInstalled {
+				c.interfaceInstallWatchers = watchersByInterface
+			} else {
+				c.interfaceRemoveWatchers = watchersByInterface
+			}
+		}
+		watchersByInterface[name] = watchers
+	}
+	watchers[ch] = struct{}{}
+
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			c.interfaceWatchMutex.Lock()
+			defer c.interfaceWatchMutex.Unlock()
+			watchers := watchersByInterface[name]
+			delete(watchers, ch)
+			if len(watchers) == 0 {
+				delete(watchersByInterface, name)
+			}
+		})
+	}, nil
+}
+
+func (c *Controller) waitCNIInterfaceInstalled(name string) (<-chan struct{}, func(), error) {
+	return c.watchCNIInterface(name, true)
+}
+
+func (c *Controller) watchCNIInterfaceRemoved(name string) (<-chan struct{}, func(), error) {
+	return c.watchCNIInterface(name, false)
+}
+
+func (c *Controller) isCNIInterfaceInstalled(name string) (bool, error) {
+	if c.vswitchTables == nil {
+		return false, errors.New("OVS table provider is not configured")
+	}
+	var interfaces []vswitch.Interface
+	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(context.Background(), func(iface *vswitch.Interface) bool {
+		return iface.Name == name
+	}, &interfaces); err != nil {
+		return false, fmt.Errorf("read OVS interface %s from cache: %w", name, err)
+	}
+	return slices.ContainsFunc(interfaces, func(iface vswitch.Interface) bool {
+		return cniInterfaceInstalled(&iface)
+	}), nil
+}
+
+func (c *Controller) notifyCNIInterfaceInstalled(name string) {
+	c.notifyCNIInterfaceWatchers(name, true)
+}
+
+func (c *Controller) notifyCNIInterfaceRemoved(name string) {
+	c.notifyCNIInterfaceWatchers(name, false)
+}
+
+func (c *Controller) notifyCNIInterfaceWatchers(name string, installed bool) {
+	c.interfaceWatchMutex.Lock()
+	watchersByInterface := c.interfaceRemoveWatchers
+	if installed {
+		watchersByInterface = c.interfaceInstallWatchers
+	}
+	watchers := watchersByInterface[name]
+	delete(watchersByInterface, name)
+	for ch := range watchers {
+		close(ch)
+	}
+	c.interfaceWatchMutex.Unlock()
+}
+
+type vswitchCacheProvider interface {
+	Cache() table.Cache
+}
+
+// monitorCNIInterfaces reuses the daemon's OVSDB monitor cache and fans state
+// changes out to short-lived CNI watchers instead of polling per CNI ADD.
+func (c *Controller) monitorCNIInterfaces() {
+	provider, ok := c.vswitchTables.(vswitchCacheProvider)
+	if !ok {
+		return
+	}
+	cache := provider.Cache()
+	if cache == nil {
+		return
+	}
+	cache.AddEventHandler(&table.EventHandlerFuncs{
+		AddFunc: func(_ string, row model.Model) {
+			if iface, ok := row.(*vswitch.Interface); ok && cniInterfaceInstalled(iface) {
+				c.notifyCNIInterfaceInstalled(iface.Name)
+			}
+		},
+		UpdateFunc: func(_ string, _, newModel model.Model) {
+			if iface, ok := newModel.(*vswitch.Interface); ok {
+				if cniInterfaceInstalled(iface) {
+					c.notifyCNIInterfaceInstalled(iface.Name)
+				} else {
+					c.notifyCNIInterfaceRemoved(iface.Name)
+				}
+			}
+		},
+		DeleteFunc: func(_ string, row model.Model) {
+			if iface, ok := row.(*vswitch.Interface); ok {
+				c.notifyCNIInterfaceRemoved(iface.Name)
+			}
+		},
+	})
 }
 
 func (c *Controller) runUpdatePodWorker() {

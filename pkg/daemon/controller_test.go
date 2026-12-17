@@ -16,6 +16,8 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/vswitch"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -48,7 +50,7 @@ func TestInitVswitchUsesConfiguredProvider(t *testing.T) {
 
 func TestWatchPodStopsOnTerminationOrDelete(t *testing.T) {
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}}
+	pod := &v1.Pod{Name: "pod", Namespace: "ns"}
 	require.NoError(t, indexer.Add(pod))
 	c := &Controller{podsLister: listerv1.NewPodLister(indexer)}
 
@@ -71,6 +73,89 @@ func TestWatchPodStopsOnTerminationOrDelete(t *testing.T) {
 	case <-deleted:
 	default:
 		t.Fatal("terminating pod did not immediately notify watcher")
+	}
+}
+
+func TestWatchCNIInterfaceStopsWhenOVNInstallationIsRemoved(t *testing.T) {
+	provider := cniEventProvider{interfaces: []vswitch.Interface{{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}}}
+	controller := &Controller{vswitchTables: provider}
+
+	removed, stop, err := controller.watchCNIInterfaceRemoved("host-eth0")
+	require.NoError(t, err)
+	defer stop()
+	controller.notifyCNIInterfaceRemoved("host-eth0")
+	select {
+	case <-removed:
+	default:
+		t.Fatal("interface watcher was not notified")
+	}
+}
+
+func TestWatchCNIInterfaceStopsImmediatelyWhenNotInstalled(t *testing.T) {
+	controller := &Controller{vswitchTables: cniEventProvider{}}
+
+	removed, stop, err := controller.watchCNIInterfaceRemoved("host-eth0")
+	require.NoError(t, err)
+	defer stop()
+	select {
+	case <-removed:
+	default:
+		t.Fatal("missing interface did not notify watcher")
+	}
+}
+
+func TestWaitCNIInterfaceInstalledStopsWhenInstallationCompletes(t *testing.T) {
+	controller := &Controller{vswitchTables: cniEventProvider{}}
+
+	installed, stop, err := controller.waitCNIInterfaceInstalled("host-eth0")
+	require.NoError(t, err)
+	defer stop()
+	controller.notifyCNIInterfaceInstalled("host-eth0")
+	select {
+	case <-installed:
+	default:
+		t.Fatal("interface installer was not notified")
+	}
+}
+
+type interfaceTestCache struct {
+	handler table.EventHandler
+}
+
+func (c *interfaceTestCache) AddEventHandler(handler table.EventHandler) {
+	c.handler = handler
+}
+
+type interfaceTestProvider struct {
+	cniEventProvider
+	cache interfaceTestCache
+}
+
+func (p *interfaceTestProvider) Cache() table.Cache {
+	return &p.cache
+}
+
+func TestMonitorCNIInterfacesForwardsRemovalUpdates(t *testing.T) {
+	installed := &vswitch.Interface{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{*installed}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+	require.NotNil(t, provider.cache.handler)
+
+	removed, stop, err := controller.watchCNIInterfaceRemoved(installed.Name)
+	require.NoError(t, err)
+	defer stop()
+	provider.cache.handler.OnUpdate(vswitch.InterfaceTable, installed, &vswitch.Interface{Name: installed.Name})
+	select {
+	case <-removed:
+	default:
+		t.Fatal("cache update did not notify interface watcher")
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/vswitch"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -448,7 +449,7 @@ func TestHandleDelNoNetNSHasNoEvent(t *testing.T) {
 }
 
 func TestHandleWatchReturnsWhenPodIsDeleted(t *testing.T) {
-	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}}
+	pod := &v1.Pod{Name: "pod", Namespace: "ns"}
 	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
 	body, err := json.Marshal(request.PodWatchRequest{PodName: pod.Name, PodNamespace: pod.Namespace})
 	require.NoError(t, err)
@@ -480,6 +481,81 @@ func TestHandleWatchReturnsWhenPodIsDeleted(t *testing.T) {
 	require.Equal(t, http.StatusGone, response.Code)
 }
 
+func TestHandleWatchInterfaceReturnsWhenOVNInstallationIsRemoved(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	provider := cniEventProvider{interfaces: []vswitch.Interface{{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}}}
+	handler.Controller.vswitchTables = provider
+	handler.Config.VswitchTables = provider
+
+	body, err := json.Marshal(request.InterfaceWatchRequest{InterfaceName: "host-eth0"})
+	require.NoError(t, err)
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/v1/watch-interface", bytes.NewReader(body))
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		createHandler(handler).ServeHTTP(response, httpRequest)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		handler.Controller.interfaceWatchMutex.Lock()
+		watching := len(handler.Controller.interfaceRemoveWatchers) != 0
+		handler.Controller.interfaceWatchMutex.Unlock()
+		if watching {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	handler.Controller.notifyCNIInterfaceRemoved("host-eth0")
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("interface watch request did not return")
+	}
+	require.Equal(t, http.StatusGone, response.Code)
+}
+
+func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	provider := cniEventProvider{}
+	handler.Controller.vswitchTables = provider
+	handler.Config.VswitchTables = provider
+
+	body, err := json.Marshal(request.InterfaceWatchRequest{InterfaceName: "host-eth0"})
+	require.NoError(t, err)
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/v1/wait-interface-installed", bytes.NewReader(body))
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		createHandler(handler).ServeHTTP(response, httpRequest)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		handler.Controller.interfaceWatchMutex.Lock()
+		watching := len(handler.Controller.interfaceInstallWatchers) != 0
+		handler.Controller.interfaceWatchMutex.Unlock()
+		if watching {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	handler.Controller.notifyCNIInterfaceInstalled("host-eth0")
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("interface wait request did not return")
+	}
+	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
 func TestHandleHealth(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
@@ -489,7 +565,7 @@ func TestHandleHealth(t *testing.T) {
 }
 
 func TestHandleWatchReturnsNoContentWhenCanceled(t *testing.T) {
-	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}}
+	pod := &v1.Pod{Name: "pod", Namespace: "ns"}
 	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
 	body, err := json.Marshal(request.PodWatchRequest{PodName: pod.Name, PodNamespace: pod.Namespace})
 	require.NoError(t, err)
@@ -518,6 +594,46 @@ func TestHandleWatchReturnsNoContentWhenCanceled(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("canceled Pod watch request did not return")
+	}
+	require.Equal(t, http.StatusNoContent, response.Code)
+}
+
+func TestHandleWatchInterfaceReturnsNoContentWhenCanceled(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	provider := cniEventProvider{interfaces: []vswitch.Interface{{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}}}
+	handler.Controller.vswitchTables = provider
+	handler.Config.VswitchTables = provider
+
+	body, err := json.Marshal(request.InterfaceWatchRequest{InterfaceName: "host-eth0"})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/v1/watch-interface", bytes.NewReader(body)).WithContext(ctx)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		createHandler(handler).ServeHTTP(response, httpRequest)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		handler.Controller.interfaceWatchMutex.Lock()
+		watching := len(handler.Controller.interfaceRemoveWatchers) != 0
+		handler.Controller.interfaceWatchMutex.Unlock()
+		if watching {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled interface watch request did not return")
 	}
 	require.Equal(t, http.StatusNoContent, response.Code)
 }
@@ -565,20 +681,28 @@ func cniEventTestHandlerWithPodIndexer(t *testing.T, podIndexer cache.Indexer, s
 }
 
 type cniEventProvider struct {
-	filterErr error
+	filterErr  error
+	interfaces []vswitch.Interface
 }
 
 func (p cniEventProvider) Table(model.Model) table.Handle {
-	return cniEventHandle{filterErr: p.filterErr}
+	return cniEventHandle{filterErr: p.filterErr, interfaces: p.interfaces}
 }
 
 type cniEventHandle struct {
 	table.Handle
-	filterErr error
+	filterErr  error
+	interfaces []vswitch.Interface
 }
 
-func (h cniEventHandle) Filter(context.Context, any, any) error {
-	return h.filterErr
+func (h cniEventHandle) Filter(_ context.Context, _, result any) error {
+	if h.filterErr != nil {
+		return h.filterErr
+	}
+	if interfaces, ok := result.(*[]vswitch.Interface); ok {
+		*interfaces = append(*interfaces, h.interfaces...)
+	}
+	return nil
 }
 
 func serveCNIRequest(t *testing.T, handler *cniServerHandler, path string, podRequest request.CniRequest) *httptest.ResponseRecorder {
