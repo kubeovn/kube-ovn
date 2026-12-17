@@ -1687,11 +1687,38 @@ func (c *Controller) syncDistributedSubnetPortGroupMembers(subnet string) error 
 		return fmt.Errorf("list pods for subnet %s: %w", subnet, err)
 	}
 	for _, pod := range pods {
+		// Skip without locking. If such a pod has since been scheduled, recreated or
+		// moved into the subnet, the pod worker adds its port when it routes the pod.
+		if !isPodAlive(pod) || pod.Spec.NodeName == "" || !podMayUseLogicalSwitch(pod, subnet) {
+			continue
+		}
 		if err := c.syncPodPortGroupMembers(subnet, pod.Namespace, pod.Name, groupsByPort); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// podMayUseLogicalSwitch reports whether any provider of the pod is annotated with
+// the subnet, or the pod has no logical switch annotation yet. The worker of such a
+// pod may be allocating with a subnet it read before the gateway type changed, and
+// then marks the pod routed without adding its port, so the sync must wait for it.
+// shortcut: a pod with one NIC annotated and another still allocating (NIC hotplug)
+// is judged by the annotated one only, resolve the pod nets here if that matters.
+func podMayUseLogicalSwitch(pod *v1.Pod, subnet string) bool {
+	suffix := fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, "")
+	// host network pods never get the annotation
+	pending := !pod.Spec.HostNetwork
+	for key, value := range pod.Annotations {
+		if !strings.HasSuffix(key, suffix) {
+			continue
+		}
+		if value == subnet {
+			return true
+		}
+		pending = false
+	}
+	return pending
 }
 
 func (c *Controller) syncPodPortGroupMembers(subnet, namespace, name string, groupsByPort map[string]set.Set[string]) error {
