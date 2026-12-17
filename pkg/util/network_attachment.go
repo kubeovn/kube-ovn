@@ -26,6 +26,61 @@ func IsOvnNetwork(netCfg *types.DelegateNetConf) bool {
 	return false
 }
 
+// NADReference identifies a network attachment definition by its typed
+// namespace and name fields, avoiding stringly-typed identity keys.
+type NADReference struct {
+	Namespace string
+	Name      string
+}
+
+func (ref NADReference) String() string {
+	return fmt.Sprintf("%s/%s", ref.Namespace, ref.Name)
+}
+
+// NADReferenceCount tracks how many Pod interface selections reference a NAD
+// and how many omit an explicit interface request.
+type NADReferenceCount struct {
+	Total         int
+	InterfaceLess int
+}
+
+func (count *NADReferenceCount) Add(attach *nadv1.NetworkSelectionElement) {
+	count.Total++
+	if attach.InterfaceRequest == "" {
+		count.InterfaceLess++
+	}
+}
+
+// HasAmbiguousBaseProviders reports whether multiple references to the NAD
+// would all use the base provider instead of interface-scoped providers.
+func (count NADReferenceCount) HasAmbiguousBaseProviders() bool {
+	return count.Total > 1 && count.InterfaceLess > 1
+}
+
+func (ref NADReference) AmbiguousBaseProviderError() error {
+	return fmt.Errorf("multiple interfaces reference NAD %s without explicit interface names; specify interface in %s", ref, nadv1.NetworkAttachmentAnnot)
+}
+
+// ValidateSharedNADBaseProviders rejects layouts where more than one
+// interface-less selection references the same NAD and would therefore all
+// allocate on its base provider.
+func ValidateSharedNADBaseProviders(attachments []*nadv1.NetworkSelectionElement) error {
+	counts := make(map[NADReference]NADReferenceCount, len(attachments))
+	for _, attach := range attachments {
+		ref := NADReference{Namespace: attach.Namespace, Name: attach.Name}
+		count := counts[ref]
+		count.Add(attach)
+		counts[ref] = count
+	}
+	for _, attach := range attachments {
+		ref := NADReference{Namespace: attach.Namespace, Name: attach.Name}
+		if counts[ref].HasAmbiguousBaseProviders() {
+			return ref.AmbiguousBaseProviderError()
+		}
+	}
+	return nil
+}
+
 // MultusDefaultInterfaceName mirrors Multus' getIfname for a non-master
 // delegate without an explicit interface request. delegateOffset is the number
 // of delegates Multus processes before the pod's secondary networks: the
@@ -81,7 +136,12 @@ func readMultusConfig(confDir string) (*multusNetConf, bool, error) {
 		}
 		data, err := os.ReadFile(filepath.Join(confDir, name))
 		if err != nil {
-			return nil, false, err
+			if strings.Contains(strings.ToLower(name), "multus") {
+				return nil, false, err
+			}
+			// Other CNI configs (for example Kube-OVN's own 0600 conflist)
+			// may be unreadable to the unprivileged daemon.
+			continue
 		}
 		conf := multusNetConf{SystemNamespaces: []string{"kube-system"}}
 		if err := json.Unmarshal(data, &conf); err != nil || !isMultusNetConf(name, &conf) {
@@ -96,23 +156,14 @@ func readMultusConfig(confDir string) (*multusNetConf, bool, error) {
 }
 
 // MultusDelegateOffset returns the number of delegates Multus processes before
-// the pod's secondary networks, derived from the current Multus CNI
+// the Pod's secondary networks, derived from the current Multus CNI
 // configuration in confDir. The offset is evaluated per Pod namespace because
 // Multus omits configured defaultNetworks for systemNamespaces, and static
-// delegates occupy indices before the Pod networks. When the directory is not
-// mounted into the CNI daemon pod, fall back to the host root through
-// /proc/1/root (the CNI daemon runs with hostPID).
+// delegates occupy indices before the Pod networks.
 func MultusDelegateOffset(confDir, namespace string) (int, error) {
 	conf, found, err := readMultusConfig(confDir)
 	if err != nil {
 		return 0, err
-	}
-	if !found && filepath.IsAbs(confDir) {
-		hostDir := filepath.Join("/proc/1/root", strings.TrimPrefix(filepath.Clean(confDir), "/"))
-		conf, found, err = readMultusConfig(hostDir)
-		if err != nil {
-			return 0, err
-		}
 	}
 	if !found {
 		return 0, fmt.Errorf("no Multus CNI configuration found in %s", confDir)

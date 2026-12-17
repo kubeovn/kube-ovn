@@ -3,6 +3,7 @@ package util
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
@@ -54,6 +55,70 @@ func TestIsOvnNetwork(t *testing.T) {
 					c.netCfg, c.expt, rslt)
 			}
 		})
+	}
+}
+
+func TestValidateSharedNADBaseProviders(t *testing.T) {
+	selection := func(namespace, name, ifName string) *nadv1.NetworkSelectionElement {
+		return &nadv1.NetworkSelectionElement{Namespace: namespace, Name: name, InterfaceRequest: ifName}
+	}
+	tests := []struct {
+		name        string
+		attachments []*nadv1.NetworkSelectionElement
+		wantErr     string
+	}{
+		{
+			name:        "single interface-less reference",
+			attachments: []*nadv1.NetworkSelectionElement{selection("ns", "nad", "")},
+		},
+		{
+			name: "explicit interfaces on same NAD",
+			attachments: []*nadv1.NetworkSelectionElement{
+				selection("ns", "nad", "net1"), selection("ns", "nad", "net2"),
+			},
+		},
+		{
+			name: "same NAD name in different namespaces",
+			attachments: []*nadv1.NetworkSelectionElement{
+				selection("ns1", "nad", ""), selection("ns2", "nad", ""),
+			},
+		},
+		{
+			name: "different NAD names in same namespace",
+			attachments: []*nadv1.NetworkSelectionElement{
+				selection("ns", "nad1", ""), selection("ns", "nad2", ""),
+			},
+		},
+		{
+			name: "interface-less references collide on base provider",
+			attachments: []*nadv1.NetworkSelectionElement{
+				selection("ns", "nad", ""), selection("ns", "nad", ""),
+			},
+			wantErr: "ns/nad",
+		},
+		{
+			name: "mixed interface-less and explicit selection",
+			attachments: []*nadv1.NetworkSelectionElement{
+				selection("ns", "nad", ""), selection("ns", "nad", "net2"),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateSharedNADBaseProviders(tt.attachments)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateSharedNADBaseProviders() error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ValidateSharedNADBaseProviders() = %v, want error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+	if got := (NADReference{Namespace: "ns", Name: "nad"}).String(); got != "ns/nad" {
+		t.Fatalf("NADReference.String() = %q, want %q", got, "ns/nad")
 	}
 }
 
@@ -321,6 +386,25 @@ func TestMultusDelegateOffset(t *testing.T) {
 				t.Fatalf("MultusDelegateOffset() = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMultusDelegateOffsetSkipsUnreadableNonMultusConfig(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "00-multus.conf"), []byte(`{"type":"multus-shim","defaultNetworks":["extra"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A dangling or unreadable unrelated CNI config must not block reading the
+	// Multus configuration (Kube-OVN's own conflist is installed with mode 0600).
+	if err := os.Symlink("missing.conf", filepath.Join(dir, "01-kube-ovn.conflist")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := MultusDelegateOffset(dir, "default")
+	if err != nil {
+		t.Fatalf("MultusDelegateOffset() error: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("MultusDelegateOffset() = %d, want 2", got)
 	}
 }
 

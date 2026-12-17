@@ -284,16 +284,6 @@ func (config *Configuration) Init(nicBridgeMappings map[string]string) error {
 	return nil
 }
 
-// multusDelegateOffsetForPod resolves the current Multus delegate offset for
-// the Pod namespace. The configuration is read per request so namespace rules
-// and configuration reloads are honored.
-func (config *Configuration) multusDelegateOffsetForPod(namespace string) (int, error) {
-	if config.CniConfDir == "" {
-		return 1, nil
-	}
-	return util.MultusDelegateOffset(config.CniConfDir, namespace)
-}
-
 // computePodMTU derives the pod MTU from the tunnel interface MTU and network
 // type. When maxMTU > 0, the result is capped at maxMTU. This guards against
 // jumbo-frame underlays (e.g. 9000) producing pod MTUs that trigger

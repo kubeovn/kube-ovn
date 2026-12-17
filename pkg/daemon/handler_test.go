@@ -304,6 +304,56 @@ func TestHandleAddWaitsForInterfaceAllocationOnSharedNAD(t *testing.T) {
 	})
 }
 
+func TestHandleAddSingleInterfaceLessSecondaryUsesRequestOffset(t *testing.T) {
+	const (
+		provider   = "attachnet.default.ovn"
+		ifName     = "net1"
+		baseIP     = "10.0.0.2"
+		cidr       = "10.0.0.0/24"
+		subnetName = "shared-subnet"
+	)
+	subnet := &kubeovnv1.Subnet{
+		Name: subnetName,
+		Spec: kubeovnv1.SubnetSpec{Provider: provider, CIDRBlock: cidr},
+	}
+	pod := &v1.Pod{
+		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
+		Annotations: map[string]string{
+			nadv1.NetworkAttachmentAnnot:                                "default/attachnet",
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
+			fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     baseIP,
+			fmt.Sprintf(util.CidrAnnotationTemplate, provider):          cidr,
+			fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    "00:00:00:00:00:02",
+			fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider): subnetName,
+		},
+	}
+	handler := cniEventTestHandler(t, pod, subnet, &cniEventRecorder{})
+	handler.KubeOvnClient = kubeovnfake.NewSimpleClientset(&kubeovnv1.IP{
+		Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, provider),
+		Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+	})
+	offset := 1
+	response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+		CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+		Provider: provider, IfName: ifName, PrepareOnly: true,
+		MultusDelegateOffset: &offset,
+	})
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, baseIP, plan.IP)
+	require.False(t, plan.AppendIfName)
+}
+
+func TestPodIfNameSuffixDecisionMissingOffset(t *testing.T) {
+	const provider = "attachnet.default.ovn"
+	pod := &v1.Pod{
+		Name: "pod", Namespace: "ns",
+		Annotations: map[string]string{nadv1.NetworkAttachmentAnnot: "default/attachnet"},
+	}
+	decision, err := podIfNameSuffixDecision(pod, provider, "net1", 0)
+	require.NoError(t, err)
+	require.Equal(t, ifNameSuffixUndetermined, decision)
+}
+
 type podIfNameSuffixDecisionCase struct {
 	name           string
 	annotations    map[string]string

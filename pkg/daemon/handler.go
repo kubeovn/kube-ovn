@@ -242,32 +242,27 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffse
 		return ifNameSuffixUndetermined, fmt.Errorf("parse network attachment annotation: %w", err)
 	}
 
-	nadKey := fmt.Sprintf("%s/%s", providerNadNamespace, providerNadName)
+	providerRef := util.NADReference{Namespace: providerNadNamespace, Name: providerNadName}
 	var (
-		nadCount     int
-		baseCount    int
+		refCount     util.NADReferenceCount
 		requestSeen  bool
 		ordinalMatch bool
 	)
 	for _, attach := range defaultAttachments {
-		if fmt.Sprintf("%s/%s", attach.Namespace, attach.Name) != nadKey {
+		if attach.Namespace != providerRef.Namespace || attach.Name != providerRef.Name {
 			continue
 		}
-		nadCount++
-		if attach.InterfaceRequest == "" {
-			baseCount++
-		}
+		refCount.Add(attach)
 		if attach.InterfaceRequest == ifName {
 			requestSeen = true
 		}
 	}
 	for idx, attach := range attachAttachments {
-		if fmt.Sprintf("%s/%s", attach.Namespace, attach.Name) != nadKey {
+		if attach.Namespace != providerRef.Namespace || attach.Name != providerRef.Name {
 			continue
 		}
-		nadCount++
+		refCount.Add(attach)
 		if attach.InterfaceRequest == "" {
-			baseCount++
 			if delegateOffset > 0 && util.MultusDefaultInterfaceName(idx, delegateOffset) == ifName {
 				ordinalMatch = true
 			}
@@ -277,11 +272,11 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffse
 			requestSeen = true
 		}
 	}
-	if nadCount > 1 && baseCount > 1 {
-		return ifNameSuffixRejected, fmt.Errorf("multiple interfaces reference NAD %s without explicit interface names; specify interface in %s", nadKey, nadv1.NetworkAttachmentAnnot)
+	if refCount.HasAmbiguousBaseProviders() {
+		return ifNameSuffixRejected, providerRef.AmbiguousBaseProviderError()
 	}
 	if requestSeen {
-		if nadCount > 1 {
+		if refCount.Total > 1 {
 			return ifNameSuffixRequired, nil
 		}
 		return ifNameSuffixNotRequired, nil
@@ -366,10 +361,8 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		// This must happen before providerExists so stale interface-specific
 		// annotations cannot select a different subnet for validation.
 		delegateOffset := 0
-		if offset, offsetErr := csh.Config.multusDelegateOffsetForPod(pod.Namespace); offsetErr == nil {
-			delegateOffset = offset
-		} else {
-			klog.V(4).Infof("failed to resolve Multus delegate offset for pod %s/%s: %v", pod.Namespace, pod.Name, offsetErr)
+		if podRequest.MultusDelegateOffset != nil {
+			delegateOffset = *podRequest.MultusDelegateOffset
 		}
 		decision, decisionErr := resolveIfNameSuffixDecision(pod, podRequest.Provider, podRequest.IfName, delegateOffset)
 		if decision == ifNameSuffixRejected {

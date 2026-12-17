@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 
@@ -50,8 +51,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 
-	client := request.NewCniServerClient(netConf.ServerSocket)
-	response, err := client.Add(request.CniRequest{
+	cniReq := request.CniRequest{
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
@@ -67,7 +67,17 @@ func cmdAdd(args *skel.CmdArgs) error {
 		VhostUserSocketName:        netConf.VhostUserSocketName,
 		VhostUserSocketConsumption: netConf.VhostUserSocketConsumption,
 		PrepareOnly:                true,
-	})
+	}
+	if args.IfName != "eth0" {
+		if offset, offsetErr := resolveMultusDelegateOffset(podNamespace); offsetErr == nil {
+			cniReq.MultusDelegateOffset = &offset
+		} else {
+			fmt.Fprintf(os.Stderr, "kube-ovn: failed to resolve Multus delegate offset for pod %s/%s interface %s: %v\n", podNamespace, podName, args.IfName, offsetErr)
+		}
+	}
+
+	client := request.NewCniServerClient(netConf.ServerSocket)
+	response, err := client.Add(cniReq)
 	if err != nil {
 		return types.NewError(types.ErrTryAgainLater, "RPC failed", err.Error())
 	}

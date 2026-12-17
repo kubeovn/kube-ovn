@@ -29,16 +29,20 @@ type IPConfig struct {
 
 // CniRequest is the cniserver request format
 type CniRequest struct {
-	CniType      string    `json:"cni_type"`
-	PodName      string    `json:"pod_name"`
-	PodNamespace string    `json:"pod_namespace"`
-	ContainerID  string    `json:"container_id"`
-	NetNs        string    `json:"net_ns"`
-	IfName       string    `json:"if_name"`
-	Provider     string    `json:"provider"`
-	Routes       []Route   `json:"routes"`
-	DNS          types.DNS `json:"dns"`
-	VfDriver     string    `json:"vf_driver"`
+	CniType      string `json:"cni_type"`
+	PodName      string `json:"pod_name"`
+	PodNamespace string `json:"pod_namespace"`
+	ContainerID  string `json:"container_id"`
+	NetNs        string `json:"net_ns"`
+	IfName       string `json:"if_name"`
+	Provider     string `json:"provider"`
+	// MultusDelegateOffset is resolved by the host CNI plugin from the current
+	// Multus configuration and lets the unprivileged daemon match interface-less
+	// secondary interface names without reading host CNI config files.
+	MultusDelegateOffset *int      `json:"multus_delegate_offset,omitempty"`
+	Routes               []Route   `json:"routes"`
+	DNS                  types.DNS `json:"dns"`
+	VfDriver             string    `json:"vf_driver"`
 	// PciAddrs in case of using sriov
 	DeviceID string `json:"deviceID"`
 	// dpdk
