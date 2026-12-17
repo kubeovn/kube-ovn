@@ -21,8 +21,6 @@ SB_CLUSTER_PORT=${SB_CLUSTER_PORT:-6644}
 TLS_MIN_VERSION=${TLS_MIN_VERSION:-}
 TLS_MAX_VERSION=${TLS_MAX_VERSION:-}
 TLS_CIPHER_SUITES=${TLS_CIPHER_SUITES:-}
-TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-}
-TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES//,/:}
 DB_CLUSTER_ADDR=${DB_CLUSTER_ADDR:-${POD_IP:-}}
 DB_ADDR=::
 if [[ "${ENABLE_BIND_LOCAL_IP:-false}" == "true" ]]; then
@@ -66,8 +64,10 @@ function write_tls_hash {
 function reload_ovs_tls {
   echo "kube-ovn TLS files changed, restarting ovn-controller"
   local ovn_controller_ssl_groups=()
-  if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
-    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$TLS_CURVE_PREFERENCES")
+  local ssl_groups
+  ssl_groups=$(ovn_db_ssl_groups) || return 1
+  if [[ -n "$ssl_groups" ]]; then
+    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$ssl_groups")
   fi
   /usr/share/ovn/scripts/ovn-ctl \
     --ovn-controller-ssl-key="${TLS_DIR}/key" \

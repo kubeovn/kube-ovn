@@ -104,7 +104,7 @@ function ovn_db_cipher_suite_args {
   fi
 }
 
-function ovn_db_curve_preference_args {
+function ovn_db_ssl_groups {
   if [[ -z "${TLS_CURVE_PREFERENCES:-}" ]]; then
     return 0
   fi
@@ -123,8 +123,25 @@ function ovn_db_curve_preference_args {
   done
 
   local IFS=:
-  echo "--ovn-nb-db-ssl-groups=${curves[*]}"
-  echo "--ovn-sb-db-ssl-groups=${curves[*]}"
+  echo "${curves[*]}"
+}
+
+function ovn_db_ssl_group_option {
+  local groups
+  groups=$(ovn_db_ssl_groups) || return 1
+  if [[ -n "$groups" ]]; then
+    echo "--ssl-groups=$groups"
+  fi
+}
+
+function ovn_db_curve_preference_args {
+  local groups
+  groups=$(ovn_db_ssl_groups) || return 1
+  if [[ -n "$groups" ]]; then
+    echo "--ovn-nb-db-ssl-groups=$groups"
+    echo "--ovn-sb-db-ssl-groups=$groups"
+    echo "--ovn-northd-ssl-groups=$groups"
+  fi
 }
 
 function ovn_db_ssl_args {

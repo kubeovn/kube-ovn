@@ -86,6 +86,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "{{ .Values.networking.ENABLE_SSL }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," .Values.networking.TLS_CURVE_PREFERENCES }}"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
