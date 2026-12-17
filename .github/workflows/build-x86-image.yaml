@@ -148,6 +148,15 @@ jobs:
             "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
             -B /ovn-router-arp-nd.py
 
+      - name: Test OVN localport neighbor-discovery isolation
+        if: steps.check.outputs.build-base == 1 && hashFiles('dist/images/tests/ovn-localport-neighbor-discovery.py') != ''
+        run: |
+          docker run --rm --network=none --cap-drop=ALL --read-only --tmpfs /tmp:exec \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovn-localport-neighbor-discovery.py,target=/ovn-localport-neighbor-discovery.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
+            -B /ovn-localport-neighbor-discovery.py
+
       - name: Upload base images to artifact
         if: steps.check.outputs.build-base == 1
         uses: actions/upload-artifact@v7
@@ -202,6 +211,15 @@ jobs:
             --entrypoint python3 \
             "kubeovn/kube-ovn-base:$(cat VERSION)-amd64-dpdk" \
             -B /ovsdb-raft-rejoin.py
+
+      - name: Test OVN localport neighbor-discovery isolation
+        if: steps.check.outputs.build-dpdk-base == 1 && hashFiles('dist/images/tests/ovn-localport-neighbor-discovery.py') != ''
+        run: |
+          docker run --rm --network=none --cap-drop=ALL --read-only --tmpfs /tmp:exec \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovn-localport-neighbor-discovery.py,target=/ovn-localport-neighbor-discovery.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64-dpdk" \
+            -B /ovn-localport-neighbor-discovery.py --skip-dnat-mac-rewrite
 
       - name: Upload dpdk base images to artifact
         if: steps.check.outputs.build-dpdk-base == 1
@@ -4889,7 +4907,7 @@ jobs:
       - build-kube-ovn
       - build-e2e-binaries
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

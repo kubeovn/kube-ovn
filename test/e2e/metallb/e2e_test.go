@@ -451,6 +451,7 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 			[]string{},
 		)
 		subnet.Spec.EnableExternalLBAddress = true
+		subnet.Spec.EnableLb = new(true)
 		subnet = subnetClient.CreateSync(subnet)
 
 		return &underlayTestEnvironment{
@@ -683,6 +684,60 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 			framework.ExpectContainSubstring(string(rule), "to "+cidrV4, "policy rule for underlay CIDR not found on node %s, output: %s", nodeName, rule)
 		}
 	}
+
+	framework.ConformanceIt("should advertise through an addressless underlay localport", func() {
+		f.SkipVersionPriorTo(1, 17, "External LB localport interfaces were introduced in v1.17.")
+		env := setupUnderlayEnvironment()
+		legacyAdvertisement := env.l2Advertisement.DeepCopy()
+		modified := env.subnet.DeepCopy()
+		modified.Spec.ExternalLBInterface = "mlb0"
+		env.subnet = subnetClient.PatchSync(env.subnet, modified)
+		localport := &localportTestEnvironment{
+			f: f, nodes: nodeExecMap, names: nodeNames, macs: make(map[string]string),
+			containerID: containerID, clientIPv4: clientIPv4, clientIPv6: clientIPv6,
+			clusterName: clusterName, providerNetworkName: providerNetworkName,
+		}
+		localport.waitAllInterfaces()
+		localport.checkLogicalPort(subnetName, true)
+		env.l2Advertisement.Spec.Interfaces = []string{"mlb0"}
+		env.l2Advertisement.Spec.NodeSelectors = []metav1.LabelSelector{{MatchLabels: map[string]string{util.ExternalLBReadyLabel("mlb0"): "true"}}}
+		var err error
+		env.l2Advertisement, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
+		framework.ExpectNoError(err)
+		localport.createService(deployName, serviceName, subnetName, metallbIPPoolName, env.annotations)
+		vipNode := localport.checkTraffic()
+
+		ginkgo.By("Moving the VIP to another node with a local backend")
+		backends, err := cs.CoreV1().Pods(f.Namespace.Name).List(context.Background(), metav1.ListOptions{LabelSelector: "app=localport-lb"})
+		framework.ExpectNoError(err)
+		framework.ExpectHaveLen(backends.Items, 2)
+		newVIPNode := backends.Items[0].Spec.NodeName
+		if newVIPNode == vipNode {
+			newVIPNode = backends.Items[1].Spec.NodeName
+		}
+		framework.ExpectNotEqual(newVIPNode, vipNode)
+		env.l2Advertisement.Spec.NodeSelectors[0].MatchLabels["kubernetes.io/hostname"] = newVIPNode
+		env.l2Advertisement, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
+		framework.ExpectNoError(err)
+		waitVIPNodeFromService(f, serviceName, newVIPNode, time.Minute)
+		framework.ExpectEqual(localport.checkTraffic(), newVIPNode)
+		localport.checkRecovery(newVIPNode)
+		localport.checkProviderExclusion(vipNode)
+
+		ginkgo.By("Restoring the legacy advertisement before removing the local interfaces")
+		env.l2Advertisement.Spec = legacyAdvertisement.Spec
+		_, err = f.MetallbClientSet.UpdateL2Advertisement(env.l2Advertisement)
+		framework.ExpectNoError(err)
+
+		ginkgo.By("Clearing the localport mode")
+		modified = env.subnet.DeepCopy()
+		modified.Spec.ExternalLBInterface = ""
+		_ = subnetClient.PatchSync(env.subnet, modified)
+		for _, nodeName := range nodeNames {
+			localport.waitInterfaceRemoved(nodeName)
+		}
+		localport.checkLogicalPort(subnetName, false)
+	})
 
 	framework.ConformanceIt("should support MetalLB underlay service lifecycle", func() {
 		env := setupUnderlayEnvironment()

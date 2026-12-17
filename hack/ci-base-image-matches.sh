@@ -12,7 +12,8 @@ case "$variant" in
     go_directives=$(awk '/^(go|toolchain) / {print}' go.mod)
     ;;
   dpdk)
-    paths=(dist/images/Dockerfile.base-dpdk dist/images/patches/ dist/images/tests/ovsdb-raft-rejoin.py)
+    paths=(dist/images/Dockerfile.base-dpdk dist/images/patches/
+           dist/images/tests/ovn-localport-neighbor-discovery.py dist/images/tests/ovsdb-raft-rejoin.py)
     ;;
   *)
     echo "Unknown base image variant: $variant" >&2

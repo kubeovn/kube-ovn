@@ -167,6 +167,23 @@ func TestGeneratedVpcEgressGatewayConntrackValidation(t *testing.T) {
 	})
 }
 
+func TestGeneratedExternalLBInterfaceValidation(t *testing.T) {
+	runCRDValidationTests(t, []crdValidationTest{
+		{name: "IPv4", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24","provider":"ovn","externalLBInterface":"mlb0"}}`},
+		{name: "empty interface", resource: "subnets", object: `{"spec":{"externalLBInterface":""}}`},
+		{name: "NAD provider", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24","provider":"nad-net.network-system.ovn","externalLBInterface":"mlb0"}}`},
+		{name: "name too long", resource: "subnets", object: `{"spec":{"externalLBInterface":"abcdefghijklmnop"}}`, wantError: "externalLBInterface"},
+		{name: "reserved name", resource: "subnets", object: `{"spec":{"externalLBInterface":"br-int"}}`, wantError: "reserved interface"},
+		{name: "disabled", resource: "subnets", object: `{"spec":{"vlan":"vlan1","cidrBlock":"192.0.2.0/24","externalLBInterface":"mlb0"}}`, wantError: "requires enableExternalLBAddress"},
+		{name: "IPv6", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"2001:db8::/64","externalLBInterface":"mlb0"}}`},
+		{name: "dual stack", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24,2001:db8::/64","externalLBInterface":"mlb0"}}`},
+		{name: "MAC protocol", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24","protocol":"Mac","externalLBInterface":"mlb0"}}`, wantError: "IPv4, IPv6, or dual-stack underlay"},
+		{name: "non-OVN provider", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24","provider":"macvlan","externalLBInterface":"mlb0"}}`, wantError: "requires an OVN provider"},
+		{name: "routed", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24","routed":true,"externalLBInterface":"mlb0"}}`, wantError: "incompatible with routed mode"},
+		{name: "load balancing disabled", resource: "subnets", object: `{"spec":{"enableExternalLBAddress":true,"vlan":"vlan1","cidrBlock":"192.0.2.0/24","enableLb":false,"externalLBInterface":"mlb0"}}`, wantError: "disabled enableLb"},
+	})
+}
+
 func TestGeneratedQoSPolicyValidation(t *testing.T) {
 	runCRDValidationTests(t, []crdValidationTest{
 		{name: "decimal rates", resource: "qos-policies", object: `{"spec":{"bindingType":"EIP","bandwidthLimitRules":[{"name":"rule","rateMax":"0.5","burstMax":"0.05","direction":"ingress"}]}}`},

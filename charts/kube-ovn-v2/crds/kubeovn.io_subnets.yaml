@@ -167,6 +167,18 @@ spec:
               externalEgressGateway:
                 description: External egress gateway IPs.
                 type: string
+              externalLBInterface:
+                description: |-
+                  ExternalLBInterface creates an addressless internal interface for ARP
+                  and IPv6 Neighbor Discovery on eligible nodes for external L2
+                  LoadBalancer speakers. Requires an IP underlay subnet with
+                  enableExternalLBAddress and no logical gateway.
+                maxLength: 15
+                pattern: ^$|^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$
+                type: string
+                x-kubernetes-validations:
+                - message: externalLBInterface must not be a reserved interface name
+                  rule: self == '' || !(self in ['lo', 'br-int', 'ovn0'])
               gateway:
                 description: Gateway IP address for the subnet.
                 type: string
@@ -392,6 +404,25 @@ spec:
                 description: VPC name for the subnet. Immutable after creation.
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: externalLBInterface requires enableExternalLBAddress and an
+                IPv4, IPv6, or dual-stack underlay subnet
+              rule: '!has(self.externalLBInterface) || size(self.externalLBInterface)
+                == 0 || ((has(self.enableExternalLBAddress) && self.enableExternalLBAddress)
+                && (has(self.vlan) && size(self.vlan) > 0) && (has(self.cidrBlock)
+                && size(self.cidrBlock) > 0) && (!has(self.protocol) || size(self.protocol)
+                == 0 || self.protocol in [''IPv4'', ''IPv6'', ''Dual'']))'
+            - message: externalLBInterface requires an OVN provider
+              rule: '!has(self.externalLBInterface) || size(self.externalLBInterface)
+                == 0 || (!has(self.provider) || size(self.provider) == 0 || self.provider
+                == ''ovn'' || (self.provider.split(''.'').size() == 3 && self.provider.split(''.'')[2]
+                == ''ovn''))'
+            - message: externalLBInterface is incompatible with routed mode, logicalGateway,
+                u2oInterconnection, or disabled enableLb
+              rule: '!has(self.externalLBInterface) || size(self.externalLBInterface)
+                == 0 || ((!has(self.routed) || !self.routed) && (!has(self.logicalGateway)
+                || !self.logicalGateway) && (!has(self.u2oInterconnection) || !self.u2oInterconnection)
+                && (!has(self.enableLb) || self.enableLb))'
           status:
             properties:
               activateGateway:
