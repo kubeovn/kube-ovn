@@ -2475,12 +2475,6 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		}
 		multusNets = append(multusNets, attachments...)
 	}
-	if pod.DeletionTimestamp.IsZero() {
-		if err := validateSharedNADBaseProviders(multusNets); err != nil {
-			klog.Errorf("pod %s/%s has ambiguous shared-NAD interfaces: %v", pod.Namespace, pod.Name, err)
-			return nil, err
-		}
-	}
 	// only pods with attachment networks need the full subnet list; skip the
 	// listing for the common case (no attachment network) to avoid allocating
 	// the whole subnet set on every pod reconcile
@@ -2503,6 +2497,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 	}
 
 	result := make([]*kubeovnNet, 0, len(multusNets))
+	var ovnAttachments []*nadv1.NetworkSelectionElement
 	for _, attach := range multusNets {
 		nadKey := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
 		network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
@@ -2584,6 +2579,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		// allocate kubeovn network
 		var providerName string
 		if util.IsOvnNetwork(netCfg) {
+			ovnAttachments = append(ovnAttachments, attach)
 			allowLiveMigration := false
 			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
@@ -2697,6 +2693,12 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				}
 				return nil, err
 			}
+		}
+	}
+	if pod.DeletionTimestamp.IsZero() {
+		if err := validateSharedNADBaseProviders(ovnAttachments); err != nil {
+			klog.Errorf("pod %s/%s has ambiguous shared-NAD interfaces: %v", pod.Namespace, pod.Name, err)
+			return nil, err
 		}
 	}
 	return result, nil

@@ -598,6 +598,53 @@ func TestGetPodAttachmentNetSharedNADInterfaceAllocation(t *testing.T) {
 	}
 }
 
+func TestGetPodAttachmentNetIgnoresNonOVNSharedNADCollisions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cniType string
+	}{
+		{name: "macvlan", cniType: "macvlan"},
+		{name: "sriov", cniType: "sriov"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ovnNAD := &nadv1.NetworkAttachmentDefinition{
+				Name: "attachnet", Namespace: "default",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: `{"cniVersion":"0.3.1","name":"attachnet","type":"kube-ovn","provider":"attachnet.default.ovn"}`,
+				},
+			}
+			nonOvnNAD := &nadv1.NetworkAttachmentDefinition{
+				Name: "non-ovn", Namespace: "default",
+				Spec: nadv1.NetworkAttachmentDefinitionSpec{
+					Config: fmt.Sprintf(`{"cniVersion":"0.3.1","name":"non-ovn","type":%q,"ipam":{"type":"host-local"}}`, tc.cniType),
+				},
+			}
+			subnet := &kubeovnv1.Subnet{
+				Name: "shared-subnet",
+				Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.0.0.0/24", Provider: "attachnet.default.ovn"},
+			}
+			fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{ovnNAD, nonOvnNAD},
+				Subnets:            []*kubeovnv1.Subnet{subnet},
+			})
+			require.NoError(t, err)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-pod", Namespace: metav1.NamespaceDefault,
+					Annotations: map[string]string{
+						util.DefaultNetworkAnnotation: "default/attachnet",
+						nadv1.NetworkAttachmentAnnot:  `[{"name":"non-ovn","namespace":"default"},{"name":"non-ovn","namespace":"default"}]`,
+					},
+				},
+			}
+			nets, err := fakeController.fakeController.getPodAttachmentNet(pod)
+			require.NoError(t, err)
+			require.Len(t, nets, 1)
+			assert.Equal(t, "attachnet.default.ovn", nets[0].ProviderName)
+		})
+	}
+}
+
 func TestAcquireAddressWithSpecifiedSubnet(t *testing.T) {
 	tests := []struct {
 		name           string

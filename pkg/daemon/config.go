@@ -36,12 +36,11 @@ import (
 
 // Configuration is the daemon conf
 type Configuration struct {
-	InstallCNIConfig     bool
-	EnableTunnelNotrack  bool
-	CniConfDir           string
-	CniConfFile          string
-	CniConfName          string
-	multusDelegateOffset int
+	InstallCNIConfig    bool
+	EnableTunnelNotrack bool
+	CniConfDir          string
+	CniConfFile         string
+	CniConfName         string
 
 	// interface being used for tunnel
 	tunnelIface     string
@@ -285,23 +284,14 @@ func (config *Configuration) Init(nicBridgeMappings map[string]string) error {
 	return nil
 }
 
-// InitMultusDelegateOffset records the number of Multus delegates that precede
-// Pod secondary networks so the CNI handler can match the interface name passed
-// in the CNI request.
-func (config *Configuration) InitMultusDelegateOffset() error {
-	offset, err := util.MultusDelegateOffset(config.CniConfDir)
-	if err != nil {
-		return fmt.Errorf("resolve Multus delegate offset from %s: %w", config.CniConfDir, err)
+// multusDelegateOffsetForPod resolves the current Multus delegate offset for
+// the Pod namespace. The configuration is read per request so namespace rules
+// and configuration reloads are honored.
+func (config *Configuration) multusDelegateOffsetForPod(namespace string) (int, error) {
+	if config.CniConfDir == "" {
+		return 1, nil
 	}
-	config.multusDelegateOffset = offset
-	return nil
-}
-
-func (config *Configuration) multusDelegateOffsetValue() int {
-	if config.multusDelegateOffset > 0 {
-		return config.multusDelegateOffset
-	}
-	return 1
+	return util.MultusDelegateOffset(config.CniConfDir, namespace)
 }
 
 // computePodMTU derives the pod MTU from the tunnel interface MTU and network

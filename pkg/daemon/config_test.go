@@ -3,6 +3,7 @@ package daemon
 import (
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -425,4 +426,27 @@ func TestSelectEncapIP(t *testing.T) {
 			require.Equal(t, tt.expected, selectEncapIP(tt.addrs, tt.srcIPs, tt.hostTunnelSrc, tt.nodeIPs...))
 		})
 	}
+}
+
+func TestMultusDelegateOffsetForPodReloadsConfig(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "00-multus.conf")
+	writeConfig := func(config string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(confPath, []byte(config), 0o600))
+	}
+
+	writeConfig(`{"type":"multus-shim","clusterNetwork":"/host/etc/cni/net.d/01-kube-ovn.conflist","defaultNetworks":["extra"]}`)
+	config := &Configuration{CniConfDir: dir}
+	offset, err := config.multusDelegateOffsetForPod("default")
+	require.NoError(t, err)
+	require.Equal(t, 2, offset)
+	offset, err = config.multusDelegateOffsetForPod("kube-system")
+	require.NoError(t, err)
+	require.Equal(t, 1, offset, "system namespace omits configured defaultNetworks")
+
+	writeConfig(`{"type":"multus-shim","clusterNetwork":"/host/etc/cni/net.d/01-kube-ovn.conflist","defaultNetworks":["extra1","extra2"]}`)
+	offset, err = config.multusDelegateOffsetForPod("default")
+	require.NoError(t, err)
+	require.Equal(t, 3, offset, "reloaded configuration must be honored")
 }

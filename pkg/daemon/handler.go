@@ -221,9 +221,10 @@ func parsePodNetworkAttachments(pod *v1.Pod, annotation string) ([]*nadv1.Networ
 // requested interface under a provider suffixed with the interface name.
 // Kube-OVN appends the requested pod interface name when an OVN NAD is
 // referenced more than once by the pod. If the cached pod selection does not
-// yet show the requested attachment and already references this NAD, the
-// required provider key is not determinable yet and the caller must wait for
-// the selection or interface-scoped allocation to arrive.
+// yet show the requested attachment, the required provider key is not
+// determinable yet and the caller must wait for the selection or
+// interface-scoped allocation to arrive. A missing selection does not prove
+// that the request is the base attachment.
 func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffset int) (ifNameSuffixDecision, error) {
 	if pod == nil || ifName == "" || strings.HasSuffix(provider, "."+ifName) || !util.IsOvnProvider(provider) {
 		return ifNameSuffixNotRequired, nil
@@ -267,7 +268,7 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffse
 		nadCount++
 		if attach.InterfaceRequest == "" {
 			baseCount++
-			if util.MultusDefaultInterfaceName(idx, delegateOffset) == ifName {
+			if delegateOffset > 0 && util.MultusDefaultInterfaceName(idx, delegateOffset) == ifName {
 				ordinalMatch = true
 			}
 			continue
@@ -288,10 +289,7 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string, delegateOffse
 	if ordinalMatch || ifName == "eth0" {
 		return ifNameSuffixNotRequired, nil
 	}
-	if nadCount > 0 {
-		return ifNameSuffixUndetermined, nil
-	}
-	return ifNameSuffixNotRequired, nil
+	return ifNameSuffixUndetermined, nil
 }
 
 func podNetworkAllocationForCNI(pod *v1.Pod, provider, ifName string, appendIfName bool) (ip, cidr string, macOnly bool, err error) {
@@ -367,7 +365,13 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		// Match the effective annotation key used below when building the plan.
 		// This must happen before providerExists so stale interface-specific
 		// annotations cannot select a different subnet for validation.
-		decision, decisionErr := resolveIfNameSuffixDecision(pod, podRequest.Provider, podRequest.IfName, csh.Config.multusDelegateOffsetValue())
+		delegateOffset := 0
+		if offset, offsetErr := csh.Config.multusDelegateOffsetForPod(pod.Namespace); offsetErr == nil {
+			delegateOffset = offset
+		} else {
+			klog.V(4).Infof("failed to resolve Multus delegate offset for pod %s/%s: %v", pod.Namespace, pod.Name, offsetErr)
+		}
+		decision, decisionErr := resolveIfNameSuffixDecision(pod, podRequest.Provider, podRequest.IfName, delegateOffset)
 		if decision == ifNameSuffixRejected {
 			klog.Error(decisionErr)
 			recordFailure("shared-nad-interface", decisionErr)

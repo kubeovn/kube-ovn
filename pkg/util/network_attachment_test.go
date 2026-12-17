@@ -257,26 +257,47 @@ func TestMultusDefaultInterfaceName(t *testing.T) {
 
 func TestMultusDelegateOffset(t *testing.T) {
 	tests := []struct {
-		name     string
-		config   string
-		fileName string
-		want     int
-		wantErr  bool
+		name      string
+		config    string
+		fileName  string
+		namespace string
+		want      int
+		wantErr   bool
 	}{
 		{
-			name: "no configured defaultNetworks", fileName: "00-multus.conf", want: 1,
+			name: "no configured defaultNetworks", fileName: "00-multus.conf", namespace: "default", want: 1,
 			config: `{"type":"multus-shim","clusterNetwork":"/host/etc/cni/net.d/01-kube-ovn.conflist"}`,
 		},
 		{
-			name: "one configured defaultNetwork", fileName: "00-multus.conf", want: 2,
+			name: "one configured defaultNetwork", fileName: "00-multus.conf", namespace: "default", want: 2,
 			config: `{"type":"multus-shim","clusterNetwork":"/host/etc/cni/net.d/01-kube-ovn.conflist","defaultNetworks":["extra"]}`,
 		},
 		{
-			name: "two configured defaultNetworks", fileName: "00-multus.conf", want: 3,
+			name: "two configured defaultNetworks", fileName: "00-multus.conf", namespace: "default", want: 3,
 			config: `{"type":"multus-shim","defaultNetworks":["extra1","extra2"]}`,
 		},
 		{
-			name: "ignores non-multus cni config", fileName: "01-kube-ovn.conflist", wantErr: true,
+			name: "default system namespace skips defaultNetworks", fileName: "00-multus.conf", namespace: "kube-system", want: 1,
+			config: `{"type":"multus-shim","defaultNetworks":["extra1","extra2"]}`,
+		},
+		{
+			name: "custom system namespace skips defaultNetworks", fileName: "00-multus.conf", namespace: "custom-system", want: 1,
+			config: `{"type":"multus-shim","defaultNetworks":["extra"],"systemNamespaces":["custom-system"]}`,
+		},
+		{
+			name: "custom system namespace does not affect other namespaces", fileName: "00-multus.conf", namespace: "default", want: 2,
+			config: `{"type":"multus-shim","defaultNetworks":["extra"],"systemNamespaces":["custom-system"]}`,
+		},
+		{
+			name: "static delegates occupy earlier indices", fileName: "00-multus.conf", namespace: "default", want: 2,
+			config: `{"type":"multus-shim","name":"multus-cni-network","delegates":[{"type":"loopback"},{"type":"macvlan"}]}`,
+		},
+		{
+			name: "static delegates ignore system namespace defaults", fileName: "00-multus.conf", namespace: "kube-system", want: 2,
+			config: `{"type":"multus-shim","name":"multus-cni-network","delegates":[{"type":"loopback"},{"type":"macvlan"}]}`,
+		},
+		{
+			name: "ignores non-multus cni config", fileName: "01-kube-ovn.conflist", namespace: "default", wantErr: true,
 			config: `{"name":"kube-ovn","cniVersion":"0.3.1","plugins":[{"type":"kube-ovn"}]}`,
 		},
 	}
@@ -286,7 +307,7 @@ func TestMultusDelegateOffset(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, tt.fileName), []byte(tt.config), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			got, err := MultusDelegateOffset(dir)
+			got, err := MultusDelegateOffset(dir, tt.namespace)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("MultusDelegateOffset() = %d, nil; want error", got)
@@ -300,5 +321,34 @@ func TestMultusDelegateOffset(t *testing.T) {
 				t.Fatalf("MultusDelegateOffset() = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMultusDelegateOffsetReloadsConfig(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "00-multus.conf")
+	writeConfig := func(config string) {
+		t.Helper()
+		if err := os.WriteFile(confPath, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeConfig(`{"type":"multus-shim","defaultNetworks":["extra1"]}`)
+	got, err := MultusDelegateOffset(dir, "default")
+	if err != nil {
+		t.Fatalf("MultusDelegateOffset() error: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("MultusDelegateOffset() = %d, want 2", got)
+	}
+
+	writeConfig(`{"type":"multus-shim","defaultNetworks":["extra1","extra2"]}`)
+	got, err = MultusDelegateOffset(dir, "default")
+	if err != nil {
+		t.Fatalf("MultusDelegateOffset() error after reload: %v", err)
+	}
+	if got != 3 {
+		t.Fatalf("MultusDelegateOffset() = %d after reload, want 3", got)
 	}
 }
