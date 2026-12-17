@@ -39,7 +39,7 @@ func TestIPPoolNativeWatchWaitsForCacheAndStops(t *testing.T) {
 	mapper.Add(kubeovnv1.SchemeGroupVersion.WithKind("IPPool"), meta.RESTScopeRoot)
 	mgr, err := ctrl.NewManager(&rest.Config{Host: api.server.URL}, ctrl.Options{
 		Scheme:         scheme,
-		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil },
+		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapperWithContext, error) { return mapper, nil },
 		Metrics:        metricsserver.Options{BindAddress: "0"}, HealthProbeBindAddress: "0",
 	})
 	require.NoError(t, err)

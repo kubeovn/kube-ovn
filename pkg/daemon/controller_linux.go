@@ -27,7 +27,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	k8sipset "k8s.io/kubernetes/pkg/proxy/ipvs/ipset"
-	k8siptables "k8s.io/kubernetes/pkg/util/iptables"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ipsets"
@@ -67,7 +66,6 @@ func (o ovsPodQoSOperations) setNetemQoS(podName, podNamespace, iface, latency, 
 type ControllerRuntime struct {
 	iptables         map[string]*iptables.IPTables
 	iptablesObsolete map[string]*iptables.IPTables
-	k8siptables      map[string]k8siptables.Interface
 	k8sipsets        k8sipset.Interface
 	ipsets           map[string]*ipsets.IPSets
 	gwCounters       map[string]*util.GwIPTablesCounters
@@ -141,7 +139,6 @@ func (c *Controller) initRuntime() error {
 	c.iptables = make(map[string]*iptables.IPTables)
 	c.ipsets = make(map[string]*ipsets.IPSets)
 	c.gwCounters = make(map[string]*util.GwIPTablesCounters)
-	c.k8siptables = make(map[string]k8siptables.Interface)
 	c.k8sipsets = k8sipset.New()
 	c.ovsClient = ovsutil.New()
 
@@ -170,7 +167,6 @@ func (c *Controller) initRuntime() error {
 			}
 		}
 		c.ipsets[kubeovnv1.ProtocolIPv4] = c.makeIPSet(netlink.FAMILY_V4, IPSetPrefix)
-		c.k8siptables[kubeovnv1.ProtocolIPv4] = k8siptables.New(k8siptables.ProtocolIPv4)
 	}
 	if c.protocol == kubeovnv1.ProtocolIPv6 || c.protocol == kubeovnv1.ProtocolDual {
 		ipt, err := iptables.NewWithProtocol(iptables.ProtocolIPv6)
@@ -193,7 +189,6 @@ func (c *Controller) initRuntime() error {
 			}
 		}
 		c.ipsets[kubeovnv1.ProtocolIPv6] = c.makeIPSet(netlink.FAMILY_V6, IPSetPrefix)
-		c.k8siptables[kubeovnv1.ProtocolIPv6] = k8siptables.New(k8siptables.ProtocolIPv6)
 	}
 
 	if err = ovs.ClearU2OFlows(c.ovsClient, c.vswitchTables); err != nil {

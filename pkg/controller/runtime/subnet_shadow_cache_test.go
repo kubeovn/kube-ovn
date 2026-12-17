@@ -196,7 +196,7 @@ func startSubnetShadowManager(t *testing.T, api *subnetShadowWatchServer) *subne
 	}
 	mgr, err := ctrl.NewManager(&rest.Config{Host: api.server.URL}, ctrl.Options{
 		Scheme:         scheme,
-		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil },
+		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapperWithContext, error) { return mapper, nil },
 		Cache: cache.Options{
 			DefaultTransform: trimCacheObject, ReaderFailOnMissingInformer: true,
 			DefaultEnableWatchBookmarks: new(true),
