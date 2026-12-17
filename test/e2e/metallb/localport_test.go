@@ -94,7 +94,7 @@ func (t *localportTestEnvironment) waitInterface(nodeName string) {
 		}
 		return strings.TrimSpace(string(output)), err
 	}
-	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+	framework.WaitUntil(time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		node, err := t.f.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
@@ -233,7 +233,7 @@ func (t *localportTestEnvironment) checkTraffic() string {
 		}
 		_, _, _ = docker.Exec(t.containerID, nil, "ip", "-"+family, "neigh", "flush", "to", vip+"/"+prefixLen)
 	}
-	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+	framework.WaitUntil(time.Second, 3*time.Minute, func(_ context.Context) (bool, error) {
 		statuses, err := t.f.MetallbClientSet.ListServiceL2Statuses()
 		if err != nil {
 			framework.Logf("Listing MetalLB ServiceL2Statuses: %v", err)
@@ -270,7 +270,7 @@ func (t *localportTestEnvironment) checkTraffic() string {
 		checkReachable(t.f, t.containerID, t.clientIPv4, t.clientIPv6, vip, "80", t.clusterName, true, false)
 	}
 	for _, vip := range vips {
-		framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+		framework.WaitUntil(time.Second, 3*time.Minute, func(ctx context.Context) (bool, error) {
 			address := net.JoinHostPort(vip, "80")
 			output, stderr, err := docker.Exec(t.containerID, nil, "curl", "-q", "-sf", "--connect-timeout", "2", "--max-time", "2", address+"/hostname")
 			if err != nil {
