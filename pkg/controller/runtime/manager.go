@@ -127,7 +127,7 @@ func setupSubnetShadowReconciler(mgr ctrl.Manager) error {
 	return (&SubnetShadowReconciler{Reader: mgr.GetAPIReader()}).SetupWithManager(mgr)
 }
 
-func setupSubnetStatusReconciler(mgr ctrl.Manager, backend *controller.Controller) error {
+func setupSubnetStatusReconciler(mgr ctrl.Manager, backend *controller.Controller, writerGate *SubnetWriterGate) error {
 	if mgr == nil {
 		return errors.New("controller-runtime manager is nil")
 	}
@@ -139,24 +139,52 @@ func setupSubnetStatusReconciler(mgr ctrl.Manager, backend *controller.Controlle
 		Events:    NewLegacySubnetStatusEventSource(backend),
 		Projector: NewSubnetStatusCalculatorProjector(backend.CalculateSubnetStatusIP),
 	}
+	if writerGate != nil {
+		reconciler.writerForContext = func(ctx context.Context) SubnetStatusWriter {
+			return &subnetStatusWriter{ctx: ctx, client: mgr.GetClient(), reader: mgr.GetAPIReader(), gate: *writerGate}
+		}
+		reconciler.waitForRecovery = writerGate.WaitForRecovery
+		reconciler.onTerminating = backend.RequeueTerminatingSubnet
+		reconciler.refreshIPPoolUse = backend.EnqueueSubnetIPPoolStatus
+	}
 	return reconciler.SetupWithManager(mgr)
 }
 
-func setupSubnetWriterReconciler(mgr ctrl.Manager, backend *controller.Controller, lease SubnetWriterLease, fence SubnetWriterFence) error {
+func newSubnetWriterOVNResolver(backend *controller.Controller) (SubnetOVNMutationResolver, error) {
+	if backend == nil {
+		return nil, errors.New("subnet writer runtime backend is nil")
+	}
+	return NewOVSDBSubnetOVNMutationResolver(backend.SubnetRuntimeOVNMarkerTableProvider())
+}
+
+func setupSubnetWriterReconciler(mgr ctrl.Manager, backend *controller.Controller, lease SubnetWriterLease, fence SubnetWriterFence, ipamAdapter *subnetIPAMAdapter, ovnReceipts subnetOVNMutationReceiptStore, ovnResolver SubnetOVNMutationResolver) error {
 	if mgr == nil {
 		return errors.New("controller-runtime manager is nil")
 	}
 	if backend == nil {
 		return errors.New("subnet writer runtime backend is nil")
 	}
+	if ovnReceipts == nil {
+		return errors.New("subnet writer OVN receipt store is not configured")
+	}
+	if ovnResolver == nil {
+		return ErrSubnetOVNResolverMissing
+	}
 	adapter := &SubnetControllerWriterAdapter{
-		Backend: backend,
-		Reader:  mgr.GetAPIReader(),
-		Gate:    SubnetWriterGate{Recovery: fence.Check},
+		Backend:     backend,
+		Client:      mgr.GetClient(),
+		Reader:      mgr.GetAPIReader(),
+		Gate:        SubnetWriterGate{Recovery: backend.WaitForSubnetRuntimeRecovery, Fence: fence},
+		ipamAdapter: ipamAdapter,
+		ovnReceipts: ovnReceipts,
+		ovnResolver: ovnResolver,
+	}
+	if err := adapter.InstallRuntimeWriters(); err != nil {
+		return err
 	}
 	return (&SubnetReconciler{
 		Reader:       mgr.GetAPIReader(),
-		RecoveryGate: fence.Check,
+		RecoveryGate: backend.WaitForSubnetRuntimeRecovery,
 		Adapter:      adapter,
 		Lease:        lease,
 		Events:       backend,
@@ -221,11 +249,14 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 		}
 	}
 	if config.ControllerRuntimeMode == controller.ControllerRuntimeModeSubnetStatus {
-		if err := setupSubnetStatusReconciler(mgr, backend); err != nil {
+		if err := setupSubnetStatusReconciler(mgr, backend, nil); err != nil {
 			return err
 		}
 	}
 	if config.ControllerRuntimeMode == controller.ControllerRuntimeModeSubnetWriter {
+		if backend.SubnetRuntimeOVNMarkerTableProvider() == nil {
+			return errors.New("subnet writer runtime requires an initialized OVN NB table provider")
+		}
 		fence, err := newSubnetWriterFence(config)
 		if err != nil {
 			return err
@@ -234,7 +265,44 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 			return err
 		}
 		defer fence.Stop()
+		if err := backend.WaitForSubnetRuntimeRecovery(ctx); err != nil {
+			return err
+		}
 		if err := backend.SetSubnetRuntimeFence(fence.Check); err != nil {
+			return err
+		}
+		if err := setupSubnetStatusReconciler(mgr, backend, &SubnetWriterGate{
+			Recovery: backend.WaitForSubnetRuntimeRecovery, Fence: fence,
+		}); err != nil {
+			return err
+		}
+		if config.KubeClient == nil || config.PodNamespace == "" {
+			return errors.New("subnet writer durable receipt configuration is incomplete")
+		}
+		receiptStore, err := newKubernetesSubnetIPAMReceiptStore(config.KubeClient.CoreV1().ConfigMaps(config.PodNamespace))
+		if err != nil {
+			return err
+		}
+		ovnReceiptStore, err := newKubernetesSubnetOVNMutationReceiptStore(config.KubeClient.CoreV1().ConfigMaps(config.PodNamespace))
+		if err != nil {
+			return err
+		}
+		ovnResolver, err := newSubnetWriterOVNResolver(backend)
+		if err != nil {
+			return err
+		}
+		ipamBackend, err := newStrictSubnetRuntimeIPAMBackend(backend.SubnetRuntimeIPAMAddressBackend(), receiptStore)
+		if err != nil {
+			return err
+		}
+		ipamWriter := &subnetSideEffectWriter{
+			ctx:    ctx,
+			reader: mgr.GetAPIReader(),
+			gate:   SubnetWriterGate{Recovery: backend.WaitForSubnetRuntimeRecovery, Fence: fence},
+		}
+		ipamBackend.recoveryWriter = ipamWriter
+		ipamAdapter, err := newSubnetIPAMAdapterWithBackendAndStore(ipamWriter, ipamBackend, receiptStore)
+		if err != nil {
 			return err
 		}
 		ownership := &SubnetWriterOwnership{}
@@ -243,9 +311,13 @@ func run(ctx context.Context, config *controller.Configuration, backend *control
 			return err
 		}
 		defer func() { _ = lease.Release(context.WithoutCancel(ctx)) }()
-		if err := setupSubnetWriterReconciler(mgr, backend, lease, fence); err != nil {
+		if err := setupSubnetWriterReconciler(mgr, backend, lease, fence, ipamAdapter, ovnReceiptStore, ovnResolver); err != nil {
 			return err
 		}
+		if err := ipamBackend.reserveStartupAuxiliaryAllocations(ctx, receiptStore); err != nil {
+			return err
+		}
+		backend.FinishSubnetRuntimeIPAMRecovery()
 	}
 	return mgr.Start(ctx)
 }

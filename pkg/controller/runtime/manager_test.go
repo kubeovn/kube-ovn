@@ -74,13 +74,25 @@ func TestSetupSubnetShadowReconciler(t *testing.T) {
 }
 
 func TestSetupSubnetStatusReconcilerRequiresBackend(t *testing.T) {
-	require.EqualError(t, setupSubnetStatusReconciler(nil, nil), "controller-runtime manager is nil")
+	require.EqualError(t, setupSubnetStatusReconciler(nil, nil, nil), "controller-runtime manager is nil")
 
 	mgr, err := NewManager(&controller.Configuration{
 		KubeRestConfig: &rest.Config{Host: "https://127.0.0.1"},
 	})
 	require.NoError(t, err)
-	require.EqualError(t, setupSubnetStatusReconciler(mgr, nil), "subnet status runtime backend is nil")
+	require.EqualError(t, setupSubnetStatusReconciler(mgr, nil, nil), "subnet status runtime backend is nil")
+}
+
+func TestNewSubnetWriterOVNResolverUsesControllerNBProvider(t *testing.T) {
+	provider := &markerTestProvider{handle: &markerTestHandle{}}
+	backend := &controller.Controller{OVNNbTables: provider}
+	resolver, err := newSubnetWriterOVNResolver(backend)
+	require.NoError(t, err)
+	require.IsType(t, &OVSDBSubnetOVNMutationResolver{}, resolver)
+
+	resolver, err = newSubnetWriterOVNResolver(nil)
+	require.Nil(t, resolver)
+	require.EqualError(t, err, "subnet writer runtime backend is nil")
 }
 
 func TestTrimCacheObjectUsesControllerTransforms(t *testing.T) {
