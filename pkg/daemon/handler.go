@@ -216,13 +216,6 @@ func parsePodNetworkAttachments(pod *v1.Pod, annotation string) ([]*nadv1.Networ
 	return attachments, nil
 }
 
-// multusDefaultInterfaceName mirrors Multus' getIfname for a non-master
-// delegate without an explicit interface request. The default network delegate
-// occupies index 0, so secondary attachments start at net1.
-func multusDefaultInterfaceName(attachIndex int) string {
-	return fmt.Sprintf("net%d", attachIndex+1)
-}
-
 // podIfNameSuffixDecision reports whether the controller allocates the
 // requested interface under a provider suffixed with the interface name.
 // Kube-OVN appends the requested pod interface name when an OVN NAD is
@@ -268,7 +261,7 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffix
 		}
 		nadCount++
 		if attach.InterfaceRequest == "" {
-			if multusDefaultInterfaceName(idx) == ifName {
+			if util.MultusDefaultInterfaceName(idx) == ifName {
 				ordinalMatch = true
 			}
 			continue
@@ -277,13 +270,13 @@ func podIfNameSuffixDecision(pod *v1.Pod, provider, ifName string) (ifNameSuffix
 			requestSeen = true
 		}
 	}
-	if requestSeen {
+	if requestSeen || ordinalMatch {
 		if nadCount > 1 {
 			return ifNameSuffixRequired, nil
 		}
 		return ifNameSuffixNotRequired, nil
 	}
-	if ordinalMatch || ifName == "eth0" {
+	if ifName == "eth0" {
 		return ifNameSuffixNotRequired, nil
 	}
 	if nadCount > 0 {

@@ -23,6 +23,13 @@ func IsOvnNetwork(netCfg *types.DelegateNetConf) bool {
 	return false
 }
 
+// MultusDefaultInterfaceName mirrors Multus' getIfname for a non-master
+// delegate without an explicit interface request. The default network delegate
+// occupies index 0, so secondary attachments start at net1.
+func MultusDefaultInterfaceName(attachIndex int) string {
+	return fmt.Sprintf("net%d", attachIndex+1)
+}
+
 func IsDefaultNet(defaultNetAnnotation string, attach *nadv1.NetworkSelectionElement) bool {
 	if defaultNetAnnotation == attach.Name || defaultNetAnnotation == fmt.Sprintf("%s/%s", attach.Namespace, attach.Name) {
 		return true
