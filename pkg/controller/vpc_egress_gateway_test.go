@@ -742,9 +742,10 @@ func newVpcEgressGatewayWorkloadTestController(t *testing.T, ippools []*kubeovnv
 	extSubnet := &kubeovnv1.Subnet{
 		Name: "ext-subnet",
 		Spec: kubeovnv1.SubnetSpec{
-			CIDRBlock: "172.20.0.0/16",
-			Gateway:   "172.20.0.1",
-			Provider:  "eth1.default",
+			CIDRBlock:  "172.20.0.0/16",
+			Gateway:    "172.20.0.1",
+			Provider:   "eth1.default",
+			ExcludeIps: []string{"172.20.0.200", "172.20.0.201"},
 		},
 	}
 	nad := &nadv1.NetworkAttachmentDefinition{
