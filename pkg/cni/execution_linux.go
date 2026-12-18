@@ -35,8 +35,8 @@ import (
 type (
 	executionConfig struct {
 		EnableArpDetectIPConflict bool
-		WaitCNIInterfaceInstalled func(context.Context, string) error
-		WatchCNIInterface         func(context.Context, string) error
+		WaitCNIInterfaceInstalled func(context.Context, string, string) error
+		WatchCNIInterface         func(context.Context, string, string) error
 	}
 	executionHandler struct {
 		Config          *executionConfig
@@ -108,14 +108,14 @@ func cniWatchFailure(ctx context.Context) error {
 	return cause
 }
 
-func (csh executionHandler) waitCNIInterfaceInstalled(parent context.Context, hostNicName string) error {
+func (csh executionHandler) waitCNIInterfaceInstalled(parent context.Context, hostNicName, containerID string) error {
 	waitCtx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	var err error
 	if csh.Config != nil && csh.Config.WaitCNIInterfaceInstalled != nil {
-		err = csh.Config.WaitCNIInterfaceInstalled(waitCtx, hostNicName)
+		err = csh.Config.WaitCNIInterfaceInstalled(waitCtx, hostNicName, containerID)
 	} else {
-		err = csh.waitCNIInterfaceInstalledByPolling(waitCtx, hostNicName)
+		err = csh.waitCNIInterfaceInstalledByPolling(waitCtx, hostNicName, containerID)
 	}
 	if err == nil && waitCtx.Err() == nil {
 		return nil
@@ -132,16 +132,16 @@ func (csh executionHandler) waitCNIInterfaceInstalled(parent context.Context, ho
 	return fmt.Errorf("wait for OVS interface %s to be installed: %w", hostNicName, err)
 }
 
-func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicName string) (ctx context.Context, stop func()) {
+func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicName, containerID string) (ctx context.Context, stop func()) {
 	if csh.Config == nil || csh.Config.WatchCNIInterface == nil {
-		return csh.watchCNIInterfaceByPolling(parent, hostNicName)
+		return csh.watchCNIInterfaceByPolling(parent, hostNicName, containerID)
 	}
 
 	ctx, cancel := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := csh.Config.WatchCNIInterface(ctx, hostNicName)
+		err := csh.Config.WatchCNIInterface(ctx, hostNicName, containerID)
 		if err == nil && ctx.Err() == nil {
 			err = errors.New("interface watch ended before CNI setup completed")
 		}
@@ -159,28 +159,38 @@ func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicNam
 	}
 }
 
-func (csh executionHandler) lookupInterface(ctx context.Context, name string) (*vswitch.Interface, error) {
+func (csh executionHandler) lookupInterface(ctx context.Context, name, containerID string) (*vswitch.Interface, error) {
+	var iface *vswitch.Interface
+	var err error
 	if csh.interfaceLookup != nil {
-		return csh.interfaceLookup(ctx, name)
+		iface, err = csh.interfaceLookup(ctx, name)
+	} else {
+		if csh.ovsClient == nil {
+			return nil, errors.New("CNI OVS client is not configured")
+		}
+		iface, err = csh.ovsClient.CNIInterfaceContext(ctx, name)
 	}
-	if csh.ovsClient == nil {
-		return nil, errors.New("CNI OVS client is not configured")
+	if err != nil || iface == nil || containerID == "" {
+		return iface, err
 	}
-	return csh.ovsClient.CNIInterfaceContext(ctx, name)
+	if iface.ExternalIDs["container_id"] != containerID {
+		return nil, nil
+	}
+	return iface, nil
 }
 
-func (csh executionHandler) waitCNIInterfaceInstalledByPolling(ctx context.Context, name string) error {
-	return waitCNIInterfaceInstalledByPolling(ctx, name, cniInterfacePollInterval, csh.lookupInterface)
+func (csh executionHandler) waitCNIInterfaceInstalledByPolling(ctx context.Context, name, containerID string) error {
+	return waitCNIInterfaceInstalledByPolling(ctx, name, containerID, cniInterfacePollInterval, csh.lookupInterface)
 }
 
-func waitCNIInterfaceInstalledByPolling(ctx context.Context, name string, interval time.Duration, lookup func(context.Context, string) (*vswitch.Interface, error)) error {
+func waitCNIInterfaceInstalledByPolling(ctx context.Context, name, containerID string, interval time.Duration, lookup func(context.Context, string, string) (*vswitch.Interface, error)) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		iface, err := lookup(ctx, name)
+		iface, err := lookup(ctx, name, containerID)
 		if err != nil {
 			klog.Errorf("failed to read OVS interface %s: %v", name, err)
 		} else if iface != nil && iface.ExternalIDs["ovn-installed"] == "true" {
@@ -194,7 +204,7 @@ func waitCNIInterfaceInstalledByPolling(ctx context.Context, name string, interv
 	}
 }
 
-func (csh executionHandler) watchCNIInterfaceByPolling(parent context.Context, name string) (context.Context, func()) {
+func (csh executionHandler) watchCNIInterfaceByPolling(parent context.Context, name, containerID string) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	go func() {
@@ -207,7 +217,7 @@ func (csh executionHandler) watchCNIInterfaceByPolling(parent context.Context, n
 				return
 			case <-ticker.C:
 			}
-			iface, err := csh.lookupInterface(ctx, name)
+			iface, err := csh.lookupInterface(ctx, name, containerID)
 			if err != nil {
 				cancel(fmt.Errorf("monitor OVS interface %s: %w", name, err))
 				return
@@ -455,7 +465,7 @@ func (csh executionHandler) configureDpdkNic(podName, podNamespace, provider, ne
 
 	if err := csh.ovsClient.AddCNIPort(&vswitch.Interface{
 		Name: hostNicName, Type: "dpdkvhostuserclient", Options: map[string]string{"vhost-server-path": vhostServerPath},
-		ExternalIDs: map[string]string{"iface-id": ifaceID, "pod_name": podName, "pod_namespace": podNamespace, "ip": ipStr, "pod_netns": netns},
+		ExternalIDs: map[string]string{"iface-id": ifaceID, "container_id": containerID, "pod_name": podName, "pod_namespace": podNamespace, "ip": ipStr, "pod_netns": netns},
 	}); err != nil {
 		return fmt.Errorf("add DPDK nic to OVS: %w", err)
 	}
@@ -674,7 +684,7 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 		return nil, err
 	}
 	iface := &vswitch.Interface{Name: hostNicName, ExternalIDs: map[string]string{
-		"iface-id": ifaceID, "vendor": util.CniTypeName, "pod_name": podName, "pod_namespace": podNamespace, "pod_netns": netns,
+		"iface-id": ifaceID, "container_id": containerID, "vendor": util.CniTypeName, "pod_name": podName, "pod_namespace": podNamespace, "pod_netns": netns,
 	}}
 	if ip != "" {
 		iface.ExternalIDs["ip"] = ipStr
@@ -744,13 +754,13 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 		}
 	}
 
-	if err = csh.waitCNIInterfaceInstalled(ctx, hostNicName); err != nil {
+	if err = csh.waitCNIInterfaceInstalled(ctx, hostNicName, containerID); err != nil {
 		klog.Error(err)
 		return nil, err
 	}
 	klog.Infof("ovs interface %s is ready", hostNicName)
 
-	ctx, stop := csh.watchCNIInterface(ctx, hostNicName)
+	ctx, stop := csh.watchCNIInterface(ctx, hostNicName, containerID)
 	if stop != nil {
 		defer stop()
 	}
@@ -904,6 +914,14 @@ func (csh executionHandler) releaseVf(podName, podNamespace, podNetns, ifName, n
 	if nicType != util.OffloadType || deviceID == "" {
 		return nil
 	}
+	isVfio, err := isVfioPciDriver(deviceID)
+	if err != nil {
+		return err
+	}
+	if isVfio {
+		// VFIO owns the PCI device directly and has no container netdevice to move.
+		return nil
+	}
 	podDesc := fmt.Sprintf("for pod %s/%s", podNamespace, podName)
 	klog.Infof("Tear down interface %s", podDesc)
 	if podNetns == "" {
@@ -942,7 +960,7 @@ func (csh executionHandler) releaseVf(podName, podNamespace, podNetns, ifName, n
 				ifName, vfName, podDesc, err)
 		}
 
-		fd := int(netns.Fd())
+		fd := int(hostNS.Fd())
 		if err = netlink.LinkSetNsFd(link, fd); err != nil {
 			return fmt.Errorf("failed to move container interface %s back to host namespace %s: %w",
 				ifName, podDesc, err)
@@ -1071,31 +1089,21 @@ func setVfMac(deviceID string, vfIndex int, mac string) error {
 // Setup sriov interface in the pod
 // https://github.com/ovn-org/ovn-kubernetes/commit/6c96467d0d3e58cab05641293d1c1b75e5914795
 func setupSriovInterface(containerID, deviceID, vfDriver, ifName, mac string) (string, string, string, int, error) {
-	isVfioPciDriver := false
+	isVfio := false
 	if vfDriver == "vfio-pci" {
-		matches, err := filepath.Glob(filepath.Join(util.VfioSysDir, "*"))
+		var err error
+		isVfio, err = isVfioPciDriver(deviceID)
 		if err != nil {
 			return "", "", "", -1, fmt.Errorf("failed to check %s 'vfio-pci' driver path, %w", deviceID, err)
 		}
 
-		for _, match := range matches {
-			tmp, err := os.Readlink(match)
-			if err != nil {
-				continue
-			}
-			if strings.Contains(tmp, deviceID) {
-				isVfioPciDriver = true
-				break
-			}
-		}
-
-		if !isVfioPciDriver {
+		if !isVfio {
 			return "", "", "", -1, fmt.Errorf("driver of device %s is not 'vfio-pci'", deviceID)
 		}
 	}
 
 	var vfNetdevice string
-	if !isVfioPciDriver {
+	if !isVfio {
 		vfNetdevices, err := sriovnet.GetNetDevicesFromPci(deviceID)
 		if err != nil {
 			klog.Errorf("failed to get vf netdevice %s, %v", deviceID, err)
@@ -1166,6 +1174,23 @@ func setupSriovInterface(containerID, deviceID, vfDriver, ifName, mac string) (s
 	return hostNicName, vfNetdevice, "", -1, nil
 }
 
+func isVfioPciDriver(deviceID string) (bool, error) {
+	matches, err := filepath.Glob(filepath.Join(util.VfioSysDir, "*"))
+	if err != nil {
+		return false, err
+	}
+	for _, match := range matches {
+		target, err := os.Readlink(match)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(target, deviceID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func setupVethPair(containerID, ifName string, mtu int) (string, string, error) {
 	var err error
 	hostNicName, containerNicName := util.GenerateNicName(containerID, ifName)
@@ -1189,7 +1214,7 @@ func (csh executionHandler) waitForLocalnetPatchPort(ctx context.Context, subnet
 	klog.Infof("waiting for localnet patch port %s to be ready", patchPort)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		iface, err := csh.lookupInterface(ctx, patchPort)
+		iface, err := csh.lookupInterface(ctx, patchPort, "")
 		if err != nil {
 			if watchErr := cniWatchFailure(ctx); watchErr != nil {
 				return watchErr

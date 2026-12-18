@@ -902,9 +902,13 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		return
 	}
 	plan := podRequest.Plan
-	pod, err := csh.Controller.podsLister.Pods(plan.PodNamespace).Get(plan.PodName)
-	if k8serrors.IsNotFound(err) && plan.OldPodName != "" && plan.OldPodName != plan.PodName {
-		pod, err = csh.Controller.podsLister.Pods(plan.PodNamespace).Get(plan.OldPodName)
+	lookupName := plan.PodName
+	if plan.OldPodName != "" && plan.OldPodName != plan.PodName {
+		lookupName = plan.OldPodName
+	}
+	pod, err := csh.Controller.podsLister.Pods(plan.PodNamespace).Get(lookupName)
+	if k8serrors.IsNotFound(err) && lookupName != plan.PodName {
+		pod, err = csh.Controller.podsLister.Pods(plan.PodNamespace).Get(plan.PodName)
 	}
 	if err != nil && !k8serrors.IsNotFound(err) {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
@@ -918,8 +922,9 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
 		return
 	}
-	if !plan.Delete && plan.NicType == util.VethType && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
-		installed, err := csh.Controller.isCNIInterfaceInstalled(req.Request.Context(), podRequest.Execution.HostNicName)
+	waitForInstall := plan.NicType == util.VethType || plan.NicType == util.OffloadType && plan.VfDriver != "vfio-pci"
+	if !plan.Delete && waitForInstall && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
+		installed, err := csh.Controller.isCNIInterfaceInstalled(req.Request.Context(), podRequest.Execution.HostNicName, plan.ContainerID)
 		if err != nil {
 			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 			return
@@ -1014,7 +1019,7 @@ func (csh cniServerHandler) handleWatchInterface(req *restful.Request, resp *res
 		return
 	}
 
-	removed, stop, err := csh.Controller.watchCNIInterfaceRemoved(req.Request.Context(), watchRequest.InterfaceName)
+	removed, stop, err := csh.Controller.watchCNIInterfaceRemoved(req.Request.Context(), watchRequest.InterfaceName, watchRequest.ContainerID)
 	if err != nil {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
@@ -1039,7 +1044,7 @@ func (csh cniServerHandler) handleWaitInterfaceInstalled(req *restful.Request, r
 		return
 	}
 
-	installed, stop, err := csh.Controller.watchCNIInterfaceState(req.Request.Context(), watchRequest.InterfaceName)
+	installed, stop, err := csh.Controller.watchCNIInterfaceState(req.Request.Context(), watchRequest.InterfaceName, watchRequest.ContainerID)
 	if err != nil {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return

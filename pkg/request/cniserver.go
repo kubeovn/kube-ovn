@@ -33,6 +33,7 @@ type PodWatchRequest struct {
 
 type InterfaceWatchRequest struct {
 	InterfaceName string `json:"interface_name"`
+	ContainerID   string `json:"container_id,omitempty"`
 }
 
 // Route represents a requested route
@@ -234,7 +235,11 @@ func (csc CniServerClient) WatchPodWithUID(ctx context.Context, podName, podName
 // WatchInterface blocks until the daemon observes the OVS interface losing
 // ovn-installed or disappearing from OVSDB.
 func (csc CniServerClient) WatchInterface(ctx context.Context, interfaceName string) error {
-	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName})
+	return csc.WatchInterfaceForContainer(ctx, interfaceName, "")
+}
+
+func (csc CniServerClient) WatchInterfaceForContainer(ctx context.Context, interfaceName, containerID string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID})
 	if err != nil {
 		return err
 	}
@@ -264,7 +269,11 @@ func (csc CniServerClient) WatchInterface(ctx context.Context, interfaceName str
 // WaitInterfaceInstalled blocks until the daemon observes ovn-installed on the
 // OVS interface in its monitored cache.
 func (csc CniServerClient) WaitInterfaceInstalled(ctx context.Context, interfaceName string) error {
-	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName})
+	return csc.WaitInterfaceInstalledForContainer(ctx, interfaceName, "")
+}
+
+func (csc CniServerClient) WaitInterfaceInstalledForContainer(ctx context.Context, interfaceName, containerID string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID})
 	if err != nil {
 		return err
 	}

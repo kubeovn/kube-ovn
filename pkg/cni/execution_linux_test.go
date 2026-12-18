@@ -111,12 +111,13 @@ func TestGatewayCheckPreservesARPWithIngressDeny(t *testing.T) {
 
 func TestCNIInterfaceMonitorCancelsWhenOVNPortIsRemoved(t *testing.T) {
 	removed := make(chan struct{})
-	handler := executionHandler{Config: &executionConfig{WatchCNIInterface: func(_ context.Context, name string) error {
+	handler := executionHandler{Config: &executionConfig{WatchCNIInterface: func(_ context.Context, name, containerID string) error {
 		require.Equal(t, "host-eth0", name)
+		require.Equal(t, "container", containerID)
 		<-removed
 		return request.ErrCNIInterfaceRemoved
 	}}}
-	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
+	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0", "container")
 	require.NotNil(t, stop)
 	defer stop()
 	close(removed)
@@ -183,12 +184,12 @@ func TestWaitCNIInterfaceInstalledFallsBackWhenWatcherMissing(t *testing.T) {
 	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(_ context.Context, name string) (*vswitch.Interface, error) {
 		called = true
 		require.Equal(t, "host-eth0", name)
-		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil
+		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true", "container_id": "container"}}, nil
 	}}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	require.NoError(t, handler.waitCNIInterfaceInstalled(ctx, "host-eth0"))
+	require.NoError(t, handler.waitCNIInterfaceInstalled(ctx, "host-eth0", "container"))
 	require.True(t, called)
 }
 
@@ -202,7 +203,7 @@ func TestWaitCNIInterfaceInstalledCancelsBlockedOVSLookup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- handler.waitCNIInterfaceInstalled(ctx, "host-eth0")
+		done <- handler.waitCNIInterfaceInstalled(ctx, "host-eth0", "container")
 	}()
 
 	<-started
@@ -244,7 +245,7 @@ func TestWatchCNIInterfaceFallsBackWhenWatcherMissing(t *testing.T) {
 		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil
 	}}
 
-	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
+	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0", "")
 	stop()
 	require.ErrorIs(t, context.Cause(ctx), context.Canceled)
 }

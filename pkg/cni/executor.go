@@ -23,8 +23,8 @@ type ExecutorConfig struct {
 // They are separate from ExecutorConfig so the existing config type remains
 // source-compatible and comparable.
 type ExecutorHooks struct {
-	WaitCNIInterfaceInstalled func(context.Context, string) error
-	WatchCNIInterface         func(context.Context, string) error
+	WaitCNIInterfaceInstalled func(context.Context, string, string) error
+	WatchCNIInterface         func(context.Context, string, string) error
 }
 
 // Executor applies Pod network plans in the process that the runtime starts.

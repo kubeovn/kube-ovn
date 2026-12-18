@@ -409,9 +409,51 @@ func TestHandleCommitDoesNotRequireVethInstallationForOffload(t *testing.T) {
 			PodUID:       string(pod.UID),
 			Provider:     util.OvnProvider,
 			NicType:      util.OffloadType,
+			VfDriver:     "vfio-pci",
 		},
 		Execution: &request.CNIExecutionResult{HostNicName: "offload-host-nic"},
 	})
+	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+}
+
+func TestHandleCommitRejectsDifferentContainerInterface(t *testing.T) {
+	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("uid")}
+	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
+	handler.Controller.vswitchTables = cniEventProvider{interfaces: []vswitch.Interface{{
+		Name:        "host-selected",
+		ExternalIDs: map[string]string{"container_id": "replacement", "ovn-installed": "true"},
+	}}}
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      pod.Name,
+			PodNamespace: pod.Namespace,
+			PodUID:       string(pod.UID),
+			ContainerID:  "original",
+			Provider:     util.OvnProvider,
+			NicType:      util.VethType,
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "host-selected"},
+	})
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+}
+
+func TestHandleCommitPrefersKubeVirtLauncherPodOverVMName(t *testing.T) {
+	launcher := &v1.Pod{Name: "virt-launcher-vm", Namespace: "ns", UID: types.UID("launcher-uid")}
+	vm := &v1.Pod{Name: "vm", Namespace: "ns", UID: types.UID("vm-uid")}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(launcher))
+	require.NoError(t, indexer.Add(vm))
+	handler := cniEventTestHandlerWithPodIndexer(t, indexer, nil, &cniEventRecorder{})
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{Plan: &request.CNIPlan{
+		PodName:      vm.Name,
+		PodNamespace: vm.Namespace,
+		OldPodName:   launcher.Name,
+		PodUID:       string(launcher.UID),
+		Provider:     util.OvnProvider,
+		IPAMOnly:     true,
+	}})
 	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
 }
 
