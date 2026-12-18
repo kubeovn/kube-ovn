@@ -209,18 +209,20 @@ func (c *DeploymentClient) SetScale(deployment string, replicas int32) {
 }
 
 func (c *DeploymentClient) SetScaleContext(ctx context.Context, deployment string, replicas int32) error {
-	scale, err := c.GetScale(ctx, deployment, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if scale.Spec.Replicas == replicas {
-		Logf("replicas of deployment %s/%s has already been set to %d", c.namespace, deployment, replicas)
-		return nil
-	}
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		scale, err := c.GetScale(ctx, deployment, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if scale.Spec.Replicas == replicas {
+			Logf("replicas of deployment %s/%s has already been set to %d", c.namespace, deployment, replicas)
+			return nil
+		}
 
-	scale.Spec.Replicas = replicas
-	_, err = c.UpdateScale(ctx, deployment, scale, metav1.UpdateOptions{})
-	return err
+		scale.Spec.Replicas = replicas
+		_, err = c.UpdateScale(ctx, deployment, scale, metav1.UpdateOptions{})
+		return err
+	})
 }
 
 // Delete deletes a deployment if the deployment exists
