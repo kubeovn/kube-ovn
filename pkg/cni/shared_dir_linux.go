@@ -62,7 +62,6 @@ func lockShortSharedDir(parent string) (*os.File, error) {
 		_ = lock.Close()
 		return nil, fmt.Errorf("lock short shared dir: %w", err)
 	}
-	_ = os.Chmod(lockPath, 0o666)
 	return lock, nil
 }
 
@@ -72,6 +71,8 @@ func unlockShortSharedDir(lock *os.File) {
 }
 
 func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
+	mask := syscall.Umask(0)
+	defer syscall.Umask(mask)
 	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
@@ -81,6 +82,8 @@ func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption str
 }
 
 func createShortSharedDirWithUser(newSharedDir, originSharedDir, socketConsumption, owner string) (created bool, err error) {
+	mask := syscall.Umask(0)
+	defer syscall.Umask(mask)
 	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
@@ -100,9 +103,6 @@ func createShortSharedDirWithUser(newSharedDir, originSharedDir, socketConsumpti
 }
 
 func createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
-	mask := syscall.Umask(0)
-	defer syscall.Umask(mask)
-
 	if _, err = os.Stat(newSharedDir); err != nil {
 		if os.IsNotExist(err) {
 			err = os.MkdirAll(newSharedDir, 0o777)
@@ -130,6 +130,8 @@ func createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption
 }
 
 func registerShortSharedDirUser(sharedDir, owner string) error {
+	mask := syscall.Umask(0)
+	defer syscall.Umask(mask)
 	lock, err := lockShortSharedDir(filepath.Dir(sharedDir))
 	if err != nil {
 		return err
@@ -143,7 +145,6 @@ func registerShortSharedDirUserUnlocked(sharedDir, owner string) error {
 	if err := os.MkdirAll(refsDir, 0o777); err != nil {
 		return err
 	}
-	_ = os.Chmod(refsDir, 0o777)
 	marker := filepath.Join(refsDir, owner)
 	if err := os.WriteFile(marker, []byte(owner), 0o600); err != nil {
 		return err
@@ -158,7 +159,9 @@ func releaseShortSharedDirUser(sharedDir, owner string) error {
 	}
 	defer unlockShortSharedDir(lock)
 	refsDir := shortSharedDirRefsDir(sharedDir)
-	_ = os.Remove(filepath.Join(refsDir, owner))
+	if err = os.Remove(filepath.Join(refsDir, owner)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	entries, err := os.ReadDir(refsDir)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -166,7 +169,9 @@ func releaseShortSharedDirUser(sharedDir, owner string) error {
 	if len(entries) != 0 {
 		return nil
 	}
-	_ = os.Remove(refsDir)
+	if err = os.Remove(refsDir); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if files, err := os.ReadDir(sharedDir); err == nil && len(files) != 0 {
 		return nil
 	} else if err != nil && !os.IsNotExist(err) {

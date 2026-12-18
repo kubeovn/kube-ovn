@@ -15,6 +15,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	kubevirtv1 "kubevirt.io/api/core/v1"
@@ -879,8 +880,12 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			plan.IP = ipAddress
 			plan.NicType = nicType
 			if nicType == util.DpdkType {
-				plan.ShortSharedDir = getShortSharedDir(pod.UID, podRequest.VhostUserSocketVolumeName)
-				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, pod.UID, podRequest.VhostUserSocketVolumeName)
+				shortSharedDirUID := pod.UID
+				if podRequest.PodUID != "" {
+					shortSharedDirUID = k8stypes.UID(podRequest.PodUID)
+				}
+				plan.ShortSharedDir = getShortSharedDir(shortSharedDirUID, podRequest.VhostUserSocketVolumeName)
+				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, shortSharedDirUID, podRequest.VhostUserSocketVolumeName)
 			}
 		}
 		if nicType == util.DpdkType && podRequest.VhostUserSocketConsumption == util.ConsumptionKubevirt {
@@ -896,6 +901,8 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			}
 			if sharedDir != "" {
 				plan.ShortSharedDir = sharedDir
+			} else if podRequest.PodUID != "" {
+				plan.ShortSharedDir = getShortSharedDir(k8stypes.UID(podRequest.PodUID), podRequest.VhostUserSocketVolumeName)
 			}
 		}
 		if err := resp.WriteHeaderAndEntity(http.StatusOK, request.CniResponse{Plan: plan}); err != nil {

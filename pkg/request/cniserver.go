@@ -56,6 +56,7 @@ type CniRequest struct {
 	CniType      string    `json:"cni_type"`
 	PodName      string    `json:"pod_name"`
 	PodNamespace string    `json:"pod_namespace"`
+	PodUID       string    `json:"pod_uid,omitempty"`
 	ContainerID  string    `json:"container_id"`
 	NetNs        string    `json:"net_ns"`
 	IfName       string    `json:"if_name"`

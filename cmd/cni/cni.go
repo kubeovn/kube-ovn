@@ -164,10 +164,12 @@ func cmdDel(args *skel.CmdArgs) error {
 		return err
 	}
 	applyDefaultProvider(netConf, args)
+	podUID, _ := parseValueFromArgs("K8S_POD_UID", args.Args)
 	response, err := client.PrepareDelete(request.CniRequest{
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
+		PodUID:                     podUID,
 		ContainerID:                args.ContainerID,
 		NetNs:                      args.Netns,
 		IfName:                     args.IfName,

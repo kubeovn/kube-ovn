@@ -908,6 +908,29 @@ func (c *Controller) notifyPodDeleted(obj any) {
 	if !ok {
 		return
 	}
+	if key.uid == "" {
+		liveUID := ""
+		if c.podsLister != nil {
+			if pod, err := c.podsLister.Pods(key.namespace).Get(key.name); err == nil && pod.DeletionTimestamp.IsZero() {
+				liveUID = string(pod.UID)
+			}
+		}
+		c.podWatchMutex.Lock()
+		for watcherKey, watchers := range c.podWatchers {
+			if watcherKey.namespace != key.namespace || watcherKey.name != key.name {
+				continue
+			}
+			if liveUID != "" && (watcherKey.uid == "" || watcherKey.uid == liveUID) {
+				continue
+			}
+			delete(c.podWatchers, watcherKey)
+			for ch := range watchers {
+				close(ch)
+			}
+		}
+		c.podWatchMutex.Unlock()
+		return
+	}
 
 	c.podWatchMutex.Lock()
 	keys := []podWatchKey{key}
@@ -930,8 +953,14 @@ func podIdentity(obj any) (podWatchKey, bool) {
 	case *v1.Pod:
 		return podWatchKey{namespace: pod.Namespace, name: pod.Name, uid: string(pod.UID)}, true
 	case cache.DeletedFinalStateUnknown:
+		if pod.Obj == nil {
+			return podIdentity(pod.Key)
+		}
 		return podIdentity(pod.Obj)
 	case *cache.DeletedFinalStateUnknown:
+		if pod.Obj == nil {
+			return podIdentity(pod.Key)
+		}
 		return podIdentity(pod.Obj)
 	case string:
 		namespace, name, err := cache.SplitMetaNamespaceKey(pod)

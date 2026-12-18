@@ -127,6 +127,32 @@ func TestPodReplacementUpdateCancelsOnlyOldUIDWatcher(t *testing.T) {
 	}
 }
 
+func TestKeyOnlyPodTombstoneCancelsOnlyObsoleteUIDWatcher(t *testing.T) {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	oldPod := &v1.Pod{Name: "pod", Namespace: "ns", UID: "old"}
+	require.NoError(t, indexer.Add(oldPod))
+	controller := &Controller{podsLister: listerv1.NewPodLister(indexer)}
+	oldDeleted, stopOld := controller.watchPod("ns", "pod", string(oldPod.UID))
+	defer stopOld()
+
+	replacement := &v1.Pod{Name: "pod", Namespace: "ns", UID: "new"}
+	require.NoError(t, indexer.Update(replacement))
+	replacementDeleted, stopReplacement := controller.watchPod("ns", "pod", string(replacement.UID))
+	defer stopReplacement()
+	controller.notifyPodDeleted(cache.DeletedFinalStateUnknown{Key: "ns/pod"})
+
+	select {
+	case <-oldDeleted:
+	default:
+		t.Fatal("key-only tombstone did not cancel the obsolete UID watcher")
+	}
+	select {
+	case <-replacementDeleted:
+		t.Fatal("key-only tombstone canceled the live replacement watcher")
+	default:
+	}
+}
+
 func TestWatchCNIInterfaceStopsWhenOVNInstallationIsRemoved(t *testing.T) {
 	provider := cniEventProvider{interfaces: []vswitch.Interface{{
 		Name:        "host-eth0",

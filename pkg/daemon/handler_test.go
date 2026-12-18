@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -575,6 +576,7 @@ func TestPrepareDeleteInfersDPDKFromRequestWhenReplacementPodHasNoAnnotations(t 
 	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{
 		PodName:                    replacement.Name,
 		PodNamespace:               replacement.Namespace,
+		PodUID:                     "old-uid",
 		Provider:                   util.OvnProvider,
 		ContainerID:                "old-container",
 		IfName:                     "net1",
@@ -584,6 +586,7 @@ func TestPrepareDeleteInfersDPDKFromRequestWhenReplacementPodHasNoAnnotations(t 
 	})
 	plan := requireCNIPlan(t, response)
 	require.Equal(t, util.DpdkType, plan.NicType)
+	require.Equal(t, filepath.Join(util.DefaultHostVhostuserBaseDir, "old-uid", util.VhostUserSocketVolumeName), plan.ShortSharedDir)
 }
 
 func TestLegacyCNIDelIsRejectedBeforeNetworkChanges(t *testing.T) {
