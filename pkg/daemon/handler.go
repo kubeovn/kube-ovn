@@ -63,23 +63,10 @@ func cniEventInterfaceNames(containerID, ifName string) []string {
 		ifNames = append(ifNames, "eth0")
 	}
 
-	var names []string
+	names := make([]string, 0, len(ifNames)*2)
 	for _, name := range ifNames {
-		if name == "eth0" {
-			if len(containerID) >= 12 {
-				names = append(names, containerID[:12]+"_h", containerID[:12]+"_c")
-			}
-			continue
-		}
-		if strings.HasPrefix(name, "pod") && len(name) == 14 {
-			name = name[3 : len(name)-4]
-		}
-		prefixLen := 12 - len(name)
-		if prefixLen < 0 || len(containerID) < prefixLen {
-			continue
-		}
-		prefix := containerID[:prefixLen] + "_" + name
-		names = append(names, prefix+"_h", prefix+"_c")
+		hostName, containerName := util.GenerateNicName(containerID, name)
+		names = append(names, hostName, containerName)
 	}
 	return names
 }
