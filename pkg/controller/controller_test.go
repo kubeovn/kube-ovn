@@ -459,6 +459,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		netAttachLister:               nadInformer.Lister(),
 		netAttachSynced:               alwaysReady,
 		vpcNatGatewayLister:           vpcNatGwInformer.Lister(),
+		vpcEgressGatewayLister:        kubeovnInformerFactory.Kubeovn().V1().VpcEgressGateways().Lister(),
 		qosPoliciesLister:             qosPolicyInformer.Lister(),
 		qosPolicySynced:               alwaysReady,
 		iptablesEipsLister:            iptablesEipInformer.Lister(),

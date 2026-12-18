@@ -27,6 +27,7 @@ const (
 	PodAntiAffinityPreferred = "Preferred"
 
 	ObservabilityConfigured ConditionType = "ObservabilityConfigured"
+	ConntrackSyncReady      ConditionType = "ConntrackSyncReady"
 	// ServiceMonitorReady identifies the legacy condition cleared by the controller.
 	ServiceMonitorReady ConditionType = "ServiceMonitorReady"
 
@@ -269,6 +270,12 @@ func (b *BandwidthLimit) Mbps() (int64, int64, error) {
 // +kubebuilder:validation:XValidation:rule="(has(self.policies) && size(self.policies) != 0) || (has(self.selectors) && size(self.selectors) != 0)",message="Each VPC Egress Gateway MUST have at least one policy or selector"
 // +kubebuilder:validation:XValidation:rule="has(self.externalNetworkMode) && self.externalNetworkMode == 'PrimaryCNI' ? !has(self.externalSubnet) || size(self.externalSubnet) == 0 : has(self.externalSubnet) && size(self.externalSubnet) > 0",message="externalSubnet is required in Attachment mode and forbidden in PrimaryCNI mode"
 // +kubebuilder:validation:XValidation:rule="!has(self.externalNetworkMode) || self.externalNetworkMode != 'PrimaryCNI' || ((!has(self.externalIPs) || size(self.externalIPs) == 0) && (!has(self.externalIPPool) || size(self.externalIPPool) == 0) && (!has(self.bgpConf) || size(self.bgpConf) == 0) && (!has(self.evpnConf) || size(self.evpnConf) == 0) && (!has(self.selectors) || size(self.selectors) == 0) && !has(self.bandwidth) && !has(self.observability))",message="PrimaryCNI mode does not support external IP allocation, BGP, EVPN, selectors, bandwidth or observability"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || self.replicas > 1",message="conntrackSync requires at least two replicas",fieldPath=".replicas"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf) > 0)",message="conntrackSync requires BGP",fieldPath=".conntrackSync"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors) == 0",message="conntrackSync does not support selectors",fieldPath=".selectors"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.policies) && size(self.policies) > 0 && self.policies.all(policy, policy.snat))",message="conntrackSync requires SNAT policies",fieldPath=".policies"
+// +kubebuilder:validation:XValidation:rule="!has(self.conntrackSync) || !has(self.conntrackSync.enabled) || !self.conntrackSync.enabled || (has(self.externalVIPs) && size(self.externalVIPs) > 0 && size(self.externalVIPs) <= 2)",message="conntrackSync requires one explicit external VIP per address family",fieldPath=".externalVIPs"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalVIPs) || size(self.externalVIPs) == 0 || (has(self.conntrackSync) && has(self.conntrackSync.enabled) && self.conntrackSync.enabled)",message="externalVIPs requires conntrackSync",fieldPath=".externalVIPs"
 type VpcEgressGatewaySpec struct {
 	// optional VPC name
 	// if not specified, the default VPC will be used
@@ -279,6 +286,8 @@ type VpcEgressGatewaySpec struct {
 	// optional EVPN configuration name
 	// it references a cluster-scoped EvpnConf resource
 	EvpnConf string `json:"evpnConf,omitempty"`
+	// Optional shared-VIP ActiveActive SNAT synchronization for L3 BGP gateways.
+	ConntrackSync *VpcEgressGatewayConntrackSyncConfig `json:"conntrackSync,omitempty"`
 	// workload replicas
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0
@@ -308,10 +317,15 @@ type VpcEgressGatewaySpec struct {
 	// mutually exclusive with internalIPPool
 	// +listType=set
 	InternalIPs []string `json:"internalIPs,omitempty"`
-	// External IP addresses for the egress gateway
-	// mutually exclusive with externalIPPool
+	// External IP addresses for the egress gateway workloads. Mutually exclusive with externalIPPool.
 	// +listType=set
 	ExternalIPs []string `json:"externalIPs,omitempty"`
+	// External VIP addresses shared by all replicas for explicit SNAT. At most one VIP is
+	// supported per address family. Setting externalVIPs enables shared-VIP ActiveActive SNAT
+	// and requires conntrackSync, L3 BGP, and explicit SNAT-only policies.
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=2
+	ExternalVIPs []string `json:"externalVIPs,omitempty"`
 	// optional name of an IPPool resource used to allocate the internal IP for the workload
 	// the referenced IPPool's subnet must match the internal subnet
 	// mutually exclusive with internalIPs
@@ -364,6 +378,22 @@ type VpcEgressGatewaySpec struct {
 
 	// Optional observability configuration for the gateway workload.
 	Observability *VpcEgressGatewayObservability `json:"observability,omitempty"`
+}
+
+// VpcEgressGatewayConntrackSyncConfig enables shared-VIP ActiveActive SNAT and configures
+// the multicast channel used to replicate its IPv4 and IPv6 NAT entries between replicas.
+type VpcEgressGatewayConntrackSyncConfig struct {
+	// Enable shared-VIP SNAT with BGP advertisement and conntrack synchronization for L3 BGP policies.
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled"`
+	// IPv4 or non-link-local transient IPv6 multicast group on the internal subnet.
+	// When omitted, a group is derived from the gateway UID, using IPv4 if available.
+	MulticastGroup string `json:"multicastGroup,omitempty"`
+	// UDP port used for conntrack synchronization.
+	// +kubebuilder:default=3780
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
 }
 
 // VpcEgressGatewayObservability configures the native observability sidecar.

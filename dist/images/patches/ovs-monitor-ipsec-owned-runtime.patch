@@ -1,6 +1,6 @@
 --- a/ipsec/ovs-monitor-ipsec.in
 +++ b/ipsec/ovs-monitor-ipsec.in
-@@ -18,7 +18,9 @@
+@@ -18,6 +18,8 @@
  import ipaddress
  import os
  import re
@@ -9,8 +9,35 @@
  import subprocess
  import sys
  import tempfile
- import time
-@@ -287,10 +290,14 @@
+@@ -48,23 +50,23 @@
+
+ """), "geneve": Template("""\
+ conn $ifname-in-$version
+-$auth_section
++$auth_section$in_options
+     leftprotoport=udp/6081
+     rightprotoport=udp
+
+ conn $ifname-out-$version
+-$auth_section
++$auth_section$out_options
+     leftprotoport=udp
+     rightprotoport=udp/6081
+
+ """), "vxlan": Template("""\
+ conn $ifname-in-$version
+-$auth_section
++$auth_section$in_options
+     leftprotoport=udp/4789
+     rightprotoport=udp
+
+ conn $ifname-out-$version
+-$auth_section
++$auth_section$out_options
+     leftprotoport=udp
+     rightprotoport=udp/4789
+
+@@ -295,10 +297,14 @@
              tunnel_name = line.strip().split(":")
              if len(tunnel_name) < 2:
                  continue
@@ -26,16 +53,29 @@
              if ifname not in conns:
                  conns[ifname] = {}
              (conns[ifname])[tunnel_name[0]] = line
-@@ -349,6 +356,8 @@
+@@ -352,11 +358,21 @@
+
+         if "custom_options" in tunnel.conf:
+             for key, value in tunnel.conf["custom_options"].items():
++                # Owned connections get their reqid individually, below.
++                if monitor.ovn_owned_only and key == "reqid":
++                    continue
+                 auth_section += "\n    " + key + "=" + value
+
          vals = tunnel.conf.copy()
          vals["auth_section"] = auth_section
          vals["version"] = tunnel.version
 +        vals["ifname"] = monitor.connection_prefix + tunnel.name
++        vals["in_options"] = vals["out_options"] = ""
 +        monitor.record_connection_intent(tunnel)
++        if monitor.ovn_owned_only:
++            reqids = monitor.connection_reqids(tunnel)
++            vals["in_options"] = "\n    reqid=%d" % reqids["in"]
++            vals["out_options"] = "\n    reqid=%d" % reqids["out"]
          conf_text = transp_tmpl[tunnel.conf["tunnel_type"]].substitute(vals)
          self.conf_file.write(conf_text)
 
-@@ -371,9 +380,24 @@
+@@ -379,9 +395,24 @@
          Linux distributions this function could be simplified."""
          vlog.info("Refreshing StrongSwan configuration")
 
@@ -63,7 +103,7 @@
 
          # "ipsec update" command does not remove those tunnels that were
          # updated or that disappeared from the ipsec.conf file.  So, we have
-@@ -390,14 +414,15 @@
+@@ -398,14 +429,15 @@
              for conn in conns:
                  # IPsec "connection" names that we choose in strongswan
                  # must start with Interface name
@@ -81,7 +121,15 @@
                  except IndexError:
                      vlog.err("%s does not contain version number")
                      continue
-@@ -1074,6 +1099,7 @@
+@@ -640,6 +672,7 @@
+         vals = tunnel.conf.copy()
+         vals["auth_section"] = auth_section
+         vals["version"] = tunnel.version
++        vals["in_options"] = vals["out_options"] = ""
+         conf_text = transp_tmpl[tunnel.conf["tunnel_type"]].substitute(vals)
+         self.conf_file.write(conf_text)
+
+@@ -1114,6 +1147,7 @@
 
          new_conf = {
              "ifname": self.name,
@@ -89,10 +137,11 @@
              "tunnel_type": row.type,
              "local_ip": options.get("local_ip", "%defaultroute"),
              "remote_ip": options.get("remote_ip"),
-@@ -1228,6 +1254,18 @@
+@@ -1272,6 +1306,20 @@
      def __init__(self, root_prefix, ike_daemon, restart, args):
          self.IPSEC = root_prefix + "/usr/sbin/ipsec"
          self.tunnels = {}
++        self.next_reqid_slot = 0
 +        self.ovn_owned_only = args.ovn_owned_only
 +        self.applied_pki = None
 +        self.connection_prefix = args.connection_prefix
@@ -104,11 +153,26 @@
 +                                 "lease": args.connection_owner_lease,
 +                                 "mark": args.connection_owner_mark,
 +                                 "reqid": args.connection_owner_reqid,
++                                 "reqidSpan": args.connection_owner_reqid_span,
 +                                 "prefix": args.connection_prefix}
 
          # Global configuration shared by all tunnels
          self.conf = {
-@@ -1332,7 +1370,15 @@
+@@ -1318,7 +1366,12 @@
+     def add_tunnel(self, name, row):
+         """Adds a new tunnel that monitor will provision with 'name'."""
+         vlog.info("Tunnel %s appeared in OVSDB" % (name))
+-        self.tunnels[name] = IPsecTunnel(name, row)
++        tunnel = IPsecTunnel(name, row)
++        # The slot is fixed for this tunnel in this session: every version
++        # keeps its reqids, and a new tunnel never reuses a slot.
++        tunnel.reqid_slot = self.next_reqid_slot
++        self.next_reqid_slot += 1
++        self.tunnels[name] = tunnel
+
+     def update_tunnel(self, name, row):
+         """Updates configuration of already existing tunnel with 'name'."""
+@@ -1380,7 +1433,15 @@
          table."""
          ifaces = set()
 
@@ -124,10 +188,21 @@
              if not self.is_tunneling_type_supported(row.type):
                  continue
              if not self.is_ipsec_required(row.options):
-@@ -1347,6 +1393,52 @@
+@@ -1395,6 +1456,64 @@
          for tunnel in self.tunnels.keys():
              if tunnel not in ifaces:
                  self.del_tunnel(tunnel)
++
++    def connection_reqids(self, tunnel):
++        """Return the in and out reqids of an owned tunnel. Each tunnel owns
++        the pair base + 2n and base + 2n + 1 of the lease range, so every
++        strongSwan trap has its own reqid."""
++        base = self.connection_owner["reqid"]
++        span = self.connection_owner["reqidSpan"]
++        offset = 2 * tunnel.reqid_slot
++        if offset + 1 >= span:
++            raise RuntimeError("owned IPsec reqid range is exhausted")
++        return {"in": base + offset, "out": base + offset + 1}
 +
 +    def record_connection_intent(self, tunnel):
 +        if not self.ovn_owned_only:
@@ -141,6 +216,7 @@
 +            raise RuntimeError("owned connection lacks protection selectors")
 +        ipaddress.ip_address(tunnel.conf["local_ip"])
 +        ipaddress.ip_address(tunnel.conf["remote_ip"])
++        reqids = self.connection_reqids(tunnel)
 +        # Retain obsolete versions: IKE deletion is asynchronous. These are
 +        # configuration claims only, never private keys or SA deletion proof.
 +        for direction in ("in", "out"):
@@ -150,7 +226,7 @@
 +                "interfaceUUID": tunnel.conf["interface_uuid"],
 +                "localIP": tunnel.conf["local_ip"],
 +                "remoteIP": tunnel.conf["remote_ip"],
-+                "reqid": reqid, "markOut": mark,
++                "reqid": reqids[direction], "markOut": mark,
 +                "tunnelType": tunnel.conf["tunnel_type"]}
 +
 +    def persist_connection_intent(self):
@@ -177,7 +253,7 @@
 
      def read_ovsdb(self, data):
          """This function reads all configuration from OVSDB that
-@@ -1408,7 +1500,7 @@
+@@ -1456,7 +1575,7 @@
          if ret:
              return None
 
@@ -186,21 +262,21 @@
          if not m:
              vlog.warn("No CN in the certificate subject (%s)." % cert)
              return None
-@@ -1453,6 +1545,13 @@
-     policies = xfrm.get_policies()
-     securities = xfrm.get_securities()
+@@ -1503,6 +1622,13 @@
      monitor.show(conn, policies, securities)
-+
-+
+
+
 +def unixctl_configuration(conn, unused_argv, unused_aux):
 +    if monitor.applied_pki is None:
 +        conn.reply_error("IPsec configuration has not been refreshed")
 +    else:
 +        conn.reply(json.dumps(monitor.applied_pki))
-
-
++
++
  def unixctl_refresh(conn, unused_argv, unused_aux):
-@@ -1524,9 +1623,29 @@
+     global monitor
+     monitor.ike_helper.refresh(monitor)
+@@ -1572,9 +1698,33 @@
                          " not set ike/esp/ikev2 in connections"
                          " (libreswan only)")
 
@@ -213,6 +289,7 @@
 +    parser.add_argument("--connection-owner-lease")
 +    parser.add_argument("--connection-owner-mark", type=int, default=0)
 +    parser.add_argument("--connection-owner-reqid", type=int, default=0)
++    parser.add_argument("--connection-owner-reqid-span", type=int, default=0)
      ovs.vlog.add_args(parser)
      ovs.daemon.add_args(parser)
      args = parser.parse_args()
@@ -223,14 +300,17 @@
 +                or not args.connection_owner_boot_id
 +                or not args.connection_owner_lease
 +                or not 0 < args.connection_owner_mark < (1 << 32)
-+                or not 0 < args.connection_owner_reqid < (1 << 31)):
++                or not 0 < args.connection_owner_reqid < (1 << 31)
++                or args.connection_owner_reqid_span < 2
++                or args.connection_owner_reqid_span % 2
++                or args.connection_owner_reqid + args.connection_owner_reqid_span > (1 << 31)):
 +            parser.error("owned IPsec requires a persistent connection namespace")
 +    elif args.connection_prefix or args.connection_intent:
 +        parser.error("connection intent requires --ovn-owned-only")
      ovs.vlog.handle_args(args)
      ovs.daemon.handle_args(args)
 
-@@ -1546,6 +1665,8 @@
+@@ -1594,6 +1744,8 @@
                                     ["name", "type", "options", "cfm_fault",
                                      "ofport"])
      schema_helper.register_columns("Open_vSwitch", ["other_config"])
@@ -239,7 +319,7 @@
      idl = ovs.db.idl.Idl(remote, schema_helper)
 
      ovs.daemon.daemonize()
-@@ -1559,6 +1680,8 @@
+@@ -1607,6 +1759,8 @@
                                   unixctl_ipsec_status, None)
      ovs.unixctl.command_register("tunnels/show", "", 0, 0,
                                   unixctl_show, None)

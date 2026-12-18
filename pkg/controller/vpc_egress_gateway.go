@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
@@ -315,6 +316,11 @@ func (c *Controller) reconcileVpcEgressGatewayWorkloadState(ctx *vpcEgressGatewa
 			reason = "InvalidSpec"
 			gw.Status.Conditions.SetCondition(kubeovnv1.Validated, corev1.ConditionFalse, reason, err.Error(), gw.Generation)
 		}
+		if util.VpcEgressGatewayConntrackEnabled(gw) {
+			gw.Status.Conditions.SetCondition(kubeovnv1.ConntrackSyncReady, corev1.ConditionFalse, reason, err.Error(), gw.Generation)
+		} else {
+			gw.Status.Conditions.RemoveCondition(kubeovnv1.ConntrackSyncReady)
+		}
 		return nil, c.failVpcEgressGatewayReconcile(gw, reason, err)
 	}
 
@@ -346,6 +352,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkloadState(ctx *vpcEgressGatewa
 	}
 
 	nodeNexthopIPv4, nodeNexthopIPv6, notReadyMessages := collectVpcEgressGatewayWorkloadStatus(gw, pods, attachmentNetworkName)
+	c.reconcileVpcEgressGatewayConntrackStatus(gw, pods, deploymentReady)
 	workloadReady := len(notReadyMessages) == 0
 	if !workloadReady {
 		if deploymentReady {
@@ -654,6 +661,27 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		return "", nil, nil, nil, err
 	}
 
+	var syncChannel gatewayConntrackChannel
+	var vipIPv4, vipIPv6 string
+	syncEnabled := util.VpcEgressGatewayConntrackEnabled(gw) || len(gw.Spec.ExternalVIPs) != 0
+	if syncEnabled {
+		if err := util.ValidateVpcEgressGatewayConntrack(gw); err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+		vipIPv4, vipIPv6, err = util.VpcEgressGatewayConntrackVIPs(gw)
+		if err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+		channel, err := util.VpcEgressGatewayConntrackChannel(gw, intSubnet)
+		if err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+		syncChannel = gatewayConntrackChannel{internalSubnet, channel.Addr().String(), int32(channel.Port())}
+		if err := c.validateGatewayConntrackChannel(syncChannel, gw); err != nil {
+			return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
+	}
+
 	plan, err := c.resolveVpcEgressGatewayNetworkPlan(gw, intSubnet)
 	if err != nil {
 		klog.Error(err)
@@ -693,6 +721,10 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 				klog.Error(err)
 				return attachmentNetworkName, nil, nil, nil, err
 			}
+			if syncEnabled && cmp.Or(subnet.Spec.Vpc, c.config.ClusterRouter) != vpc.Name {
+				err := fmt.Errorf("conntrackSync policy subnet %q is outside VPC %q", subnet.Name, vpc.Name)
+				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
 			// TODO: check subnet's vpc and vlan
 			ipv4, ipv6 := util.SplitStringIP(subnet.Spec.CIDRBlock)
 			if policy.SNAT {
@@ -710,6 +742,59 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	ipv6ForwardSrc.Delete("")
 	ipv4SNATSrc.Delete("")
 	ipv6SNATSrc.Delete("")
+	if syncEnabled {
+		for family, state := range map[int]struct {
+			sources set.Set[string]
+			vip     string
+		}{4: {ipv4SNATSrc, vipIPv4}, 6: {ipv6SNATSrc, vipIPv6}} {
+			if len(state.sources) > 0 && state.vip == "" {
+				err := fmt.Errorf("conntrackSync requires an IPv%d external VIP for its SNAT policies", family)
+				return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			if len(state.sources) == 0 && state.vip != "" {
+				err := fmt.Errorf("conntrackSync IPv%d external VIP requires an IPv%d SNAT policy", family, family)
+				return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			if state.vip != "" && extSubnet != nil {
+				addr, parseErr := netip.ParseAddr(state.vip)
+				extIPv4, extIPv6 := util.SplitStringIP(extSubnet.Spec.CIDRBlock)
+				cidr := extIPv6
+				if family == 4 {
+					cidr = extIPv4
+				}
+				prefix, prefixErr := netip.ParsePrefix(cidr)
+				if parseErr != nil || prefixErr != nil || !prefix.Contains(addr) {
+					return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync IPv%d external VIP %q is not in external subnet %s", family, state.vip, extSubnet.Name)}
+				}
+				if !util.IPPoolContainsAddress(extSubnet.Spec.ExcludeIps, addr) {
+					return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync external VIP %s must be excluded from IP allocation by subnet %s", state.vip, extSubnet.Name)}
+				}
+				pools, listErr := c.ippoolLister.List(labels.Everything())
+				if listErr != nil {
+					return "", nil, nil, nil, listErr
+				}
+				for _, pool := range pools {
+					if pool.Spec.Subnet == extSubnet.Name &&
+						(util.IPPoolContainsAddress(pool.Spec.IPs, addr) || util.IPPoolContainsAddress(pool.Status.IPs, addr)) {
+						return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync external VIP %s overlaps IPPool %s", state.vip, pool.Name)}
+					}
+				}
+				allocatedIPs, listErr := c.ipsLister.List(labels.Everything())
+				if listErr != nil {
+					return "", nil, nil, nil, listErr
+				}
+				for _, ip := range allocatedIPs {
+					if ip.Spec.Subnet != extSubnet.Name {
+						continue
+					}
+					ipv4, ipv6 := util.SplitStringIP(ip.Spec.IPAddress)
+					if ipv4 == state.vip || ipv6 == state.vip {
+						return "", nil, nil, nil, &vpcEgressGatewayInvalidSpecError{fmt.Errorf("conntrackSync external VIP %s is already allocated in subnet %s", state.vip, extSubnet.Name)}
+					}
+				}
+			}
+		}
+	}
 	ipv4Src := ipv4ForwardSrc.Union(ipv4SNATSrc)
 	ipv6Src := ipv6ForwardSrc.Union(ipv6SNATSrc)
 
@@ -784,7 +869,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, intProvider)] = gw.Spec.InternalIPPool
 	}
 	if !plan.usesPrimaryCNIExternalNetwork && len(gw.Spec.ExternalIPs) != 0 {
-		// set external IPs
+		// Set per-replica external IPs.
 		annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, extSubnet.Spec.Provider)] = strings.Join(gw.Spec.ExternalIPs, ";")
 	} else if !plan.usesPrimaryCNIExternalNetwork && gw.Spec.ExternalIPPool != "" {
 		// allocate the external IP from the referenced IPPool
@@ -817,6 +902,14 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 		return attachmentNetworkName, nil, nil, nil, err
 	}
 	initEnv = append(initEnv, ipv6Env...)
+	if syncEnabled {
+		initEnv = append(initEnv,
+			corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV4", Value: vipIPv4},
+			corev1.EnvVar{Name: "SHARED_SNAT_VIP_IPV6", Value: vipIPv6},
+			corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV4", Value: strings.Join(slices.Sorted(ipv4SNATSrc.All()), ",")},
+			corev1.EnvVar{Name: "SHARED_SNAT_SOURCES_IPV6", Value: strings.Join(slices.Sorted(ipv6SNATSrc.All()), ",")},
+		)
+	}
 	if plan.usesPrimaryCNIExternalNetwork {
 		initEnv = append(initEnv, corev1.EnvVar{Name: "EXTERNAL_NETWORK_MODE", Value: "primary-cni"})
 	}
@@ -949,8 +1042,50 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 			klog.Error(err)
 			return attachmentNetworkName, nil, nil, nil, err
 		}
+		if syncEnabled && bgpConf.Spec.RouterID != "" {
+			err = errors.New("shared external VIP requires per-replica BGP router IDs; leave bgpConf.spec.routerID empty")
+			return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+		}
 
 		frrInitContainer := vpcEgressGatewayInitContainerFRRConfig(c.config.Image, bgpConf, evpnConf)
+		if syncEnabled {
+			var v4, v6 []string
+			if vipIPv4 != "" {
+				if evpnConf != nil {
+					v4, err = vpcEgressGatewayBGPEVPNPrefixes(vipIPv4, intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+				} else {
+					v4, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv4), intGatewayIPv4, extGatewayIPv4, bgpConf.Spec.Neighbours, 4)
+				}
+				if err != nil {
+					return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+				}
+			}
+			if vipIPv6 != "" {
+				if evpnConf != nil {
+					v6, err = vpcEgressGatewayBGPEVPNPrefixes(vipIPv6, intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+				} else {
+					v6, err = vpcEgressGatewayBGPReturnPrefixes(set.Of(vipIPv6), intGatewayIPv6, extGatewayIPv6, bgpConf.Spec.Neighbours, 6)
+				}
+				if err != nil {
+					return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+				}
+			}
+			if len(v4)+len(v6) == 0 {
+				err := errors.New("conntrackSync requires at least one BGP-advertised external VIP")
+				return attachmentNetworkName, nil, nil, nil, &vpcEgressGatewayInvalidSpecError{err}
+			}
+			configureVpcEgressGatewayBGPReturnPrefixes(&frrInitContainer, v4, v6)
+			deploy.Spec.Template.Spec.Containers = append(deploy.Spec.Template.Spec.Containers, genVpcEgressGatewayConntrackdContainer(image, syncChannel))
+			// Keep an old replica available while its replacement requests state.
+			deploy.Spec.MinReadySeconds = 30
+			deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64(30))
+			deploy.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
+				PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
+					Command: []string{"bash", "/kube-ovn/withdraw-vpc-egress-gateway.sh"},
+				}},
+			}
+			syncChannel.markDeployment(deploy, gw)
+		}
 		deploy.Spec.Template.Spec.InitContainers = append(deploy.Spec.Template.Spec.InitContainers, frrInitContainer)
 
 		frrContainer := vpcEgressGatewayContainerFRR(c.config.FRRImage)
@@ -975,7 +1110,7 @@ func (c *Controller) reconcileVpcEgressGatewayWorkload(gw *kubeovnv1.VpcEgressGa
 	hash = hash[:12]
 	// replicas and the hash annotation should be excluded from hash calculation
 	deploy.Spec.Replicas = new(gw.Spec.Replicas)
-	deploy.Annotations = map[string]string{util.GenerateHashAnnotation: hash}
+	metav1.SetMetaDataAnnotation(&deploy.ObjectMeta, util.GenerateHashAnnotation, hash)
 	var currentDeploy *appsv1.Deployment
 	if c.deploymentsLister != nil {
 		if currentDeploy, err = c.deploymentsLister.Deployments(gw.Namespace).Get(deploy.Name); err != nil && !k8serrors.IsNotFound(err) {
@@ -1597,6 +1732,15 @@ func vpcEgressGatewayContainerFRR(image string) corev1.Container {
 			"-c",
 			"/usr/lib/frr/docker-start & until [[ -f /etc/frr/frr.log ]]; do sleep 1; done; tail -f /etc/frr/frr.log",
 		},
+		LivenessProbe: &corev1.Probe{Exec: &corev1.ExecAction{
+			Command: []string{"vtysh", "-c", "show version"},
+		}, InitialDelaySeconds: 5, PeriodSeconds: 5, TimeoutSeconds: 10, FailureThreshold: 3},
+		ReadinessProbe: &corev1.Probe{Exec: &corev1.ExecAction{
+			Command: []string{"bash", "-c", `summary=$(vtysh -c "show bgp summary") || exit 1; grep -q "Neighbor" <<<"$summary" && ! grep -Eq '[[:space:]](Active|Connect|Idle|OpenSent|OpenConfirm)[[:space:]]' <<<"$summary"`},
+		}, InitialDelaySeconds: 5, PeriodSeconds: 3, TimeoutSeconds: 10, FailureThreshold: 1},
+		Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{
+			Command: []string{"vtysh", "-c", "clear bgp *"},
+		}}},
 		SecurityContext: &corev1.SecurityContext{
 			Capabilities: &corev1.Capabilities{
 				Add: []corev1.Capability{"NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_ADMIN"},

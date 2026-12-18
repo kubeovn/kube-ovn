@@ -76,7 +76,7 @@ func TestCandidateRuntime(t *testing.T) {
 	foreignSA := &netlink.XfrmState{
 		Src: net.ParseIP("192.0.2.10"), Dst: net.ParseIP("192.0.2.20"),
 		Proto: netlink.XFRM_PROTO_ESP, Mode: netlink.XFRM_MODE_TRANSPORT,
-		Spi: 0x759801, Reqid: 759821, ReplayWindow: 32,
+		Spi: 0x759801, Reqid: 0x7ffe0001, ReplayWindow: 32,
 		Aead: &netlink.XfrmStateAlgo{Name: "rfc4106(gcm(aes))", Key: foreignKey, ICVLen: 128},
 	}
 	require.NoError(t, netlink.XfrmStateAdd(foreignSA))
@@ -193,6 +193,8 @@ func TestCandidateRuntime(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reservation)
 	require.True(t, reservation.Required)
+	// Reservation checks the kernel inventory, so the range cannot cover a state that already existed.
+	require.False(t, reservation.ownsReqid(foreignSA.Reqid), "the foreign SA reqid must lie outside the lease range")
 	// Removing a guard in this disposable namespace must revoke readiness.
 	// The recovery loop repairs it with the same persistent lease.
 	fixtureOwner := &protectionOwner{reservation: *reservation}

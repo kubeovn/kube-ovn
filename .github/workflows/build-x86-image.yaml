@@ -3968,7 +3968,7 @@ jobs:
       - build-kube-ovn
       - build-e2e-binaries
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -4546,12 +4546,16 @@ jobs:
           done
 
       - name: Create kind cluster
+        env:
+          KIND_WORKER_COUNT: 2
         run: |
           pipx install jinjanator
           make kind-init
 
       - name: Install Kube-OVN
         id: install
+        env:
+          KIND_WORKER_COUNT: 2
         run: make kind-install-ovn-ipsec
 
       - name: Run Ovn IPSEC E2E

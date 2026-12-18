@@ -132,6 +132,41 @@ func TestGeneratedCRDValidationRules(t *testing.T) {
 	})
 }
 
+func TestGeneratedVpcEgressGatewayConntrackValidation(t *testing.T) {
+	const resource = "vpc-egress-gateways"
+	const gateway = `{"spec":{"externalSubnet":"external","replicas":2,"bgpConf":"router"`
+	const sharedPolicy = `,"externalVIPs":["192.0.2.20"],"policies":[{"subnets":["source"],"snat":true}]`
+	const enabled = `,"conntrackSync":{"enabled":true}`
+	const end = `}}`
+
+	runCRDValidationTests(t, []crdValidationTest{
+		{name: "default group and port", resource: resource, object: gateway + sharedPolicy + enabled + end},
+		{name: "explicit empty group uses default", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":""}` + end},
+		{name: "usable multicast group and upper port bound", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"224.0.1.255","port":65535}` + end},
+		{name: "reject link-local multicast", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"224.0.0.10"}` + end, wantError: "multicastGroup"},
+		{name: "allow transient IPv6 multicast", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"FF15:0000::1234"}` + end},
+		{name: "reject link-local IPv6 multicast", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"ff12::42"}` + end, wantError: "multicastGroup"},
+		{name: "reject reserved IPv6 multicast", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"ff02::1"}` + end, wantError: "multicastGroup"},
+		{name: "reject malformed IPv6 multicast", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"ff15::1::2"}` + end, wantError: "multicastGroup"},
+		{name: "reject unicast group", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"192.0.2.1"}` + end, wantError: "multicastGroup"},
+		{name: "reject invalid multicast octet", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"239.0.0.256"}` + end, wantError: "multicastGroup"},
+		{name: "reject noncanonical multicast octet", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"multicastGroup":"239.0.0.01"}` + end, wantError: "multicastGroup"},
+		{name: "reject zero port", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"port":0}` + end, wantError: "conntrackSync.port"},
+		{name: "reject port above 65535", resource: resource, object: gateway + sharedPolicy + `,"conntrackSync":{"enabled":true,"port":65536}` + end, wantError: "conntrackSync.port"},
+		{name: "reject non-SNAT with synchronization", resource: resource, object: gateway + `,"externalVIPs":["192.0.2.20"],"policies":[{"subnets":["source"]},{"subnets":["other"],"snat":true}]` + enabled + end, wantError: "conntrackSync requires SNAT policies"},
+		{name: "reject missing VIP with synchronization", resource: resource, object: gateway + `,"policies":[{"subnets":["source"],"snat":true}]` + enabled + end, wantError: "conntrackSync requires one explicit external VIP"},
+		{name: "reject external VIP without synchronization", resource: resource, object: gateway + `,"externalVIPs":["192.0.2.20"],"policies":[{"subnets":["source"],"snat":true}]` + end, wantError: "externalVIPs requires conntrackSync"},
+		{name: "reject selectors with synchronization", resource: resource, object: gateway + `,"selectors":[{"podSelector":{"matchLabels":{"app":"example"}}}]` + enabled + end, wantError: "conntrackSync does not support selectors"},
+		{name: "allow EVPN with synchronization", resource: resource, object: gateway + sharedPolicy + `,"evpnConf":"evpn"` + enabled + end},
+		{name: "reject missing BGP", resource: resource, object: `{"spec":{"externalSubnet":"external","replicas":2` + sharedPolicy + enabled + end, wantError: "conntrackSync requires BGP"},
+		{name: "reject one replica with synchronization", resource: resource, object: `{"spec":{"externalSubnet":"external","replicas":1,"bgpConf":"router"` + sharedPolicy + enabled + end, wantError: "conntrackSync requires at least two replicas"},
+		{name: "reject default route with synchronization", resource: resource, object: gateway + `,"externalVIPs":["192.0.2.20"],"policies":[{"ipBlocks":["::/0"],"snat":true}]` + enabled + end, wantError: "spec.policies"},
+		{name: "allow host addresses and CIDRs with synchronization", resource: resource, object: gateway + `,"externalVIPs":["192.0.2.20","2001:db8::20"],"policies":[{"ipBlocks":["192.0.2.10","2001:db8::/64"],"snat":true}]` + enabled + end},
+		{name: "allow default route and SNAT with omitted switch", resource: resource, object: gateway + `,"policies":[{"ipBlocks":["0.0.0.0/0"],"snat":true}],"conntrackSync":{}` + end},
+		{name: "allow legacy default route with no sync config", resource: resource, object: gateway + `,"policies":[{"ipBlocks":["0.0.0.0/0"]}]` + end},
+	})
+}
+
 func TestGeneratedQoSPolicyValidation(t *testing.T) {
 	runCRDValidationTests(t, []crdValidationTest{
 		{name: "decimal rates", resource: "qos-policies", object: `{"spec":{"bindingType":"EIP","bandwidthLimitRules":[{"name":"rule","rateMax":"0.5","burstMax":"0.05","direction":"ingress"}]}}`},

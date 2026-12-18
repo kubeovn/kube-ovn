@@ -309,7 +309,7 @@ index e8bb217be..5d3e8052d 100644
      }
      build_mcast_flood_lswitch(od, lsi->lflows, &lsi->actions, NULL);
  }
-@@ -21881,6 +22059,9 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
+@@ -21881,5 +22059,8 @@ lflow_reset_northd_refs(struct lflow_input *lflow_input)
 
      HMAP_FOR_EACH (od, key_node, &lflow_input->ls_datapaths->datapaths) {
          lflow_ref_clear(od->datapath_lflows);
@@ -317,8 +317,7 @@ index e8bb217be..5d3e8052d 100644
 +            lflow_ref_clear(od->vip_request_lflows);
 +        }
      }
-
-     struct group_ecmp_datapath *route_node;
+ }
 @@ -21942,6 +22123,47 @@ lflow_handle_northd_lr_changes(struct ovsdb_idl_txn *ovnsb_txn,
      return handled;
  }
