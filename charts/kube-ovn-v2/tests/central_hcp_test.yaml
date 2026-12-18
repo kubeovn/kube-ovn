@@ -11,6 +11,27 @@ templates:
   - ovs-ovn/ovs-ovn-dpdk-daemonset.yaml
   - hooks/upgrade-ovs-ovn.yaml
 tests:
+  - it: renders the fixed default TLS settings
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - 10.0.0.1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-max-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519MLKEM768
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TLS_CURVE_PREFERENCES
+            value: X25519MLKEM768
+
   - it: renders ovn-central as a PVC-backed StatefulSet in the HCP namespace
     template: central/central-deployment.yaml
     set:
@@ -101,6 +122,22 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+
+  - it: renders TLS key exchange groups in preference order
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - 10.0.0.1
+      networking.tlsCurvePreferences:
+        - X25519
+        - X25519MLKEM768
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519,X25519MLKEM768
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519
 
   - it: preserves user node affinity for HCP ovn-central
     template: central/central-deployment.yaml

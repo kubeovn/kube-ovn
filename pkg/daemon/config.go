@@ -97,9 +97,10 @@ type Configuration struct {
 	GatewayNetfilterDetectTimeout time.Duration
 
 	// TLS configuration for secure serving
-	TLSMinVersion   string
-	TLSMaxVersion   string
-	TLSCipherSuites []string
+	TLSMinVersion       string
+	TLSMaxVersion       string
+	TLSCipherSuites     []string
+	TLSCurvePreferences []string
 
 	// NodeNetworks stores the mapping of network name to encap IP from node annotation
 	NodeNetworks      map[string]string
@@ -158,6 +159,7 @@ func ParseFlags() *Configuration {
 		argTLSMinVersion           = pflag.String("tls-min-version", "", "The minimum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
 		argTLSMaxVersion           = pflag.String("tls-max-version", "", "The maximum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
 		argTLSCipherSuites         = pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suite names to use for secure serving (e.g., 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384'). Names must match Go's crypto/tls package. See Go documentation for available suites. If not set, defaults are used. Users are responsible for selecting secure cipher suites.")
+		argTLSCurvePreferences     = pflag.StringSlice("tls-curve-preferences", nil, "Comma-separated list of TLS key exchange group names to use for secure serving (e.g., 'X25519MLKEM768'). If not set, defaults are used.")
 		argNonPrimaryCNI           = pflag.Bool("non-primary-cni-mode", false, "Use Kube-OVN in non primary cni mode. When true, skip setting NetworkUnavailable node condition")
 		argEnableTunnelNotrack     = pflag.Bool("enable-tunnel-notrack", true, "Enable NOTRACK for overlay tunnel traffic to avoid connection tracking overhead. Note: Must be set to false in intermediate NAT scenarios (e.g. VPC NAT Gateway) where overlay tunnel traffic requires conntrack.")
 		argEnableACLSampling       = pflag.Bool("enable-acl-sampling", false, "Enable experimental local ACL sample delivery")
@@ -239,6 +241,7 @@ func ParseFlags() *Configuration {
 		TLSMinVersion:             *argTLSMinVersion,
 		TLSMaxVersion:             *argTLSMaxVersion,
 		TLSCipherSuites:           *argTLSCipherSuites,
+		TLSCurvePreferences:       *argTLSCurvePreferences,
 		EnableNonPrimaryCNI:       *argNonPrimaryCNI,
 		EnableTunnelNotrack:       *argEnableTunnelNotrack,
 		ACLSampling: aclsampling.NodeConfig{

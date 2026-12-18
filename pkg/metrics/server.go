@@ -67,22 +67,30 @@ func CipherSuitesFromNames(suites []string) ([]uint16, error) {
 	return cipherSuites, nil
 }
 
+func CurveIDFromName(name string) (tls.CurveID, error) {
+	return util.CurveIDFromName(name)
+}
+
+func CurvePreferencesFromNames(names []string) ([]tls.CurveID, error) {
+	return util.CurvePreferencesFromNames(names)
+}
+
 // Run creates a listener on addr and starts serving metrics.
 // The listener is created synchronously before this function blocks on
 // serving, so callers can rely on the bind completing before Run returns
 // an error or starts serving.
-func Run(ctx context.Context, config *rest.Config, addr string, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites []string) error {
+func Run(ctx context.Context, config *rest.Config, addr string, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) error {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
-	return ServeWithListener(ctx, config, listener, secureServing, withPprof, tlsMinVersion, tlsMaxVersion, tlsCipherSuites)
+	return ServeWithListener(ctx, config, listener, secureServing, withPprof, tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences)
 }
 
 // ServeWithListener starts a metrics server using a pre-created listener.
 // This avoids the race condition where the listener creation and address
 // transfer happen concurrently, causing bind failures.
-func ServeWithListener(ctx context.Context, config *rest.Config, listener net.Listener, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites []string) error {
+func ServeWithListener(ctx context.Context, config *rest.Config, listener net.Listener, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) error {
 	if config == nil {
 		config = ctrl.GetConfigOrDie()
 	}
@@ -154,11 +162,16 @@ func ServeWithListener(ctx context.Context, config *rest.Config, listener net.Li
 		if maxVersion != 0 && minVersion > maxVersion {
 			return fmt.Errorf("tls: MinVersion (%s) must be less than or equal to MaxVersion (%s)", tlsMinVersion, tlsMaxVersion)
 		}
+		curvePreferences, err := CurvePreferencesFromNames(tlsCurvePreferences)
+		if err != nil {
+			return fmt.Errorf("failed to parse TLS curve preferences: %w", err)
+		}
 		// #nosec G402
 		tlsConfig := &tls.Config{
-			MinVersion:   minVersion,
-			MaxVersion:   maxVersion,
-			CipherSuites: cipherSuites,
+			MinVersion:       minVersion,
+			MaxVersion:       maxVersion,
+			CipherSuites:     cipherSuites,
+			CurvePreferences: curvePreferences,
 		}
 		getConfigForClient, err := tlsGetConfigForClient(tlsConfig)
 		if err != nil {

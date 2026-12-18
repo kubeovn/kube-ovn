@@ -2781,22 +2781,33 @@ false
 			<td>Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.</td>
 		</tr>
 		<tr>
+			<td>networking.tlsCurvePreferences</td>
+			<td>list</td>
+			<td><pre lang="json">
+[
+	"X25519MLKEM768"
+]
+</pre>
+</td>
+			<td>TLS key exchange group names. Set this to a single value to require one group, for example X25519MLKEM768.</td>
+		</tr>
+		<tr>
 			<td>networking.tlsMaxVersion</td>
 			<td>string</td>
 			<td><pre lang="json">
-""
+"TLS13"
 </pre>
 </td>
-			<td>Maximum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.</td>
+			<td>Maximum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13.</td>
 		</tr>
 		<tr>
 			<td>networking.tlsMinVersion</td>
 			<td>string</td>
 			<td><pre lang="json">
-""
+"TLS13"
 </pre>
 </td>
-			<td>Minimum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.</td>
+			<td>Minimum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13.</td>
 		</tr>
 		<tr>
 			<td>networking.tunnelType</td>

@@ -194,7 +194,7 @@ spec:
           - --enable-nm-helper={{ .Values.func.ENABLE_NM_HELPER }}
           - --enable-recompute={{ .Values.func.ENABLE_RECOMPUTE }}
           - --secure-serving={{- .Values.func.SECURE_SERVING }}
-          {{- if or .Values.networking.TLS_MIN_VERSION .Values.networking.TLS_MAX_VERSION .Values.networking.TLS_CIPHER_SUITES }}
+          {{- if or .Values.networking.TLS_MIN_VERSION .Values.networking.TLS_MAX_VERSION .Values.networking.TLS_CIPHER_SUITES .Values.networking.TLS_CURVE_PREFERENCES }}
           {{- include "kubeovn.componentTLSArgs" . | nindent 10 }}
           {{- end }}
           - --set-geneve-tx-off={{- .Values.func.SET_GENEVE_TX_OFF }}
@@ -225,6 +225,8 @@ spec:
         env:
           - name: ENABLE_SSL
             value: "{{ .Values.networking.ENABLE_SSL }}"
+          - name: TLS_CURVE_PREFERENCES
+            value: "{{ join "," .Values.networking.TLS_CURVE_PREFERENCES }}"
           - name: POD_IP
             valueFrom:
               fieldRef:

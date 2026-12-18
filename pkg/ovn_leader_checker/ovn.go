@@ -273,7 +273,12 @@ func stealLock() {
 		"ovn_northd",
 	}
 	if os.Getenv(util.EnvSSLEnabled) == "true" {
-		args = slices.Insert(args, 0, ovs.CmdSSLArgs()...)
+		sslArgs, err := ovs.CmdSSLArgs()
+		if err != nil {
+			klog.Errorf("failed to configure OVN DB client TLS: %v", err)
+			return
+		}
+		args = slices.Insert(args, 0, sslArgs...)
 	}
 
 	output, err := exec.Command("ovsdb-client", args...).CombinedOutput() // #nosec G204 G702
