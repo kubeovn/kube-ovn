@@ -634,10 +634,15 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	ginkgo.By("Getting birth time of db file " + dbFileHost + " after database recovery")
 	newBirth, _ := getFileInfo(node, dbFileHost)
 	framework.Logf("birth time of db file %s on node %s after database recovery: %s", dbFileHost, nodeName, newBirth)
-	if recoveryMode == dbRecoveryRebuild {
+	switch recoveryMode {
+	case dbRecoveryRebuild:
 		framework.ExpectNotEqual(newBirth, birth, "birth time of db file %q on node %s should change after automatic recovery", dbFileHost, nodeName)
-	} else {
-		framework.ExpectEqual(newBirth, birth, "preserving or restoring the original database should keep its birth time")
+	case dbRecoveryBlocked:
+		framework.ExpectEqual(newBirth, birth, "restoring the original database should keep its birth time")
+	case dbRecoveryPreserve:
+		// A preserved member can still atomically replace its database file
+		// when ovsdb-server installs a Raft snapshot or compacts the log. File
+		// birth time therefore does not identify Kube-OVN's recovery path.
 	}
 	if recoveryPending {
 		ginkgo.By("Removing temporary recovery backups after successful automatic recovery")
