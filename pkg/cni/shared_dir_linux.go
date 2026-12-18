@@ -63,13 +63,8 @@ func removeShortSharedDirAt(sharedDir, socketConsumption string) (err error) {
 		return nil
 	}
 	if socketConsumption == util.ConsumptionKubevirt {
-		files, err := os.ReadDir(sharedDir)
-		if err != nil {
-			return fmt.Errorf("read file from dpdk share dir error: %w", err)
-		}
-		if len(files) != 0 {
-			return nil
-		}
+		// KubeVirt attachments share a fixed volume path and own its lifecycle.
+		return nil
 	}
 	foundMount, err := mountinfo.Mounted(sharedDir)
 	if errors.Is(err, fs.ErrNotExist) {

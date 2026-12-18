@@ -51,3 +51,11 @@ func TestCreateShortSharedDirConcurrentKubeVirtCreation(t *testing.T) {
 	}
 	require.Equal(t, 1, createdCount)
 }
+
+func TestRemoveShortSharedDirPreservesKubeVirtDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "short-driver")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	require.NoError(t, removeShortSharedDirAt(dir, "kubevirt"))
+	_, err := os.Stat(dir)
+	require.NoError(t, err)
+}

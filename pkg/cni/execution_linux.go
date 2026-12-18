@@ -160,29 +160,33 @@ func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicNam
 }
 
 func (csh executionHandler) lookupInterface(ctx context.Context, name, containerID, interfaceUUID string) (*vswitch.Interface, error) {
-	var iface *vswitch.Interface
+	var interfaces []vswitch.Interface
 	var err error
 	if csh.interfaceLookup != nil {
+		var iface *vswitch.Interface
 		iface, err = csh.interfaceLookup(ctx, name)
+		if iface != nil {
+			interfaces = []vswitch.Interface{*iface}
+		}
 	} else {
 		if csh.ovsClient == nil {
 			return nil, errors.New("CNI OVS client is not configured")
 		}
-		iface, err = csh.ovsClient.CNIInterfaceContext(ctx, name)
+		interfaces, err = csh.ovsClient.CNIInterfacesContext(ctx, name)
 	}
-	if err != nil || iface == nil {
-		return iface, err
+	if err != nil {
+		return nil, err
 	}
-	if interfaceUUID != "" && iface.UUID != interfaceUUID {
-		return nil, nil
+	for i := range interfaces {
+		if interfaceUUID != "" && interfaces[i].UUID != interfaceUUID {
+			continue
+		}
+		if containerID != "" && interfaces[i].ExternalIDs["container_id"] != containerID {
+			continue
+		}
+		return &interfaces[i], nil
 	}
-	if containerID == "" {
-		return iface, nil
-	}
-	if iface.ExternalIDs["container_id"] != containerID {
-		return nil, nil
-	}
-	return iface, nil
+	return nil, nil
 }
 
 func (csh executionHandler) waitCNIInterfaceInstalledByPolling(ctx context.Context, name, containerID, interfaceUUID string) error {
