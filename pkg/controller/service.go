@@ -129,6 +129,27 @@ func (c *Controller) enqueueDeleteService(obj any) {
 	}
 }
 
+// serviceLBAnnotationsChanged reports whether any annotation that drives the OVN load balancer
+// reconcile differs between two versions of a Service.
+func serviceLBAnnotationsChanged(oldSvc, newSvc *v1.Service) bool {
+	for _, key := range []string{
+		util.VpcAnnotation,
+		util.LogicalRouterAnnotation,
+		util.LogicalSwitchAnnotation,
+		util.SwitchLBRuleVipsAnnotation,
+		util.RouterLBRuleVipsAnnotation,
+		util.VpcNatGatewayAnnotation,
+		util.EipAnnotation,
+		v1.AnnotationTopologyMode,
+		v1.DeprecatedAnnotationTopologyAwareHints,
+	} {
+		if oldSvc.Annotations[key] != newSvc.Annotations[key] {
+			return true
+		}
+	}
+	return serviceHealthCheckOptionsChanged(oldSvc, newSvc)
+}
+
 func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	oldSvc := oldObj.(*v1.Service)
 	newSvc := newObj.(*v1.Service)
@@ -165,16 +186,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	// and its rules would be neither created nor released.
 	if newSvc.Spec.Type != v1.ServiceTypeLoadBalancer &&
 		oldSvc.DeletionTimestamp.Equal(newSvc.DeletionTimestamp) &&
-		oldSvc.Annotations[util.VpcAnnotation] == newSvc.Annotations[util.VpcAnnotation] &&
-		oldSvc.Annotations[util.LogicalRouterAnnotation] == newSvc.Annotations[util.LogicalRouterAnnotation] &&
-		oldSvc.Annotations[util.LogicalSwitchAnnotation] == newSvc.Annotations[util.LogicalSwitchAnnotation] &&
-		oldSvc.Annotations[util.SwitchLBRuleVipsAnnotation] == newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] &&
-		oldSvc.Annotations[util.RouterLBRuleVipsAnnotation] == newSvc.Annotations[util.RouterLBRuleVipsAnnotation] &&
-		oldSvc.Annotations[util.VpcNatGatewayAnnotation] == newSvc.Annotations[util.VpcNatGatewayAnnotation] &&
-		oldSvc.Annotations[util.EipAnnotation] == newSvc.Annotations[util.EipAnnotation] &&
-		oldSvc.Annotations[v1.AnnotationTopologyMode] == newSvc.Annotations[v1.AnnotationTopologyMode] &&
-		oldSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] == newSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] &&
-		!serviceHealthCheckOptionsChanged(oldSvc, newSvc) &&
+		!serviceLBAnnotationsChanged(oldSvc, newSvc) &&
 		slices.Equal(oldClusterIps, newClusterIps) &&
 		reflect.DeepEqual(oldSvc.Spec, newSvc.Spec) {
 		return
@@ -211,17 +223,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	c.updateServiceQueue.Add(updateSvc)
 	oldSpec, newSpec := oldSvc.Spec, newSvc.Spec
 	oldSpec.ExternalTrafficPolicy, newSpec.ExternalTrafficPolicy = "", ""
-	endpointReconcile := !reflect.DeepEqual(oldSpec, newSpec) ||
-		oldSvc.Annotations[util.VpcAnnotation] != newSvc.Annotations[util.VpcAnnotation] ||
-		oldSvc.Annotations[util.LogicalRouterAnnotation] != newSvc.Annotations[util.LogicalRouterAnnotation] ||
-		oldSvc.Annotations[util.LogicalSwitchAnnotation] != newSvc.Annotations[util.LogicalSwitchAnnotation] ||
-		oldSvc.Annotations[util.SwitchLBRuleVipsAnnotation] != newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] ||
-		oldSvc.Annotations[util.RouterLBRuleVipsAnnotation] != newSvc.Annotations[util.RouterLBRuleVipsAnnotation] ||
-		oldSvc.Annotations[util.VpcNatGatewayAnnotation] != newSvc.Annotations[util.VpcNatGatewayAnnotation] ||
-		oldSvc.Annotations[util.EipAnnotation] != newSvc.Annotations[util.EipAnnotation] ||
-		oldSvc.Annotations[v1.AnnotationTopologyMode] != newSvc.Annotations[v1.AnnotationTopologyMode] ||
-		oldSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] != newSvc.Annotations[v1.DeprecatedAnnotationTopologyAwareHints] ||
-		serviceHealthCheckOptionsChanged(oldSvc, newSvc)
+	endpointReconcile := !reflect.DeepEqual(oldSpec, newSpec) || serviceLBAnnotationsChanged(oldSvc, newSvc)
 	if endpointReconcile && (serviceUsesScopedLB(oldSvc) || serviceUsesScopedLB(newSvc)) && c.addOrUpdateEndpointSliceQueue != nil {
 		c.enqueueEndpointSliceService(cache.MetaObjectToName(newSvc).String(), oldSvc, newSvc)
 	}
