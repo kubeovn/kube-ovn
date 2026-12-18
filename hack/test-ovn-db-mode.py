@@ -106,6 +106,24 @@ class DatabaseModeTest(unittest.TestCase):
             commands,
         )
 
+    def test_ic_database_startup_uses_all_tls_options(self):
+        result, commands, _ = self.run_start(
+            "192.0.2.2,192.0.2.3", ssl=True, component="nb", pod_ip="192.0.2.1",
+            previous_socket_ready=True, ic=True,
+            extra_env={
+                "TLS_MIN_VERSION": "TLS12",
+                "TLS_MAX_VERSION": "TLS13",
+                "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_AES_128_GCM_SHA256",
+                "TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768",
+            },
+        )
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertIn("--ovn-ic-nb-db-ssl-protocols=TLSv1.2,TLSv1.3", commands)
+        self.assertIn("--ovn-ic-sb-db-ssl-protocols=TLSv1.2,TLSv1.3", commands)
+        self.assertIn("--ovn-ic-nb-db-ssl-ciphers=ECDHE-RSA-AES128-GCM-SHA256", commands)
+        self.assertIn("--ovn-ic-sb-db-ssl-ciphersuites=TLS_AES_128_GCM_SHA256", commands)
+        self.assertIn("--ovn-ic-nb-db-ssl-groups=X25519:X25519MLKEM768", commands)
+
     def test_ic_manager_waits_for_the_nb_socket(self):
         for socket_ready in (False, True):
             with self.subTest(socket_ready=socket_ready):

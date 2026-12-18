@@ -17,16 +17,7 @@ ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
 
 function component_ssl_args {
     if [[ "$ENABLE_SSL" == "true" ]]; then
-        printf '%s\n' \
-            "--ovn-ic-nb-db-ssl-key=/var/run/tls/key" \
-            "--ovn-ic-nb-db-ssl-cert=/var/run/tls/cert" \
-            "--ovn-ic-nb-db-ssl-ca-cert=/var/run/tls/cacert" \
-            "--ovn-ic-sb-db-ssl-key=/var/run/tls/key" \
-            "--ovn-ic-sb-db-ssl-cert=/var/run/tls/cert" \
-            "--ovn-ic-sb-db-ssl-ca-cert=/var/run/tls/cacert"
-        if ((${#IC_DB_SSL_GROUP_ARGS[@]} > 0)); then
-            printf '%s\n' "${IC_DB_SSL_GROUP_ARGS[@]}"
-        fi
+        ovn_ic_db_ssl_args /var/run/tls
     fi
 }
 

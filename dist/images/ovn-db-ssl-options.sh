@@ -188,3 +188,38 @@ function ovn_db_ssl_args {
     echo "$curve_args"
   fi
 }
+
+function ovn_ic_db_ssl_args {
+  local tls_dir=${1:-/var/run/tls}
+  local protocols
+  protocols=$(ovn_db_ssl_protocols) || return 1
+  local cipher_args
+  cipher_args=$(ovn_db_cipher_suite_args) || return 1
+  local groups
+  groups=$(ovn_db_ssl_groups) || return 1
+
+  printf "%s\n" \
+    "--ovn-ic-nb-db-ssl-key=${tls_dir}/key" \
+    "--ovn-ic-nb-db-ssl-cert=${tls_dir}/cert" \
+    "--ovn-ic-nb-db-ssl-ca-cert=${tls_dir}/cacert" \
+    "--ovn-ic-sb-db-ssl-key=${tls_dir}/key" \
+    "--ovn-ic-sb-db-ssl-cert=${tls_dir}/cert" \
+    "--ovn-ic-sb-db-ssl-ca-cert=${tls_dir}/cacert"
+
+  if [[ -n "$protocols" ]]; then
+    echo "--ovn-ic-nb-db-ssl-protocols=$protocols"
+    echo "--ovn-ic-sb-db-ssl-protocols=$protocols"
+  fi
+  if [[ -n "$cipher_args" ]]; then
+    while IFS= read -r arg; do
+      case "$arg" in
+        --ovn-nb-db-*) echo "--ovn-ic-nb-db-${arg#--ovn-nb-db-}" ;;
+        --ovn-sb-db-*) echo "--ovn-ic-sb-db-${arg#--ovn-sb-db-}" ;;
+      esac
+    done <<< "$cipher_args"
+  fi
+  if [[ -n "$groups" ]]; then
+    echo "--ovn-ic-nb-db-ssl-groups=$groups"
+    echo "--ovn-ic-sb-db-ssl-groups=$groups"
+  fi
+}

@@ -7,14 +7,14 @@ ENABLE_OVN_LEADER_CHECK=${ENABLE_OVN_LEADER_CHECK:-true}
 
 . /kube-ovn/ovn-db-ssl-options.sh
 
-IC_DB_SSL_GROUP_ARGS=()
+IC_DB_SSL_ARGS=()
 SSL_OPTIONS=()
 if [[ "${ENABLE_SSL:-false}" != "false" ]]; then
+    ic_ssl_args=$(ovn_ic_db_ssl_args /var/run/tls) || exit 1
+    readarray -t IC_DB_SSL_ARGS <<< "$ic_ssl_args"
     ssl_groups=$(ovn_db_ssl_groups) || exit 1
     SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
     if [[ -n "$ssl_groups" ]]; then
-        IC_DB_SSL_GROUP_ARGS+=(--ovn-ic-nb-db-ssl-groups="$ssl_groups")
-        IC_DB_SSL_GROUP_ARGS+=(--ovn-ic-sb-db-ssl-groups="$ssl_groups")
         SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
     fi
 fi
@@ -339,7 +339,7 @@ else
         --db-ic-nb-cluster-local-addr="[${LOCAL_IP}]" \
         --ovn-ic-nb-db="$(gen_conn_str 6647)" \
         --ovn-ic-sb-db="$(gen_conn_str 6648)" \
-        "${IC_DB_SSL_GROUP_ARGS[@]}" \
+        "${IC_DB_SSL_ARGS[@]}" \
         --db-ic-nb-addr=[$DB_ADDR] \
         --db-ic-sb-addr=[$DB_ADDR] \
         start_ic_ovsdb
@@ -378,7 +378,7 @@ else
         --db-ic-sb-cluster-remote-addr="[${ic_sb_leader_addr}]" \
         --ovn-ic-nb-db="$(gen_conn_str 6647)" \
         --ovn-ic-sb-db="$(gen_conn_str 6648)" \
-        "${IC_DB_SSL_GROUP_ARGS[@]}" \
+        "${IC_DB_SSL_ARGS[@]}" \
         --db-ic-nb-addr=[$DB_ADDR] \
         --db-ic-sb-addr=[$DB_ADDR] \
         start_ic_ovsdb
