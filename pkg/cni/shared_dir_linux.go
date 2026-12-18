@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -17,6 +18,20 @@ import (
 func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
 	mask := syscall.Umask(0)
 	defer syscall.Umask(mask)
+	parent := filepath.Dir(newSharedDir)
+	if err = os.MkdirAll(parent, 0o777); err != nil {
+		return false, fmt.Errorf("createShortSharedDir: failed to create parent dir (%s): %w", parent, err)
+	}
+	lock, err := os.OpenFile(filepath.Join(parent, ".short-shared-dir.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("createShortSharedDir: failed to open lock: %w", err)
+	}
+	defer lock.Close()
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return false, fmt.Errorf("createShortSharedDir: failed to lock: %w", err)
+	}
+	defer func() { _ = unix.Flock(int(lock.Fd()), unix.LOCK_UN) }()
+
 	if _, err = os.Stat(newSharedDir); err != nil {
 		if os.IsNotExist(err) {
 			err = os.MkdirAll(newSharedDir, 0o777)

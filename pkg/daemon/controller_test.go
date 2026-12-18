@@ -134,7 +134,7 @@ func TestWatchCNIInterfaceStopsWhenOVNInstallationIsRemoved(t *testing.T) {
 	}}}
 	controller := &Controller{vswitchTables: provider}
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), "host-eth0", "")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), "host-eth0", "", "")
 	require.NoError(t, err)
 	defer stop()
 	controller.notifyCNIInterfaceRemoved("host-eth0")
@@ -148,7 +148,7 @@ func TestWatchCNIInterfaceStopsWhenOVNInstallationIsRemoved(t *testing.T) {
 func TestWatchCNIInterfaceStopsImmediatelyWhenNotInstalled(t *testing.T) {
 	controller := &Controller{vswitchTables: cniEventProvider{}}
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), "host-eth0", "")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), "host-eth0", "", "")
 	require.NoError(t, err)
 	defer stop()
 	select {
@@ -235,7 +235,7 @@ func TestMonitorCNIInterfacesForwardsRemovalUpdates(t *testing.T) {
 	controller.monitorCNIInterfaces()
 	require.NotNil(t, provider.cache.handler)
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), installed.Name, "")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), installed.Name, "", installed.UUID)
 	require.NoError(t, err)
 	defer stop()
 	provider.interfaces = nil
@@ -252,7 +252,7 @@ func TestCNIInterfaceStateMatchesLegacyRowForContainerRequest(t *testing.T) {
 		Name:        "host-eth0",
 		ExternalIDs: map[string]string{"ovn-installed": "true"},
 	}}}}
-	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "new-container", true)
+	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "new-container", "", true)
 	require.NoError(t, err)
 	require.True(t, installed)
 }
@@ -262,7 +262,7 @@ func TestCNIInterfaceStateDoesNotTreatInstalledRetryAsNewInterface(t *testing.T)
 		{UUID: "old", Name: "host-eth0", ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"}},
 		{UUID: "new", Name: "host-eth0", ExternalIDs: map[string]string{"container_id": "container"}},
 	}}}
-	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "container", false)
+	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "container", "", false)
 	require.NoError(t, err)
 	require.False(t, installed)
 }
@@ -278,7 +278,7 @@ func TestMonitorCNIInterfacesIgnoresStaleRemovalForReplacementUUID(t *testing.T)
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), name, "")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), name, "", "replacement")
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
@@ -307,7 +307,7 @@ func TestMonitorCNIInterfacesIgnoresStaleRemovalForUninstalledReplacement(t *tes
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "new-container")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "new-container", "replacement")
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
@@ -328,7 +328,7 @@ func TestMonitorCNIInterfacesKeepsCacheLagWaitAfterStaleDelete(t *testing.T) {
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "", "")
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
@@ -353,7 +353,7 @@ func TestMonitorCNIInterfacesKeepsNewContainerWaitOnOldContainerDelete(t *testin
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "new-container")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "new-container", "")
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
@@ -378,7 +378,7 @@ func TestMonitorCNIInterfacesKeepsRetryWaitOnSameContainerOldUUIDDelete(t *testi
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "container")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "container", "new-interface")
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
@@ -400,18 +400,19 @@ func TestMonitorCNIInterfacesKeepsRetryWaitOnSameContainerOldUUIDInstall(t *test
 		Name:        name,
 		ExternalIDs: map[string]string{"container_id": "container"},
 	}
-	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{replacement}}
-	controller := &Controller{vswitchTables: provider}
-	controller.monitorCNIInterfaces()
-
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "container")
-	require.NoError(t, err)
-	defer stop()
-	provider.cache.handler.OnAdd(vswitch.InterfaceTable, &vswitch.Interface{
+	oldInterface := vswitch.Interface{
 		UUID:        "old-interface",
 		Name:        name,
 		ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"},
-	})
+	}
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{oldInterface, replacement}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "container", "new-interface")
+	require.NoError(t, err)
+	defer stop()
+	provider.cache.handler.OnAdd(vswitch.InterfaceTable, &oldInterface)
 	select {
 	case <-installed:
 		t.Fatal("stale install event for an earlier UUID woke the replacement retry")
@@ -419,7 +420,7 @@ func TestMonitorCNIInterfacesKeepsRetryWaitOnSameContainerOldUUIDInstall(t *test
 	}
 
 	replacement.ExternalIDs["ovn-installed"] = "true"
-	provider.interfaces = []vswitch.Interface{replacement}
+	provider.interfaces = []vswitch.Interface{oldInterface, replacement}
 	provider.cache.handler.OnAdd(vswitch.InterfaceTable, &replacement)
 	select {
 	case <-installed:
@@ -438,7 +439,7 @@ func TestMonitorCNIInterfacesStillNotifiesOldContainerRemovalWithReplacement(t *
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), name, "old-container")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), name, "old-container", "")
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
@@ -463,7 +464,7 @@ func TestMonitorCNIInterfacesReconcilesRemovalAfterCacheRepopulation(t *testing.
 	controller.monitorCNIInterfaces()
 	require.NotNil(t, provider.cache.handler)
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), installed.Name, "")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), installed.Name, "", "")
 	require.NoError(t, err)
 	defer stop()
 
@@ -487,7 +488,7 @@ func TestMonitorCNIInterfacesReconcilesStateRemovalAfterCacheRepopulation(t *tes
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "", "")
 	require.NoError(t, err)
 	defer stop()
 
@@ -506,7 +507,7 @@ func TestMonitorCNIInterfacesDoesNotTreatCacheLagAsRemoval(t *testing.T) {
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0", "")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0", "", "")
 	require.NoError(t, err)
 	defer stop()
 	controller.reconcileCNIInterfaceWatchers()
@@ -521,7 +522,7 @@ func TestReconcileCNIInterfaceWatchersRejectsStaleSnapshot(t *testing.T) {
 	name := "host-eth0"
 	provider := &blockingInterfaceProvider{interfaces: []vswitch.Interface{{Name: name}}}
 	controller := &Controller{vswitchTables: provider}
-	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "", "")
 	require.NoError(t, err)
 	defer stop()
 
@@ -534,7 +535,7 @@ func TestReconcileCNIInterfaceWatchersRejectsStaleSnapshot(t *testing.T) {
 		close(done)
 	}()
 	<-provider.filterStarted
-	controller.markCNIInterfacePresent(name, "")
+	controller.markCNIInterfacePresent(name, interfaceWatchTarget{})
 	close(provider.filterRelease)
 	<-done
 
@@ -554,7 +555,7 @@ func TestWatchCNIInterfaceStatePropagatesRequestCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := controller.watchCNIInterfaceState(ctx, "host-eth0", "")
+		_, _, err := controller.watchCNIInterfaceState(ctx, "host-eth0", "", "")
 		done <- err
 	}()
 

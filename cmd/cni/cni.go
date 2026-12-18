@@ -86,8 +86,8 @@ func cmdAdd(args *skel.CmdArgs) error {
 	executor := cniexec.NewExecutorWithHooks(cniexec.ExecutorConfig{
 		EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict,
 	}, cniexec.ExecutorHooks{
-		WaitCNIInterfaceInstalled: client.WaitInterfaceInstalledForContainer,
-		WatchCNIInterface:         client.WatchInterfaceForContainer,
+		WaitCNIInterfaceInstalled: client.WaitInterfaceInstalledForExecution,
+		WatchCNIInterface:         client.WatchInterfaceForExecution,
 	})
 	watchCtx, cancelWatch := context.WithCancelCause(context.Background())
 	watchErrCh := make(chan error, 1)

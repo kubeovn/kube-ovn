@@ -3,6 +3,7 @@ package cni
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,4 +26,28 @@ func TestCreateShortSharedDirReportsWhetherItCreatedKubeVirtDirectory(t *testing
 	created, err = createShortSharedDirAt(dir, filepath.Join(t.TempDir(), "origin"), "kubevirt")
 	require.NoError(t, err)
 	require.False(t, created)
+}
+
+func TestCreateShortSharedDirConcurrentKubeVirtCreation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "short-driver")
+	origin := filepath.Join(t.TempDir(), "origin")
+	results := make(chan bool, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			created, err := createShortSharedDirAt(dir, origin, "kubevirt")
+			require.NoError(t, err)
+			results <- created
+		})
+	}
+	wg.Wait()
+	close(results)
+
+	createdCount := 0
+	for created := range results {
+		if created {
+			createdCount++
+		}
+	}
+	require.Equal(t, 1, createdCount)
 }

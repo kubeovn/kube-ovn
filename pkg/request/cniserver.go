@@ -34,6 +34,7 @@ type PodWatchRequest struct {
 type InterfaceWatchRequest struct {
 	InterfaceName string `json:"interface_name"`
 	ContainerID   string `json:"container_id,omitempty"`
+	InterfaceUUID string `json:"interface_uuid,omitempty"`
 }
 
 // Route represents a requested route
@@ -132,6 +133,7 @@ type CNIExecutionResult struct {
 	HostNicName           string  `json:"host_nic_name,omitempty"`
 	ContainerNicName      string  `json:"container_nic_name,omitempty"`
 	ShortSharedDirCreated bool    `json:"short_shared_dir_created,omitempty"`
+	InterfaceUUID         string  `json:"interface_uuid,omitempty"`
 }
 
 // CniResponse is the cniserver response format
@@ -240,7 +242,11 @@ func (csc CniServerClient) WatchInterface(ctx context.Context, interfaceName str
 }
 
 func (csc CniServerClient) WatchInterfaceForContainer(ctx context.Context, interfaceName, containerID string) error {
-	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID})
+	return csc.WatchInterfaceForExecution(ctx, interfaceName, containerID, "")
+}
+
+func (csc CniServerClient) WatchInterfaceForExecution(ctx context.Context, interfaceName, containerID, interfaceUUID string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID, InterfaceUUID: interfaceUUID})
 	if err != nil {
 		return err
 	}
@@ -274,7 +280,11 @@ func (csc CniServerClient) WaitInterfaceInstalled(ctx context.Context, interface
 }
 
 func (csc CniServerClient) WaitInterfaceInstalledForContainer(ctx context.Context, interfaceName, containerID string) error {
-	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID})
+	return csc.WaitInterfaceInstalledForExecution(ctx, interfaceName, containerID, "")
+}
+
+func (csc CniServerClient) WaitInterfaceInstalledForExecution(ctx context.Context, interfaceName, containerID, interfaceUUID string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID, InterfaceUUID: interfaceUUID})
 	if err != nil {
 		return err
 	}

@@ -462,6 +462,54 @@ func TestHandleCommitWaitsForInterfaceCacheLag(t *testing.T) {
 	require.Greater(t, provider.calls, 1)
 }
 
+func TestHandleCommitRechecksPodAfterInterfaceWait(t *testing.T) {
+	oldPod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("old")}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(oldPod))
+	handler := cniEventTestHandlerWithPodIndexer(t, indexer, nil, &cniEventRecorder{})
+	provider := &blockingInterfaceProvider{
+		interfaces: []vswitch.Interface{{
+			UUID:        "interface",
+			Name:        "host-selected",
+			ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"},
+		}},
+		filterStarted: make(chan struct{}),
+		filterRelease: make(chan struct{}),
+	}
+	handler.Controller.vswitchTables = provider
+
+	body, err := json.Marshal(request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      oldPod.Name,
+			PodNamespace: oldPod.Namespace,
+			PodUID:       string(oldPod.UID),
+			ContainerID:  "container",
+			Provider:     util.OvnProvider,
+			NicType:      util.VethType,
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "host-selected", InterfaceUUID: "interface"},
+	})
+	require.NoError(t, err)
+	httpRequest := httptest.NewRequest(http.MethodPost, "/api/v1/commit", bytes.NewReader(body))
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		createHandler(handler).ServeHTTP(response, httpRequest)
+		close(done)
+	}()
+
+	<-provider.filterStarted
+	require.NoError(t, indexer.Update(&v1.Pod{Name: oldPod.Name, Namespace: oldPod.Namespace, UID: "new"}))
+	close(provider.filterRelease)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("commit did not return after interface wait")
+	}
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+}
+
 func TestHandleCommitPrefersKubeVirtLauncherPodOverVMName(t *testing.T) {
 	launcher := &v1.Pod{Name: "virt-launcher-vm", Namespace: "ns", UID: types.UID("launcher-uid")}
 	vm := &v1.Pod{Name: "vm", Namespace: "ns", UID: types.UID("vm-uid")}
