@@ -743,13 +743,13 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 	if stop != nil {
 		defer stop()
 	}
-	if err := cniWatchFailure(ctx); err != nil {
+	if err = cniWatchFailure(ctx); err != nil {
 		klog.Error(err)
 		return nil, err
 	}
 
 	if localnetSubnet != "" {
-		if err := csh.waitForLocalnetPatchPort(ctx, localnetSubnet); err != nil {
+		if err = csh.waitForLocalnetPatchPort(ctx, localnetSubnet); err != nil {
 			klog.Error(err)
 			return nil, err
 		}
@@ -1178,8 +1178,14 @@ func (csh executionHandler) waitForLocalnetPatchPort(ctx context.Context, subnet
 	klog.Infof("waiting for localnet patch port %s to be ready", patchPort)
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		iface, err := csh.ovsClient.CNIInterface(patchPort)
+		iface, err := csh.lookupInterface(ctx, patchPort)
 		if err != nil {
+			if watchErr := cniWatchFailure(ctx); watchErr != nil {
+				return watchErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return fmt.Errorf("read localnet patch port %s: %w", patchPort, err)
 		}
 		if iface != nil {

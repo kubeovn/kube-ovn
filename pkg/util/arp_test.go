@@ -227,6 +227,18 @@ func TestDetectIPConflictWithCanceledContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestDetectIPConflictPreservesCancellationCause(t *testing.T) {
+	cause := errors.New("OVN port removed")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(cause)
+
+	_, err := ArpDetectIPConflictWithContext(ctx, "", "192.0.2.1", net.HardwareAddr{0x02, 0, 0, 0, 0, 1})
+	require.ErrorIs(t, err, cause)
+
+	err = AnnounceArpAddressWithContext(ctx, "", "192.0.2.1", net.HardwareAddr{0x02, 0, 0, 0, 0, 1}, 1, time.Second)
+	require.ErrorIs(t, err, cause)
+}
+
 func TestAnnounceArpAddressWithCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

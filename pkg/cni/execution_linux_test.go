@@ -215,6 +215,30 @@ func TestWaitCNIInterfaceInstalledCancelsBlockedOVSLookup(t *testing.T) {
 	}
 }
 
+func TestLocalnetWaitPropagatesCancellationIntoOVSLookup(t *testing.T) {
+	started := make(chan struct{})
+	handler := executionHandler{interfaceLookup: func(ctx context.Context, _ string) (*vswitch.Interface, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	cause := errors.New("localnet Pod removed")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- handler.waitForLocalnetPatchPort(ctx, "subnet")
+	}()
+
+	<-started
+	cancel(cause)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, cause)
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not interrupt the localnet OVS lookup")
+	}
+}
+
 func TestWatchCNIInterfaceFallsBackWhenWatcherMissing(t *testing.T) {
 	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(_ context.Context, name string) (*vswitch.Interface, error) {
 		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil

@@ -108,7 +108,7 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 		announceInterval = 2 * time.Second // time between Announcement packets
 	)
 
-	if err := ctx.Err(); err != nil {
+	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
 
@@ -157,7 +157,7 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 	ch := make(chan net.HardwareAddr, 1)
 	wg.Go(func() {
 		for !time.Now().After(deadline) {
-			if err := ctx.Err(); err != nil {
+			if err := contextError(ctx); err != nil {
 				readErr = err
 				return
 			}
@@ -213,7 +213,7 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, contextError(ctx)
 		case <-timer.C:
 		}
 
@@ -223,7 +223,7 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 			return mac, nil
 		default:
 		}
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return nil, err
 		}
 
@@ -244,7 +244,7 @@ func ArpDetectIPConflictWithContext(ctx context.Context, nic, ip string, mac net
 	}()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, contextError(ctx)
 	case <-waitDone:
 	}
 
@@ -271,7 +271,7 @@ func AnnounceArpAddress(nic, ip string, mac net.HardwareAddr, announceNum int, a
 }
 
 func AnnounceArpAddressWithContext(ctx context.Context, nic, ip string, mac net.HardwareAddr, announceNum int, announceInterval time.Duration) error {
-	if err := ctx.Err(); err != nil {
+	if err := contextError(ctx); err != nil {
 		return err
 	}
 	klog.Infof("announce arp address nic %s, ip %s, with mac %v", nic, ip, mac)
@@ -302,7 +302,7 @@ func AnnounceArpAddressWithContext(ctx context.Context, nic, ip string, mac net.
 
 	dstMac := net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	for i := range announceNum {
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 		c := time.NewTimer(announceInterval)
@@ -321,11 +321,18 @@ func AnnounceArpAddressWithContext(ctx context.Context, nic, ip string, mac net.
 			select {
 			case <-ctx.Done():
 				c.Stop()
-				return ctx.Err()
+				return contextError(ctx)
 			case <-c.C:
 			}
 		}
 	}
 
 	return nil
+}
+
+func contextError(ctx context.Context) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
