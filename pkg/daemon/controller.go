@@ -950,7 +950,7 @@ func (c *Controller) watchCNIInterface(ctx context.Context, name, containerID st
 		generation := c.interfaceWatchGeneration
 		c.interfaceWatchMutex.Unlock()
 
-		installed, err := c.isCNIInterfaceInstalled(ctx, name, containerID)
+		installed, err := c.isCNIInterfaceInstalled(ctx, name, containerID, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1009,12 +1009,12 @@ func (c *Controller) watchCNIInterfaceRemoved(ctx context.Context, name, contain
 	return c.watchCNIInterface(ctx, name, containerID, false)
 }
 
-func (c *Controller) isCNIInterfaceInstalled(ctx context.Context, name, containerID string) (bool, error) {
-	_, installed, err := c.cniInterfaceState(ctx, name, containerID)
+func (c *Controller) isCNIInterfaceInstalled(ctx context.Context, name, containerID string, allowLegacy bool) (bool, error) {
+	_, installed, err := c.cniInterfaceState(ctx, name, containerID, allowLegacy)
 	return installed, err
 }
 
-func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID string) (present, installed bool, err error) {
+func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID string, allowLegacy bool) (present, installed bool, err error) {
 	interfaces, err := c.cniInterfaceRows(ctx, name)
 	if err != nil {
 		return false, false, err
@@ -1026,8 +1026,10 @@ func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID st
 			continue
 		}
 		if containerID != "" && actualContainerID == "" {
-			legacyPresent = true
-			legacyInstalled = legacyInstalled || cniInterfaceInstalled(&interfaces[i])
+			if allowLegacy {
+				legacyPresent = true
+				legacyInstalled = legacyInstalled || cniInterfaceInstalled(&interfaces[i])
+			}
 			continue
 		}
 		present = true
@@ -1041,7 +1043,7 @@ func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID st
 
 func (c *Controller) waitCNIInterfaceInstalledAtCommit(ctx context.Context, name, containerID string) (bool, error) {
 	const (
-		waitTimeout = 500 * time.Millisecond
+		waitTimeout = 2 * time.Second
 		pollEvery   = 50 * time.Millisecond
 	)
 	ticker := time.NewTicker(pollEvery)
@@ -1049,7 +1051,7 @@ func (c *Controller) waitCNIInterfaceInstalledAtCommit(ctx context.Context, name
 	timeout := time.NewTimer(waitTimeout)
 	defer timeout.Stop()
 	for {
-		installed, err := c.isCNIInterfaceInstalled(ctx, name, containerID)
+		installed, err := c.isCNIInterfaceInstalled(ctx, name, containerID, true)
 		if err != nil || installed {
 			return installed, err
 		}
@@ -1083,7 +1085,7 @@ func (c *Controller) watchCNIInterfaceState(ctx context.Context, name, container
 		generation := c.interfaceWatchGeneration
 		c.interfaceWatchMutex.Unlock()
 
-		present, installed, err := c.cniInterfaceState(ctx, name, containerID)
+		present, installed, err := c.cniInterfaceState(ctx, name, containerID, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1144,7 +1146,7 @@ func (c *Controller) notifyCNIInterfaceRemovedFor(name, containerID string) {
 // Delayed cache callbacks can refer to an interface UUID that has already been
 // replaced by another interface with the same deterministic name. Only
 // propagate a removal when the current cache does not hold a replacement.
-func (c *Controller) notifyCNIInterfaceRemovedIfCurrent(name, containerID string) {
+func (c *Controller) notifyCNIInterfaceRemovedIfCurrent(name, containerID, removedUUID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	interfaces, err := c.cniInterfaceRows(ctx, name)
@@ -1156,6 +1158,9 @@ func (c *Controller) notifyCNIInterfaceRemovedIfCurrent(name, containerID string
 	for i := range interfaces {
 		if !interfaceWatcherMatches(containerID, cniInterfaceContainerID(&interfaces[i])) {
 			continue
+		}
+		if removedUUID != "" && interfaces[i].UUID != "" && interfaces[i].UUID != removedUUID {
+			return
 		}
 		if cniInterfaceInstalled(&interfaces[i]) {
 			return
@@ -1261,7 +1266,7 @@ func (c *Controller) monitorCNIInterfaces() {
 				if cniInterfaceInstalled(iface) {
 					c.notifyCNIInterfaceInstalledFor(iface.Name, cniInterfaceContainerID(iface))
 				} else if oldIface, ok := oldModel.(*vswitch.Interface); ok && cniInterfaceInstalled(oldIface) {
-					c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, cniInterfaceContainerID(iface))
+					c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, cniInterfaceContainerID(iface), iface.UUID)
 				} else {
 					c.markCNIInterfacePresent(iface.Name, cniInterfaceContainerID(iface))
 				}
@@ -1269,7 +1274,7 @@ func (c *Controller) monitorCNIInterfaces() {
 		},
 		DeleteFunc: func(_ string, row model.Model) {
 			if iface, ok := row.(*vswitch.Interface); ok {
-				c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, cniInterfaceContainerID(iface))
+				c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, cniInterfaceContainerID(iface), iface.UUID)
 			}
 		},
 	})
@@ -1357,7 +1362,6 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 	}
 	byContainer := make(map[interfaceKey]interfaceState, len(interfaces))
 	byName := make(map[string]interfaceState, len(interfaces))
-	legacyByName := make(map[string]interfaceState, len(interfaces))
 	for i := range interfaces {
 		update := func(state interfaceState) interfaceState {
 			state.present = true
@@ -1368,7 +1372,6 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 		byName[name] = update(byName[name])
 		containerID := cniInterfaceContainerID(&interfaces[i])
 		if containerID == "" {
-			legacyByName[name] = update(legacyByName[name])
 			continue
 		}
 		key := interfaceKey{name: name, containerID: containerID}
@@ -1382,9 +1385,6 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 		state := byName[snapshot.name]
 		if snapshot.containerID != "" {
 			state = byContainer[interfaceKey{name: snapshot.name, containerID: snapshot.containerID}]
-			if !state.present {
-				state = legacyByName[snapshot.name]
-			}
 		}
 		if _, ok := watchers[snapshot.ch]; !ok || state.installed {
 			continue
@@ -1404,9 +1404,6 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 		state := byName[snapshot.name]
 		if snapshot.containerID != "" {
 			state = byContainer[interfaceKey{name: snapshot.name, containerID: snapshot.containerID}]
-			if !state.present {
-				state = legacyByName[snapshot.name]
-			}
 		}
 		if state.installed || state.present {
 			continue

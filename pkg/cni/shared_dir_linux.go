@@ -25,7 +25,11 @@ func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption str
 			}
 			if strings.Contains(newSharedDir, util.DefaultHostVhostuserBaseDir) {
 				if err = unix.Mount(originSharedDir, newSharedDir, "", unix.MS_BIND, ""); err != nil {
-					return fmt.Errorf("createShortSharedDir: failed to bind mount: %w", err)
+					mountErr := err
+					if cleanupErr := os.Remove(newSharedDir); cleanupErr != nil && !os.IsNotExist(cleanupErr) {
+						return fmt.Errorf("createShortSharedDir: failed to bind mount: %w", errors.Join(mountErr, cleanupErr))
+					}
+					return fmt.Errorf("createShortSharedDir: failed to bind mount: %w", mountErr)
 				}
 			}
 			return nil
@@ -52,7 +56,16 @@ func removeShortSharedDirAt(sharedDir, socketConsumption string) (err error) {
 		}
 	}
 	foundMount, err := mountinfo.Mounted(sharedDir)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && !foundMount) {
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !foundMount {
+		if err = os.Remove(sharedDir); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		return nil
 	}
 	if err = unix.Unmount(sharedDir, 0); err != nil {

@@ -226,7 +226,7 @@ func TestCNIInterfaceStateMatchesLegacyRowForContainerRequest(t *testing.T) {
 		Name:        "host-eth0",
 		ExternalIDs: map[string]string{"ovn-installed": "true"},
 	}}}}
-	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "new-container")
+	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "new-container", true)
 	require.NoError(t, err)
 	require.True(t, installed)
 }
@@ -328,6 +328,31 @@ func TestMonitorCNIInterfacesKeepsNewContainerWaitOnOldContainerDelete(t *testin
 	select {
 	case <-installed:
 		t.Fatal("old container deletion failed the replacement container wait")
+	default:
+	}
+}
+
+func TestMonitorCNIInterfacesKeepsRetryWaitOnSameContainerOldUUIDDelete(t *testing.T) {
+	name := "host-eth0"
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{{
+		UUID:        "new-interface",
+		Name:        name,
+		ExternalIDs: map[string]string{"container_id": "container"},
+	}}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name, "container")
+	require.NoError(t, err)
+	defer stop()
+	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
+		UUID:        "old-interface",
+		Name:        name,
+		ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"},
+	})
+	select {
+	case <-installed:
+		t.Fatal("stale delete for an earlier UUID failed the replacement retry")
 	default:
 	}
 }
