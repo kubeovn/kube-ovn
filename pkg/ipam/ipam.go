@@ -3,6 +3,7 @@ package ipam
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -32,6 +33,17 @@ var (
 type IPAM struct {
 	mutex   sync.RWMutex
 	Subnets map[string]*Subnet
+}
+
+type SubnetIPAMStatistics struct {
+	V4Free      string
+	V4Reserved  string
+	V4Available string
+	V4Using     string
+	V6Free      string
+	V6Reserved  string
+	V6Available string
+	V6Using     string
 }
 
 type SubnetAddress struct {
@@ -719,14 +731,41 @@ func (ipam *IPAM) HasSubnet(subnetName string) bool {
 	return ok
 }
 
-// GetSubnet returns the subnet registered under subnetName. Callers reading
-// mutable fields on the returned subnet must acquire the subnet's mutex.
-func (ipam *IPAM) GetSubnet(subnetName string) (*Subnet, bool) {
+// GetSubnetIPAMStatistics returns a snapshot of the subnet's address statistics.
+func (ipam *IPAM) GetSubnetIPAMStatistics(subnetName string) (SubnetIPAMStatistics, bool) {
 	ipam.mutex.RLock()
 	defer ipam.mutex.RUnlock()
 
 	subnet, ok := ipam.Subnets[subnetName]
-	return subnet, ok
+	if !ok {
+		return SubnetIPAMStatistics{}, false
+	}
+	subnet.Mutex.RLock()
+	defer subnet.Mutex.RUnlock()
+	return SubnetIPAMStatistics{
+		V4Free:      subnet.V4Free.String(),
+		V4Reserved:  subnet.V4Reserved.String(),
+		V4Available: subnet.V4Available.String(),
+		V4Using:     subnet.V4Using.String(),
+		V6Free:      subnet.V6Free.String(),
+		V6Reserved:  subnet.V6Reserved.String(),
+		V6Available: subnet.V6Available.String(),
+		V6Using:     subnet.V6Using.String(),
+	}, true
+}
+
+// GetSubnetIPAssignments returns snapshots of the subnet's IP-to-pod assignments.
+func (ipam *IPAM) GetSubnetIPAssignments(subnetName string) (map[string]string, map[string]string, bool) {
+	ipam.mutex.RLock()
+	defer ipam.mutex.RUnlock()
+
+	subnet, ok := ipam.Subnets[subnetName]
+	if !ok {
+		return nil, nil, false
+	}
+	subnet.Mutex.RLock()
+	defer subnet.Mutex.RUnlock()
+	return maps.Clone(subnet.V4IPToPod), maps.Clone(subnet.V6IPToPod), true
 }
 
 // RenewNicMac forces a fresh MAC onto the given nic, discarding whatever MAC (if
