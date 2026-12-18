@@ -227,15 +227,6 @@ func (c *OVNNbClient) ListLoadBalancerHealthChecks(filter func(lbhc *ovnnb.LoadB
 	})
 }
 
-func (c *OVNNbClient) LoadBalancerHealthCheckExists(lbName, vipEndpoint string) (bool, error) {
-	_, lbhc, err := c.GetLoadBalancerHealthCheck(lbName, vipEndpoint, true)
-	if err != nil {
-		klog.Errorf("failed to get lb %s health check by vip endpoint %s: %v", lbName, vipEndpoint, err)
-		return false, err
-	}
-	return lbhc != nil, err
-}
-
 // DeleteLoadBalancerHealthCheckOp delete operation which delete lb health check
 func (c *OVNNbClient) DeleteLoadBalancerHealthCheckOp(lbName, vip string) ([]ovsdb.Operation, error) {
 	lb, lbhc, err := c.GetLoadBalancerHealthCheck(lbName, vip, true)

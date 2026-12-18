@@ -2314,21 +2314,6 @@ func (mr *MockLoadBalancerHealthCheckMockRecorder) ListLoadBalancerHealthChecks(
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListLoadBalancerHealthChecks", reflect.TypeOf((*MockLoadBalancerHealthCheck)(nil).ListLoadBalancerHealthChecks), filter)
 }
 
-// LoadBalancerHealthCheckExists mocks base method.
-func (m *MockLoadBalancerHealthCheck) LoadBalancerHealthCheckExists(lbName, vip string) (bool, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadBalancerHealthCheckExists", lbName, vip)
-	ret0, _ := ret[0].(bool)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// LoadBalancerHealthCheckExists indicates an expected call of LoadBalancerHealthCheckExists.
-func (mr *MockLoadBalancerHealthCheckMockRecorder) LoadBalancerHealthCheckExists(lbName, vip any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerHealthCheckExists", reflect.TypeOf((*MockLoadBalancerHealthCheck)(nil).LoadBalancerHealthCheckExists), lbName, vip)
-}
-
 // MockPortGroup is a mock of PortGroup interface.
 type MockPortGroup struct {
 	ctrl     *gomock.Controller
@@ -5723,21 +5708,6 @@ func (m *MockNbClient) LoadBalancerExists(lbName string) (bool, error) {
 func (mr *MockNbClientMockRecorder) LoadBalancerExists(lbName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerExists", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerExists), lbName)
-}
-
-// LoadBalancerHealthCheckExists mocks base method.
-func (m *MockNbClient) LoadBalancerHealthCheckExists(lbName, vip string) (bool, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadBalancerHealthCheckExists", lbName, vip)
-	ret0, _ := ret[0].(bool)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// LoadBalancerHealthCheckExists indicates an expected call of LoadBalancerHealthCheckExists.
-func (mr *MockNbClientMockRecorder) LoadBalancerHealthCheckExists(lbName, vip any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerHealthCheckExists", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerHealthCheckExists), lbName, vip)
 }
 
 // LoadBalancerMigrateVIP mocks base method.

@@ -260,12 +260,11 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		subnetClient.DeleteSync(externalSubnetName)
 	})
 
-	// setupRouterLBRuleBackends prepares the underlay external network, the VPC with its
-	// overlay subnet, a NAT EIP, two backend pods and a client pod.
-	setupRouterLBRuleBackends := func() (sts *appsv1.StatefulSet, eipIPs []string, eipVip string) {
+	// setupRouterLBRuleUnderlay creates the provider network, vlan and external underlay
+	// subnet, and enables the centralized external gateway.
+	setupRouterLBRuleUnderlay := func() {
 		ginkgo.GinkgoHelper()
 
-		// --- Setup underlay networking ---
 		ginkgo.By("Creating provider network " + providerNetworkName)
 		pn := makeProviderNetwork(providerNetworkName, false, linkMap)
 		_ = providerNetworkClient.CreateSync(pn)
@@ -351,8 +350,13 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 			}
 			return true, nil
 		}, "external gateway nodes are ready")
+	}
 
-		// --- Setup VPC ---
+	// setupRouterLBRuleVPC creates the VPC with its overlay subnet and a NAT EIP, and returns
+	// the EIP addresses and their VIP annotation value.
+	setupRouterLBRuleVPC := func() (eipIPs []string, eipVip string) {
+		ginkgo.GinkgoHelper()
+
 		ginkgo.By("Creating VPC " + vpcName + " with enableExternal=true")
 		vpc := framework.MakeVpc(vpcName, "", true, false, []string{namespaceName})
 		_ = vpcClient.CreateSync(vpc)
@@ -393,22 +397,37 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 			}
 			return lrpEip.Status.Ready, nil
 		}, "LRP EIP "+lrpEipName+" is ready")
+		return eipIPs, eipVip
+	}
 
-		// --- Deploy backend pods ---
+	// setupRouterLBRulePods creates the two backend pods and the client pod.
+	setupRouterLBRulePods := func() *appsv1.StatefulSet {
+		ginkgo.GinkgoHelper()
+
 		ginkgo.By("Creating StatefulSet " + stsName + " in subnet " + overlaySubnetName)
 		labels := map[string]string{"app": backendLabel}
 		annotations := map[string]string{util.LogicalSwitchAnnotation: overlaySubnetName}
-		sts = framework.MakeStatefulSet(stsName, stsSvcName, 2, labels, framework.AgnhostImage)
+		sts := framework.MakeStatefulSet(stsName, stsSvcName, 2, labels, framework.AgnhostImage)
 		sts.Spec.Template.Annotations = annotations
 		sts.Spec.Template.Spec.Containers[0].Command = []string{"/agnhost", "netexec", "--http-port", "80"}
 		sts = stsClient.CreateSync(sts)
 
-		// --- Client pod for connectivity checks ---
 		ginkgo.By("Creating client pod " + clientPodName)
 		clientPod := framework.MakePod(namespaceName, clientPodName, nil,
 			map[string]string{util.LogicalSwitchAnnotation: overlaySubnetName},
 			framework.AgnhostImage, nil, nil)
 		podClient.CreateSync(clientPod)
+		return sts
+	}
+
+	// setupRouterLBRuleBackends prepares the underlay external network, the VPC with its
+	// overlay subnet, a NAT EIP, two backend pods and a client pod.
+	setupRouterLBRuleBackends := func() (sts *appsv1.StatefulSet, eipIPs []string, eipVip string) {
+		ginkgo.GinkgoHelper()
+
+		setupRouterLBRuleUnderlay()
+		eipIPs, eipVip = setupRouterLBRuleVPC()
+		sts = setupRouterLBRulePods()
 		return sts, eipIPs, eipVip
 	}
 
