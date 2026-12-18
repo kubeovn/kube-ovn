@@ -1083,8 +1083,17 @@ func patchPodAnnotationsByUID(ctx context.Context, client kubernetes.Interface, 
 	for key, value := range patch {
 		annotations[key] = fmt.Sprint(value)
 	}
-	pod.Annotations = annotations
-	_, err = client.CoreV1().Pods(namespace).Update(ctx, pod, metav1.UpdateOptions{})
+	patchData, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"uid":             pod.UID,
+			"resourceVersion": pod.ResourceVersion,
+			"annotations":     annotations,
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	_, err = client.CoreV1().Pods(namespace).Patch(ctx, name, k8stypes.MergePatchType, patchData, metav1.PatchOptions{})
 	if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
 		return false, nil
 	}

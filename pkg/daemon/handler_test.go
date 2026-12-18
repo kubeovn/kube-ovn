@@ -466,6 +466,31 @@ func TestHandleCommitDoesNotPatchReplacementPodByUID(t *testing.T) {
 	require.Equal(t, map[string]string{"keep": "value"}, updated.Annotations)
 }
 
+func TestHandleCommitPatchesUIDMatchedPod(t *testing.T) {
+	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: "uid"}
+	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
+	client := k8sfake.NewSimpleClientset(pod)
+	handler.KubeClient = client
+	handler.Config.KubeClient = client
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      pod.Name,
+			PodNamespace: pod.Namespace,
+			PodUID:       string(pod.UID),
+			Provider:     util.OvnProvider,
+			DeviceID:     "0000:01:00.0",
+			NicType:      util.OffloadType,
+			VfDriver:     "vfio-pci",
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "representor", ContainerNicName: "vf"},
+	})
+	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+	updated, err := client.CoreV1().Pods("ns").Get(context.Background(), "pod", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "representor", updated.Annotations[fmt.Sprintf(util.VfRepresentorNameTemplate, util.OvnProvider)])
+}
+
 func TestHandleCommitWaitsForInterfaceCacheLag(t *testing.T) {
 	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("uid")}
 	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
