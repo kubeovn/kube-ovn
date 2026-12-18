@@ -111,14 +111,19 @@ func TestRecordCNIPodEventHandlesUnsafeDerivedNameInputs(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, recorder)
 	podRequest := &request.CniRequest{
 		PodName: "pod", PodNamespace: "ns", Provider: "provider",
-		ContainerID: "short", IfName: "interface-name-longer-than-twelve",
+		ContainerID: "short", IfName: "abcdefghijklmno",
 	}
+	hostName, containerName := util.GenerateNicName(podRequest.ContainerID, podRequest.IfName)
 	require.NotPanics(t, func() {
 		handler.recordCNIPodEvent(
-			podForCNIEvent(nil, podRequest), podRequest, v1.EventTypeWarning, "PodNetworkConfigureFailed", "stage=configure-nic error=boom",
+			podForCNIEvent(nil, podRequest), podRequest, v1.EventTypeWarning, "PodNetworkConfigureFailed",
+			fmt.Sprintf("stage=configure-nic host=%s container=%s error=boom", hostName, containerName),
 		)
 	})
-	require.Contains(t, requireSingleCNIEvent(t, recorder).message, "error=boom")
+	event := requireSingleCNIEvent(t, recorder)
+	require.Contains(t, event.message, "error=boom")
+	require.NotContains(t, event.message, hostName)
+	require.NotContains(t, event.message, containerName)
 }
 
 func TestHandleAddPrepareOnlyReturnsPlanWithoutExecutingHostNetworking(t *testing.T) {
