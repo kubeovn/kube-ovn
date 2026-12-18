@@ -242,6 +242,7 @@ type AddressSet interface {
 }
 
 type LogicalRouterStaticRoute interface {
+	CreateLogicalRouterStaticRoutes(lrName string, routes ...*ovnnb.LogicalRouterStaticRoute) error
 	AddLogicalRouterStaticRoute(lrName, routeTable, policy, ipPrefix string, bfdID *string, externalIDs map[string]string, nexthops ...string) error
 	UpdateLogicalRouterStaticRoute(route *ovnnb.LogicalRouterStaticRoute, fields ...any) error
 	ClearLogicalRouterStaticRoute(lrName string) error
