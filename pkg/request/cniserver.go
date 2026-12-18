@@ -128,9 +128,10 @@ type CNIPlan struct {
 
 // CNIExecutionResult reports facts observed after privileged execution.
 type CNIExecutionResult struct {
-	Routes           []Route `json:"routes,omitempty"`
-	HostNicName      string  `json:"host_nic_name,omitempty"`
-	ContainerNicName string  `json:"container_nic_name,omitempty"`
+	Routes                []Route `json:"routes,omitempty"`
+	HostNicName           string  `json:"host_nic_name,omitempty"`
+	ContainerNicName      string  `json:"container_nic_name,omitempty"`
+	ShortSharedDirCreated bool    `json:"short_shared_dir_created,omitempty"`
 }
 
 // CniResponse is the cniserver response format

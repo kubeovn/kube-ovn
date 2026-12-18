@@ -702,7 +702,7 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 	}
 	defer func() {
 		if err != nil {
-			if err := csh.rollbackOvsPort(hostNicName); err != nil {
+			if err := csh.rollbackOvsPort(podName, podNamespace, hostNicName); err != nil {
 				klog.Errorf("failed to rollback ovs port %s, %v", hostNicName, err)
 				return
 			}
@@ -1039,8 +1039,10 @@ func rollBackVethPair(nicName string) error {
 	return nil
 }
 
-func (csh executionHandler) rollbackOvsPort(hostNicName string) error {
-	return csh.ovsClient.DeleteCNIPort(hostNicName)
+func (csh executionHandler) rollbackOvsPort(podName, podNamespace, hostNicName string) error {
+	deleteErr := csh.ovsClient.DeleteCNIPort(hostNicName)
+	clearErr := csh.ovsClient.ClearCNIQoS(podName, podNamespace, "")
+	return errors.Join(deleteErr, clearErr)
 }
 
 func setVfMac(deviceID string, vfIndex int, mac string) error {

@@ -14,32 +14,33 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (err error) {
+func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
 	mask := syscall.Umask(0)
 	defer syscall.Umask(mask)
 	if _, err = os.Stat(newSharedDir); err != nil {
 		if os.IsNotExist(err) {
 			err = os.MkdirAll(newSharedDir, 0o777)
 			if err != nil {
-				return fmt.Errorf("createShortSharedDir: failed to create dir (%s): %w", newSharedDir, err)
+				return false, fmt.Errorf("createShortSharedDir: failed to create dir (%s): %w", newSharedDir, err)
 			}
+			created = true
 			if strings.Contains(newSharedDir, util.DefaultHostVhostuserBaseDir) {
 				if err = unix.Mount(originSharedDir, newSharedDir, "", unix.MS_BIND, ""); err != nil {
 					mountErr := err
 					if cleanupErr := os.Remove(newSharedDir); cleanupErr != nil && !os.IsNotExist(cleanupErr) {
-						return fmt.Errorf("createShortSharedDir: failed to bind mount: %w", errors.Join(mountErr, cleanupErr))
+						return false, fmt.Errorf("createShortSharedDir: failed to bind mount: %w", errors.Join(mountErr, cleanupErr))
 					}
-					return fmt.Errorf("createShortSharedDir: failed to bind mount: %w", mountErr)
+					return false, fmt.Errorf("createShortSharedDir: failed to bind mount: %w", mountErr)
 				}
 			}
-			return nil
+			return created, nil
 		}
-		return err
+		return false, err
 	}
 	if socketConsumption != util.ConsumptionKubevirt {
-		return fmt.Errorf("createShortSharedDir: shared directory %s already exists", newSharedDir)
+		return false, fmt.Errorf("createShortSharedDir: shared directory %s already exists", newSharedDir)
 	}
-	return nil
+	return false, nil
 }
 
 func removeShortSharedDirAt(sharedDir, socketConsumption string) (err error) {

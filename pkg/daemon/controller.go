@@ -285,12 +285,7 @@ func NewController(config *Configuration,
 	}
 
 	if _, err = podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		UpdateFunc: func(oldObj, newObj any) {
-			controller.enqueueUpdatePod(oldObj, newObj)
-			if pod, ok := newObj.(*v1.Pod); ok && !pod.DeletionTimestamp.IsZero() {
-				controller.notifyPodDeleted(pod)
-			}
-		},
+		UpdateFunc: controller.handlePodUpdate,
 		DeleteFunc: controller.notifyPodDeleted,
 	}); err != nil {
 		return nil, err
@@ -850,6 +845,18 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 	}
 }
 
+func (c *Controller) handlePodUpdate(oldObj, newObj any) {
+	oldPod, oldOK := oldObj.(*v1.Pod)
+	newPod, newOK := newObj.(*v1.Pod)
+	if oldOK && newOK && oldPod.UID != newPod.UID {
+		c.notifyPodDeleted(oldPod)
+	}
+	c.enqueueUpdatePod(oldObj, newObj)
+	if newOK && !newPod.DeletionTimestamp.IsZero() {
+		c.notifyPodDeleted(newPod)
+	}
+}
+
 // watchPod registers a short-lived watcher for a CNI operation. Registration
 // and the lister check are protected by the same mutex used by informer event
 // callbacks, so a deletion cannot slip between the check and registration.
@@ -1019,7 +1026,8 @@ func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID st
 	if err != nil {
 		return false, false, err
 	}
-	var legacyPresent, legacyInstalled bool
+	var legacyPresent, legacyInstalled, legacyUninstalled bool
+	var exactUninstalled bool
 	for i := range interfaces {
 		actualContainerID := cniInterfaceContainerID(&interfaces[i])
 		if containerID != "" && actualContainerID != "" && actualContainerID != containerID {
@@ -1028,17 +1036,25 @@ func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID st
 		if containerID != "" && actualContainerID == "" {
 			if allowLegacy {
 				legacyPresent = true
-				legacyInstalled = legacyInstalled || cniInterfaceInstalled(&interfaces[i])
+				if cniInterfaceInstalled(&interfaces[i]) {
+					legacyInstalled = true
+				} else {
+					legacyUninstalled = true
+				}
 			}
 			continue
 		}
 		present = true
-		installed = installed || cniInterfaceInstalled(&interfaces[i])
+		if cniInterfaceInstalled(&interfaces[i]) {
+			installed = true
+		} else {
+			exactUninstalled = true
+		}
 	}
 	if !present {
-		return legacyPresent, legacyInstalled, nil
+		return legacyPresent, legacyInstalled && !legacyUninstalled, nil
 	}
-	return present, installed, nil
+	return present, installed && !exactUninstalled, nil
 }
 
 func (c *Controller) waitCNIInterfaceInstalledAtCommit(ctx context.Context, name, containerID string) (bool, error) {
@@ -1133,6 +1149,34 @@ func (c *Controller) notifyCNIInterfaceInstalled(name string) {
 
 func (c *Controller) notifyCNIInterfaceInstalledFor(name, containerID string) {
 	c.notifyCNIInterfaceWatchers(name, containerID, true)
+}
+
+func (c *Controller) notifyCNIInterfaceInstalledIfCurrent(name, containerID, installedUUID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	interfaces, err := c.cniInterfaceRows(ctx, name)
+	if err != nil {
+		klog.Errorf("failed to validate installation of OVS interface %s: %v", name, err)
+		c.scheduleCNIInterfaceReconcile()
+		return
+	}
+	for i := range interfaces {
+		if !interfaceWatcherMatches(containerID, cniInterfaceContainerID(&interfaces[i])) {
+			continue
+		}
+		if installedUUID != "" && interfaces[i].UUID != "" && interfaces[i].UUID != installedUUID {
+			return
+		}
+	}
+	for i := range interfaces {
+		if !interfaceWatcherMatches(containerID, cniInterfaceContainerID(&interfaces[i])) {
+			continue
+		}
+		if cniInterfaceInstalled(&interfaces[i]) {
+			c.notifyCNIInterfaceInstalledFor(name, containerID)
+			return
+		}
+	}
 }
 
 func (c *Controller) notifyCNIInterfaceRemoved(name string) {
@@ -1254,7 +1298,7 @@ func (c *Controller) monitorCNIInterfaces() {
 		AddFunc: func(_ string, row model.Model) {
 			if iface, ok := row.(*vswitch.Interface); ok {
 				if cniInterfaceInstalled(iface) {
-					c.notifyCNIInterfaceInstalledFor(iface.Name, cniInterfaceContainerID(iface))
+					c.notifyCNIInterfaceInstalledIfCurrent(iface.Name, cniInterfaceContainerID(iface), iface.UUID)
 				} else {
 					c.markCNIInterfacePresent(iface.Name, cniInterfaceContainerID(iface))
 				}
@@ -1264,7 +1308,7 @@ func (c *Controller) monitorCNIInterfaces() {
 		UpdateFunc: func(_ string, oldModel, newModel model.Model) {
 			if iface, ok := newModel.(*vswitch.Interface); ok {
 				if cniInterfaceInstalled(iface) {
-					c.notifyCNIInterfaceInstalledFor(iface.Name, cniInterfaceContainerID(iface))
+					c.notifyCNIInterfaceInstalledIfCurrent(iface.Name, cniInterfaceContainerID(iface), iface.UUID)
 				} else if oldIface, ok := oldModel.(*vswitch.Interface); ok && cniInterfaceInstalled(oldIface) {
 					c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, cniInterfaceContainerID(iface), iface.UUID)
 				} else {
