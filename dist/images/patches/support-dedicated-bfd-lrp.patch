@@ -91,8 +91,8 @@ diff --git a/northd/northd.c b/northd/northd.c
 index 42f1a4a93..a6f7828d2 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
-@@ -4088,6 +4088,11 @@ sync_pb_for_lrp(struct ovn_port *op,
-         smap_add(&new, "ipv6_ra_pd_list", ipv6_pd_list);
+@@ -4218,6 +4218,11 @@ sync_pb_for_lrp(struct ovn_port *op,
+         }
      }
 
 +    const bool bfd_only = smap_get_bool(&op->nbrp->options, "bfd-only", false);

@@ -371,7 +371,12 @@ index 8b51f31..56f7ae2 100644
  bool
  lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
                                   struct tracked_ovn_ports *trk_lsps,
-@@ -21009,7 +21235,8 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
+@@ -20967,17 +20967,18 @@ lflow_handle_northd_port_changes(struct ovsdb_idl_txn *ovnsb_txn,
+         ds_destroy(&match);
+         ds_destroy(&actions);
+
+         if (!handled) {
+             return false;
          }
      }
 
@@ -381,6 +386,11 @@ index 8b51f31..56f7ae2 100644
  }
 
  bool
+ lflow_handle_northd_lb_changes(struct ovsdb_idl_txn *ovnsb_txn,
+                                struct tracked_lbs *trk_lbs,
+                                struct lflow_input *lflow_input,
+                                struct lflow_table *lflows)
+ {
 @@ -21783,6 +22010,8 @@ ovnnb_db_run(struct northd_input *input_data,
 
      use_ct_inv_match = smap_get_bool(input_data->nb_options,

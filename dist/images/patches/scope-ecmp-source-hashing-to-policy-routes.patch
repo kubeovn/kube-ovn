@@ -16,15 +16,33 @@ diff --git a/northd/northd.c b/northd/northd.c
 index 1ca8dedafa..2522df5b20 100644
 --- a/northd/northd.c
 +++ b/northd/northd.c
-@@ -11883,0 +11884,3 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
+@@ -12556,22 +12556,27 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
+                       WITH_HINT(&rule->header_));
+     }
+
+     ds_clear(&actions);
+     if (rp->n_valid_nexthops > 1) {
 +        /* Hash policy-route ECMP on source and destination IP addresses.
 +         * A pure L3 hash keeps fragmented and unfragmented packets from
 +         * the same flow on the same egress-gateway replica. */
-@@ -11885 +11888,2 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
+         ds_put_format(&actions, "%s = %"PRIu16
 -                      "; %s = select(", REG_ECMP_GROUP_ID, ecmp_group_id,
 +                      "; %s = select(values=(", REG_ECMP_GROUP_ID,
 +                      ecmp_group_id,
-@@ -11895 +11899,2 @@ build_ecmp_routing_policy_flows(struct lflow_table *lflows,
+                       REG_ECMP_MEMBER_ID);
+
+         for (size_t i = 0; i < rp->n_valid_nexthops; i++) {
+             if (i > 0) {
+                 ds_put_cstr(&actions, ", ");
+             }
+
+             ds_put_format(&actions, "%"PRIuSIZE, i + 1);
+         }
 -        ds_put_cstr(&actions, ");");
 +        ds_put_cstr(&actions,
 +                    "); hash_fields=\"ip_src,ip_dst,ipv6_src,ipv6_dst\");");
+     } else {
+         ds_put_format(&actions, "%s = %"PRIu16
+                       "; %s = 1; next;", REG_ECMP_GROUP_ID,
+                       ecmp_group_id, REG_ECMP_MEMBER_ID);
+     }
