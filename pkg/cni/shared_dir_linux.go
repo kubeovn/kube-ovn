@@ -53,7 +53,8 @@ func lockShortSharedDir(parent string) (*os.File, error) {
 	if err := os.MkdirAll(parent, 0o777); err != nil {
 		return nil, fmt.Errorf("create short shared dir parent (%s): %w", parent, err)
 	}
-	lock, err := os.OpenFile(filepath.Join(parent, ".short-shared-dir.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lockPath := filepath.Join(parent, ".short-shared-dir.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		return nil, fmt.Errorf("open short shared dir lock: %w", err)
 	}
@@ -61,6 +62,7 @@ func lockShortSharedDir(parent string) (*os.File, error) {
 		_ = lock.Close()
 		return nil, fmt.Errorf("lock short shared dir: %w", err)
 	}
+	_ = os.Chmod(lockPath, 0o666)
 	return lock, nil
 }
 
@@ -138,10 +140,15 @@ func registerShortSharedDirUser(sharedDir, owner string) error {
 
 func registerShortSharedDirUserUnlocked(sharedDir, owner string) error {
 	refsDir := shortSharedDirRefsDir(sharedDir)
-	if err := os.MkdirAll(refsDir, 0o700); err != nil {
+	if err := os.MkdirAll(refsDir, 0o777); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(refsDir, owner), []byte(owner), 0o600)
+	_ = os.Chmod(refsDir, 0o777)
+	marker := filepath.Join(refsDir, owner)
+	if err := os.WriteFile(marker, []byte(owner), 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(marker, 0o600)
 }
 
 func releaseShortSharedDirUser(sharedDir, owner string) error {

@@ -854,6 +854,16 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			nicType = util.VethType
 		}
 	}
+	if nicType == "" {
+		switch {
+		case podRequest.DeviceID != "":
+			nicType = util.OffloadType
+		case podRequest.VhostUserSocketVolumeName != "":
+			nicType = util.DpdkType
+		default:
+			nicType = util.VethType
+		}
+	}
 
 	// Proceed to delete the NIC regardless of whether the Pod was found or not.
 	if podRequest.PrepareOnly {

@@ -569,6 +569,23 @@ func TestLegacyCNIAddIsRejectedBeforeNetworkChanges(t *testing.T) {
 	require.Contains(t, response.Body.String(), "unsupported legacy CNI API")
 }
 
+func TestPrepareDeleteInfersDPDKFromRequestWhenReplacementPodHasNoAnnotations(t *testing.T) {
+	replacement := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("replacement")}
+	handler := cniEventTestHandler(t, replacement, nil, &cniEventRecorder{})
+	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{
+		PodName:                    replacement.Name,
+		PodNamespace:               replacement.Namespace,
+		Provider:                   util.OvnProvider,
+		ContainerID:                "old-container",
+		IfName:                     "net1",
+		VhostUserSocketVolumeName:  "volume",
+		VhostUserSocketConsumption: util.ConsumptionKubevirt,
+		PrepareOnly:                true,
+	})
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, util.DpdkType, plan.NicType)
+}
+
 func TestLegacyCNIDelIsRejectedBeforeNetworkChanges(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
 	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{PodName: "pod", PodNamespace: "ns"})
