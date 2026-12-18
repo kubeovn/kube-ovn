@@ -33,6 +33,7 @@ func TestGenerateStaticEndpointSlices(t *testing.T) {
 		require.Len(t, endpointSlice.OwnerReferences, 1)
 		assert.Equal(t, service.UID, endpointSlice.OwnerReferences[0].UID)
 		assert.True(t, *endpointSlice.OwnerReferences[0].Controller)
+		assert.Nil(t, endpointSlice.OwnerReferences[0].BlockOwnerDeletion)
 		require.Len(t, endpointSlice.Ports, 1)
 		assert.Equal(t, "dns", *endpointSlice.Ports[0].Name)
 		assert.Equal(t, corev1.ProtocolUDP, *endpointSlice.Ports[0].Protocol)

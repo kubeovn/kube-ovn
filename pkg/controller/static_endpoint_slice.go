@@ -184,7 +184,14 @@ func staticEndpointSliceOwnerReferences(service *corev1.Service) []metav1.OwnerR
 	if service.UID == "" {
 		return nil
 	}
-	return []metav1.OwnerReference{*metav1.NewControllerRef(service, corev1.SchemeGroupVersion.WithKind("Service"))}
+	controller := true
+	return []metav1.OwnerReference{{
+		APIVersion: corev1.SchemeGroupVersion.String(),
+		Kind:       "Service",
+		Name:       service.Name,
+		UID:        service.UID,
+		Controller: &controller,
+	}}
 }
 
 func staticEndpointSliceName(serviceName string, addressType discoveryv1.AddressType, index int) string {
