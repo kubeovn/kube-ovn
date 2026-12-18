@@ -71,19 +71,30 @@ func (csh executionHandler) checkGatewayReady(ctx context.Context, gwCheckMode i
 		if err := cniWatchFailure(ctx); err != nil {
 			return err
 		}
-		return nil
+		return ctx.Err()
 	}
 
 	// Preserve the daemon's ARP-first check. ICMP can be denied by a network
 	// policy before the Pod sandbox is ready; ARP still confirms IPv4 routing.
 	// waitNetworkReady uses ICMP for IPv6 regardless of this preference.
 	err := waitGatewayNetworkReady(intr, ipAddr, gateway, true, verbose, gatewayCheckMaxRetry, ctx.Done())
-	if err != nil {
-		if watchErr := cniWatchFailure(ctx); watchErr != nil {
+	if watchErr := cniWatchFailure(ctx); watchErr != nil {
+		if err != nil {
 			return fmt.Errorf("%w while waiting for gateway %s: %w", watchErr, gateway, err)
 		}
+		return watchErr
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	return err
+}
+
+func cniContextError(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return nil
 }
 
 func cniWatchFailure(ctx context.Context) error {
@@ -289,6 +300,9 @@ func (csh executionHandler) configureContainerNic(ctx context.Context, podName, 
 		return nil
 	})
 
+	if err == nil {
+		err = cniContextError(ctx)
+	}
 	return finalRoutes, err
 }
 
@@ -677,6 +691,10 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 	defer podNS.Close()
 	finalRoutes, err := csh.configureContainerNic(ctx, podName, podNamespace, containerNicName, ifName, ip, gateway, isDefaultRoute, vmMigration, routes, macAddr, podNS, mtu, gwCheckMode, u2oInterconnectionIP, routedSubnet)
 	if err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+	if err = cniContextError(ctx); err != nil {
 		klog.Error(err)
 		return nil, err
 	}

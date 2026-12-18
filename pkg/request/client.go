@@ -17,8 +17,9 @@ const cniDaemonRequestTimeout = 45 * time.Second
 // NewCniServerClient returns a new cniserver client
 func NewCniServerClient(socketAddress string) CniServerClient {
 	request := gorequest.New()
-	transport := &http.Transport{DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-		return net.Dial("unix", socketAddress)
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", socketAddress)
 	}}
 	request.Transport = transport
 	request.Client.Timeout = cniDaemonRequestTimeout

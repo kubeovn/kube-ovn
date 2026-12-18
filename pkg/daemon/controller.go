@@ -1092,6 +1092,10 @@ func (c *Controller) monitorCNIInterfaces() {
 			if iface, ok := row.(*vswitch.Interface); ok && cniInterfaceInstalled(iface) {
 				c.notifyCNIInterfaceInstalled(iface.Name)
 			}
+			// Reconnects purge and repopulate the cache without delete events.
+			// Recheck post-install watchers whenever an add event arrives so a
+			// row removed while disconnected cannot leave CNI waiting.
+			c.reconcileCNIInterfaceRemoveWatchers()
 		},
 		UpdateFunc: func(_ string, oldModel, newModel model.Model) {
 			if iface, ok := newModel.(*vswitch.Interface); ok {
@@ -1108,6 +1112,26 @@ func (c *Controller) monitorCNIInterfaces() {
 			}
 		},
 	})
+}
+
+func (c *Controller) reconcileCNIInterfaceRemoveWatchers() {
+	c.interfaceWatchMutex.Lock()
+	names := make([]string, 0, len(c.interfaceRemoveWatchers))
+	for name := range c.interfaceRemoveWatchers {
+		names = append(names, name)
+	}
+	c.interfaceWatchMutex.Unlock()
+
+	for _, name := range names {
+		installed, err := c.isCNIInterfaceInstalled(name)
+		if err != nil {
+			klog.Errorf("failed to reconcile OVS interface %s watchers: %v", name, err)
+			continue
+		}
+		if !installed {
+			c.notifyCNIInterfaceRemoved(name)
+		}
+	}
 }
 
 func (c *Controller) runUpdatePodWorker() {

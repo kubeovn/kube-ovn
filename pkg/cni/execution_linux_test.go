@@ -163,6 +163,20 @@ func TestGatewayCheckPropagatesCanceledContext(t *testing.T) {
 	require.ErrorContains(t, err, "operation canceled")
 }
 
+func TestGatewayCheckPropagatesCancellationAfterSuccessfulWait(t *testing.T) {
+	original := waitGatewayNetworkReady
+	t.Cleanup(func() { waitGatewayNetworkReady = original })
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	waitGatewayNetworkReady = func(_, _, _ string, _, _ bool, _ int, _ <-chan struct{}) error {
+		cancel(request.ErrCNIInterfaceRemoved)
+		return nil
+	}
+
+	err := (executionHandler{}).checkGatewayReady(ctx, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
+	require.ErrorIs(t, err, request.ErrCNIInterfaceRemoved)
+}
+
 type fakeReleaseVfNetNS struct {
 	doErr error
 }

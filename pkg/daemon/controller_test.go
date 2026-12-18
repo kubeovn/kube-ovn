@@ -159,6 +159,47 @@ func TestMonitorCNIInterfacesForwardsRemovalUpdates(t *testing.T) {
 	}
 }
 
+func TestMonitorCNIInterfacesReconcilesRemovalAfterCacheRepopulation(t *testing.T) {
+	installed := &vswitch.Interface{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{*installed}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+	require.NotNil(t, provider.cache.handler)
+
+	removed, stop, err := controller.watchCNIInterfaceRemoved(installed.Name)
+	require.NoError(t, err)
+	defer stop()
+
+	// A reconnect purges and repopulates surviving rows as adds. The removed
+	// interface produces no delete event, but a different add must reconcile it.
+	provider.interfaces = nil
+	provider.cache.handler.OnAdd(vswitch.OpenvSwitchTable, &vswitch.OpenvSwitch{})
+	select {
+	case <-removed:
+	default:
+		t.Fatal("cache repopulation did not reconcile interface removal")
+	}
+}
+
+func TestMonitorCNIInterfacesDoesNotTreatCacheLagAsRemoval(t *testing.T) {
+	provider := &interfaceTestProvider{}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+
+	installed, stop, err := controller.waitCNIInterfaceInstalled("host-eth0")
+	require.NoError(t, err)
+	defer stop()
+	provider.cache.handler.OnAdd(vswitch.OpenvSwitchTable, &vswitch.OpenvSwitch{})
+	select {
+	case <-installed:
+		t.Fatal("missing interface during installation wait was treated as removal")
+	default:
+	}
+}
+
 func TestIsVMLauncherPodAlive(t *testing.T) {
 	t.Parallel()
 

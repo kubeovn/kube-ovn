@@ -78,6 +78,9 @@ func (e *Executor) AddContext(ctx context.Context, plan *request.CNIPlan) (*requ
 	if err != nil {
 		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
 	}
+	if err = cniContextError(ctx); err != nil {
+		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
+	}
 
 	ifaceID := ovs.PodNameToPortName(plan.PodName, plan.PodNamespace, plan.Provider)
 	if err := client.ConfigureCNIMirror(plan.MirrorEnabled, plan.MirrorControl, ifaceID); err != nil {
