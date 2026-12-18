@@ -2472,14 +2472,15 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 	// ignore to return all existing subnets to clean its ip crd
 	ignoreSubnetNotExist := !pod.DeletionTimestamp.IsZero()
 
-	nadCounts := make(map[string]int)
+	nadCounts := make(map[util.NADReference]int)
 	for _, attach := range multusNets {
-		nadCounts[fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)]++
+		nadCounts[util.NADReference{Namespace: attach.Namespace, Name: attach.Name}]++
 	}
 
 	result := make([]*kubeovnNet, 0, len(multusNets))
+	var ovnAttachments []*nadv1.NetworkSelectionElement
 	for _, attach := range multusNets {
-		nadKey := fmt.Sprintf("%s/%s", attach.Namespace, attach.Name)
+		nadRef := util.NADReference{Namespace: attach.Namespace, Name: attach.Name}
 		network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
 		if err != nil {
 			klog.Errorf("failed to get net-attach-def %s, %v", attach.Name, err)
@@ -2488,7 +2489,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				providerName := fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
 				// k8s.v1.cni.cncf.io/networks: '[{"name": "vm-overlay", "namespace": "default", "interface": "net1"}, {"name": "vm-overlay", "namespace": "default", "interface": "net2"}]'
 				// will make providerName to be "vm-overlay.default.ovn.net1" and "vm-overlay.default.ovn.net2", but the subnet annotation is "vm-overlay.default.ovn"
-				if nadCounts[nadKey] > 1 && attach.InterfaceRequest != "" {
+				if nadCounts[nadRef] > 1 && attach.InterfaceRequest != "" {
 					providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
 				}
 
@@ -2559,6 +2560,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		// allocate kubeovn network
 		var providerName string
 		if util.IsOvnNetwork(netCfg) {
+			ovnAttachments = append(ovnAttachments, attach)
 			allowLiveMigration := false
 			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
 
@@ -2566,7 +2568,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 
 			// vm-overlay.default.ovn
 			providerName = fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
-			if nadCounts[nadKey] > 1 && attach.InterfaceRequest != "" {
+			if nadCounts[nadRef] > 1 && attach.InterfaceRequest != "" {
 				// due to interface name in request this becomes
 				// vm-overlay.default.ovn.net1
 				providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
@@ -2672,6 +2674,12 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 				}
 				return nil, err
 			}
+		}
+	}
+	if pod.DeletionTimestamp.IsZero() {
+		if err := util.ValidateSharedNADBaseProviders(ovnAttachments); err != nil {
+			klog.Errorf("pod %s/%s has ambiguous shared-NAD interfaces: %v", pod.Namespace, pod.Name, err)
+			return nil, err
 		}
 	}
 	return result, nil
