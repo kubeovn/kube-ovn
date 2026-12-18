@@ -221,6 +221,16 @@ func TestMonitorCNIInterfacesForwardsRemovalUpdates(t *testing.T) {
 	}
 }
 
+func TestCNIInterfaceStateMatchesLegacyRowForContainerRequest(t *testing.T) {
+	controller := &Controller{vswitchTables: cniEventProvider{interfaces: []vswitch.Interface{{
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	}}}}
+	installed, err := controller.isCNIInterfaceInstalled(context.Background(), "host-eth0", "new-container")
+	require.NoError(t, err)
+	require.True(t, installed)
+}
+
 func TestMonitorCNIInterfacesIgnoresStaleRemovalForReplacementUUID(t *testing.T) {
 	name := "host-eth0"
 	replacement := vswitch.Interface{

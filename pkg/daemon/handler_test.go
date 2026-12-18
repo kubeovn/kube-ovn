@@ -438,6 +438,30 @@ func TestHandleCommitRejectsDifferentContainerInterface(t *testing.T) {
 	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
 }
 
+func TestHandleCommitWaitsForInterfaceCacheLag(t *testing.T) {
+	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("uid")}
+	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
+	provider := &laggingInterfaceProvider{interfaces: []vswitch.Interface{{
+		Name:        "host-selected",
+		ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"},
+	}}}
+	handler.Controller.vswitchTables = provider
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      pod.Name,
+			PodNamespace: pod.Namespace,
+			PodUID:       string(pod.UID),
+			ContainerID:  "container",
+			Provider:     util.OvnProvider,
+			NicType:      util.VethType,
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "host-selected"},
+	})
+	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+	require.Greater(t, provider.calls, 1)
+}
+
 func TestHandleCommitPrefersKubeVirtLauncherPodOverVMName(t *testing.T) {
 	launcher := &v1.Pod{Name: "virt-launcher-vm", Namespace: "ns", UID: types.UID("launcher-uid")}
 	vm := &v1.Pod{Name: "vm", Namespace: "ns", UID: types.UID("vm-uid")}
@@ -802,6 +826,31 @@ func cniEventTestHandlerWithPodIndexer(t *testing.T, podIndexer cache.Indexer, s
 type cniEventProvider struct {
 	filterErr  error
 	interfaces []vswitch.Interface
+}
+
+type laggingInterfaceProvider struct {
+	interfaces []vswitch.Interface
+	calls      int
+}
+
+func (p *laggingInterfaceProvider) Table(model.Model) table.Handle {
+	return laggingInterfaceHandle{provider: p}
+}
+
+type laggingInterfaceHandle struct {
+	table.Handle
+	provider *laggingInterfaceProvider
+}
+
+func (h laggingInterfaceHandle) Filter(_ context.Context, _, result any) error {
+	h.provider.calls++
+	if h.provider.calls == 1 {
+		return nil
+	}
+	if interfaces, ok := result.(*[]vswitch.Interface); ok {
+		*interfaces = append(*interfaces, h.provider.interfaces...)
+	}
+	return nil
 }
 
 func (p cniEventProvider) Table(model.Model) table.Handle {

@@ -717,10 +717,11 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 	if deviceID != "" && !yusur.IsYusurSmartNic(deviceID) {
 		link, linkErr := netlink.LinkByName(hostNicName)
 		if linkErr != nil {
-			return nil, fmt.Errorf("failed to get host link %s: %w", hostNicName, linkErr)
+			err = fmt.Errorf("failed to get host link %s: %w", hostNicName, linkErr)
+			return nil, err
 		}
-		if linkErr = netlink.LinkSetMTU(link, mtu); linkErr != nil {
-			return nil, fmt.Errorf("failed to set MTU on %s: %w", hostNicName, linkErr)
+		if err = netlink.LinkSetMTU(link, mtu); err != nil {
+			return nil, fmt.Errorf("failed to set MTU on %s: %w", hostNicName, err)
 		}
 	}
 	if !yusur.IsYusurSmartNic(deviceID) {

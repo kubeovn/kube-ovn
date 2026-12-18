@@ -924,7 +924,7 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 	}
 	waitForInstall := plan.NicType == util.VethType || plan.NicType == util.OffloadType && plan.VfDriver != "vfio-pci"
 	if !plan.Delete && waitForInstall && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
-		installed, err := csh.Controller.isCNIInterfaceInstalled(req.Request.Context(), podRequest.Execution.HostNicName, plan.ContainerID)
+		installed, err := csh.Controller.waitCNIInterfaceInstalledAtCommit(req.Request.Context(), podRequest.Execution.HostNicName, plan.ContainerID)
 		if err != nil {
 			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 			return
