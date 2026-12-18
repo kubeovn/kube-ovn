@@ -9,6 +9,9 @@ addresses=$(kubectl get no -lkube-ovn/role=master --no-headers -o wide | awk '{p
 count=$(kubectl get no -lkube-ovn/role=master --no-headers | wc -l)
 OVN_LEADER_PROBE_INTERVAL=${OVN_LEADER_PROBE_INTERVAL:-5}
 ENABLE_SSL=${ENABLE_SSL:-false}
+TLS_MIN_VERSION=${TLS_MIN_VERSION:-TLS13}
+TLS_MAX_VERSION=${TLS_MAX_VERSION:-TLS13}
+TLS_CIPHER_SUITES=${TLS_CIPHER_SUITES:-}
 TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-X25519MLKEM768}
 
 cat <<EOF > ovn-ic-server.yaml
@@ -96,6 +99,12 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_MIN_VERSION
+              value: "$TLS_MIN_VERSION"
+            - name: TLS_MAX_VERSION
+              value: "$TLS_MAX_VERSION"
+            - name: TLS_CIPHER_SUITES
+              value: "$TLS_CIPHER_SUITES"
             - name: TLS_CURVE_PREFERENCES
               value: "$TLS_CURVE_PREFERENCES"
             - name: TS_NUM

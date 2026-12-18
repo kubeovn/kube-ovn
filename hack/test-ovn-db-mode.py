@@ -68,7 +68,8 @@ esac
                                     capture_output=True, text=True, timeout=10)
             return result, log.read_text()
 
-    def run_start(self, addresses, ssl=False, databases=None, extra_env=None):
+    def run_start(self, addresses, ssl=False, databases=None, extra_env=None,
+                  script_name="start-db.sh"):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -115,7 +116,7 @@ esac
             (bin_dir / "ovs-lib").touch()
             for name in ("ovn-db-mode.sh", "ovn-db-ssl-options.sh"):
                 (bin_dir / name).write_text((ROOT / "dist/images" / name).read_text())
-            script = (ROOT / "dist/images/start-db.sh").read_text()
+            script = (ROOT / "dist/images" / script_name).read_text()
             replacements = {
                 "/kube-ovn/": f"{bin_dir}/",
                 "/usr/share/ovn/scripts/ovn-ctl": f"{bin_dir}/ovn-ctl",
@@ -125,8 +126,10 @@ esac
             }
             for old, new in replacements.items():
                 script = script.replace(old, new)
-            startup = root / "start-db.sh"
+            startup = root / script_name
             startup.write_text(script)
+            if script_name == "start-ic-db.sh":
+                (db_dir / "dummy").touch()
             env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                        COMMAND_LOG=str(log), TEST_DB_DIR=str(db_dir), NODE_IPS=addresses,
                        POD_IP=addresses.split(",")[0] or "192.0.2.1", POD_IPS="192.0.2.1",
@@ -147,6 +150,24 @@ esac
         self.assertIn("--ovn-sb-db-ssl-groups=X25519:X25519MLKEM768", commands)
         self.assertIn("--ovn-northd-ssl-groups=X25519:X25519MLKEM768", commands)
         self.assertIn("--ssl-groups=X25519:X25519MLKEM768", commands)
+
+    def test_ic_database_startup_uses_all_tls_options(self):
+        result, commands, _ = self.run_start(
+            "192.0.2.1,192.0.2.2,192.0.2.3", ssl=True,
+            script_name="start-ic-db.sh",
+            extra_env={
+                "TLS_MIN_VERSION": "TLS12",
+                "TLS_MAX_VERSION": "TLS13",
+                "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_AES_128_GCM_SHA256",
+                "TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--ovn-ic-nb-db-ssl-protocols=TLSv1.2,TLSv1.3", commands)
+        self.assertIn("--ovn-ic-sb-db-ssl-protocols=TLSv1.2,TLSv1.3", commands)
+        self.assertIn("--ovn-ic-nb-db-ssl-ciphers=ECDHE-RSA-AES128-GCM-SHA256", commands)
+        self.assertIn("--ovn-ic-sb-db-ssl-ciphersuites=TLS_AES_128_GCM_SHA256", commands)
+        self.assertIn("--ovn-ic-nb-db-ssl-groups=X25519:X25519MLKEM768", commands)
 
     def test_tls_groups_reject_trailing_empty_item(self):
         result, _, _ = self.run_start("", ssl=True, extra_env={"TLS_CURVE_PREFERENCES": "X25519,"})
