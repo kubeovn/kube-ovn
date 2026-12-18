@@ -22,6 +22,28 @@ func shortSharedDirOwner(containerID, ifName, provider string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ShortSharedDirOwner returns the stable reference marker name for an attachment.
+func ShortSharedDirOwner(containerID, ifName, provider string) string {
+	return shortSharedDirOwner(containerID, ifName, provider)
+}
+
+// FindShortSharedDirForUser locates a KubeVirt short directory from its persistent marker.
+func FindShortSharedDirForUser(baseDir, volumeName, owner string) (string, error) {
+	if volumeName == "" || filepath.Base(volumeName) != volumeName {
+		return "", nil
+	}
+	matches, err := filepath.Glob(filepath.Join(baseDir, "*", volumeName))
+	if err != nil {
+		return "", err
+	}
+	for _, dir := range matches {
+		if _, err = os.Stat(filepath.Join(shortSharedDirRefsDir(dir), owner)); err == nil {
+			return dir, nil
+		}
+	}
+	return "", nil
+}
+
 func shortSharedDirRefsDir(sharedDir string) string {
 	sum := sha256.Sum256([]byte(sharedDir))
 	return filepath.Join(filepath.Dir(sharedDir), fmt.Sprintf(".short-shared-refs-%x", sum[:16]))
@@ -48,14 +70,36 @@ func unlockShortSharedDir(lock *os.File) {
 }
 
 func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
-	mask := syscall.Umask(0)
-	defer syscall.Umask(mask)
-	parent := filepath.Dir(newSharedDir)
-	lock, err := lockShortSharedDir(parent)
+	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
 	}
 	defer unlockShortSharedDir(lock)
+	return createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption)
+}
+
+func createShortSharedDirWithUser(newSharedDir, originSharedDir, socketConsumption, owner string) (created bool, err error) {
+	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
+	if err != nil {
+		return false, fmt.Errorf("createShortSharedDir: %w", err)
+	}
+	defer unlockShortSharedDir(lock)
+	created, err = createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption)
+	if err != nil {
+		return false, err
+	}
+	if err = registerShortSharedDirUserUnlocked(newSharedDir, owner); err != nil {
+		if created {
+			_ = removeShortSharedDirUnlocked(newSharedDir)
+		}
+		return false, err
+	}
+	return created, nil
+}
+
+func createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
+	mask := syscall.Umask(0)
+	defer syscall.Umask(mask)
 
 	if _, err = os.Stat(newSharedDir); err != nil {
 		if os.IsNotExist(err) {
@@ -89,8 +133,12 @@ func registerShortSharedDirUser(sharedDir, owner string) error {
 		return err
 	}
 	defer unlockShortSharedDir(lock)
+	return registerShortSharedDirUserUnlocked(sharedDir, owner)
+}
+
+func registerShortSharedDirUserUnlocked(sharedDir, owner string) error {
 	refsDir := shortSharedDirRefsDir(sharedDir)
-	if err = os.MkdirAll(refsDir, 0o700); err != nil {
+	if err := os.MkdirAll(refsDir, 0o700); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(refsDir, owner), []byte(owner), 0o600)

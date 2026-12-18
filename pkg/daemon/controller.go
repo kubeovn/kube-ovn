@@ -1442,6 +1442,7 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 
 	c.interfaceWatchMutex.Lock()
 	defer c.interfaceWatchMutex.Unlock()
+	c.interfaceWatchGeneration++
 	for _, snapshot := range removeSnapshots {
 		watchers := c.interfaceRemoveWatchers[snapshot.name]
 		state := byName[snapshot.name]
@@ -1470,6 +1471,10 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 			state = byUUID[watch.target.interfaceUUID]
 		} else if watch.target.containerID != "" {
 			state = byContainer[interfaceKey{name: snapshot.name, containerID: watch.target.containerID}]
+		}
+		if state.present && !state.installed && !watch.present {
+			watch.present = true
+			watch.version++
 		}
 		switch {
 		case state.installed:

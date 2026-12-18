@@ -549,6 +549,7 @@ func TestReconcileCNIInterfaceWatchersRejectsStaleSnapshot(t *testing.T) {
 func TestReconcileCNIInterfaceWatchersRecoversInstalledCacheLag(t *testing.T) {
 	provider := &interfaceTestProvider{}
 	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
 	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0", "container", "interface")
 	require.NoError(t, err)
 	defer stop()
@@ -563,6 +564,34 @@ func TestReconcileCNIInterfaceWatchersRecoversInstalledCacheLag(t *testing.T) {
 	case <-installed:
 	default:
 		t.Fatal("reconciliation did not recover the installed interface")
+	}
+}
+
+func TestReconcileCNIInterfaceWatchersRecordsUninstalledPresence(t *testing.T) {
+	provider := &interfaceTestProvider{}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0", "container", "interface")
+	require.NoError(t, err)
+	defer stop()
+
+	provider.interfaces = []vswitch.Interface{{
+		UUID:        "interface",
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"container_id": "container"},
+	}}
+	controller.reconcileCNIInterfaceWatchers()
+	provider.interfaces = nil
+	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
+		UUID:        "interface",
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"},
+	})
+	select {
+	case state := <-installed:
+		require.False(t, state)
+	default:
+		t.Fatal("reconciled presence was not retained for a later removal")
 	}
 }
 

@@ -73,3 +73,14 @@ func TestShortSharedDirRefCountsKubeVirtUsers(t *testing.T) {
 	_, err = os.Stat(dir)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestFindShortSharedDirForUser(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "pod-uid", "volume")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, registerShortSharedDirUser(dir, "owner"))
+
+	got, err := FindShortSharedDirForUser(base, "volume", "owner")
+	require.NoError(t, err)
+	require.Equal(t, dir, got)
+}

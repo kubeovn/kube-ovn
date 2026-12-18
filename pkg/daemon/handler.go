@@ -21,6 +21,7 @@ import (
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	clientset "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned"
+	cniexec "github.com/kubeovn/kube-ovn/pkg/cni"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -870,6 +871,17 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			if nicType == util.DpdkType {
 				plan.ShortSharedDir = getShortSharedDir(pod.UID, podRequest.VhostUserSocketVolumeName)
 				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, pod.UID, podRequest.VhostUserSocketVolumeName)
+			}
+		}
+		if pod == nil && nicType == util.DpdkType && podRequest.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := cniexec.ShortSharedDirOwner(podRequest.ContainerID, plan.IfName, podRequest.Provider)
+			plan.ShortSharedDir, err = cniexec.FindShortSharedDirForUser(util.DefaultHostVhostuserBaseDir, podRequest.VhostUserSocketVolumeName, owner)
+			if err != nil {
+				errMsg := fmt.Errorf("find DPDK shared directory: %w", err)
+				klog.Error(errMsg)
+				recordFailure("find-dpdk-shared-dir", errMsg)
+				_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: errMsg.Error()})
+				return
 			}
 		}
 		if err := resp.WriteHeaderAndEntity(http.StatusOK, request.CniResponse{Plan: plan}); err != nil {

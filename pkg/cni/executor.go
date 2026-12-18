@@ -79,20 +79,16 @@ func (e *Executor) AddContext(ctx context.Context, plan *request.CNIPlan) (*requ
 		if plan.ShortSharedDir == "" || plan.OriginSharedDir == "" {
 			return nil, errors.New("DPDK CNI plan has no shared directory paths")
 		}
-		removeShortSharedDir, err = createShortSharedDirAt(plan.ShortSharedDir, plan.OriginSharedDir, plan.VhostUserSocketConsumption)
+		if plan.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := shortSharedDirOwner(plan.ContainerID, plan.IfName, plan.Provider)
+			removeShortSharedDir, err = createShortSharedDirWithUser(plan.ShortSharedDir, plan.OriginSharedDir, plan.VhostUserSocketConsumption, owner)
+		} else {
+			removeShortSharedDir, err = createShortSharedDirAt(plan.ShortSharedDir, plan.OriginSharedDir, plan.VhostUserSocketConsumption)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("prepare DPDK shared directory: %w", err)
 		}
 		execution.ShortSharedDirCreated = removeShortSharedDir
-		if plan.VhostUserSocketConsumption == util.ConsumptionKubevirt {
-			owner := shortSharedDirOwner(plan.ContainerID, plan.IfName, plan.Provider)
-			if err = registerShortSharedDirUser(plan.ShortSharedDir, owner); err != nil {
-				if removeShortSharedDir {
-					_ = removeShortSharedDirUnlocked(plan.ShortSharedDir)
-				}
-				return nil, fmt.Errorf("register DPDK shared directory user: %w", err)
-			}
-		}
 		err = e.handler.configureDpdkNic(plan.PodName, plan.PodNamespace, plan.Provider, plan.NetNs, plan.ContainerID, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.ShortSharedDir, plan.VhostUserSocketName, plan.VhostUserSocketConsumption)
 		if err != nil {
 			err = e.rollbackConfiguredPlan(plan, err, removeShortSharedDir)
