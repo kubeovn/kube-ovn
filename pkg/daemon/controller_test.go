@@ -255,6 +255,48 @@ func TestMonitorCNIInterfacesIgnoresStaleRemovalForReplacementUUID(t *testing.T)
 	}
 }
 
+func TestMonitorCNIInterfacesIgnoresStaleRemovalForUninstalledReplacement(t *testing.T) {
+	name := "host-eth0"
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{{UUID: "replacement", Name: name}}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name)
+	require.NoError(t, err)
+	defer stop()
+	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
+		UUID:        "old",
+		Name:        name,
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	})
+	select {
+	case <-installed:
+		t.Fatal("stale delete for the previous UUID failed an uninstalled replacement wait")
+	default:
+	}
+}
+
+func TestMonitorCNIInterfacesKeepsCacheLagWaitAfterStaleDelete(t *testing.T) {
+	name := "host-eth0"
+	provider := &interfaceTestProvider{}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name)
+	require.NoError(t, err)
+	defer stop()
+	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
+		UUID:        "old",
+		Name:        name,
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	})
+	select {
+	case <-installed:
+		t.Fatal("stale delete canceled a watcher waiting for a not-yet-visible interface")
+	default:
+	}
+}
+
 func TestMonitorCNIInterfacesReconcilesRemovalAfterCacheRepopulation(t *testing.T) {
 	installed := &vswitch.Interface{
 		Name:        "host-eth0",

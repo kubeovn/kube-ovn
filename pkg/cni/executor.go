@@ -83,7 +83,7 @@ func (e *Executor) AddContext(ctx context.Context, plan *request.CNIPlan) (*requ
 		}
 		err = e.handler.configureDpdkNic(plan.PodName, plan.PodNamespace, plan.Provider, plan.NetNs, plan.ContainerID, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.ShortSharedDir, plan.VhostUserSocketName, plan.VhostUserSocketConsumption)
 	} else {
-		routes, err = e.handler.configureNic(ctx, plan.PodName, plan.PodNamespace, plan.Provider, plan.NetNs, plan.ContainerID, plan.VfDriver, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.IsDefaultRoute, plan.VMMigration, plan.Routes, plan.DNS.Nameservers, plan.DNS.Search, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.DeviceID, plan.Latency, plan.Limit, plan.Loss, plan.Jitter, plan.GatewayCheckMode, plan.U2OInterconnectionIP, plan.OldPodName, plan.EncapIP, plan.LocalnetSubnet, plan.AppendIfName, plan.RoutedSubnet, execution)
+		routes, err = e.handler.configureNic(ctx, plan.PodName, plan.PodNamespace, plan.Provider, plan.NicType, plan.NetNs, plan.ContainerID, plan.VfDriver, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.IsDefaultRoute, plan.VMMigration, plan.Routes, plan.DNS.Nameservers, plan.DNS.Search, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.DeviceID, plan.Latency, plan.Limit, plan.Loss, plan.Jitter, plan.GatewayCheckMode, plan.U2OInterconnectionIP, plan.OldPodName, plan.EncapIP, plan.LocalnetSubnet, plan.AppendIfName, plan.RoutedSubnet, execution)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)

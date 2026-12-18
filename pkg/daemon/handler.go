@@ -598,7 +598,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		}
 	} else if len(routes) != 0 {
 		if podRequest.PrepareOnly {
-			plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", podRequest.PodName, "", "", false, routes, "", "", "", "", "", "", "", "")
+			plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", oldPodName, "", "", false, routes, "", "", "", "", "", "", "", "")
 			plan.PodUID = string(pod.UID)
 			plan.IfName = ifName
 			plan.Subnet = subnet
@@ -632,7 +632,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			}
 		}
 	} else if podRequest.PrepareOnly {
-		plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", podRequest.PodName, "", "", false, nil, "", "", "", "", "", "", "", "")
+		plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", oldPodName, "", "", false, nil, "", "", "", "", "", "", "", "")
 		plan.PodUID = string(pod.UID)
 		plan.IfName = ifName
 		if err = resp.WriteHeaderAndEntity(http.StatusOK, cniResponseForPlan(plan)); err != nil {
@@ -918,7 +918,7 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
 		return
 	}
-	if !plan.Delete && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
+	if !plan.Delete && plan.NicType == util.VethType && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
 		installed, err := csh.Controller.isCNIInterfaceInstalled(req.Request.Context(), podRequest.Execution.HostNicName)
 		if err != nil {
 			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})

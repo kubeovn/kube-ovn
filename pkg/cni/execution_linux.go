@@ -614,7 +614,7 @@ func (csh executionHandler) configureLink(ctx context.Context, link, ip string, 
 	return nil
 }
 
-func (csh executionHandler) configureNic(ctx context.Context, podName, podNamespace, provider, netns, containerID, vfDriver, ifName, mac string, mtu int, ip, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, _, _ []string, ingress, egress, ingressBurst, egressBurst, deviceID, latency, limit, loss, jitter string, gwCheckMode int, u2oInterconnectionIP, _, encapIP, localnetSubnet string, appendIfName, routedSubnet bool, execution *request.CNIExecutionResult) ([]request.Route, error) {
+func (csh executionHandler) configureNic(ctx context.Context, podName, podNamespace, provider, nicType, netns, containerID, vfDriver, ifName, mac string, mtu int, ip, gateway string, isDefaultRoute, vmMigration bool, routes []request.Route, _, _ []string, ingress, egress, ingressBurst, egressBurst, deviceID, latency, limit, loss, jitter string, gwCheckMode int, u2oInterconnectionIP, _, encapIP, localnetSubnet string, appendIfName, routedSubnet bool, execution *request.CNIExecutionResult) ([]request.Route, error) {
 	var err error
 	var hostNicName, containerNicName, pfPci string
 	var vfID int
@@ -640,6 +640,17 @@ func (csh executionHandler) configureNic(ctx context.Context, podName, podNamesp
 		}
 		defer func() {
 			if err != nil {
+				if containerNicName != "" {
+					if releaseErr := csh.releaseVf(podName, podNamespace, netns, ifName, nicType, deviceID); releaseErr != nil {
+						klog.Errorf("failed to return VF %s for pod %s/%s to the host: %v", ifName, podNamespace, podName, releaseErr)
+					} else if link, linkErr := netlink.LinkByName(containerNicName); linkErr == nil {
+						if linkErr = netlink.LinkSetUp(link); linkErr != nil {
+							klog.Errorf("failed to bring VF %s up during rollback: %v", containerNicName, linkErr)
+						}
+					} else {
+						klog.Errorf("failed to find VF %s during rollback: %v", containerNicName, linkErr)
+					}
+				}
 				if link, linkErr := netlink.LinkByName(hostNicName); linkErr == nil {
 					if linkErr = netlink.LinkSetUp(link); linkErr != nil {
 						klog.Errorf("failed to bring %s back up during rollback: %v", hostNicName, linkErr)

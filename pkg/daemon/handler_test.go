@@ -389,11 +389,30 @@ func TestHandleCommitRejectsRemovedInterface(t *testing.T) {
 			PodNamespace: pod.Namespace,
 			PodUID:       string(pod.UID),
 			Provider:     util.OvnProvider,
+			NicType:      util.VethType,
 		},
 		Execution: &request.CNIExecutionResult{HostNicName: "removed-host-nic"},
 	})
 	require.Equal(t, http.StatusConflict, response.Code)
 	require.Contains(t, response.Body.String(), "was removed before CNI commit")
+}
+
+func TestHandleCommitDoesNotRequireVethInstallationForOffload(t *testing.T) {
+	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("uid")}
+	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
+	handler.Controller.vswitchTables = cniEventProvider{}
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      pod.Name,
+			PodNamespace: pod.Namespace,
+			PodUID:       string(pod.UID),
+			Provider:     util.OvnProvider,
+			NicType:      util.OffloadType,
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "offload-host-nic"},
+	})
+	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
 }
 
 func TestHandleAddFailureEvent(t *testing.T) {
@@ -580,7 +599,7 @@ func TestHandleWaitInterfaceInstalledReturnsWhenOVNInstalled(t *testing.T) {
 
 func TestHandleWaitInterfaceInstalledReturnsGoneWhenOVNInterfaceIsRemoved(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
-	provider := cniEventProvider{}
+	provider := cniEventProvider{interfaces: []vswitch.Interface{{Name: "host-eth0"}}}
 	handler.Controller.vswitchTables = provider
 	handler.Config.VswitchTables = provider
 

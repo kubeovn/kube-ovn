@@ -1007,19 +1007,27 @@ func (c *Controller) isCNIInterfaceInstalled(ctx context.Context, name string) (
 }
 
 func (c *Controller) cniInterfaceState(ctx context.Context, name string) (present, installed bool, err error) {
-	if c.vswitchTables == nil {
-		return false, false, errors.New("OVS table provider is not configured")
-	}
-	var interfaces []vswitch.Interface
-	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(ctx, func(iface *vswitch.Interface) bool {
-		return iface.Name == name
-	}, &interfaces); err != nil {
-		return false, false, fmt.Errorf("read OVS interface %s from cache: %w", name, err)
+	interfaces, err := c.cniInterfaceRows(ctx, name)
+	if err != nil {
+		return false, false, err
 	}
 	installed = slices.ContainsFunc(interfaces, func(iface vswitch.Interface) bool {
 		return cniInterfaceInstalled(&iface)
 	})
 	return len(interfaces) != 0, installed, nil
+}
+
+func (c *Controller) cniInterfaceRows(ctx context.Context, name string) ([]vswitch.Interface, error) {
+	if c.vswitchTables == nil {
+		return nil, errors.New("OVS table provider is not configured")
+	}
+	var interfaces []vswitch.Interface
+	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(ctx, func(iface *vswitch.Interface) bool {
+		return iface.Name == name
+	}, &interfaces); err != nil {
+		return nil, fmt.Errorf("read OVS interface %s from cache: %w", name, err)
+	}
+	return interfaces, nil
 }
 
 func (c *Controller) watchCNIInterfaceState(ctx context.Context, name string) (<-chan bool, func(), error) {
@@ -1080,30 +1088,50 @@ func (c *Controller) notifyCNIInterfaceRemoved(name string) {
 }
 
 // Delayed cache callbacks can refer to an interface UUID that has already been
-// replaced by an installed interface with the same deterministic name. Only
-// propagate a removal when the current cache no longer has it installed.
-func (c *Controller) notifyCNIInterfaceRemovedIfCurrent(name string) {
+// replaced by another interface with the same deterministic name. Only
+// propagate a removal when the current cache does not hold a replacement.
+func (c *Controller) notifyCNIInterfaceRemovedIfCurrent(name, removedUUID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	installed, err := c.isCNIInterfaceInstalled(ctx, name)
+	interfaces, err := c.cniInterfaceRows(ctx, name)
 	if err != nil {
 		klog.Errorf("failed to validate removal of OVS interface %s: %v", name, err)
 		c.scheduleCNIInterfaceReconcile()
 		return
 	}
-	if !installed {
-		c.notifyCNIInterfaceRemoved(name)
+	for i := range interfaces {
+		if cniInterfaceInstalled(&interfaces[i]) {
+			return
+		}
+		if removedUUID != "" && interfaces[i].UUID != "" && interfaces[i].UUID != removedUUID {
+			return
+		}
 	}
+	c.notifyCNIInterfaceRemoved(name)
 }
 
 func (c *Controller) notifyCNIInterfaceWatchers(name string, installed bool) {
 	c.interfaceWatchMutex.Lock()
 	c.interfaceWatchGeneration++
 	stateWatchers := c.interfaceStateWatchers[name]
-	delete(c.interfaceStateWatchers, name)
-	for ch := range stateWatchers {
-		ch <- installed
-		close(ch)
+	if installed {
+		delete(c.interfaceStateWatchers, name)
+		for ch := range stateWatchers {
+			ch <- true
+			close(ch)
+		}
+	} else {
+		for ch, watch := range stateWatchers {
+			if !watch.present {
+				continue
+			}
+			ch <- false
+			close(ch)
+			delete(stateWatchers, ch)
+		}
+		if len(stateWatchers) == 0 {
+			delete(c.interfaceStateWatchers, name)
+		}
 	}
 	if installed {
 		watchers := c.interfaceInstallWatchers[name]
@@ -1157,7 +1185,7 @@ func (c *Controller) monitorCNIInterfaces() {
 				if cniInterfaceInstalled(iface) {
 					c.notifyCNIInterfaceInstalled(iface.Name)
 				} else if oldIface, ok := oldModel.(*vswitch.Interface); ok && cniInterfaceInstalled(oldIface) {
-					c.notifyCNIInterfaceRemovedIfCurrent(iface.Name)
+					c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, iface.UUID)
 				} else {
 					c.markCNIInterfacePresent(iface.Name)
 				}
@@ -1165,7 +1193,7 @@ func (c *Controller) monitorCNIInterfaces() {
 		},
 		DeleteFunc: func(_ string, row model.Model) {
 			if iface, ok := row.(*vswitch.Interface); ok {
-				c.notifyCNIInterfaceRemovedIfCurrent(iface.Name)
+				c.notifyCNIInterfaceRemovedIfCurrent(iface.Name, iface.UUID)
 			}
 		},
 	})
