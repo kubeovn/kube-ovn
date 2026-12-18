@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -194,8 +196,19 @@ func newKubeOVNTLSConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read ca cert: %w", err)
 	}
+	tlsConfig, err := newKubeOVNTLSConfigFromCA(caCert)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig.CurvePreferences = curvePreferences
+	return tlsConfig, nil
+}
+
+func newKubeOVNTLSConfigFromCA(caCert []byte) (*tls.Config, error) {
 	certPool := x509.NewCertPool()
-	certPool.AppendCertsFromPEM(caCert)
+	if !certPool.AppendCertsFromPEM(caCert) {
+		return nil, errors.New("failed to parse ca cert")
+	}
 
 	return &tls.Config{
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -205,10 +218,55 @@ func newKubeOVNTLSConfig() (*tls.Config, error) {
 			}
 			return &cert, nil
 		},
-		RootCAs:            certPool,
-		InsecureSkipVerify: true, // #nosec G402
-		CurvePreferences:   curvePreferences,
+		RootCAs:    certPool,
+		ServerName: util.KubeOVNTLSCommonName,
+		// VerifyConnection performs full verification in verifyKubeOVNTLSServer.
+		// The callback is required to accept legacy CN-only certificates during
+		// rolling upgrades while still enforcing the CA, validity, EKU, and name.
+		InsecureSkipVerify: true, // #nosec G402 -- VerifyConnection validates the server certificate.
+		VerifyConnection: func(state tls.ConnectionState) error {
+			return verifyKubeOVNTLSServer(state.PeerCertificates, certPool, util.KubeOVNTLSCommonName)
+		},
 	}, nil
+}
+
+func verifyKubeOVNTLSServer(certs []*x509.Certificate, roots *x509.CertPool, serverName string) error {
+	if len(certs) == 0 || certs[0] == nil {
+		return errors.New("OVN DB server did not provide a certificate")
+	}
+
+	leaf := certs[0]
+	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) &&
+		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		return errors.New("OVN DB server certificate does not permit server authentication")
+	}
+
+	intermediates := x509.NewCertPool()
+	for _, cert := range certs[1:] {
+		if cert != nil {
+			intermediates.AddCert(cert)
+		}
+	}
+	options := x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if certificateHasSAN(leaf) {
+		options.DNSName = serverName
+	} else if leaf.Subject.CommonName != serverName {
+		return fmt.Errorf("OVN DB server certificate identity %q does not match %q", leaf.Subject.CommonName, serverName)
+	}
+
+	if _, err := leaf.Verify(options); err != nil {
+		return fmt.Errorf("failed to verify OVN DB server certificate: %w", err)
+	}
+	return nil
+}
+
+func certificateHasSAN(cert *x509.Certificate) bool {
+	return len(cert.DNSNames) != 0 || len(cert.EmailAddresses) != 0 ||
+		len(cert.IPAddresses) != 0 || len(cert.URIs) != 0
 }
 
 func tlsCurvePreferencesFromEnv() ([]tls.CurveID, error) {
