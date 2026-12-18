@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -192,11 +193,7 @@ func newKubeOVNTLSConfig() (*tls.Config, error) {
 		return nil, err
 	}
 
-	caCert, err := os.ReadFile(util.SslCACert)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read ca cert: %w", err)
-	}
-	tlsConfig, err := newKubeOVNTLSConfigFromCA(caCert)
+	tlsConfig, err := newVerifiedKubeOVNTLSConfig(util.SslCACert)
 	if err != nil {
 		return nil, err
 	}
@@ -204,10 +201,9 @@ func newKubeOVNTLSConfig() (*tls.Config, error) {
 	return tlsConfig, nil
 }
 
-func newKubeOVNTLSConfigFromCA(caCert []byte) (*tls.Config, error) {
-	certPool := x509.NewCertPool()
-	if !certPool.AppendCertsFromPEM(caCert) {
-		return nil, errors.New("failed to parse ca cert")
+func newVerifiedKubeOVNTLSConfig(caCertPath string) (*tls.Config, error) {
+	if _, err := loadKubeOVNTLSRootCertPool(caCertPath); err != nil {
+		return nil, err
 	}
 
 	return &tls.Config{
@@ -218,16 +214,32 @@ func newKubeOVNTLSConfigFromCA(caCert []byte) (*tls.Config, error) {
 			}
 			return &cert, nil
 		},
-		RootCAs:    certPool,
 		ServerName: util.KubeOVNTLSCommonName,
 		// VerifyConnection performs full verification in verifyKubeOVNTLSServer.
-		// The callback is required to accept legacy CN-only certificates during
-		// rolling upgrades while still enforcing the CA, validity, EKU, and name.
+		// The callback reloads the CA and is required to accept legacy OVS-PKI
+		// certificates during rolling upgrades and certificate rotation.
 		InsecureSkipVerify: true, // #nosec G402 -- VerifyConnection validates the server certificate.
 		VerifyConnection: func(state tls.ConnectionState) error {
-			return verifyKubeOVNTLSServer(state.PeerCertificates, certPool, util.KubeOVNTLSCommonName)
+			roots, err := loadKubeOVNTLSRootCertPool(caCertPath)
+			if err != nil {
+				return err
+			}
+			return verifyKubeOVNTLSServer(state.PeerCertificates, roots, util.KubeOVNTLSCommonName)
 		},
 	}, nil
+}
+
+func loadKubeOVNTLSRootCertPool(caCertPath string) (*x509.CertPool, error) {
+	caCert, err := os.ReadFile(caCertPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read ca cert: %w", err)
+	}
+
+	certPool := x509.NewCertPool()
+	if !certPool.AppendCertsFromPEM(caCert) {
+		return nil, errors.New("failed to parse ca cert")
+	}
+	return certPool, nil
 }
 
 func verifyKubeOVNTLSServer(certs []*x509.Certificate, roots *x509.CertPool, serverName string) error {
@@ -236,8 +248,8 @@ func verifyKubeOVNTLSServer(certs []*x509.Certificate, roots *x509.CertPool, ser
 	}
 
 	leaf := certs[0]
-	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) &&
-		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
+	legacyOVSPKI := issuedByLegacyOVSPKICA(leaf)
+	if !permitsServerAuthentication(leaf, legacyOVSPKI) {
 		return errors.New("OVN DB server certificate does not permit server authentication")
 	}
 
@@ -252,10 +264,13 @@ func verifyKubeOVNTLSServer(certs []*x509.Certificate, roots *x509.CertPool, ser
 		Intermediates: intermediates,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	if certificateHasSAN(leaf) {
-		options.DNSName = serverName
-	} else if leaf.Subject.CommonName != serverName {
-		return fmt.Errorf("OVN DB server certificate identity %q does not match %q", leaf.Subject.CommonName, serverName)
+	legacyIdentity := legacyOVSPKI && matchesLegacyOVSPKIIdentity(leaf, serverName)
+	if !legacyIdentity {
+		if certificateHasSAN(leaf) {
+			options.DNSName = serverName
+		} else if leaf.Subject.CommonName != serverName {
+			return fmt.Errorf("OVN DB server certificate identity %q does not match %q", leaf.Subject.CommonName, serverName)
+		}
 	}
 
 	if _, err := leaf.Verify(options); err != nil {
@@ -264,9 +279,44 @@ func verifyKubeOVNTLSServer(certs []*x509.Certificate, roots *x509.CertPool, ser
 	return nil
 }
 
+func permitsServerAuthentication(cert *x509.Certificate, legacyOVSPKI bool) bool {
+	if slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth) ||
+		slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageAny) {
+		return true
+	}
+	// OVS-PKI signs legacy certificates without an EKU extension, which RFC
+	// 5280 treats as unrestricted. Other issuers must explicitly permit server
+	// authentication.
+	return legacyOVSPKI && len(cert.ExtKeyUsage) == 0
+}
+
+func issuedByLegacyOVSPKICA(cert *x509.Certificate) bool {
+	return slices.Contains(cert.Issuer.Organization, "Open vSwitch") &&
+		slices.Contains(cert.Issuer.OrganizationalUnit, "switchca") &&
+		strings.HasPrefix(cert.Issuer.CommonName, "OVS switchca CA Certificate (")
+}
+
+func matchesLegacyOVSPKIIdentity(cert *x509.Certificate, serverName string) bool {
+	legacyName := serverName + " id:"
+	if certificateHasSAN(cert) {
+		for _, name := range cert.DNSNames {
+			if strings.HasPrefix(name, legacyName) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.HasPrefix(cert.Subject.CommonName, legacyName)
+}
+
 func certificateHasSAN(cert *x509.Certificate) bool {
-	return len(cert.DNSNames) != 0 || len(cert.EmailAddresses) != 0 ||
-		len(cert.IPAddresses) != 0 || len(cert.URIs) != 0
+	subjectAltNameOID := asn1.ObjectIdentifier{2, 5, 29, 17}
+	for _, extension := range cert.Extensions {
+		if extension.Id.Equal(subjectAltNameOID) {
+			return true
+		}
+	}
+	return false
 }
 
 func tlsCurvePreferencesFromEnv() ([]tls.CurveID, error) {
