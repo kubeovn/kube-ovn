@@ -276,7 +276,7 @@ func findOnLinkRoute(routes []netlink.Route, gateway net.IP) *netlink.Route {
 
 func (csh executionHandler) configureDpdkNic(podName, podNamespace, provider, netns, containerID, ifName, _ string, _ int, ip, _, ingress, egress, ingressBurst, egressBurst, shortSharedDir, socketName, socketConsumption string) error {
 	sharedDir := filepath.Join("/var", shortSharedDir)
-	hostNicName, _ := generateNicName(containerID, ifName)
+	hostNicName, _ := util.GenerateNicName(containerID, ifName)
 
 	ipStr := util.GetIPWithoutMask(ip)
 	ifaceID := ovs.PodNameToPortName(podName, podNamespace, provider)
@@ -658,7 +658,7 @@ func (csh executionHandler) deleteNic(podName, podNamespace, containerID, netns,
 
 		nicName = yusur.GetYusurNicVfRepresentor(pfIndex, vfIndex)
 	} else {
-		hostNicName, _ := generateNicName(containerID, ifName)
+		hostNicName, _ := util.GenerateNicName(containerID, ifName)
 		nicName = hostNicName
 	}
 
@@ -705,18 +705,6 @@ func (csh executionHandler) deleteNic(podName, podNamespace, containerID, netns,
 		}
 	}
 	return nil
-}
-
-func generateNicName(containerID, ifname string) (string, string) {
-	if ifname == "eth0" {
-		return containerID[0:12] + "_h", containerID[0:12] + "_c"
-	}
-
-	if strings.HasPrefix(ifname, "pod") && len(ifname) == 14 {
-		ifname = ifname[3 : len(ifname)-4]
-		return fmt.Sprintf("%s_%s_h", containerID[0:12-len(ifname)], ifname), fmt.Sprintf("%s_%s_c", containerID[0:12-len(ifname)], ifname)
-	}
-	return fmt.Sprintf("%s_%s_h", containerID[0:12-len(ifname)], ifname), fmt.Sprintf("%s_%s_c", containerID[0:12-len(ifname)], ifname)
 }
 
 // Convert MAC address to EUI-64 and generate link-local IPv6 address
@@ -993,7 +981,7 @@ func setupSriovInterface(containerID, deviceID, vfDriver, ifName, mac string) (s
 	}
 	oldHostRepName := rep
 
-	hostNicName, _ := generateNicName(containerID, ifName)
+	hostNicName, _ := util.GenerateNicName(containerID, ifName)
 	if err = renameLink(oldHostRepName, hostNicName); err != nil {
 		return "", "", "", -1, fmt.Errorf("failed to rename %s to %s: %w", oldHostRepName, hostNicName, err)
 	}
@@ -1007,7 +995,7 @@ func setupSriovInterface(containerID, deviceID, vfDriver, ifName, mac string) (s
 
 func setupVethPair(containerID, ifName string, mtu int) (string, string, error) {
 	var err error
-	hostNicName, containerNicName := generateNicName(containerID, ifName)
+	hostNicName, containerNicName := util.GenerateNicName(containerID, ifName)
 
 	veth := netlink.Veth{Name: hostNicName, PeerName: containerNicName}
 	if mtu > 0 {
