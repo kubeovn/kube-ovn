@@ -43,6 +43,53 @@ func TestNetworkPolicyPortVariants(t *testing.T) {
 	}
 }
 
+func TestIsNamespaceMatchNetworkPolicyDoesNotMutateCachedNamespace(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		policy *netv1.NetworkPolicy
+		want   bool
+	}{
+		{
+			name: "ingress empty selector",
+			policy: &netv1.NetworkPolicy{Spec: netv1.NetworkPolicySpec{
+				Ingress: []netv1.NetworkPolicyIngressRule{{From: []netv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{}}}}},
+			}},
+			want: true,
+		},
+		{
+			name: "ingress non-matching selector",
+			policy: &netv1.NetworkPolicy{Spec: netv1.NetworkPolicySpec{
+				Ingress: []netv1.NetworkPolicyIngressRule{{From: []netv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "team-a"}}}}}},
+			}},
+			want: false,
+		},
+		{
+			name: "egress empty selector",
+			policy: &netv1.NetworkPolicy{Spec: netv1.NetworkPolicySpec{
+				Egress: []netv1.NetworkPolicyEgressRule{{To: []netv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{}}}}},
+			}},
+			want: true,
+		},
+		{
+			name: "egress non-matching selector",
+			policy: &netv1.NetworkPolicy{Spec: netv1.NetworkPolicySpec{
+				Egress: []netv1.NetworkPolicyEgressRule{{To: []netv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "team-a"}}}}}},
+			}},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ns := &corev1.Namespace{Name: "team-a"}
+			require.Equal(t, tt.want, isNamespaceMatchNetworkPolicy(ns, tt.policy))
+			require.Nil(t, ns.Labels, "matching must not mutate the informer cache object")
+		})
+	}
+}
+
 func TestNetworkPolicyNamedPortVariantsUseSelectedPodsAndProviders(t *testing.T) {
 	port := int32(8080)
 	pod := &corev1.Pod{
