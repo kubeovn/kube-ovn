@@ -98,46 +98,40 @@ func (c *Controller) exportCentralizedSubnetInfo(subnet *kubeovnv1.Subnet) {
 }
 
 func (c *Controller) exportSubnetIPAMInfo(subnet *kubeovnv1.Subnet) {
-	ipamSubnet, ok := c.ipam.Subnets[subnet.Name]
+	ipamStats, ok := c.ipam.GetSubnetIPAMStatistics(subnet.Name)
 	if !ok {
 		klog.Errorf("failed to get subnet %s in ipam", subnet.Name)
 		return
 	}
 
-	ipamSubnet.Mutex.RLock()
-	defer ipamSubnet.Mutex.RUnlock()
-
 	switch subnet.Spec.Protocol {
 	case kubeovnv1.ProtocolIPv4:
-		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, subnet.Spec.CIDRBlock, ipamSubnet.V4Free.String(), ipamSubnet.V4Reserved.String(), ipamSubnet.V4Available.String(), ipamSubnet.V4Using.String()).Set(1)
+		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, subnet.Spec.CIDRBlock, ipamStats.V4Free, ipamStats.V4Reserved, ipamStats.V4Available, ipamStats.V4Using).Set(1)
 
 	case kubeovnv1.ProtocolIPv6:
-		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, subnet.Spec.CIDRBlock, ipamSubnet.V6Free.String(), ipamSubnet.V6Reserved.String(), ipamSubnet.V6Available.String(), ipamSubnet.V6Using.String()).Set(1)
+		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, subnet.Spec.CIDRBlock, ipamStats.V6Free, ipamStats.V6Reserved, ipamStats.V6Available, ipamStats.V6Using).Set(1)
 
 	case kubeovnv1.ProtocolDual:
 		cidrV4, cidrV6 := util.SplitStringIP(subnet.Spec.CIDRBlock)
-		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, cidrV4, ipamSubnet.V4Free.String(), ipamSubnet.V4Reserved.String(), ipamSubnet.V4Available.String(), ipamSubnet.V4Using.String()).Set(1)
-		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, cidrV6, ipamSubnet.V6Free.String(), ipamSubnet.V6Reserved.String(), ipamSubnet.V6Available.String(), ipamSubnet.V6Using.String()).Set(1)
+		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, cidrV4, ipamStats.V4Free, ipamStats.V4Reserved, ipamStats.V4Available, ipamStats.V4Using).Set(1)
+		metricSubnetIPAMInfo.WithLabelValues(subnet.Name, cidrV6, ipamStats.V6Free, ipamStats.V6Reserved, ipamStats.V6Available, ipamStats.V6Using).Set(1)
 	}
 }
 
 func (c *Controller) exportSubnetIPAssignedInfo(subnet *kubeovnv1.Subnet) {
-	ipamSubnet, ok := c.ipam.Subnets[subnet.Name]
+	v4IPToPod, v6IPToPod, ok := c.ipam.GetSubnetIPAssignments(subnet.Name)
 	if !ok {
 		klog.Errorf("failed to get subnet %s in ipam", subnet.Name)
 		return
 	}
 
-	ipamSubnet.Mutex.RLock()
-	defer ipamSubnet.Mutex.RUnlock()
-
 	if subnet.Spec.Protocol == kubeovnv1.ProtocolIPv4 || subnet.Spec.Protocol == kubeovnv1.ProtocolDual {
-		for ip, pod := range ipamSubnet.V4IPToPod {
+		for ip, pod := range v4IPToPod {
 			metricSubnetIPAssignedInfo.WithLabelValues(subnet.Name, ip, pod).Set(1)
 		}
 	}
 	if subnet.Spec.Protocol == kubeovnv1.ProtocolIPv6 || subnet.Spec.Protocol == kubeovnv1.ProtocolDual {
-		for ip, pod := range ipamSubnet.V6IPToPod {
+		for ip, pod := range v6IPToPod {
 			metricSubnetIPAssignedInfo.WithLabelValues(subnet.Name, ip, pod).Set(1)
 		}
 	}

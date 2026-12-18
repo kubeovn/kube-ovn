@@ -342,7 +342,7 @@ func (c *Controller) gcStaleNodeRouterPolicy(owner string, policy *ovnnb.Logical
 
 func (c *Controller) checkIPOwnerExists(ip *kubeovnv1.IP) (bool, error) {
 	// Check if Subnet exists
-	if _, ok := c.ipam.Subnets[ip.Spec.Subnet]; !ok {
+	if !c.ipam.HasSubnet(ip.Spec.Subnet) {
 		return false, nil
 	}
 
