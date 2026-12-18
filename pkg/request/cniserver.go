@@ -282,6 +282,9 @@ func (csc CniServerClient) WaitInterfaceInstalled(ctx context.Context, interface
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("wait for OVS interface %s to be installed: %w", interfaceName, ErrCNIInterfaceRemoved)
+	}
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("wait for OVS interface %s to be installed returned status %d", interfaceName, resp.StatusCode)
 	}

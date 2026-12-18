@@ -378,6 +378,24 @@ func TestHandleCommitEnqueuesUnderlayServicesAfterExecution(t *testing.T) {
 	require.Equal(t, 1, handler.Controller.serviceQueue.Len())
 }
 
+func TestHandleCommitRejectsRemovedInterface(t *testing.T) {
+	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("uid")}
+	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
+	handler.Controller.vswitchTables = cniEventProvider{}
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      pod.Name,
+			PodNamespace: pod.Namespace,
+			PodUID:       string(pod.UID),
+			Provider:     util.OvnProvider,
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "removed-host-nic"},
+	})
+	require.Equal(t, http.StatusConflict, response.Code)
+	require.Contains(t, response.Body.String(), "was removed before CNI commit")
+}
+
 func TestHandleAddFailureEvent(t *testing.T) {
 	recorder := &cniEventRecorder{}
 	handler := cniEventTestHandler(t, nil, nil, recorder)

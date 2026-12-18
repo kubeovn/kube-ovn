@@ -89,12 +89,12 @@ func (e *Executor) AddContext(ctx context.Context, plan *request.CNIPlan) (*requ
 		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
 	}
 	if err = cniContextError(ctx); err != nil {
-		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
+		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, e.rollbackConfiguredPlan(plan, err))
 	}
 
 	ifaceID := ovs.PodNameToPortName(plan.PodName, plan.PodNamespace, plan.Provider)
 	if err := client.ConfigureCNIMirror(plan.MirrorEnabled, plan.MirrorControl, ifaceID); err != nil {
-		return nil, fmt.Errorf("configure interface mirror: %w", err)
+		return nil, fmt.Errorf("configure interface mirror: %w", e.rollbackConfiguredPlan(plan, err))
 	}
 	execution.Routes = routes
 	return execution, nil
@@ -115,6 +115,10 @@ func (e *Executor) Delete(plan *request.CNIPlan) error {
 	defer client.Close()
 	e.handler.ovsClient = client
 
+	return e.deletePlan(plan)
+}
+
+func (e *Executor) deletePlan(plan *request.CNIPlan) error {
 	if plan.NicType == util.DpdkType && plan.ShortSharedDir != "" {
 		if err := removeShortSharedDirAt(plan.ShortSharedDir, plan.VhostUserSocketConsumption); err != nil {
 			return fmt.Errorf("remove DPDK shared directory: %w", err)
@@ -124,6 +128,13 @@ func (e *Executor) Delete(plan *request.CNIPlan) error {
 		return fmt.Errorf("delete CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
 	}
 	return nil
+}
+
+func (e *Executor) rollbackConfiguredPlan(plan *request.CNIPlan, cause error) error {
+	if cleanupErr := e.deletePlan(plan); cleanupErr != nil {
+		return fmt.Errorf("%w (rollback CNI plan: %w)", cause, cleanupErr)
+	}
+	return cause
 }
 
 func validateCNIPlan(plan *request.CNIPlan) error {

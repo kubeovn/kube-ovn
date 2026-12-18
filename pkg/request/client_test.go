@@ -2,6 +2,7 @@ package request
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -18,4 +19,24 @@ func TestCNIDaemonUnixDialerHonorsContextCancellation(t *testing.T) {
 	cancel()
 	_, err := transport.DialContext(ctx, "unix", "ignored")
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestWaitInterfaceInstalledMapsGoneToInterfaceRemoved(t *testing.T) {
+	client := NewCniServerClient(filepath.Join(t.TempDir(), "missing.sock"))
+	client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusGone,
+			Body:       io.NopCloser(http.NoBody),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	err := client.WaitInterfaceInstalled(context.Background(), "host-eth0")
+	require.ErrorIs(t, err, ErrCNIInterfaceRemoved)
 }

@@ -918,6 +918,17 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
 		return
 	}
+	if !plan.Delete && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
+		installed, err := csh.Controller.isCNIInterfaceInstalled(req.Request.Context(), podRequest.Execution.HostNicName)
+		if err != nil {
+			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
+			return
+		}
+		if !installed {
+			_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("OVS interface %s was removed before CNI commit", podRequest.Execution.HostNicName)})
+			return
+		}
+	}
 
 	shouldUpdateEgress := plan.Subnet != "" && strings.HasSuffix(plan.Provider, util.OvnProvider)
 	if plan.Delete && plan.Subnet != "" && (util.IsOvnProvider(plan.Provider) || plan.CniType == util.CniTypeName) {

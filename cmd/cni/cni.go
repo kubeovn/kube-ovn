@@ -128,10 +128,10 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return types.NewError(types.ErrTryAgainLater, "CNI execution failed", err.Error())
 	}
 	if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
-		return types.NewError(types.ErrTryAgainLater, "CNI Pod watch failed", watchErr.Error())
+		return types.NewError(types.ErrTryAgainLater, "CNI Pod watch failed", rollbackConfiguredPlan(executor, response.Plan, watchErr).Error())
 	}
 	if err = client.Commit(request.CniRequest{Plan: response.Plan, Execution: execution}); err != nil {
-		return types.NewError(types.ErrTryAgainLater, "CNI commit failed", err.Error())
+		return types.NewError(types.ErrTryAgainLater, "CNI commit failed", rollbackConfiguredPlan(executor, response.Plan, err).Error())
 	}
 
 	result, err := cniexec.ResultFromPlan(response.Plan, execution)
@@ -139,6 +139,13 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 	return types.PrintResult(&result, cniVersion)
+}
+
+func rollbackConfiguredPlan(executor *cniexec.Executor, plan *request.CNIPlan, cause error) error {
+	if cleanupErr := executor.Delete(plan); cleanupErr != nil {
+		return fmt.Errorf("%w (rollback CNI plan: %w)", cause, cleanupErr)
+	}
+	return cause
 }
 
 func cmdDel(args *skel.CmdArgs) error {
