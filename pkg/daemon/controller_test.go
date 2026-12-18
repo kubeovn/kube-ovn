@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,7 +56,7 @@ func TestWatchPodStopsOnTerminationOrDelete(t *testing.T) {
 	require.NoError(t, indexer.Add(pod))
 	c := &Controller{podsLister: listerv1.NewPodLister(indexer)}
 
-	deleted, stop := c.watchPod("ns", "pod")
+	deleted, stop := c.watchPod("ns", "pod", "")
 	c.notifyPodDeleted(pod)
 	select {
 	case <-deleted:
@@ -68,12 +69,35 @@ func TestWatchPodStopsOnTerminationOrDelete(t *testing.T) {
 	now := metav1.Now()
 	terminating.DeletionTimestamp = &now
 	require.NoError(t, indexer.Update(terminating))
-	deleted, stop = c.watchPod("ns", "pod")
+	deleted, stop = c.watchPod("ns", "pod", "")
 	defer stop()
 	select {
 	case <-deleted:
 	default:
 		t.Fatal("terminating pod did not immediately notify watcher")
+	}
+}
+
+func TestWatchPodIgnoresSameNameReplacementDeletion(t *testing.T) {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	replacement := &v1.Pod{Name: "pod", Namespace: "ns", UID: "replacement"}
+	require.NoError(t, indexer.Add(replacement))
+	c := &Controller{podsLister: listerv1.NewPodLister(indexer)}
+
+	deleted, stop := c.watchPod("ns", "pod", string(replacement.UID))
+	defer stop()
+	c.notifyPodDeleted(&v1.Pod{Name: "pod", Namespace: "ns", UID: "old"})
+	select {
+	case <-deleted:
+		t.Fatal("old Pod deletion canceled the replacement Pod watcher")
+	default:
+	}
+
+	c.notifyPodDeleted(replacement)
+	select {
+	case <-deleted:
+	default:
+		t.Fatal("replacement Pod deletion did not cancel its watcher")
 	}
 }
 
@@ -84,7 +108,7 @@ func TestWatchCNIInterfaceStopsWhenOVNInstallationIsRemoved(t *testing.T) {
 	}}}
 	controller := &Controller{vswitchTables: provider}
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved("host-eth0")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), "host-eth0")
 	require.NoError(t, err)
 	defer stop()
 	controller.notifyCNIInterfaceRemoved("host-eth0")
@@ -98,7 +122,7 @@ func TestWatchCNIInterfaceStopsWhenOVNInstallationIsRemoved(t *testing.T) {
 func TestWatchCNIInterfaceStopsImmediatelyWhenNotInstalled(t *testing.T) {
 	controller := &Controller{vswitchTables: cniEventProvider{}}
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved("host-eth0")
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), "host-eth0")
 	require.NoError(t, err)
 	defer stop()
 	select {
@@ -139,6 +163,42 @@ func (p *interfaceTestProvider) Cache() table.Cache {
 	return &p.cache
 }
 
+type blockingInterfaceProvider struct {
+	interfaces    []vswitch.Interface
+	filterStarted chan struct{}
+	filterRelease chan struct{}
+}
+
+func (p *blockingInterfaceProvider) Table(model.Model) table.Handle {
+	return blockingInterfaceHandle{
+		interfaces:    append([]vswitch.Interface(nil), p.interfaces...),
+		filterStarted: p.filterStarted,
+		filterRelease: p.filterRelease,
+	}
+}
+
+type blockingInterfaceHandle struct {
+	table.Handle
+	interfaces    []vswitch.Interface
+	filterStarted chan struct{}
+	filterRelease chan struct{}
+}
+
+func (h blockingInterfaceHandle) Filter(ctx context.Context, _, result any) error {
+	if h.filterStarted != nil {
+		close(h.filterStarted)
+		select {
+		case <-h.filterRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if interfaces, ok := result.(*[]vswitch.Interface); ok {
+		*interfaces = append(*interfaces, h.interfaces...)
+	}
+	return nil
+}
+
 func TestMonitorCNIInterfacesForwardsRemovalUpdates(t *testing.T) {
 	installed := &vswitch.Interface{
 		Name:        "host-eth0",
@@ -149,7 +209,7 @@ func TestMonitorCNIInterfacesForwardsRemovalUpdates(t *testing.T) {
 	controller.monitorCNIInterfaces()
 	require.NotNil(t, provider.cache.handler)
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(installed.Name)
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), installed.Name)
 	require.NoError(t, err)
 	defer stop()
 	provider.cache.handler.OnUpdate(vswitch.InterfaceTable, installed, &vswitch.Interface{Name: installed.Name})
@@ -170,7 +230,7 @@ func TestMonitorCNIInterfacesReconcilesRemovalAfterCacheRepopulation(t *testing.
 	controller.monitorCNIInterfaces()
 	require.NotNil(t, provider.cache.handler)
 
-	removed, stop, err := controller.watchCNIInterfaceRemoved(installed.Name)
+	removed, stop, err := controller.watchCNIInterfaceRemoved(context.Background(), installed.Name)
 	require.NoError(t, err)
 	defer stop()
 
@@ -194,7 +254,7 @@ func TestMonitorCNIInterfacesReconcilesStateRemovalAfterCacheRepopulation(t *tes
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState(name)
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name)
 	require.NoError(t, err)
 	defer stop()
 
@@ -213,7 +273,7 @@ func TestMonitorCNIInterfacesDoesNotTreatCacheLagAsRemoval(t *testing.T) {
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.watchCNIInterfaceState("host-eth0")
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0")
 	require.NoError(t, err)
 	defer stop()
 	controller.reconcileCNIInterfaceWatchers()
@@ -222,6 +282,61 @@ func TestMonitorCNIInterfacesDoesNotTreatCacheLagAsRemoval(t *testing.T) {
 		t.Fatal("missing interface during installation wait was treated as removal")
 	default:
 	}
+}
+
+func TestReconcileCNIInterfaceWatchersRejectsStaleSnapshot(t *testing.T) {
+	name := "host-eth0"
+	provider := &blockingInterfaceProvider{interfaces: []vswitch.Interface{{Name: name}}}
+	controller := &Controller{vswitchTables: provider}
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), name)
+	require.NoError(t, err)
+	defer stop()
+
+	provider.interfaces = nil
+	provider.filterStarted = make(chan struct{})
+	provider.filterRelease = make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		controller.reconcileCNIInterfaceWatchers()
+		close(done)
+	}()
+	<-provider.filterStarted
+	controller.markCNIInterfacePresent(name)
+	close(provider.filterRelease)
+	<-done
+
+	select {
+	case <-installed:
+		t.Fatal("reconciliation applied a stale absent snapshot after a newer add event")
+	default:
+	}
+}
+
+func TestWatchCNIInterfaceStatePropagatesRequestCancellation(t *testing.T) {
+	provider := &blockingInterfaceProvider{
+		filterStarted: make(chan struct{}),
+		filterRelease: make(chan struct{}),
+	}
+	controller := &Controller{vswitchTables: provider}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := controller.watchCNIInterfaceState(ctx, "host-eth0")
+		done <- err
+	}()
+
+	<-provider.filterStarted
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cache read ignored request cancellation")
+	}
+	if !controller.interfaceWatchMutex.TryLock() {
+		t.Fatal("watcher mutex remained locked after canceled cache read")
+	}
+	controller.interfaceWatchMutex.Unlock()
 }
 
 func TestIsVMLauncherPodAlive(t *testing.T) {

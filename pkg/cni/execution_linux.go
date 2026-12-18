@@ -41,7 +41,7 @@ type (
 	executionHandler struct {
 		Config          *executionConfig
 		ovsClient       *ovs.VswitchClient
-		interfaceLookup func(string) (*vswitch.Interface, error)
+		interfaceLookup func(context.Context, string) (*vswitch.Interface, error)
 	}
 )
 
@@ -159,25 +159,28 @@ func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicNam
 	}
 }
 
-func (csh executionHandler) lookupInterface(name string) (*vswitch.Interface, error) {
+func (csh executionHandler) lookupInterface(ctx context.Context, name string) (*vswitch.Interface, error) {
 	if csh.interfaceLookup != nil {
-		return csh.interfaceLookup(name)
+		return csh.interfaceLookup(ctx, name)
 	}
 	if csh.ovsClient == nil {
 		return nil, errors.New("CNI OVS client is not configured")
 	}
-	return csh.ovsClient.CNIInterface(name)
+	return csh.ovsClient.CNIInterfaceContext(ctx, name)
 }
 
 func (csh executionHandler) waitCNIInterfaceInstalledByPolling(ctx context.Context, name string) error {
 	return waitCNIInterfaceInstalledByPolling(ctx, name, cniInterfacePollInterval, csh.lookupInterface)
 }
 
-func waitCNIInterfaceInstalledByPolling(ctx context.Context, name string, interval time.Duration, lookup func(string) (*vswitch.Interface, error)) error {
+func waitCNIInterfaceInstalledByPolling(ctx context.Context, name string, interval time.Duration, lookup func(context.Context, string) (*vswitch.Interface, error)) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		iface, err := lookup(name)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		iface, err := lookup(ctx, name)
 		if err != nil {
 			klog.Errorf("failed to read OVS interface %s: %v", name, err)
 		} else if iface != nil && iface.ExternalIDs["ovn-installed"] == "true" {
@@ -204,7 +207,7 @@ func (csh executionHandler) watchCNIInterfaceByPolling(parent context.Context, n
 				return
 			case <-ticker.C:
 			}
-			iface, err := csh.lookupInterface(name)
+			iface, err := csh.lookupInterface(ctx, name)
 			if err != nil {
 				cancel(fmt.Errorf("monitor OVS interface %s: %w", name, err))
 				return

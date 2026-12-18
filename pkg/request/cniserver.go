@@ -28,6 +28,7 @@ var (
 type PodWatchRequest struct {
 	PodName      string `json:"pod_name"`
 	PodNamespace string `json:"pod_namespace"`
+	PodUID       string `json:"pod_uid,omitempty"`
 }
 
 type InterfaceWatchRequest struct {
@@ -78,6 +79,7 @@ type CNIPlan struct {
 	CniType                    string    `json:"cni_type"`
 	PodName                    string    `json:"pod_name"`
 	PodNamespace               string    `json:"pod_namespace"`
+	PodUID                     string    `json:"pod_uid,omitempty"`
 	ContainerID                string    `json:"container_id"`
 	NetNs                      string    `json:"net_ns"`
 	IfName                     string    `json:"if_name"`
@@ -196,7 +198,13 @@ func (csc CniServerClient) Commit(podRequest CniRequest) error {
 // supplied context is canceled. It uses a regular HTTP client so cancellation
 // closes the Unix-socket request immediately.
 func (csc CniServerClient) WatchPod(ctx context.Context, podName, podNamespace string) error {
-	body, err := json.Marshal(PodWatchRequest{PodName: podName, PodNamespace: podNamespace})
+	return csc.WatchPodWithUID(ctx, podName, podNamespace, "")
+}
+
+// WatchPodWithUID additionally binds the watch to the prepared Pod so a stale
+// informer event for an earlier same-name Pod cannot cancel a replacement.
+func (csc CniServerClient) WatchPodWithUID(ctx context.Context, podName, podNamespace, podUID string) error {
+	body, err := json.Marshal(PodWatchRequest{PodName: podName, PodNamespace: podNamespace, PodUID: podUID})
 	if err != nil {
 		return err
 	}

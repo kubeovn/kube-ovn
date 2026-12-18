@@ -45,10 +45,12 @@ import (
 type podWatchKey struct {
 	namespace string
 	name      string
+	uid       string
 }
 
 type interfaceStateWatch struct {
 	present bool
+	version uint64
 }
 
 // Controller watch pod and namespace changes to update iptables, ipset and ovs qos
@@ -83,6 +85,7 @@ type Controller struct {
 	interfaceRemoveWatchers  map[string]map[chan struct{}]struct{}
 	interfaceStateWatchers   map[string]map[chan bool]*interfaceStateWatch
 	interfaceReconcileDue    atomic.Bool
+	interfaceWatchGeneration uint64
 
 	nodesLister     listerv1.NodeLister
 	nodesSynced     cache.InformerSynced
@@ -849,15 +852,15 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 // watchPod registers a short-lived watcher for a CNI operation. Registration
 // and the lister check are protected by the same mutex used by informer event
 // callbacks, so a deletion cannot slip between the check and registration.
-func (c *Controller) watchPod(namespace, name string) (<-chan struct{}, func()) {
+func (c *Controller) watchPod(namespace, name, uid string) (<-chan struct{}, func()) {
 	ch := make(chan struct{})
-	key := podWatchKey{namespace: namespace, name: name}
+	key := podWatchKey{namespace: namespace, name: name, uid: uid}
 
 	c.podWatchMutex.Lock()
 	defer c.podWatchMutex.Unlock()
 
 	pod, err := c.podsLister.Pods(namespace).Get(name)
-	if err != nil || !pod.DeletionTimestamp.IsZero() {
+	if err != nil || !pod.DeletionTimestamp.IsZero() || uid != "" && string(pod.UID) != uid {
 		close(ch)
 		return ch, func() {}
 	}
@@ -894,10 +897,17 @@ func (c *Controller) notifyPodDeleted(obj any) {
 	}
 
 	c.podWatchMutex.Lock()
-	watchers := c.podWatchers[key]
-	delete(c.podWatchers, key)
-	for ch := range watchers {
-		close(ch)
+	keys := []podWatchKey{key}
+	if key.uid != "" {
+		// Preserve the name-only watch contract used by older CNI clients.
+		keys = append(keys, podWatchKey{namespace: key.namespace, name: key.name})
+	}
+	for _, key := range keys {
+		watchers := c.podWatchers[key]
+		delete(c.podWatchers, key)
+		for ch := range watchers {
+			close(ch)
+		}
 	}
 	c.podWatchMutex.Unlock()
 }
@@ -905,7 +915,7 @@ func (c *Controller) notifyPodDeleted(obj any) {
 func podIdentity(obj any) (podWatchKey, bool) {
 	switch pod := obj.(type) {
 	case *v1.Pod:
-		return podWatchKey{namespace: pod.Namespace, name: pod.Name}, true
+		return podWatchKey{namespace: pod.Namespace, name: pod.Name, uid: string(pod.UID)}, true
 	case cache.DeletedFinalStateUnknown:
 		return podIdentity(pod.Obj)
 	case *cache.DeletedFinalStateUnknown:
@@ -922,75 +932,86 @@ func cniInterfaceInstalled(iface *vswitch.Interface) bool {
 	return iface != nil && iface.ExternalIDs["ovn-installed"] == "true"
 }
 
-// watchCNIInterface must read the cache and register under the same mutex as
-// monitor callbacks, so an installation transition cannot be missed.
-func (c *Controller) watchCNIInterface(name string, wantInstalled bool) (<-chan struct{}, func(), error) {
+// watchCNIInterface reads the cache before registering and retries if any cache
+// callback ran meanwhile. This avoids holding the watcher mutex across cache I/O
+// without allowing an installation transition to slip between check and register.
+func (c *Controller) watchCNIInterface(ctx context.Context, name string, wantInstalled bool) (<-chan struct{}, func(), error) {
 	ch := make(chan struct{})
+	for {
+		c.interfaceWatchMutex.Lock()
+		generation := c.interfaceWatchGeneration
+		c.interfaceWatchMutex.Unlock()
 
-	c.interfaceWatchMutex.Lock()
-	defer c.interfaceWatchMutex.Unlock()
-
-	installed, err := c.isCNIInterfaceInstalled(name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if installed == wantInstalled {
-		close(ch)
-		return ch, func() {}, nil
-	}
-
-	watchersByInterface := c.interfaceRemoveWatchers
-	if wantInstalled {
-		watchersByInterface = c.interfaceInstallWatchers
-	}
-	watchers := watchersByInterface[name]
-	if watchers == nil {
-		watchers = make(map[chan struct{}]struct{})
-		if watchersByInterface == nil {
-			watchersByInterface = make(map[string]map[chan struct{}]struct{})
-			if wantInstalled {
-				c.interfaceInstallWatchers = watchersByInterface
-			} else {
-				c.interfaceRemoveWatchers = watchersByInterface
-			}
+		installed, err := c.isCNIInterfaceInstalled(ctx, name)
+		if err != nil {
+			return nil, nil, err
 		}
-		watchersByInterface[name] = watchers
-	}
-	watchers[ch] = struct{}{}
 
-	var once sync.Once
-	return ch, func() {
-		once.Do(func() {
-			c.interfaceWatchMutex.Lock()
-			defer c.interfaceWatchMutex.Unlock()
-			watchers := watchersByInterface[name]
-			delete(watchers, ch)
-			if len(watchers) == 0 {
-				delete(watchersByInterface, name)
+		c.interfaceWatchMutex.Lock()
+		if generation != c.interfaceWatchGeneration {
+			c.interfaceWatchMutex.Unlock()
+			continue
+		}
+		if installed == wantInstalled {
+			close(ch)
+			c.interfaceWatchMutex.Unlock()
+			return ch, func() {}, nil
+		}
+
+		watchersByInterface := c.interfaceRemoveWatchers
+		if wantInstalled {
+			watchersByInterface = c.interfaceInstallWatchers
+		}
+		watchers := watchersByInterface[name]
+		if watchers == nil {
+			watchers = make(map[chan struct{}]struct{})
+			if watchersByInterface == nil {
+				watchersByInterface = make(map[string]map[chan struct{}]struct{})
+				if wantInstalled {
+					c.interfaceInstallWatchers = watchersByInterface
+				} else {
+					c.interfaceRemoveWatchers = watchersByInterface
+				}
 			}
-		})
-	}, nil
+			watchersByInterface[name] = watchers
+		}
+		watchers[ch] = struct{}{}
+		c.interfaceWatchMutex.Unlock()
+
+		var once sync.Once
+		return ch, func() {
+			once.Do(func() {
+				c.interfaceWatchMutex.Lock()
+				defer c.interfaceWatchMutex.Unlock()
+				watchers := watchersByInterface[name]
+				delete(watchers, ch)
+				if len(watchers) == 0 {
+					delete(watchersByInterface, name)
+				}
+			})
+		}, nil
+	}
 }
 
 func (c *Controller) waitCNIInterfaceInstalled(name string) (<-chan struct{}, func(), error) {
-	return c.watchCNIInterface(name, true)
+	return c.watchCNIInterface(context.Background(), name, true)
 }
 
-func (c *Controller) watchCNIInterfaceRemoved(name string) (<-chan struct{}, func(), error) {
-	return c.watchCNIInterface(name, false)
+func (c *Controller) watchCNIInterfaceRemoved(ctx context.Context, name string) (<-chan struct{}, func(), error) {
+	return c.watchCNIInterface(ctx, name, false)
 }
 
-func (c *Controller) isCNIInterfaceInstalled(name string) (bool, error) {
-	_, installed, err := c.cniInterfaceState(name)
+func (c *Controller) isCNIInterfaceInstalled(ctx context.Context, name string) (bool, error) {
+	_, installed, err := c.cniInterfaceState(ctx, name)
 	return installed, err
 }
 
-func (c *Controller) cniInterfaceState(name string) (present, installed bool, err error) {
+func (c *Controller) cniInterfaceState(ctx context.Context, name string) (present, installed bool, err error) {
 	if c.vswitchTables == nil {
 		return false, false, errors.New("OVS table provider is not configured")
 	}
 	var interfaces []vswitch.Interface
-	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(context.Background(), func(iface *vswitch.Interface) bool {
+	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(ctx, func(iface *vswitch.Interface) bool {
 		return iface.Name == name
 	}, &interfaces); err != nil {
 		return false, false, fmt.Errorf("read OVS interface %s from cache: %w", name, err)
@@ -1001,43 +1022,53 @@ func (c *Controller) cniInterfaceState(name string) (present, installed bool, er
 	return len(interfaces) != 0, installed, nil
 }
 
-func (c *Controller) watchCNIInterfaceState(name string) (<-chan bool, func(), error) {
+func (c *Controller) watchCNIInterfaceState(ctx context.Context, name string) (<-chan bool, func(), error) {
 	ch := make(chan bool, 1)
+	for {
+		c.interfaceWatchMutex.Lock()
+		generation := c.interfaceWatchGeneration
+		c.interfaceWatchMutex.Unlock()
 
-	c.interfaceWatchMutex.Lock()
-	defer c.interfaceWatchMutex.Unlock()
+		present, installed, err := c.cniInterfaceState(ctx, name)
+		if err != nil {
+			return nil, nil, err
+		}
 
-	present, installed, err := c.cniInterfaceState(name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if installed {
-		ch <- true
-		close(ch)
-		return ch, func() {}, nil
-	}
-	if c.interfaceStateWatchers == nil {
-		c.interfaceStateWatchers = make(map[string]map[chan bool]*interfaceStateWatch)
-	}
-	watchers := c.interfaceStateWatchers[name]
-	if watchers == nil {
-		watchers = make(map[chan bool]*interfaceStateWatch)
-		c.interfaceStateWatchers[name] = watchers
-	}
-	watchers[ch] = &interfaceStateWatch{present: present}
+		c.interfaceWatchMutex.Lock()
+		if generation != c.interfaceWatchGeneration {
+			c.interfaceWatchMutex.Unlock()
+			continue
+		}
+		if installed {
+			ch <- true
+			close(ch)
+			c.interfaceWatchMutex.Unlock()
+			return ch, func() {}, nil
+		}
+		if c.interfaceStateWatchers == nil {
+			c.interfaceStateWatchers = make(map[string]map[chan bool]*interfaceStateWatch)
+		}
+		watchers := c.interfaceStateWatchers[name]
+		if watchers == nil {
+			watchers = make(map[chan bool]*interfaceStateWatch)
+			c.interfaceStateWatchers[name] = watchers
+		}
+		watchers[ch] = &interfaceStateWatch{present: present}
+		c.interfaceWatchMutex.Unlock()
 
-	var once sync.Once
-	return ch, func() {
-		once.Do(func() {
-			c.interfaceWatchMutex.Lock()
-			defer c.interfaceWatchMutex.Unlock()
-			watchers := c.interfaceStateWatchers[name]
-			delete(watchers, ch)
-			if len(watchers) == 0 {
-				delete(c.interfaceStateWatchers, name)
-			}
-		})
-	}, nil
+		var once sync.Once
+		return ch, func() {
+			once.Do(func() {
+				c.interfaceWatchMutex.Lock()
+				defer c.interfaceWatchMutex.Unlock()
+				watchers := c.interfaceStateWatchers[name]
+				delete(watchers, ch)
+				if len(watchers) == 0 {
+					delete(c.interfaceStateWatchers, name)
+				}
+			})
+		}, nil
+	}
 }
 
 func (c *Controller) notifyCNIInterfaceInstalled(name string) {
@@ -1050,6 +1081,7 @@ func (c *Controller) notifyCNIInterfaceRemoved(name string) {
 
 func (c *Controller) notifyCNIInterfaceWatchers(name string, installed bool) {
 	c.interfaceWatchMutex.Lock()
+	c.interfaceWatchGeneration++
 	stateWatchers := c.interfaceStateWatchers[name]
 	delete(c.interfaceStateWatchers, name)
 	for ch := range stateWatchers {
@@ -1124,7 +1156,9 @@ func (c *Controller) monitorCNIInterfaces() {
 
 func (c *Controller) markCNIInterfacePresent(name string) {
 	c.interfaceWatchMutex.Lock()
+	c.interfaceWatchGeneration++
 	for _, watch := range c.interfaceStateWatchers[name] {
+		watch.version++
 		watch.present = true
 	}
 	c.interfaceWatchMutex.Unlock()
@@ -1147,30 +1181,43 @@ func (c *Controller) scheduleCNIInterfaceReconcile() {
 }
 
 func (c *Controller) reconcileCNIInterfaceWatchers() {
+	type removeWatcherSnapshot struct {
+		name string
+		ch   chan struct{}
+	}
+	type stateWatcherSnapshot struct {
+		name    string
+		ch      chan bool
+		watch   *interfaceStateWatch
+		version uint64
+	}
+
 	c.interfaceWatchMutex.Lock()
-	needed := len(c.interfaceRemoveWatchers) != 0
-	if !needed {
-		for _, watchers := range c.interfaceStateWatchers {
-			for _, watch := range watchers {
-				if watch.present {
-					needed = true
-					break
-				}
-			}
-			if needed {
-				break
+	removeSnapshots := make([]removeWatcherSnapshot, 0)
+	for name, watchers := range c.interfaceRemoveWatchers {
+		for ch := range watchers {
+			removeSnapshots = append(removeSnapshots, removeWatcherSnapshot{name: name, ch: ch})
+		}
+	}
+	stateSnapshots := make([]stateWatcherSnapshot, 0)
+	for name, watchers := range c.interfaceStateWatchers {
+		for ch, watch := range watchers {
+			if watch.present {
+				stateSnapshots = append(stateSnapshots, stateWatcherSnapshot{name: name, ch: ch, watch: watch, version: watch.version})
 			}
 		}
 	}
 	c.interfaceWatchMutex.Unlock()
-	if !needed {
+	if len(removeSnapshots) == 0 && len(stateSnapshots) == 0 {
 		return
 	}
 	if c.vswitchTables == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var interfaces []vswitch.Interface
-	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(context.Background(), func(*vswitch.Interface) bool { return true }, &interfaces); err != nil {
+	if err := c.vswitchTables.Table(&vswitch.Interface{}).Filter(ctx, func(*vswitch.Interface) bool { return true }, &interfaces); err != nil {
 		klog.Errorf("failed to reconcile OVS interface watchers: %v", err)
 		return
 	}
@@ -1184,40 +1231,31 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 
 	c.interfaceWatchMutex.Lock()
 	defer c.interfaceWatchMutex.Unlock()
-	for name, watchers := range c.interfaceRemoveWatchers {
-		if installed[name] {
+	for _, snapshot := range removeSnapshots {
+		watchers := c.interfaceRemoveWatchers[snapshot.name]
+		if _, ok := watchers[snapshot.ch]; !ok || installed[snapshot.name] {
 			continue
 		}
-		delete(c.interfaceRemoveWatchers, name)
-		for ch := range watchers {
-			close(ch)
+		delete(watchers, snapshot.ch)
+		close(snapshot.ch)
+		if len(watchers) == 0 {
+			delete(c.interfaceRemoveWatchers, snapshot.name)
 		}
 	}
-	for name, watchers := range c.interfaceStateWatchers {
-		if installed[name] {
-			delete(c.interfaceStateWatchers, name)
-			for ch := range watchers {
-				ch <- true
-				close(ch)
-			}
+	for _, snapshot := range stateSnapshots {
+		watchers := c.interfaceStateWatchers[snapshot.name]
+		watch, ok := watchers[snapshot.ch]
+		if !ok || watch != snapshot.watch || watch.version != snapshot.version {
 			continue
 		}
-		if present[name] {
-			for _, watch := range watchers {
-				watch.present = true
-			}
+		if installed[snapshot.name] || present[snapshot.name] {
 			continue
 		}
-		for ch, watch := range watchers {
-			if !watch.present {
-				continue
-			}
-			ch <- false
-			close(ch)
-			delete(watchers, ch)
-		}
+		snapshot.ch <- false
+		close(snapshot.ch)
+		delete(watchers, snapshot.ch)
 		if len(watchers) == 0 {
-			delete(c.interfaceStateWatchers, name)
+			delete(c.interfaceStateWatchers, snapshot.name)
 		}
 	}
 }

@@ -180,7 +180,7 @@ func TestGatewayCheckPropagatesCancellationAfterSuccessfulWait(t *testing.T) {
 
 func TestWaitCNIInterfaceInstalledFallsBackWhenWatcherMissing(t *testing.T) {
 	called := false
-	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(name string) (*vswitch.Interface, error) {
+	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(_ context.Context, name string) (*vswitch.Interface, error) {
 		called = true
 		require.Equal(t, "host-eth0", name)
 		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil
@@ -192,8 +192,31 @@ func TestWaitCNIInterfaceInstalledFallsBackWhenWatcherMissing(t *testing.T) {
 	require.True(t, called)
 }
 
+func TestWaitCNIInterfaceInstalledCancelsBlockedOVSLookup(t *testing.T) {
+	started := make(chan struct{})
+	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(ctx context.Context, _ string) (*vswitch.Interface, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- handler.waitCNIInterfaceInstalled(ctx, "host-eth0")
+	}()
+
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not interrupt the OVS interface lookup")
+	}
+}
+
 func TestWatchCNIInterfaceFallsBackWhenWatcherMissing(t *testing.T) {
-	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(name string) (*vswitch.Interface, error) {
+	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(_ context.Context, name string) (*vswitch.Interface, error) {
 		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil
 	}}
 

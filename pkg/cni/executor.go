@@ -17,6 +17,12 @@ import (
 // CNI process after the daemon has returned a validated plan.
 type ExecutorConfig struct {
 	EnableArpDetectIPConflict bool
+}
+
+// ExecutorHooks connects the executor to daemon-side lifecycle cancellation.
+// They are separate from ExecutorConfig so the existing config type remains
+// source-compatible and comparable.
+type ExecutorHooks struct {
 	WaitCNIInterfaceInstalled func(context.Context, string) error
 	WatchCNIInterface         func(context.Context, string) error
 }
@@ -27,10 +33,14 @@ type Executor struct {
 }
 
 func NewExecutor(config ExecutorConfig) *Executor {
+	return NewExecutorWithHooks(config, ExecutorHooks{})
+}
+
+func NewExecutorWithHooks(config ExecutorConfig, hooks ExecutorHooks) *Executor {
 	return &Executor{handler: executionHandler{Config: &executionConfig{
 		EnableArpDetectIPConflict: config.EnableArpDetectIPConflict,
-		WaitCNIInterfaceInstalled: config.WaitCNIInterfaceInstalled,
-		WatchCNIInterface:         config.WatchCNIInterface,
+		WaitCNIInterfaceInstalled: hooks.WaitCNIInterfaceInstalled,
+		WatchCNIInterface:         hooks.WatchCNIInterface,
 	}}}
 }
 

@@ -540,6 +540,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			}
 			if podRequest.PrepareOnly {
 				plan := newCNIPlan(podRequest, nicType, getShortSharedDir(pod.UID, podRequest.VhostUserSocketVolumeName), macAddr, ip, ipAddr, cidr, gw, mtu, isDefaultRoute, vmMigration, routedSubnet, false, gatewayCheckMode, u2oInterconnectionIP, oldPodName, encapIP, localnetSubnet, appendIfName, routes, ingress, egress, ingressBurst, egressBurst, latency, limit, loss, jitter)
+				plan.PodUID = string(pod.UID)
 				plan.IfName = ifName
 				plan.Subnet = subnet
 				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, pod.UID, podRequest.VhostUserSocketVolumeName)
@@ -556,6 +557,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		default:
 			if podRequest.PrepareOnly {
 				plan := newCNIPlan(podRequest, nicType, "", macAddr, ip, ipAddr, cidr, gw, mtu, isDefaultRoute, vmMigration, routedSubnet, false, gatewayCheckMode, u2oInterconnectionIP, oldPodName, encapIP, localnetSubnet, appendIfName, routes, ingress, egress, ingressBurst, egressBurst, latency, limit, loss, jitter)
+				plan.PodUID = string(pod.UID)
 				plan.IfName = ifName
 				plan.Subnet = subnet
 				plan.MirrorEnabled = csh.Config.EnableMirror
@@ -597,6 +599,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 	} else if len(routes) != 0 {
 		if podRequest.PrepareOnly {
 			plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", podRequest.PodName, "", "", false, routes, "", "", "", "", "", "", "", "")
+			plan.PodUID = string(pod.UID)
 			plan.IfName = ifName
 			plan.Subnet = subnet
 			if err = resp.WriteHeaderAndEntity(http.StatusOK, cniResponseForPlan(plan)); err != nil {
@@ -630,6 +633,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		}
 	} else if podRequest.PrepareOnly {
 		plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", podRequest.PodName, "", "", false, nil, "", "", "", "", "", "", "", "")
+		plan.PodUID = string(pod.UID)
 		plan.IfName = ifName
 		if err = resp.WriteHeaderAndEntity(http.StatusOK, cniResponseForPlan(plan)); err != nil {
 			klog.Errorf("failed to write prepared response: %v", err)
@@ -910,6 +914,10 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})
 		return
 	}
+	if !plan.Delete && plan.PodUID != "" && string(pod.UID) != plan.PodUID {
+		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
+		return
+	}
 
 	shouldUpdateEgress := plan.Subnet != "" && strings.HasSuffix(plan.Provider, util.OvnProvider)
 	if plan.Delete && plan.Subnet != "" && (util.IsOvnProvider(plan.Provider) || plan.CniType == util.CniTypeName) {
@@ -972,7 +980,7 @@ func (csh cniServerHandler) handleWatch(req *restful.Request, resp *restful.Resp
 		return
 	}
 
-	deleted, stop := csh.Controller.watchPod(watchRequest.PodNamespace, watchRequest.PodName)
+	deleted, stop := csh.Controller.watchPod(watchRequest.PodNamespace, watchRequest.PodName, watchRequest.PodUID)
 	defer stop()
 	select {
 	case <-deleted:
@@ -995,7 +1003,7 @@ func (csh cniServerHandler) handleWatchInterface(req *restful.Request, resp *res
 		return
 	}
 
-	removed, stop, err := csh.Controller.watchCNIInterfaceRemoved(watchRequest.InterfaceName)
+	removed, stop, err := csh.Controller.watchCNIInterfaceRemoved(req.Request.Context(), watchRequest.InterfaceName)
 	if err != nil {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
@@ -1020,7 +1028,7 @@ func (csh cniServerHandler) handleWaitInterfaceInstalled(req *restful.Request, r
 		return
 	}
 
-	installed, stop, err := csh.Controller.watchCNIInterfaceState(watchRequest.InterfaceName)
+	installed, stop, err := csh.Controller.watchCNIInterfaceState(req.Request.Context(), watchRequest.InterfaceName)
 	if err != nil {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return

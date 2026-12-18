@@ -66,7 +66,11 @@ func nameWhere(name string) []ovsdb.Condition {
 }
 
 func readVswitch[T any](c *VswitchClient, table string, where []ovsdb.Condition) ([]T, error) {
-	results, err := c.transactVswitchOperations([]ovsdb.Operation{selectVswitch(table, where)})
+	return readVswitchContext[T](context.Background(), c, table, where)
+}
+
+func readVswitchContext[T any](ctx context.Context, c *VswitchClient, table string, where []ovsdb.Condition) ([]T, error) {
+	results, err := c.TransactResults(ctx, selectVswitch(table, where))
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +184,11 @@ func (c *VswitchClient) cniInterfaces(ifaceID string) ([]vswitch.Interface, erro
 }
 
 func (c *VswitchClient) CNIInterface(name string) (*vswitch.Interface, error) {
-	ifaces, err := readVswitch[vswitch.Interface](c, vswitch.InterfaceTable, nameWhere(name))
+	return c.CNIInterfaceContext(context.Background(), name)
+}
+
+func (c *VswitchClient) CNIInterfaceContext(ctx context.Context, name string) (*vswitch.Interface, error) {
+	ifaces, err := readVswitchContext[vswitch.Interface](ctx, c, vswitch.InterfaceTable, nameWhere(name))
 	if err != nil {
 		return nil, err
 	}
