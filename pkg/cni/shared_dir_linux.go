@@ -208,6 +208,11 @@ func registerShortSharedDirUserUnlocked(sharedDir, owner string) error {
 }
 
 func releaseShortSharedDirUser(sharedDir, owner string) error {
+	if _, err := os.Stat(sharedDir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	lock, err := lockShortSharedDir(filepath.Dir(sharedDir))
 	if err != nil {
 		return err

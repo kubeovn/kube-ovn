@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
@@ -439,6 +440,32 @@ func TestHandleCommitRejectsDifferentContainerInterface(t *testing.T) {
 	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
 }
 
+func TestHandleCommitDoesNotPatchReplacementPodByUID(t *testing.T) {
+	oldPod := &v1.Pod{Name: "pod", Namespace: "ns", UID: "old"}
+	replacement := &v1.Pod{Name: "pod", Namespace: "ns", UID: "new", Annotations: map[string]string{"keep": "value"}}
+	handler := cniEventTestHandler(t, oldPod, nil, &cniEventRecorder{})
+	client := k8sfake.NewSimpleClientset(replacement)
+	handler.KubeClient = client
+	handler.Config.KubeClient = client
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{
+		Plan: &request.CNIPlan{
+			PodName:      oldPod.Name,
+			PodNamespace: oldPod.Namespace,
+			PodUID:       string(oldPod.UID),
+			Provider:     util.OvnProvider,
+			DeviceID:     "0000:01:00.0",
+			NicType:      util.OffloadType,
+			VfDriver:     "vfio-pci",
+		},
+		Execution: &request.CNIExecutionResult{HostNicName: "representor", ContainerNicName: "vf"},
+	})
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+	updated, err := client.CoreV1().Pods("ns").Get(context.Background(), "pod", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"keep": "value"}, updated.Annotations)
+}
+
 func TestHandleCommitWaitsForInterfaceCacheLag(t *testing.T) {
 	pod := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("uid")}
 	handler := cniEventTestHandler(t, pod, nil, &cniEventRecorder{})
@@ -649,6 +676,30 @@ func TestPrepareDeleteUsesRequestUIDForMissingNonKubeVirtDPDKPod(t *testing.T) {
 	plan := requireCNIPlan(t, response)
 	require.Equal(t, util.DpdkType, plan.NicType)
 	require.Equal(t, filepath.Join(util.DefaultHostVhostuserBaseDir, "old-uid", "volume"), plan.ShortSharedDir)
+}
+
+func TestLegacyDeletePlanRetainsResolvedPodUID(t *testing.T) {
+	oldPod := &v1.Pod{Name: "pod", Namespace: "ns", UID: "old"}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(oldPod))
+	recorder := &cniEventRecorder{}
+	handler := cniEventTestHandlerWithPodIndexer(t, indexer, nil, recorder)
+
+	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{
+		PodName:      oldPod.Name,
+		PodNamespace: oldPod.Namespace,
+		Provider:     util.OvnProvider,
+		IfName:       "eth0",
+		ContainerID:  "old-container",
+		PrepareOnly:  true,
+	})
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, string(oldPod.UID), plan.PodUID)
+
+	require.NoError(t, indexer.Update(&v1.Pod{Name: oldPod.Name, Namespace: oldPod.Namespace, UID: "new"}))
+	commitResponse := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{Plan: plan})
+	require.Equal(t, http.StatusNoContent, commitResponse.Code, commitResponse.Body.String())
+	require.Empty(t, recorder.events)
 }
 
 func TestLegacyCNIDelIsRejectedBeforeNetworkChanges(t *testing.T) {

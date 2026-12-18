@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -886,6 +887,9 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 		plan.Delete = true
 		plan.PodUID = podRequest.PodUID
 		if pod != nil {
+			if plan.PodUID == "" {
+				plan.PodUID = string(pod.UID)
+			}
 			plan.MacAddress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.MacAddressAnnotationTemplate, appendIfName)
 			plan.Subnet = subnetName
 			plan.IP = ipAddress
@@ -1030,7 +1034,17 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 			fmt.Sprintf(util.VfNameTemplate, plan.Provider):            podRequest.Execution.ContainerNicName,
 			fmt.Sprintf(util.PodNicAnnotationTemplate, plan.Provider):  util.SriovNicType,
 		}
-		if err = util.PatchAnnotations(csh.Config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
+		if plan.PodUID != "" {
+			matched, patchErr := patchPodAnnotationsByUID(req.Request.Context(), csh.Config.KubeClient, pod.Namespace, pod.Name, plan.PodUID, patch)
+			if patchErr != nil {
+				_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: patchErr.Error()})
+				return
+			}
+			if !matched {
+				_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
+				return
+			}
+		} else if err = util.PatchAnnotations(csh.Config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
 			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 			return
 		}
@@ -1051,6 +1065,30 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		csh.recordCNIPodEvent(pod, &requestCopy, v1.EventTypeNormal, reason, message)
 	}
 	resp.WriteHeader(http.StatusNoContent)
+}
+
+func patchPodAnnotationsByUID(ctx context.Context, client kubernetes.Interface, namespace, name, uid string, patch util.KVPatch) (bool, error) {
+	pod, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if string(pod.UID) != uid {
+		return false, nil
+	}
+	annotations := make(map[string]string, len(pod.Annotations)+len(patch))
+	maps.Copy(annotations, pod.Annotations)
+	for key, value := range patch {
+		annotations[key] = fmt.Sprint(value)
+	}
+	pod.Annotations = annotations
+	_, err = client.CoreV1().Pods(namespace).Update(ctx, pod, metav1.UpdateOptions{})
+	if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (csh cniServerHandler) handleWatch(req *restful.Request, resp *restful.Response) {

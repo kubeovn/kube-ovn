@@ -75,6 +75,16 @@ func TestRemoveShortSharedDirPreservesKubeVirtDirectory(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestReleaseShortSharedDirMissingPathDoesNotCreateParents(t *testing.T) {
+	mask := syscall.Umask(0o077)
+	defer syscall.Umask(mask)
+	base := t.TempDir()
+	dir := filepath.Join(base, "a", "b", "short-driver")
+	require.NoError(t, releaseShortSharedDirUser(dir, "owner"))
+	_, err := os.Stat(filepath.Join(base, "a"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestShortSharedDirRefCountsKubeVirtUsers(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "short-driver")
 	require.NoError(t, os.Mkdir(dir, 0o755))

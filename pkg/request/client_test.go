@@ -40,3 +40,17 @@ func TestWaitInterfaceInstalledMapsGoneToInterfaceRemoved(t *testing.T) {
 	err := client.WaitInterfaceInstalled(context.Background(), "host-eth0")
 	require.ErrorIs(t, err, ErrCNIInterfaceRemoved)
 }
+
+func TestHealthMapsNotFoundToLifecycleUnsupported(t *testing.T) {
+	client := NewCniServerClient(filepath.Join(t.TempDir(), "missing.sock"))
+	client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Body:       io.NopCloser(http.NoBody),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	err := client.Health(context.Background())
+	require.ErrorIs(t, err, ErrLifecycleUnsupported)
+}

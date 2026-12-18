@@ -19,8 +19,9 @@ type CniServerClient struct {
 }
 
 var (
-	ErrPodDeleted          = errors.New("pod was deleted or is terminating")
-	ErrCNIInterfaceRemoved = errors.New("CNI interface was removed from OVN")
+	ErrPodDeleted           = errors.New("pod was deleted or is terminating")
+	ErrCNIInterfaceRemoved  = errors.New("CNI interface was removed from OVN")
+	ErrLifecycleUnsupported = errors.New("CNI daemon does not support lifecycle watchers")
 )
 
 // PodWatchRequest identifies a Pod whose lifecycle must remain valid while a
@@ -329,6 +330,9 @@ func (csc CniServerClient) Health(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrLifecycleUnsupported
+	}
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("CNI daemon health check returned status %d", resp.StatusCode)
 	}

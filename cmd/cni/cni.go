@@ -85,51 +85,75 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if response.Plan == nil {
 		return types.NewError(types.ErrTryAgainLater, "RPC failed", "daemon returned no CNI plan")
 	}
-	executor := cniexec.NewExecutorWithHooks(cniexec.ExecutorConfig{
+	executorConfig := cniexec.ExecutorConfig{
 		EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict,
-	}, cniexec.ExecutorHooks{
-		WaitCNIInterfaceInstalled: client.WaitInterfaceInstalledForExecution,
-		WatchCNIInterface:         client.WatchInterfaceForExecution,
-	})
-	watchCtx, cancelWatch := context.WithCancelCause(context.Background())
-	watchErrCh := make(chan error, 1)
-	go func() {
-		watchErr := client.WatchPodWithUID(watchCtx, podName, podNamespace, response.Plan.PodUID)
-		if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
-			cancelWatch(watchErr)
-		}
-		watchErrCh <- watchErr
-	}()
-	healthDone := make(chan struct{})
-	go func() {
-		defer close(healthDone)
-		ticker := time.NewTicker(cniDaemonHeartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-watchCtx.Done():
-				return
-			case <-ticker.C:
-			}
+	}
+	lifecycleSupported := true
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), cniDaemonHeartbeatTimeout)
+	probeErr := client.Health(probeCtx)
+	cancelProbe()
+	if errors.Is(probeErr, request.ErrLifecycleUnsupported) {
+		lifecycleSupported = false
+	}
 
-			healthCtx, cancelHealth := context.WithTimeout(watchCtx, cniDaemonHeartbeatTimeout)
-			healthErr := client.Health(healthCtx)
-			cancelHealth()
-			if healthErr != nil && !errors.Is(healthErr, context.Canceled) {
-				cancelWatch(fmt.Errorf("CNI daemon became unavailable: %w", healthErr))
-				return
+	var executor *cniexec.Executor
+	if lifecycleSupported {
+		executor = cniexec.NewExecutorWithHooks(executorConfig, cniexec.ExecutorHooks{
+			WaitCNIInterfaceInstalled: client.WaitInterfaceInstalledForExecution,
+			WatchCNIInterface:         client.WatchInterfaceForExecution,
+		})
+	} else {
+		executor = cniexec.NewExecutor(executorConfig)
+	}
+
+	watchCtx := context.Background()
+	var cancelWatch context.CancelCauseFunc
+	var watchErrCh chan error
+	var healthDone chan struct{}
+	if lifecycleSupported {
+		watchCtx, cancelWatch = context.WithCancelCause(context.Background())
+		watchErrCh = make(chan error, 1)
+		go func() {
+			watchErr := client.WatchPodWithUID(watchCtx, podName, podNamespace, response.Plan.PodUID)
+			if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+				cancelWatch(watchErr)
 			}
-		}
-	}()
+			watchErrCh <- watchErr
+		}()
+		healthDone = make(chan struct{})
+		go func() {
+			defer close(healthDone)
+			ticker := time.NewTicker(cniDaemonHeartbeatInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-ticker.C:
+				}
+
+				healthCtx, cancelHealth := context.WithTimeout(watchCtx, cniDaemonHeartbeatTimeout)
+				healthErr := client.Health(healthCtx)
+				cancelHealth()
+				if healthErr != nil && !errors.Is(healthErr, context.Canceled) {
+					cancelWatch(fmt.Errorf("CNI daemon became unavailable: %w", healthErr))
+					return
+				}
+			}
+		}()
+	}
 
 	execution, err := executor.AddContext(watchCtx, response.Plan)
-	cancelWatch(nil)
-	watchErr := <-watchErrCh
-	<-healthDone
+	var watchErr error
+	if lifecycleSupported {
+		cancelWatch(nil)
+		watchErr = <-watchErrCh
+		<-healthDone
+	}
 	if err != nil {
 		return types.NewError(types.ErrTryAgainLater, "CNI execution failed", err.Error())
 	}
-	if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+	if lifecycleSupported && watchErr != nil && !errors.Is(watchErr, context.Canceled) {
 		return types.NewError(types.ErrTryAgainLater, "CNI Pod watch failed", rollbackConfiguredPlan(executor, response.Plan, execution, watchErr).Error())
 	}
 	if err = client.Commit(request.CniRequest{Plan: response.Plan, Execution: execution}); err != nil {
