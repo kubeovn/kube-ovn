@@ -82,7 +82,7 @@ spec:
           command: ["/kube-ovn/start-ovn-monitor.sh"]
           args:
           - --secure-serving={{- .Values.features.enableSecureServing }}
-          {{- if or .Values.networking.tlsMinVersion .Values.networking.tlsMaxVersion .Values.networking.tlsCipherSuites }}
+          {{- if or .Values.networking.tlsMinVersion .Values.networking.tlsMaxVersion .Values.networking.tlsCipherSuites .Values.networking.tlsCurvePreferences }}
           {{- include "kubeovn.componentTLSArgs" . | nindent 10 }}
           {{- end }}
           - --log_file=/var/log/kube-ovn/kube-ovn-monitor.log
@@ -99,6 +99,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," .Values.networking.tlsCurvePreferences }}"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:

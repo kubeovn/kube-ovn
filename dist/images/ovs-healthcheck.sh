@@ -5,6 +5,17 @@ shopt -s expand_aliases
 OVN_DB_IPS=${OVN_DB_IPS:-}
 ENABLE_SSL=${ENABLE_SSL:-false}
 
+. /kube-ovn/ovn-db-ssl-options.sh
+
+SSL_OPTIONS=()
+if [[ "$ENABLE_SSL" != "false" ]]; then
+  ssl_groups=$(ovn_db_ssl_groups) || exit 1
+  SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
+  if [[ -n "$ssl_groups" ]]; then
+    SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
+  fi
+fi
+
 function gen_conn_str {
   if [[ -z "${OVN_DB_IPS}" ]]; then
     if [[ "$ENABLE_SSL" == "false" ]]; then
@@ -27,7 +38,7 @@ function gen_conn_str {
 if [[ "$ENABLE_SSL" == "false" ]]; then
   ovsdb-client list-dbs
 else
-  ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert list-dbs
+  ovsdb-client "${SSL_OPTIONS[@]}" list-dbs
 fi
 alias ovs-ctl='/usr/share/openvswitch/scripts/ovs-ctl'
 alias ovn-ctl='/usr/share/ovn/scripts/ovn-ctl'
