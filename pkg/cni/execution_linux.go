@@ -39,8 +39,9 @@ type (
 		WatchCNIInterface         func(context.Context, string) error
 	}
 	executionHandler struct {
-		Config    *executionConfig
-		ovsClient *ovs.VswitchClient
+		Config          *executionConfig
+		ovsClient       *ovs.VswitchClient
+		interfaceLookup func(string) (*vswitch.Interface, error)
 	}
 )
 
@@ -61,6 +62,8 @@ const (
 )
 
 const gatewayCheckMaxRetry = 200
+
+const cniInterfacePollInterval = 500 * time.Millisecond
 
 func (csh executionHandler) checkGatewayReady(ctx context.Context, gwCheckMode int, intr, ipAddr, gateway string, verbose bool) error {
 	if err := cniWatchFailure(ctx); err != nil {
@@ -106,13 +109,14 @@ func cniWatchFailure(ctx context.Context) error {
 }
 
 func (csh executionHandler) waitCNIInterfaceInstalled(parent context.Context, hostNicName string) error {
-	if csh.Config == nil || csh.Config.WaitCNIInterfaceInstalled == nil {
-		return errors.New("CNI interface watcher is not configured")
-	}
-
 	waitCtx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	err := csh.Config.WaitCNIInterfaceInstalled(waitCtx, hostNicName)
+	var err error
+	if csh.Config != nil && csh.Config.WaitCNIInterfaceInstalled != nil {
+		err = csh.Config.WaitCNIInterfaceInstalled(waitCtx, hostNicName)
+	} else {
+		err = csh.waitCNIInterfaceInstalledByPolling(waitCtx, hostNicName)
+	}
 	if err == nil && waitCtx.Err() == nil {
 		return nil
 	}
@@ -130,7 +134,7 @@ func (csh executionHandler) waitCNIInterfaceInstalled(parent context.Context, ho
 
 func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicName string) (ctx context.Context, stop func()) {
 	if csh.Config == nil || csh.Config.WatchCNIInterface == nil {
-		return parent, nil
+		return csh.watchCNIInterfaceByPolling(parent, hostNicName)
 	}
 
 	ctx, cancel := context.WithCancelCause(parent)
@@ -143,6 +147,72 @@ func (csh executionHandler) watchCNIInterface(parent context.Context, hostNicNam
 		}
 		if err != nil && !errors.Is(err, context.Canceled) {
 			cancel(fmt.Errorf("monitor OVS interface %s: %w", hostNicName, err))
+		}
+	}()
+
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			cancel(nil)
+			<-done
+		})
+	}
+}
+
+func (csh executionHandler) lookupInterface(name string) (*vswitch.Interface, error) {
+	if csh.interfaceLookup != nil {
+		return csh.interfaceLookup(name)
+	}
+	if csh.ovsClient == nil {
+		return nil, errors.New("CNI OVS client is not configured")
+	}
+	return csh.ovsClient.CNIInterface(name)
+}
+
+func (csh executionHandler) waitCNIInterfaceInstalledByPolling(ctx context.Context, name string) error {
+	return waitCNIInterfaceInstalledByPolling(ctx, name, cniInterfacePollInterval, csh.lookupInterface)
+}
+
+func waitCNIInterfaceInstalledByPolling(ctx context.Context, name string, interval time.Duration, lookup func(string) (*vswitch.Interface, error)) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		iface, err := lookup(name)
+		if err != nil {
+			klog.Errorf("failed to read OVS interface %s: %v", name, err)
+		} else if iface != nil && iface.ExternalIDs["ovn-installed"] == "true" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (csh executionHandler) watchCNIInterfaceByPolling(parent context.Context, name string) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(cniInterfacePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			iface, err := csh.lookupInterface(name)
+			if err != nil {
+				cancel(fmt.Errorf("monitor OVS interface %s: %w", name, err))
+				return
+			}
+			if iface == nil || iface.ExternalIDs["ovn-installed"] != "true" {
+				cancel(request.ErrCNIInterfaceRemoved)
+				return
+			}
 		}
 	}()
 

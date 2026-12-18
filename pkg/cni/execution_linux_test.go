@@ -14,6 +14,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/vswitch"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -175,6 +176,30 @@ func TestGatewayCheckPropagatesCancellationAfterSuccessfulWait(t *testing.T) {
 
 	err := (executionHandler{}).checkGatewayReady(ctx, gatewayCheckModePing, "eth0", "10.16.0.2/16", "10.16.0.1", true)
 	require.ErrorIs(t, err, request.ErrCNIInterfaceRemoved)
+}
+
+func TestWaitCNIInterfaceInstalledFallsBackWhenWatcherMissing(t *testing.T) {
+	called := false
+	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(name string) (*vswitch.Interface, error) {
+		called = true
+		require.Equal(t, "host-eth0", name)
+		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, handler.waitCNIInterfaceInstalled(ctx, "host-eth0"))
+	require.True(t, called)
+}
+
+func TestWatchCNIInterfaceFallsBackWhenWatcherMissing(t *testing.T) {
+	handler := executionHandler{Config: &executionConfig{}, interfaceLookup: func(name string) (*vswitch.Interface, error) {
+		return &vswitch.Interface{Name: name, ExternalIDs: map[string]string{"ovn-installed": "true"}}, nil
+	}}
+
+	ctx, stop := handler.watchCNIInterface(context.Background(), "host-eth0")
+	stop()
+	require.ErrorIs(t, context.Cause(ctx), context.Canceled)
 }
 
 type fakeReleaseVfNetNS struct {

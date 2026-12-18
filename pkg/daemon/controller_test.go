@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -177,10 +178,33 @@ func TestMonitorCNIInterfacesReconcilesRemovalAfterCacheRepopulation(t *testing.
 	// interface produces no delete event, but a different add must reconcile it.
 	provider.interfaces = nil
 	provider.cache.handler.OnAdd(vswitch.OpenvSwitchTable, &vswitch.OpenvSwitch{})
+	require.Eventually(t, func() bool {
+		select {
+		case <-removed:
+			return true
+		default:
+			return false
+		}
+	}, 2*time.Second, 10*time.Millisecond, "cache repopulation did not reconcile interface removal")
+}
+
+func TestMonitorCNIInterfacesReconcilesStateRemovalAfterCacheRepopulation(t *testing.T) {
+	name := "host-eth0"
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{{Name: name}}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+
+	installed, stop, err := controller.watchCNIInterfaceState(name)
+	require.NoError(t, err)
+	defer stop()
+
+	provider.interfaces = nil
+	provider.cache.handler.OnAdd(vswitch.OpenvSwitchTable, &vswitch.OpenvSwitch{})
 	select {
-	case <-removed:
-	default:
-		t.Fatal("cache repopulation did not reconcile interface removal")
+	case state := <-installed:
+		require.False(t, state)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cache repopulation did not reconcile pre-install state watcher")
 	}
 }
 
@@ -189,10 +213,10 @@ func TestMonitorCNIInterfacesDoesNotTreatCacheLagAsRemoval(t *testing.T) {
 	controller := &Controller{vswitchTables: provider}
 	controller.monitorCNIInterfaces()
 
-	installed, stop, err := controller.waitCNIInterfaceInstalled("host-eth0")
+	installed, stop, err := controller.watchCNIInterfaceState("host-eth0")
 	require.NoError(t, err)
 	defer stop()
-	provider.cache.handler.OnAdd(vswitch.OpenvSwitchTable, &vswitch.OpenvSwitch{})
+	controller.reconcileCNIInterfaceWatchers()
 	select {
 	case <-installed:
 		t.Fatal("missing interface during installation wait was treated as removal")
