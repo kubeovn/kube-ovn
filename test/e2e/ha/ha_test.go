@@ -435,6 +435,22 @@ func getDbSids(f *framework.Framework, deploy *appsv1.Deployment) map[string]set
 	return dbSids
 }
 
+func getRecoveryBackupFiles(node *kind.Node, dbFileHost string) set.Set[string] {
+	ginkgo.GinkgoHelper()
+
+	command := fmt.Sprintf(`shopt -s nullglob; for file in %q.backup-*; do printf '%%s\n' "$file"; done`, dbFileHost)
+	stdout, stderr, err := node.Exec("bash", "-c", command)
+	framework.ExpectNoError(err, fmt.Sprintf("failed to list recovery backups for %q: stdout = %q, stderr = %q", dbFileHost, stdout, stderr))
+
+	backups := set.Of[string]()
+	for line := range strings.SplitSeq(string(stdout), "\n") {
+		if file := strings.TrimSpace(line); file != "" {
+			backups.Insert(file)
+		}
+	}
+	return backups
+}
+
 type dbRecoveryMode int
 
 const (
@@ -522,6 +538,7 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 
 	ginkgo.By("Corrupting db file " + dbFileHost + " on node " + nodeName)
 	node := kindNodes[nodeName]
+	recoveryBackups := getRecoveryBackupFiles(node, dbFileHost)
 	dbKind := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(dbFile), "_db.db"), "ovn")
 	headerFileHost := raftHeaderFileHostPath(dbKind)
 	dbBackupFileHost := dbFileHost + ".kube-ovn-ha-backup"
@@ -554,6 +571,10 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 		if headerBackedUp {
 			stdout, stderr, err = node.Exec("cp", headerBackupFileHost, headerFileHost)
 			framework.ExpectNoError(err, fmt.Sprintf("failed to restore raft header %q: stdout = %q, stderr = %q", headerFileHost, stdout, stderr))
+		}
+		if recoveryMode == dbRecoveryBlocked {
+			restoredBirth, _ := getFileInfo(node, dbFileHost)
+			framework.ExpectEqual(restoredBirth, birth, "restoring the original database should keep its birth time while ovsdb-server is stopped")
 		}
 		stdout, stderr, err = node.Exec("rm", "-f", dbBackupFileHost, headerBackupFileHost)
 		framework.ExpectNoError(err, fmt.Sprintf("failed to remove recovery backups: stdout = %q, stderr = %q", stdout, stderr))
@@ -637,12 +658,13 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	switch recoveryMode {
 	case dbRecoveryRebuild:
 		framework.ExpectNotEqual(newBirth, birth, "birth time of db file %q on node %s should change after automatic recovery", dbFileHost, nodeName)
-	case dbRecoveryBlocked:
-		framework.ExpectEqual(newBirth, birth, "restoring the original database should keep its birth time")
 	case dbRecoveryPreserve:
 		// A preserved member can still atomically replace its database file
 		// when ovsdb-server installs a Raft snapshot or compacts the log. File
 		// birth time therefore does not identify Kube-OVN's recovery path.
+		currentRecoveryBackups := getRecoveryBackupFiles(node, dbFileHost)
+		framework.ExpectTrue(currentRecoveryBackups.Equal(recoveryBackups), "preserving the original database should not create a rebuild backup:\nbefore:\n%s\nafter:\n%s",
+			format.Object(recoveryBackups, 2), format.Object(currentRecoveryBackups, 2))
 	}
 	if recoveryPending {
 		ginkgo.By("Removing temporary recovery backups after successful automatic recovery")
