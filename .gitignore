@@ -99,3 +99,6 @@ dist/kubectl-ko/
 kubectl-ko-recovery-*.json
 ovnnb_db.*.backup.json
 ovnsb_db.*.backup.json
+
+# Generated CRDs for the node-local v2alpha1 API
+yamls/gen-v2/
