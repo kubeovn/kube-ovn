@@ -84,3 +84,17 @@ func TestFindShortSharedDirForUser(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, dir, got)
 }
+
+func TestFindShortSharedDirForUserSelectsOldOwnerWithReplacement(t *testing.T) {
+	base := t.TempDir()
+	oldDir := filepath.Join(base, "old-pod-uid", "volume")
+	newDir := filepath.Join(base, "new-pod-uid", "volume")
+	require.NoError(t, os.MkdirAll(oldDir, 0o755))
+	require.NoError(t, os.MkdirAll(newDir, 0o755))
+	require.NoError(t, registerShortSharedDirUser(oldDir, "old-owner"))
+	require.NoError(t, registerShortSharedDirUser(newDir, "new-owner"))
+
+	got, err := FindShortSharedDirForUser(base, "volume", "old-owner")
+	require.NoError(t, err)
+	require.Equal(t, oldDir, got)
+}

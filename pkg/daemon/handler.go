@@ -873,15 +873,19 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, pod.UID, podRequest.VhostUserSocketVolumeName)
 			}
 		}
-		if pod == nil && nicType == util.DpdkType && podRequest.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+		if nicType == util.DpdkType && podRequest.VhostUserSocketConsumption == util.ConsumptionKubevirt {
 			owner := cniexec.ShortSharedDirOwner(podRequest.ContainerID, plan.IfName, podRequest.Provider)
-			plan.ShortSharedDir, err = cniexec.FindShortSharedDirForUser(util.DefaultHostVhostuserBaseDir, podRequest.VhostUserSocketVolumeName, owner)
+			sharedDir, findErr := cniexec.FindShortSharedDirForUser(util.DefaultHostVhostuserBaseDir, podRequest.VhostUserSocketVolumeName, owner)
+			err = findErr
 			if err != nil {
 				errMsg := fmt.Errorf("find DPDK shared directory: %w", err)
 				klog.Error(errMsg)
 				recordFailure("find-dpdk-shared-dir", errMsg)
 				_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: errMsg.Error()})
 				return
+			}
+			if sharedDir != "" {
+				plan.ShortSharedDir = sharedDir
 			}
 		}
 		if err := resp.WriteHeaderAndEntity(http.StatusOK, request.CniResponse{Plan: plan}); err != nil {
