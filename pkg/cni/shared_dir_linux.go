@@ -85,7 +85,41 @@ func unlockShortSharedDir(lock *os.File) {
 	_ = lock.Close()
 }
 
+func ensureWorldTraversablePath(path string) error {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	current := string(filepath.Separator)
+	for part := range strings.SplitSeq(strings.TrimPrefix(absolute, current), current) {
+		if part == "" {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, statErr := os.Stat(current)
+		if os.IsNotExist(statErr) {
+			if err = os.Mkdir(current, 0o777); err != nil && !os.IsExist(err) {
+				return err
+			}
+			if err = os.Chmod(current, 0o777); err != nil {
+				return err
+			}
+			continue
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("path component %s is not a directory", current)
+		}
+	}
+	return nil
+}
+
 func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
+	if err = ensureWorldTraversablePath(filepath.Dir(newSharedDir)); err != nil {
+		return false, fmt.Errorf("createShortSharedDir: %w", err)
+	}
 	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
@@ -95,6 +129,9 @@ func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption str
 }
 
 func createShortSharedDirWithUser(newSharedDir, originSharedDir, socketConsumption, owner string) (created bool, err error) {
+	if err = ensureWorldTraversablePath(filepath.Dir(newSharedDir)); err != nil {
+		return false, fmt.Errorf("createShortSharedDir: %w", err)
+	}
 	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
@@ -144,6 +181,9 @@ func createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption
 }
 
 func registerShortSharedDirUser(sharedDir, owner string) error {
+	if err := ensureWorldTraversablePath(filepath.Dir(sharedDir)); err != nil {
+		return err
+	}
 	lock, err := lockShortSharedDir(filepath.Dir(sharedDir))
 	if err != nil {
 		return err

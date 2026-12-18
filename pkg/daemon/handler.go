@@ -884,6 +884,7 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			plan.IfName = "eth0"
 		}
 		plan.Delete = true
+		plan.PodUID = podRequest.PodUID
 		if pod != nil {
 			plan.MacAddress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.MacAddressAnnotationTemplate, appendIfName)
 			plan.Subnet = subnetName
@@ -957,6 +958,9 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 	if err != nil && !k8serrors.IsNotFound(err) {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
+	}
+	if plan.Delete && pod != nil && plan.PodUID != "" && string(pod.UID) != plan.PodUID {
+		pod = nil
 	}
 	if !plan.Delete && pod != nil && !pod.DeletionTimestamp.IsZero() {
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})

@@ -32,7 +32,8 @@ func TestCreateShortSharedDirReportsWhetherItCreatedKubeVirtDirectory(t *testing
 func TestCreateShortSharedDirConcurrentKubeVirtCreation(t *testing.T) {
 	mask := syscall.Umask(0o077)
 	defer syscall.Umask(mask)
-	dir := filepath.Join(t.TempDir(), "short-driver")
+	base := t.TempDir()
+	dir := filepath.Join(base, "a", "b", "short-driver")
 	origin := filepath.Join(t.TempDir(), "origin")
 	results := make(chan bool, 2)
 	var wg sync.WaitGroup
@@ -56,6 +57,11 @@ func TestCreateShortSharedDirConcurrentKubeVirtCreation(t *testing.T) {
 	info, err := os.Stat(dir)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o777), info.Mode().Perm())
+	for _, parent := range []string{filepath.Join(base, "a"), filepath.Join(base, "a", "b")} {
+		info, err = os.Stat(parent)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o777), info.Mode().Perm())
+	}
 	info, err = os.Stat(filepath.Join(filepath.Dir(dir), ".short-shared-dir.lock"))
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o666), info.Mode().Perm())

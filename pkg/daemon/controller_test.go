@@ -293,6 +293,28 @@ func TestCNIInterfaceStateDoesNotTreatInstalledRetryAsNewInterface(t *testing.T)
 	require.False(t, installed)
 }
 
+func TestWatchExactLegacyInterfaceNotifiesRemoval(t *testing.T) {
+	provider := &interfaceTestProvider{interfaces: []vswitch.Interface{{UUID: "legacy-interface", Name: "host-eth0"}}}
+	controller := &Controller{vswitchTables: provider}
+	controller.monitorCNIInterfaces()
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0", "container", "legacy-interface")
+	require.NoError(t, err)
+	defer stop()
+
+	provider.interfaces = nil
+	provider.cache.handler.OnDelete(vswitch.InterfaceTable, &vswitch.Interface{
+		UUID:        "legacy-interface",
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"ovn-installed": "true"},
+	})
+	select {
+	case state := <-installed:
+		require.False(t, state)
+	default:
+		t.Fatal("exact UUID removal for a legacy row did not notify the watcher")
+	}
+}
+
 func TestMonitorCNIInterfacesIgnoresStaleRemovalForReplacementUUID(t *testing.T) {
 	name := "host-eth0"
 	replacement := vswitch.Interface{

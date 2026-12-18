@@ -611,7 +611,8 @@ func TestPrepareDeleteIgnoresReplacementPodAnnotations(t *testing.T) {
 		fmt.Sprintf(util.IPAddressAnnotationTemplate, util.OvnProvider): "10.0.0.9",
 		util.LogicalSwitchAnnotation:                                    "replacement-subnet",
 	}}
-	handler := cniEventTestHandler(t, replacement, nil, &cniEventRecorder{})
+	recorder := &cniEventRecorder{}
+	handler := cniEventTestHandler(t, replacement, nil, recorder)
 	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{
 		CniType:      util.CniTypeName,
 		PodName:      replacement.Name,
@@ -626,6 +627,10 @@ func TestPrepareDeleteIgnoresReplacementPodAnnotations(t *testing.T) {
 	plan := requireCNIPlan(t, response)
 	require.Empty(t, plan.Subnet)
 	require.Empty(t, plan.IP)
+	require.Equal(t, "old", plan.PodUID)
+	commitResponse := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{Plan: plan})
+	require.Equal(t, http.StatusNoContent, commitResponse.Code, commitResponse.Body.String())
+	require.Empty(t, recorder.events)
 }
 
 func TestPrepareDeleteUsesRequestUIDForMissingNonKubeVirtDPDKPod(t *testing.T) {

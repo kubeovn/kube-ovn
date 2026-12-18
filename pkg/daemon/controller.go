@@ -1067,6 +1067,15 @@ func (c *Controller) cniInterfaceState(ctx context.Context, name, containerID, i
 		if interfaceUUID != "" && interfaces[i].UUID != interfaceUUID {
 			continue
 		}
+		if interfaceUUID != "" {
+			present = true
+			if cniInterfaceInstalled(&interfaces[i]) {
+				installed = true
+			} else {
+				exactUninstalled = true
+			}
+			continue
+		}
 		actualContainerID := cniInterfaceContainerID(&interfaces[i])
 		if containerID != "" && actualContainerID != "" && actualContainerID != containerID {
 			continue
