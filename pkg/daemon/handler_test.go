@@ -589,6 +589,63 @@ func TestPrepareDeleteInfersDPDKFromRequestWhenReplacementPodHasNoAnnotations(t 
 	require.Equal(t, filepath.Join(util.DefaultHostVhostuserBaseDir, "old-uid", util.VhostUserSocketVolumeName), plan.ShortSharedDir)
 }
 
+func TestHandleAddRejectsReplacementPodUID(t *testing.T) {
+	replacement := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("replacement")}
+	handler := cniEventTestHandler(t, replacement, nil, &cniEventRecorder{})
+	response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+		CniType:      util.CniTypeName,
+		PodName:      replacement.Name,
+		PodNamespace: replacement.Namespace,
+		PodUID:       "old",
+		Provider:     util.OvnProvider,
+		IfName:       "eth0",
+		ContainerID:  "container",
+		NetNs:        "/missing/netns",
+		PrepareOnly:  true,
+	})
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+}
+
+func TestPrepareDeleteIgnoresReplacementPodAnnotations(t *testing.T) {
+	replacement := &v1.Pod{Name: "pod", Namespace: "ns", UID: types.UID("replacement"), Annotations: map[string]string{
+		fmt.Sprintf(util.IPAddressAnnotationTemplate, util.OvnProvider): "10.0.0.9",
+		util.LogicalSwitchAnnotation:                                    "replacement-subnet",
+	}}
+	handler := cniEventTestHandler(t, replacement, nil, &cniEventRecorder{})
+	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{
+		CniType:      util.CniTypeName,
+		PodName:      replacement.Name,
+		PodNamespace: replacement.Namespace,
+		PodUID:       "old",
+		Provider:     util.OvnProvider,
+		IfName:       "eth0",
+		ContainerID:  "old-container",
+		NetNs:        "/missing/netns",
+		PrepareOnly:  true,
+	})
+	plan := requireCNIPlan(t, response)
+	require.Empty(t, plan.Subnet)
+	require.Empty(t, plan.IP)
+}
+
+func TestPrepareDeleteUsesRequestUIDForMissingNonKubeVirtDPDKPod(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{
+		PodName:                    "pod",
+		PodNamespace:               "ns",
+		PodUID:                     "old-uid",
+		Provider:                   util.OvnProvider,
+		IfName:                     "net1",
+		ContainerID:                "old-container",
+		VhostUserSocketVolumeName:  "volume",
+		VhostUserSocketConsumption: "cni",
+		PrepareOnly:                true,
+	})
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, util.DpdkType, plan.NicType)
+	require.Equal(t, filepath.Join(util.DefaultHostVhostuserBaseDir, "old-uid", "volume"), plan.ShortSharedDir)
+}
+
 func TestLegacyCNIDelIsRejectedBeforeNetworkChanges(t *testing.T) {
 	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
 	response := serveCNIRequest(t, handler, "/api/v1/del", request.CniRequest{PodName: "pod", PodNamespace: "ns"})

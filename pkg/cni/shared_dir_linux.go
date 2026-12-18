@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/moby/sys/mountinfo"
 	"golang.org/x/sys/unix"
@@ -50,10 +49,19 @@ func shortSharedDirRefsDir(sharedDir string) string {
 }
 
 func lockShortSharedDir(parent string) (*os.File, error) {
+	_, statErr := os.Stat(parent)
+	createdParent := os.IsNotExist(statErr)
 	if err := os.MkdirAll(parent, 0o777); err != nil {
 		return nil, fmt.Errorf("create short shared dir parent (%s): %w", parent, err)
 	}
+	if createdParent {
+		if err := os.Chmod(parent, 0o777); err != nil {
+			return nil, fmt.Errorf("chmod short shared dir parent (%s): %w", parent, err)
+		}
+	}
 	lockPath := filepath.Join(parent, ".short-shared-dir.lock")
+	_, statErr = os.Stat(lockPath)
+	createdLock := os.IsNotExist(statErr)
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		return nil, fmt.Errorf("open short shared dir lock: %w", err)
@@ -61,6 +69,13 @@ func lockShortSharedDir(parent string) (*os.File, error) {
 	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		_ = lock.Close()
 		return nil, fmt.Errorf("lock short shared dir: %w", err)
+	}
+	if createdLock {
+		if err = os.Chmod(lockPath, 0o666); err != nil {
+			_ = unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+			_ = lock.Close()
+			return nil, fmt.Errorf("chmod short shared dir lock: %w", err)
+		}
 	}
 	return lock, nil
 }
@@ -71,8 +86,6 @@ func unlockShortSharedDir(lock *os.File) {
 }
 
 func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption string) (created bool, err error) {
-	mask := syscall.Umask(0)
-	defer syscall.Umask(mask)
 	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
@@ -82,8 +95,6 @@ func createShortSharedDirAt(newSharedDir, originSharedDir, socketConsumption str
 }
 
 func createShortSharedDirWithUser(newSharedDir, originSharedDir, socketConsumption, owner string) (created bool, err error) {
-	mask := syscall.Umask(0)
-	defer syscall.Umask(mask)
 	lock, err := lockShortSharedDir(filepath.Dir(newSharedDir))
 	if err != nil {
 		return false, fmt.Errorf("createShortSharedDir: %w", err)
@@ -110,6 +121,9 @@ func createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption
 				return false, fmt.Errorf("createShortSharedDir: failed to create dir (%s): %w", newSharedDir, err)
 			}
 			created = true
+			if err = os.Chmod(newSharedDir, 0o777); err != nil {
+				return false, fmt.Errorf("createShortSharedDir: failed to chmod dir (%s): %w", newSharedDir, err)
+			}
 			if strings.Contains(newSharedDir, util.DefaultHostVhostuserBaseDir) {
 				if err = unix.Mount(originSharedDir, newSharedDir, "", unix.MS_BIND, ""); err != nil {
 					mountErr := err
@@ -130,8 +144,6 @@ func createShortSharedDirLocked(newSharedDir, originSharedDir, socketConsumption
 }
 
 func registerShortSharedDirUser(sharedDir, owner string) error {
-	mask := syscall.Umask(0)
-	defer syscall.Umask(mask)
 	lock, err := lockShortSharedDir(filepath.Dir(sharedDir))
 	if err != nil {
 		return err
@@ -143,6 +155,9 @@ func registerShortSharedDirUser(sharedDir, owner string) error {
 func registerShortSharedDirUserUnlocked(sharedDir, owner string) error {
 	refsDir := shortSharedDirRefsDir(sharedDir)
 	if err := os.MkdirAll(refsDir, 0o777); err != nil {
+		return err
+	}
+	if err := os.Chmod(refsDir, 0o777); err != nil {
 		return err
 	}
 	marker := filepath.Join(refsDir, owner)

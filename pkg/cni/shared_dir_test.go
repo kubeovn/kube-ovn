@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,8 @@ func TestCreateShortSharedDirReportsWhetherItCreatedKubeVirtDirectory(t *testing
 }
 
 func TestCreateShortSharedDirConcurrentKubeVirtCreation(t *testing.T) {
+	mask := syscall.Umask(0o077)
+	defer syscall.Umask(mask)
 	dir := filepath.Join(t.TempDir(), "short-driver")
 	origin := filepath.Join(t.TempDir(), "origin")
 	results := make(chan bool, 2)
@@ -50,6 +53,12 @@ func TestCreateShortSharedDirConcurrentKubeVirtCreation(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, createdCount)
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o777), info.Mode().Perm())
+	info, err = os.Stat(filepath.Join(filepath.Dir(dir), ".short-shared-dir.lock"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o666), info.Mode().Perm())
 }
 
 func TestRemoveShortSharedDirPreservesKubeVirtDirectory(t *testing.T) {

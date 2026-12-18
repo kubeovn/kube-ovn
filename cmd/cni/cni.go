@@ -53,6 +53,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 	applyDefaultProvider(netConf, args)
+	podUID, _ := parseValueFromArgs("K8S_POD_UID", args.Args)
 
 	if err = sysctlEnableIPv6(args.Netns); err != nil {
 		return err
@@ -63,6 +64,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
+		PodUID:                     podUID,
 		ContainerID:                args.ContainerID,
 		NetNs:                      args.Netns,
 		IfName:                     args.IfName,

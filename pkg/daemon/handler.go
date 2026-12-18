@@ -245,6 +245,13 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			}
 			return
 		}
+		if podRequest.PodUID != "" && string(pod.UID) != podRequest.PodUID {
+			errMsg := fmt.Errorf("pod %s/%s was replaced before CNI prepare", podRequest.PodNamespace, podRequest.PodName)
+			klog.Error(errMsg)
+			recordFailure("get-pod", errMsg)
+			_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: errMsg.Error()})
+			return
+		}
 		eventPod = pod
 		// Match the effective annotation key used below when building the plan.
 		// This must happen before providerExists so stale interface-specific
@@ -762,6 +769,9 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 		}
 		return
 	}
+	if pod != nil && podRequest.PodUID != "" && string(pod.UID) != podRequest.PodUID {
+		pod = nil
+	}
 	if pod != nil {
 		eventPod = pod
 	}
@@ -901,9 +911,10 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			}
 			if sharedDir != "" {
 				plan.ShortSharedDir = sharedDir
-			} else if podRequest.PodUID != "" {
-				plan.ShortSharedDir = getShortSharedDir(k8stypes.UID(podRequest.PodUID), podRequest.VhostUserSocketVolumeName)
 			}
+		}
+		if nicType == util.DpdkType && plan.ShortSharedDir == "" && podRequest.PodUID != "" {
+			plan.ShortSharedDir = getShortSharedDir(k8stypes.UID(podRequest.PodUID), podRequest.VhostUserSocketVolumeName)
 		}
 		if err := resp.WriteHeaderAndEntity(http.StatusOK, request.CniResponse{Plan: plan}); err != nil {
 			klog.Errorf("failed to write prepared delete response: %v", err)
