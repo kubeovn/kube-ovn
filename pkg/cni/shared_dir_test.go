@@ -59,3 +59,17 @@ func TestRemoveShortSharedDirPreservesKubeVirtDirectory(t *testing.T) {
 	_, err := os.Stat(dir)
 	require.NoError(t, err)
 }
+
+func TestShortSharedDirRefCountsKubeVirtUsers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "short-driver")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	require.NoError(t, registerShortSharedDirUser(dir, "first"))
+	require.NoError(t, registerShortSharedDirUser(dir, "second"))
+	require.NoError(t, releaseShortSharedDirUser(dir, "first"))
+	_, err := os.Stat(dir)
+	require.NoError(t, err)
+
+	require.NoError(t, releaseShortSharedDirUser(dir, "second"))
+	_, err = os.Stat(dir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}

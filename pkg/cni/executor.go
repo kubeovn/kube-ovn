@@ -84,6 +84,15 @@ func (e *Executor) AddContext(ctx context.Context, plan *request.CNIPlan) (*requ
 			return nil, fmt.Errorf("prepare DPDK shared directory: %w", err)
 		}
 		execution.ShortSharedDirCreated = removeShortSharedDir
+		if plan.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := shortSharedDirOwner(plan.ContainerID, plan.IfName, plan.Provider)
+			if err = registerShortSharedDirUser(plan.ShortSharedDir, owner); err != nil {
+				if removeShortSharedDir {
+					_ = removeShortSharedDirUnlocked(plan.ShortSharedDir)
+				}
+				return nil, fmt.Errorf("register DPDK shared directory user: %w", err)
+			}
+		}
 		err = e.handler.configureDpdkNic(plan.PodName, plan.PodNamespace, plan.Provider, plan.NetNs, plan.ContainerID, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.ShortSharedDir, plan.VhostUserSocketName, plan.VhostUserSocketConsumption)
 		if err != nil {
 			err = e.rollbackConfiguredPlan(plan, err, removeShortSharedDir)
@@ -136,8 +145,15 @@ func (e *Executor) delete(plan *request.CNIPlan, removeShortSharedDir bool) erro
 }
 
 func (e *Executor) deletePlan(plan *request.CNIPlan, removeShortSharedDir bool) error {
-	if removeShortSharedDir && plan.ShortSharedDir != "" {
-		if err := removeShortSharedDirAt(plan.ShortSharedDir, plan.VhostUserSocketConsumption); err != nil {
+	if plan.NicType == util.DpdkType && plan.ShortSharedDir != "" {
+		var err error
+		if plan.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := shortSharedDirOwner(plan.ContainerID, plan.IfName, plan.Provider)
+			err = releaseShortSharedDirUser(plan.ShortSharedDir, owner)
+		} else if removeShortSharedDir {
+			err = removeShortSharedDirAt(plan.ShortSharedDir, plan.VhostUserSocketConsumption)
+		}
+		if err != nil {
 			return fmt.Errorf("remove DPDK shared directory: %w", err)
 		}
 	}

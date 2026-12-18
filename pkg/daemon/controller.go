@@ -1393,9 +1393,7 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 	stateSnapshots := make([]stateWatcherSnapshot, 0)
 	for name, watchers := range c.interfaceStateWatchers {
 		for ch, watch := range watchers {
-			if watch.present {
-				stateSnapshots = append(stateSnapshots, stateWatcherSnapshot{name: name, ch: ch, watch: watch, version: watch.version})
-			}
+			stateSnapshots = append(stateSnapshots, stateWatcherSnapshot{name: name, ch: ch, watch: watch, version: watch.version})
 		}
 	}
 	c.interfaceWatchMutex.Unlock()
@@ -1473,10 +1471,14 @@ func (c *Controller) reconcileCNIInterfaceWatchers() {
 		} else if watch.target.containerID != "" {
 			state = byContainer[interfaceKey{name: snapshot.name, containerID: watch.target.containerID}]
 		}
-		if state.installed || state.present {
+		switch {
+		case state.installed:
+			snapshot.ch <- true
+		case !state.present && watch.present:
+			snapshot.ch <- false
+		default:
 			continue
 		}
-		snapshot.ch <- false
 		close(snapshot.ch)
 		delete(watchers, snapshot.ch)
 		if len(watchers) == 0 {

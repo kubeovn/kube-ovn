@@ -529,6 +529,20 @@ func TestHandleCommitPrefersKubeVirtLauncherPodOverVMName(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
 }
 
+func TestHandleCommitAllowsLegacyKubeVirtPlanWithoutKnownPod(t *testing.T) {
+	launcher := &v1.Pod{Name: "virt-launcher-vm", Namespace: "ns", UID: types.UID("launcher-uid")}
+	handler := cniEventTestHandler(t, launcher, nil, &cniEventRecorder{})
+
+	response := serveCNIRequest(t, handler, "/api/v1/commit", request.CniRequest{Plan: &request.CNIPlan{
+		PodName:      "vm",
+		PodNamespace: "ns",
+		OldPodName:   "vm",
+		Provider:     util.OvnProvider,
+		IPAMOnly:     true,
+	}})
+	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+}
+
 func TestHandleAddFailureEvent(t *testing.T) {
 	recorder := &cniEventRecorder{}
 	handler := cniEventTestHandler(t, nil, nil, recorder)

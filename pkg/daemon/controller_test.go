@@ -546,6 +546,26 @@ func TestReconcileCNIInterfaceWatchersRejectsStaleSnapshot(t *testing.T) {
 	}
 }
 
+func TestReconcileCNIInterfaceWatchersRecoversInstalledCacheLag(t *testing.T) {
+	provider := &interfaceTestProvider{}
+	controller := &Controller{vswitchTables: provider}
+	installed, stop, err := controller.watchCNIInterfaceState(context.Background(), "host-eth0", "container", "interface")
+	require.NoError(t, err)
+	defer stop()
+
+	provider.interfaces = []vswitch.Interface{{
+		UUID:        "interface",
+		Name:        "host-eth0",
+		ExternalIDs: map[string]string{"container_id": "container", "ovn-installed": "true"},
+	}}
+	controller.reconcileCNIInterfaceWatchers()
+	select {
+	case <-installed:
+	default:
+		t.Fatal("reconciliation did not recover the installed interface")
+	}
+}
+
 func TestWatchCNIInterfaceStatePropagatesRequestCancellation(t *testing.T) {
 	provider := &blockingInterfaceProvider{
 		filterStarted: make(chan struct{}),

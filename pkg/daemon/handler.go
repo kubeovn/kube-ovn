@@ -914,11 +914,15 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
 	}
-	if !plan.Delete && (pod == nil || !pod.DeletionTimestamp.IsZero()) {
+	if !plan.Delete && pod != nil && !pod.DeletionTimestamp.IsZero() {
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})
 		return
 	}
-	if !plan.Delete && plan.PodUID != "" && string(pod.UID) != plan.PodUID {
+	if !plan.Delete && pod == nil && plan.PodUID != "" {
+		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})
+		return
+	}
+	if !plan.Delete && pod != nil && plan.PodUID != "" && string(pod.UID) != plan.PodUID {
 		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
 		return
 	}
@@ -934,7 +938,7 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 			return
 		}
 	}
-	if !plan.Delete {
+	if !plan.Delete && pod != nil {
 		currentPod, podErr := csh.Controller.podsLister.Pods(plan.PodNamespace).Get(pod.Name)
 		if podErr != nil {
 			status := http.StatusInternalServerError
