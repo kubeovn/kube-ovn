@@ -112,7 +112,7 @@ func TestGenerateHeadlessServiceExplicitEndpointsHasNoSelector(t *testing.T) {
 	}
 }
 
-func TestHandleAddOrUpdateSwitchLBRuleClearsSelectorBeforeEndpoints(t *testing.T) {
+func TestHandleAddOrUpdateSwitchLBRuleClearsSelectorBeforeEndpointSlices(t *testing.T) {
 	service := &corev1.Service{
 		Name: "slr-static", Namespace: metav1.NamespaceDefault,
 		Spec: corev1.ServiceSpec{
@@ -159,18 +159,26 @@ func TestHandleAddOrUpdateSwitchLBRuleClearsSelectorBeforeEndpoints(t *testing.T
 	require.NoError(t, err)
 	require.Nil(t, updatedService.Spec.Selector)
 
-	serviceUpdateIndex, endpointsCreateIndex := -1, -1
+	serviceUpdateIndex, endpointSliceCreateIndex := -1, -1
 	for i, action := range fc.kubeClient.Actions() {
 		if action.GetVerb() == "update" && action.GetResource().Resource == "services" {
 			serviceUpdateIndex = i
 		}
-		if action.GetVerb() == "create" && action.GetResource().Resource == "endpoints" {
-			endpointsCreateIndex = i
+		if action.GetVerb() == "create" && action.GetResource().Resource == "endpointslices" {
+			endpointSliceCreateIndex = i
 		}
 	}
 	require.GreaterOrEqual(t, serviceUpdateIndex, 0)
-	require.GreaterOrEqual(t, endpointsCreateIndex, 0)
-	require.Less(t, serviceUpdateIndex, endpointsCreateIndex)
+	require.GreaterOrEqual(t, endpointSliceCreateIndex, 0)
+	require.Less(t, serviceUpdateIndex, endpointSliceCreateIndex)
+
+	endpointSlices, err := fc.kubeClient.DiscoveryV1().EndpointSlices(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{
+		LabelSelector: discoveryv1.LabelManagedBy + "=" + staticEndpointSliceManagedBy,
+	})
+	require.NoError(t, err)
+	require.Len(t, endpointSlices.Items, 1)
+	require.Equal(t, discoveryv1.AddressTypeIPv4, endpointSlices.Items[0].AddressType)
+	require.Equal(t, []string{"10.0.0.2"}, endpointSlices.Items[0].Endpoints[0].Addresses)
 }
 
 func TestFilterServiceEndpointSlicesIgnoresStaleSelectorSlices(t *testing.T) {

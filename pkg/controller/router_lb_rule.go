@@ -297,58 +297,47 @@ func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
 
 	var (
 		oldSvc          *corev1.Service
-		oldEps          *corev1.Endpoints
 		needToCreateSvc bool
-		needToCreateEps bool
 	)
 
 	if oldSvc, err = c.servicesLister.Services(namespace).Get(svcName); err != nil {
 		if k8serrors.IsNotFound(err) {
 			needToCreateSvc = true
-			needToCreateEps = true
 		} else {
 			klog.Errorf("failed to get service %s: %v", svcName, err)
 			return err
 		}
 	}
 
-	if oldEps, err = c.config.KubeClient.CoreV1().Endpoints(namespace).Get(context.Background(), svcName, metav1.GetOptions{}); err != nil {
-		if k8serrors.IsNotFound(err) {
-			needToCreateEps = true
-		} else {
-			klog.Errorf("failed to get endpoints %s: %v", svcName, err)
-			return err
-		}
-	}
-
 	rlrCopy := rlr.DeepCopy()
 	if len(rlrCopy.Spec.Endpoints) > 0 {
-		eps := generateRlrEndpoints(rlrCopy, oldEps, svcName, namespace)
-		if needToCreateEps {
-			if _, err = c.config.KubeClient.CoreV1().Endpoints(namespace).Create(context.Background(), eps, metav1.CreateOptions{}); err != nil {
-				klog.Errorf("failed to create endpoints %s: %v", svcName, err)
-				return err
-			}
-		} else {
-			if _, err = c.config.KubeClient.CoreV1().Endpoints(namespace).Update(context.Background(), eps, metav1.UpdateOptions{}); err != nil {
-				klog.Errorf("failed to update endpoints %s: %v", svcName, err)
-				return err
-			}
-		}
 		rlrCopy.Spec.Selector = nil
 	}
 
 	svc := generateRlrHeadlessService(rlrCopy, oldSvc, svcName, namespace, vip)
 	if needToCreateSvc {
-		if _, err = c.config.KubeClient.CoreV1().Services(namespace).Create(context.Background(), svc, metav1.CreateOptions{}); err != nil {
+		if svc, err = c.config.KubeClient.CoreV1().Services(namespace).Create(context.Background(), svc, metav1.CreateOptions{}); err != nil {
 			klog.Errorf("failed to create service %s: %v", svcName, err)
 			return err
 		}
 	} else {
-		if _, err = c.config.KubeClient.CoreV1().Services(namespace).Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+		if svc, err = c.config.KubeClient.CoreV1().Services(namespace).Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
 			klog.Errorf("failed to update service %s: %v", svcName, err)
 			return err
 		}
+	}
+
+	ports := make([]staticEndpointSlicePort, 0, len(rlr.Spec.Ports))
+	for _, port := range rlr.Spec.Ports {
+		ports = append(ports, staticEndpointSlicePort{
+			Name:       port.Name,
+			Protocol:   port.Protocol,
+			TargetPort: port.TargetPort,
+		})
+	}
+	if err = c.reconcileStaticEndpointSlices(svc, rlr.Spec.Endpoints, ports); err != nil {
+		klog.Errorf("failed to reconcile static EndpointSlices for RouterLBRule %s: %v", rlr.Name, err)
+		return err
 	}
 
 	newRlr := rlr.DeepCopy()
@@ -654,40 +643,4 @@ func generateRlrHeadlessService(rlr *kubeovnv1.RouterLBRule, oldSvc *corev1.Serv
 	}
 	setServiceScopedLBOwner(svc, routerLBRuleLBOwnerKind, rlr.Name, string(rlr.UID))
 	return svc
-}
-
-func generateRlrEndpoints(rlr *kubeovnv1.RouterLBRule, oldEps *corev1.Endpoints, svcName, namespace string) *corev1.Endpoints {
-	var ports []corev1.EndpointPort
-	for _, port := range rlr.Spec.Ports {
-		ports = append(ports, corev1.EndpointPort{
-			Name:     port.Name,
-			Protocol: corev1.Protocol(port.Protocol),
-			Port:     port.TargetPort,
-		})
-	}
-
-	var addrs []corev1.EndpointAddress
-	for _, endpoint := range rlr.Spec.Endpoints {
-		addrs = append(addrs, corev1.EndpointAddress{
-			IP: endpoint,
-			TargetRef: &corev1.ObjectReference{
-				Namespace: namespace,
-			},
-		})
-	}
-
-	subsets := []corev1.EndpointSubset{{Addresses: addrs, Ports: ports}}
-
-	if oldEps != nil {
-		eps := oldEps.DeepCopy()
-		eps.Name = svcName
-		eps.Namespace = namespace
-		eps.Subsets = subsets
-		return eps
-	}
-	return &corev1.Endpoints{
-		Name:      svcName,
-		Namespace: namespace,
-		Subsets:   subsets,
-	}
 }
