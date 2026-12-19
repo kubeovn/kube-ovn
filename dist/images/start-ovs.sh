@@ -129,6 +129,7 @@ function quit {
   trap '' TERM INT
   rm -f "$startup_dir/$component"
   rm -f "$startup_dir/$component.current-owner"
+  rm -f "$startup_dir/$component.prepared"
   if [[ -n "${log_follower:-}" ]]; then
     kill "$log_follower" 2>/dev/null || true
   fi
@@ -540,8 +541,11 @@ function start_locked_component {
       return "$dependency_status"
     fi
     if [[ "$component" == ovs-vswitchd ]]; then
+      rm -f "$startup_dir/$component.prepared"
       flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __prepare_component || prepare_status=$?
-      if ((prepare_status != 0)); then
+      if ((prepare_status == 10)); then
+        return 10
+      elif ((prepare_status != 0)); then
         return "$prepare_status"
       fi
       wait_for_ipsec_protection || ipsec_status=$?
@@ -624,6 +628,11 @@ if [[ "${2:-}" == "__prepare_component" ]]; then
   component_needs_restart || status=$?
   if ((status == 0)); then
     KUBE_OVN_DAEMON_LOCK_HELD=true prepare_component
+    if [[ "$component" == ovs-vswitchd ]]; then
+      printf '%s' "$latest_revision_hash" > "$startup_dir/$component.prepared"
+    fi
+  elif ((status == 1)); then
+    exit 10
   elif ((status == 2)); then
     echo "failed to determine the current revision for $component" >&2
     exit 2
@@ -635,8 +644,18 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
   status=0
   component_needs_restart || status=$?
   if ((status == 0)); then
+    if [[ "$component" == ovs-vswitchd ]]; then
+      prepared_revision=$(cat "$startup_dir/$component.prepared" 2>/dev/null) || exit 3
+      if [[ -z "$latest_revision_hash" || "$prepared_revision" != "$latest_revision_hash" ]] ||
+        ! component_configuration_owned; then
+        exit 3
+      fi
+    fi
     KUBE_OVN_DAEMON_LOCK_HELD=true restart_component
-    rm -f "$startup_dir/$component.reconcile"
+    rm -f "$startup_dir/$component.reconcile" "$startup_dir/$component.prepared"
+    exit 0
+  elif ((status == 1)); then
+    rm -f "$startup_dir/$component.prepared"
     exit 0
   elif ((status == 2)); then
     echo "failed to determine the current revision for $component" >&2

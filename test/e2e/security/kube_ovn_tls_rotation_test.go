@@ -433,9 +433,10 @@ func podTLSFileHashes(pod corev1.Pod, deadline time.Time) (map[string]string, er
 	}
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
+	container := tlsRuntimeCommandContainer(pod)
 	output, err := e2ekubectl.NewKubectlCommand(
 		pod.Namespace,
-		tlsExecArgs(pod, "/bin/sh", "-x", "-c", `set -eu
+		tlsExecArgsForContainer(pod, container, "/bin/sh", "-x", "-c", `set -eu
 for file in cacert cert key; do
   test -s "/var/run/tls/${file}"
   printf "%s %s\n" "${file}" "$(sha256sum "/var/run/tls/${file}" | awk '{print $1}')"
@@ -521,8 +522,9 @@ func podListTLSHashFilesMatch(pods *corev1.PodList, hashFile, name string) (bool
 func runTLSCommand(pod corev1.Pod, command string) (string, error) {
 	var output string
 	var err error
-	if tlsCommandContainer(pod) != "" {
-		output, err = e2ekubectl.RunKubectl(pod.Namespace, tlsExecArgs(pod, "/bin/sh", "-c", command)...)
+	container := tlsRuntimeCommandContainer(pod)
+	if container != "" {
+		output, err = e2ekubectl.RunKubectl(pod.Namespace, tlsExecArgsForContainer(pod, container, "/bin/sh", "-c", command)...)
 	} else {
 		output, err = e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, command)
 	}
@@ -538,9 +540,38 @@ func tlsCommandContainer(pod corev1.Pod) string {
 	return ""
 }
 
+func tlsCommandContainerForLegacy(pod corev1.Pod, legacy bool) string {
+	container := tlsCommandContainer(pod)
+	if container != "ovn-controller" || !legacy {
+		return container
+	}
+	for _, candidate := range []string{"ovs-vswitchd", "openvswitch"} {
+		if slices.ContainsFunc(pod.Spec.Containers, func(container corev1.Container) bool {
+			return container.Name == candidate
+		}) {
+			return candidate
+		}
+	}
+	return container
+}
+
+func tlsRuntimeCommandContainer(pod corev1.Pod) string {
+	container := tlsCommandContainer(pod)
+	if container != "ovn-controller" {
+		return container
+	}
+	_, err := e2ekubectl.RunKubectl(pod.Namespace, "exec", pod.Name, "-c", container, "--",
+		"/bin/sh", "-c", "test -f /kube-ovn/start-ovs-legacy.sh")
+	return tlsCommandContainerForLegacy(pod, err != nil)
+}
+
 func tlsExecArgs(pod corev1.Pod, command ...string) []string {
+	return tlsExecArgsForContainer(pod, tlsCommandContainer(pod), command...)
+}
+
+func tlsExecArgsForContainer(pod corev1.Pod, container string, command ...string) []string {
 	args := []string{"exec", pod.Name}
-	if container := tlsCommandContainer(pod); container != "" {
+	if container != "" {
 		args = append(args, "-c", container)
 	}
 	args = append(args, "--")

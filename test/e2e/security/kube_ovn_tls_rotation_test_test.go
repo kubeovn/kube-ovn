@@ -67,3 +67,24 @@ func TestTLSExecArgsSelectsOVNControllerContainer(t *testing.T) {
 		})
 	}
 }
+
+func TestTLSCommandContainerSelectsLegacySupervisor(t *testing.T) {
+	t.Parallel()
+
+	split := corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+		{Name: "ovs-vswitchd"},
+		{Name: "ovsdb-server"},
+		{Name: "ovn-controller"},
+	}}}
+	if got := tlsCommandContainerForLegacy(split, false); got != "ovn-controller" {
+		t.Fatalf("new image container = %q, want ovn-controller", got)
+	}
+	if got := tlsCommandContainerForLegacy(split, true); got != "ovs-vswitchd" {
+		t.Fatalf("legacy compatibility container = %q, want ovs-vswitchd", got)
+	}
+
+	legacy := corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "openvswitch"}}}}
+	if got := tlsCommandContainerForLegacy(legacy, true); got != "" {
+		t.Fatalf("single-container legacy pod should use default container, got %q", got)
+	}
+}

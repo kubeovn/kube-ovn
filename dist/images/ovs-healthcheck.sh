@@ -64,6 +64,9 @@ function revision_requires_ownership {
 
 if [[ $# -gt 0 ]]; then
   if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+    if [[ "${2:-}" == startup || "${2:-}" == readiness ]]; then
+      exit 1
+    fi
     exit 0
   fi
   if [[ "${2:-}" == startup || "${2:-}" == readiness ]]; then

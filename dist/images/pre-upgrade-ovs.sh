@@ -4,12 +4,17 @@ set -euo pipefail
 
 POD_NAMESPACE=${POD_NAMESPACE:-kube-system}
 
-mapfile -t ovs_pods < <(kubectl -n "${POD_NAMESPACE}" get pod -l app=ovs -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+if ! pod_list=$(kubectl -n "${POD_NAMESPACE}" get pod -l app=ovs -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); then
+    echo "failed to list ovs-ovn pods in namespace ${POD_NAMESPACE}" >&2
+    exit 1
+fi
 
-if [ "${#ovs_pods[@]}" -eq 0 ]; then
+if [ -z "${pod_list}" ]; then
     echo "no ovs-ovn pods found in namespace ${POD_NAMESPACE}, skip pre-upgrade ovn-match-northd-version setup"
     exit 0
 fi
+
+mapfile -t ovs_pods <<< "${pod_list}"
 
 for pod in "${ovs_pods[@]}"; do
     echo "setting ovn-match-northd-version=true in pod ${pod}"

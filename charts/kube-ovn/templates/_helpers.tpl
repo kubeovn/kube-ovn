@@ -364,6 +364,13 @@ case "$mode" in
   *) exit 2 ;;
 esac
 
+if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+  if [[ "$mode" == startup || "$mode" == readiness ]]; then
+    exit 1
+  fi
+  exit 0
+fi
+
 if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
   if [[ "$mode" == liveness ]]; then
     exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd"

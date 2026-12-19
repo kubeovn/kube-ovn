@@ -225,17 +225,6 @@ pod_cleanup_component() {
   pod_phase=$2
   containers=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
     -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || return 2
-  if [ "$pod_phase" = Running ]; then
-    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-      echo ovs-vswitchd
-      return 0
-    fi
-    if printf '%s\n' "$containers" | grep -Fxq openvswitch; then
-      echo openvswitch
-      return 0
-    fi
-    return 1
-  fi
   if ! container_states=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
     -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
     return 2
@@ -243,6 +232,11 @@ pod_cleanup_component() {
   if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd &&
     printf '%s\n' "$container_states" | grep -Eq '^ovs-vswitchd\|.+'; then
     echo ovs-vswitchd
+    return 0
+  fi
+  if printf '%s\n' "$containers" | grep -Fxq ovsdb-server &&
+    printf '%s\n' "$container_states" | grep -Eq '^ovsdb-server\|.+'; then
+    echo ovsdb-server
     return 0
   fi
   if printf '%s\n' "$containers" | grep -Fxq openvswitch &&
@@ -329,10 +323,25 @@ mark_ovs_pods() {
       return 1
     fi
     if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
+      if ! container_states=$(kubectl -n kube-system get pod "$pod" \
+        -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+        echo "failed to inspect running containers in OVS Pod $pod" >&2
+        return 1
+      fi
+      marker_container=
+      for marker_candidate in ovs-vswitchd ovsdb-server ovn-controller; do
+        if printf '%s\n' "$container_states" | grep -Eq "^${marker_candidate}\\|.+"; then
+          marker_container=$marker_candidate
+          break
+        fi
+      done
+      if [ -z "$marker_container" ]; then
+        continue
+      fi
       # Record before the remote command. A lost response does not prove that
       # the marker was not written, so rollback must include this Pod.
       grep -Fxq "$pod" "$barrier_file" || printf '%s\n' "$pod" >> "$barrier_file"
-      if ! kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling; then
+      if ! kubectl exec -n kube-system "$pod" -c "$marker_container" -- touch /run/kube-ovn-ovs-startup/uninstalling; then
         echo "failed to establish the uninstall barrier in Pod $pod" >&2
         return 1
       fi
@@ -406,6 +415,7 @@ fi
 
 : > "$cleanup_tmp/nodes"
 all_controlled_pods=
+printf '%s\n' "$captured_entries" > "$cleanup_tmp/captured-pods"
 while IFS='|' read -r pod pod_phase; do
   [ -n "$pod" ] || continue
   all_controlled_pods="$all_controlled_pods $pod"
@@ -423,7 +433,7 @@ while IFS='|' read -r pod pod_phase; do
     printf '%s\n' "$pod" > "$cleanup_tmp/pods-$node"
   fi
   printf '%s\n' "$pod_phase" > "$cleanup_tmp/phase-$pod"
-done <<< "$captured_entries"
+done < "$cleanup_tmp/captured-pods"
 
 for node in $(cat "$cleanup_tmp/nodes"); do
   cleanup_pod=
@@ -432,15 +442,13 @@ for node in $(cat "$cleanup_tmp/nodes"); do
     candidate_phase=$(cat "$cleanup_tmp/phase-$candidate")
     component_status=0
     candidate_component=$(pod_cleanup_component "$candidate" "$candidate_phase") || component_status=$?
-    if ((component_status == 2)); then
+    if [ "$component_status" -eq 2 ]; then
       echo "failed to inspect OVS containers in Pod $candidate" >&2
       exit 1
-    elif ((component_status != 0)); then
+    elif [ "$component_status" -ne 0 ]; then
       continue
     fi
-    if [ "$candidate_component" = ovs-vswitchd ]; then
-      mark_ovs_pods "$candidate" || exit 1
-    fi
+    mark_ovs_pods "$candidate" || exit 1
     if [ -z "$cleanup_pod" ] ||
       { [ "$candidate_component" = ovs-vswitchd ] && [ "$cleanup_component" != ovs-vswitchd ]; }; then
       cleanup_pod=$candidate
@@ -457,8 +465,8 @@ for node in $(cat "$cleanup_tmp/nodes"); do
     fi
     kubectl delete pod -n kube-system "$peer" --wait=true
   done
-  if [ "$cleanup_component" = ovs-vswitchd ]; then
-    kubectl exec -n kube-system "$cleanup_pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
+  if [ "$cleanup_component" != openvswitch ]; then
+    kubectl exec -n kube-system "$cleanup_pod" -c "$cleanup_component" -- bash /kube-ovn/uninstall.sh
   else
     kubectl exec -n kube-system "$cleanup_pod" -- bash /kube-ovn/uninstall.sh
   fi
