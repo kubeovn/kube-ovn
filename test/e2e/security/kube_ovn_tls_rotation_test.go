@@ -107,7 +107,6 @@ var _ = framework.Describe("[group:security] kube-ovn TLS rotation", func() {
 		framework.ExpectNoError(err)
 		projectionPods.Items = append(projectionPods.Items, pingerPods.Items...)
 		projectionPods.Items = append(projectionPods.Items, deploymentPods(cs, centralDeploy).Items...)
-		projectionPods.Items = append(projectionPods.Items, ovsPods...)
 
 		projectionTimeout := e2epod.GetPodSecretUpdateTimeout(context.Background(), cs)
 		secretUpdated := false
@@ -126,6 +125,7 @@ var _ = framework.Describe("[group:security] kube-ovn TLS rotation", func() {
 				func() {
 					ginkgo.By("Waiting for restored kube-ovn-tls files to be projected")
 					waitPodListTLSFilesProjected(projectionPods, kubeOVNTLSFileHashes(originalData), projectionDeadline, "kube-ovn components")
+					waitActiveOVNControllerTLSProjection(f, initialOVSNodes, kubeOVNTLSFileHashes(originalData), projectionDeadline)
 				},
 				func() {
 					ginkgo.By("Waiting for ovn-central to reload the restored TLS files")
@@ -138,7 +138,7 @@ var _ = framework.Describe("[group:security] kube-ovn TLS rotation", func() {
 				func() {
 					ginkgo.By("Ensuring restored TLS files can connect to OVN databases")
 					assertDeploymentOVNDBSSLConnectivity(cs, deploy)
-					assertPodListOVNDBSSLConnectivity(&corev1.PodList{Items: ovsPods}, "ovs-ovn")
+					waitActiveOVNControllerOVNDBSSLConnectivity(f, initialOVSNodes, "ovs-ovn")
 				},
 			)
 		})
@@ -156,6 +156,7 @@ var _ = framework.Describe("[group:security] kube-ovn TLS rotation", func() {
 		ginkgo.By("Waiting for kube-ovn-tls files to be projected")
 		expectedFileHashes := kubeOVNTLSFileHashes(updatedData)
 		waitPodListTLSFilesProjected(projectionPods, expectedFileHashes, projectionDeadline, "kube-ovn components")
+		waitActiveOVNControllerTLSProjection(f, initialOVSNodes, expectedFileHashes, projectionDeadline)
 
 		ginkgo.By("Waiting for ovn-central to reload TLS")
 		waitOVNCentralTLSReloaded(cs, centralDeploy, centralTLSHashes)
@@ -166,7 +167,7 @@ var _ = framework.Describe("[group:security] kube-ovn TLS rotation", func() {
 
 		ginkgo.By("Ensuring new TLS files can connect to OVN databases")
 		assertDeploymentOVNDBSSLConnectivity(cs, deploy)
-		assertPodListOVNDBSSLConnectivity(&corev1.PodList{Items: ovsPods}, "ovs-ovn")
+		waitActiveOVNControllerOVNDBSSLConnectivity(f, initialOVSNodes, "ovs-ovn")
 
 		ginkgo.By("Ensuring Go components do not restart from TLS file change")
 		time.Sleep(35 * time.Second)
@@ -792,6 +793,64 @@ func waitActiveOVNControllerTLSHashes(f *framework.Framework, expectedNodes map[
 	}, "active ovn-controller owners reloaded TLS after Secret update")
 }
 
+func activeOVNControllerNodesCovered(active []corev1.Pod, expectedNodes map[string]struct{}) bool {
+	nodes := make(map[string]struct{}, len(active))
+	for _, pod := range active {
+		if _, ok := expectedNodes[pod.Spec.NodeName]; !ok {
+			return false
+		}
+		nodes[pod.Spec.NodeName] = struct{}{}
+	}
+	return len(nodes) == len(expectedNodes)
+}
+
+func waitActiveOVNControllerTLSProjection(f *framework.Framework, expectedNodes map[string]struct{}, expectedHashes map[string]string, deadline time.Time) {
+	ginkgo.GinkgoHelper()
+
+	err := wait.PollUntilContextTimeout(context.Background(), 5*time.Second, time.Until(deadline), true, func(_ context.Context) (bool, error) {
+		pods, err := listOVSPods(f)
+		if err != nil {
+			return false, nil
+		}
+		active, err := activeOVNControllerPods(pods)
+		if err != nil || !activeOVNControllerNodesCovered(active, expectedNodes) {
+			return false, nil
+		}
+		for _, pod := range active {
+			actual, err := podTLSFileHashes(pod, deadline)
+			if err != nil || !stringMapEqual(actual, expectedHashes) {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		framework.Failf("timed out while waiting for active ovs-ovn TLS owners to project files")
+	}
+	framework.ExpectNoError(err)
+}
+
+func waitActiveOVNControllerOVNDBSSLConnectivity(f *framework.Framework, expectedNodes map[string]struct{}, name string) {
+	ginkgo.GinkgoHelper()
+
+	framework.WaitUntil(5*time.Second, time.Minute, func(_ context.Context) (bool, error) {
+		pods, err := listOVSPods(f)
+		if err != nil {
+			return false, nil
+		}
+		active, err := activeOVNControllerPods(pods)
+		if err != nil || !activeOVNControllerNodesCovered(active, expectedNodes) {
+			return false, nil
+		}
+		for _, pod := range active {
+			if _, err := runTLSCommand(pod, ovnDBSSLConnectivityCommand(false)); err != nil {
+				return false, nil
+			}
+		}
+		return true, nil
+	}, fmt.Sprintf("active %s owners connected to OVN SB over SSL", name))
+}
+
 func assertDeploymentOVNDBSSLConnectivity(cs kubernetes.Interface, deploy *appsv1.Deployment) {
 	ginkgo.GinkgoHelper()
 
@@ -800,16 +859,6 @@ func assertDeploymentOVNDBSSLConnectivity(cs kubernetes.Interface, deploy *appsv
 	for _, pod := range pods.Items {
 		output, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, ovnDBSSLConnectivityCommand(true))
 		framework.ExpectNoError(err, "failed to connect to OVN DBs over SSL from pod %s/%s: %s", pod.Namespace, pod.Name, output)
-	}
-}
-
-func assertPodListOVNDBSSLConnectivity(pods *corev1.PodList, name string) {
-	ginkgo.GinkgoHelper()
-
-	framework.ExpectNotEmpty(pods.Items, "no %s pod found", name)
-	for _, pod := range pods.Items {
-		output, err := runTLSCommand(pod, ovnDBSSLConnectivityCommand(false))
-		framework.ExpectNoError(err, "failed to connect to OVN SB DB over SSL from pod %s/%s: %s", pod.Namespace, pod.Name, output)
 	}
 }
 

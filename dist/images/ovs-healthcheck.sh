@@ -36,17 +36,17 @@ function controller_socket_is_responsive {
   ovn-appctl -T 5 -t "/var/run/ovn/ovn-controller.$pid.ctl" version >/dev/null 2>&1
 }
 
-function component_configuration_owned_by_self {
-  local component=$1 key owner
-  case "$component" in
-    ovs-vswitchd) key=external_ids:kube-ovn-ovs-config-owner ;;
-    ovn-controller) key=external_ids:kube-ovn-ovn-controller-config-owner ;;
-    *) return 0 ;;
-  esac
-  [[ -n "${POD_NAME:-}" ]] || return 1
-  owner=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . "$key") || return 1
-  owner=${owner//\"/}
-  [[ "$owner" == "${POD_NAME:-}" || "$owner" == "legacy-${POD_NAME:-}" ]]
+function all_daemons_owned_by_self {
+  local self_cgroup pid owner_cgroup pid_file
+  self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1
+  for pid_file in /var/run/openvswitch/ovsdb-server.pid \
+    /var/run/openvswitch/ovs-vswitchd.pid \
+    /var/run/ovn/ovn-controller.pid; do
+    pid=$(cat "$pid_file" 2>/dev/null) || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1
+    [[ "$self_cgroup" == "$owner_cgroup" ]] || return 1
+  done
 }
 
 function daemon_owned_by_self {
@@ -87,7 +87,7 @@ if [[ $# -gt 0 ]]; then
   if [[ "${2:-}" == startup || "${2:-}" == readiness ]]; then
     test -f "/run/kube-ovn-ovs-startup/$1" || exit 1
     if daemon_owned_by_self "$1"; then
-      component_configuration_owned_by_self "$1" || exit 1
+      timeout 6 bash "$script_dir/start-ovs.sh" "$1" __configuration_status >/dev/null 2>&1 || exit 1
     else
       if [[ "${2:-}" == readiness ]] || revision_requires_ownership "$1"; then
         exit 1
@@ -116,6 +116,7 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # The DPDK DaemonSet uses a single container for all three daemons.
+all_daemons_owned_by_self
 . /kube-ovn/ovn-db-ssl-options.sh
 SSL_OPTIONS=()
 if [[ "$ENABLE_SSL" != "false" ]]; then

@@ -145,7 +145,7 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 		optional, files                           bool
 	}{
 		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "kube-ovn", nil, false, true},
-		{"ovn", "app=ovs", "ovn-controller", "ovn", []string{"openvswitch", "ovs-vswitchd"}, false, true},
+		{"ovn", "app=ovs", "ovn-controller", "ovn", []string{"openvswitch", "ovs-vswitchd", "ovsdb-server"}, false, true},
 		{"ovn", "app=ovn-central", "ovn-central", "ovn", nil, false, true},
 		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", []string{"openvswitch"}, false, true},
 		{"ovs", "app=ovs", "ovsdb-server", "openvswitch", nil, true, true},

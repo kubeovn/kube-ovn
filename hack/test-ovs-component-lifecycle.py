@@ -63,6 +63,13 @@ done
 case "$*" in
   *"external_ids:ovn-ipsec-protection-mark") echo '[]' ;;
   *"ovn-remote=tcp:sb.test:6642"*) echo sb-address >> "$EVENTS" ;;
+  *" get Open_vSwitch . "*"other_config:hw-offload"*)
+    printf '%s\\n' "$(cat "$RUNTIME/ovs-vswitchd.config-owner" 2>/dev/null || true)" \
+      "${HW_OFFLOAD:-false}" "${TUNNEL_TYPE:-geneve}" ;;
+  *" get Open_vSwitch . "*"external_ids:ovn-remote"*)
+    printf '%s\\n' "$(cat "$RUNTIME/ovn-controller.config-owner" 2>/dev/null || true)" \
+      "${OVN_SB_ADDR:-}" "${OVN_REMOTE_PROBE_INTERVAL:-10000}" \
+      "${OVN_REMOTE_OPENFLOW_INTERVAL:-180}" true "${TUNNEL_TYPE:-geneve}" "${NODE_NAME:-worker}" ;;
   *"external_ids:kube-ovn-ovs-config-owner="*) printf '%s\\n' "$owner" > "$RUNTIME/ovs-vswitchd.config-owner" ;;
   *"external_ids:kube-ovn-ovn-controller-config-owner="*) printf '%s\\n' "$owner" > "$RUNTIME/ovn-controller.config-owner" ;;
   *" get Open_vSwitch . external_ids:kube-ovn-ovs-config-owner"*) cat "$RUNTIME/ovs-vswitchd.config-owner" 2>/dev/null || true ;;
@@ -263,7 +270,9 @@ for arg in "$@"; do
   case "$arg" in external_ids:kube-ovn-*-config-owner=*) owner=${arg#*=} ;; esac
 done
 case "$*" in
-  *"other_config:hw-offload"*) echo configure-switch >> "$EVENTS" ;;
+  *"other_config:hw-offload="*) echo configure-switch >> "$EVENTS" ;;
+  *" get Open_vSwitch . "*"other_config:hw-offload"*)
+    printf '%s\\n' "$(cat "$RUNTIME/ovs-vswitchd.config-owner" 2>/dev/null || true)" false geneve ;;
   *"external_ids:ovn-ipsec-protection-mark"*) echo '[]' ;;
   *"external_ids:kube-ovn-ovs-config-owner="*) printf '%s\\n' "$owner" > "$RUNTIME/ovs-vswitchd.config-owner" ;;
   *" get Open_vSwitch . external_ids:kube-ovn-ovs-config-owner"*) cat "$RUNTIME/ovs-vswitchd.config-owner" 2>/dev/null || true ;;
@@ -359,9 +368,53 @@ esac
         owner_file.write_text(f"legacy-{self.env['POD_NAME']}\n")
         legacy = subprocess.run(["bash", self.probe, "ovs-vswitchd", "readiness"], env=self.env,
                                 capture_output=True, text=True, timeout=10)
-        self.assertEqual(0, legacy.returncode, legacy.stderr)
+        self.assertNotEqual(0, legacy.returncode,
+                            "a split Pod must not accept legacy ownership written by another instance")
         self.assertIsNone(db.poll())
         self.assertIsNone(switch.poll())
+
+    def test_configuration_status_detects_effective_value_drift(self):
+        bin_dir = self.root / "configuration-drift-bin"
+        bin_dir.mkdir()
+        ovs_vsctl = bin_dir / "ovs-vsctl"
+        ovs_vsctl.write_text('''#!/usr/bin/env bash
+case "$*" in
+  *" get Open_vSwitch . "*"other_config:hw-offload"*)
+    printf '%s\\n' "$POD_NAME" "${DRIFT_HW_OFFLOAD:-false}" "${TUNNEL_TYPE:-geneve}" ;;
+  *" get Open_vSwitch . "*"external_ids:ovn-remote"*)
+    printf '%s\\n' "$POD_NAME" "${DRIFT_REMOTE:-tcp:sb.test:6642}" 10000 180 true geneve worker ;;
+  *) exit 2 ;;
+esac
+''')
+        ovs_vsctl.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", HW_OFFLOAD="false",
+                   TUNNEL_TYPE="geneve", OVN_SB_ADDR="tcp:sb.test:6642")
+        healthy = subprocess.run(["bash", self.script, "ovs-vswitchd", "__configuration_status"],
+                                 env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, healthy.returncode, healthy.stderr)
+        for component, drift_env, value in (
+            ("ovs-vswitchd", "DRIFT_HW_OFFLOAD", "true"),
+            ("ovn-controller", "DRIFT_REMOTE", "tcp:other.test:6642"),
+        ):
+            with self.subTest(component=component):
+                drifted = subprocess.run(
+                    ["bash", self.script, component, "__configuration_status"],
+                    env=dict(env, **{drift_env: value}), capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(0, drifted.returncode,
+                                    "effective configuration drift must require reconciliation")
+
+    def test_legacy_noarg_healthcheck_requires_all_daemons(self):
+        for pid_file in ("ovsdb-server.pid", "ovs-vswitchd.pid", "ovn-controller.pid"):
+            (self.run / pid_file).write_text(f"{os.getpid()}\n")
+        owned = subprocess.run(["bash", self.probe], env=self.env,
+                               capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, owned.returncode, owned.stderr)
+        (self.run / "ovn-controller.pid").write_text("999\n")
+        foreign = subprocess.run(["bash", self.probe], env=self.env,
+                                 capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(0, foreign.returncode,
+                            "legacy readiness and liveness must require all daemons in this container")
 
     def test_unresponsive_controller_fails_probe_and_watchdog(self):
         self.start("ovsdb-server")
@@ -407,6 +460,12 @@ done
 case "$*" in
   *"external_ids:ovn-ipsec-protection-mark") echo '[]' ;;
   *"ovn-remote=tcp:sb.test:6642"*) echo sb-address >> "$EVENTS" ;;
+  *" get Open_vSwitch . "*"other_config:hw-offload"*)
+    printf '%s\\n' "$(cat "$STATE" 2>/dev/null || true)" "${HW_OFFLOAD:-false}" "${TUNNEL_TYPE:-geneve}" ;;
+  *" get Open_vSwitch . "*"external_ids:ovn-remote"*)
+    printf '%s\\n' "$(cat "$STATE" 2>/dev/null || true)" "${OVN_SB_ADDR:-}" \
+      "${OVN_REMOTE_PROBE_INTERVAL:-10000}" "${OVN_REMOTE_OPENFLOW_INTERVAL:-180}" \
+      true "${TUNNEL_TYPE:-geneve}" "${NODE_NAME:-worker}" ;;
   *"external_ids:kube-ovn-ovs-config-owner="*) printf '%s\\n' "$owner" > "$STATE"; echo configure-switch >> "$EVENTS" ;;
   *"external_ids:kube-ovn-ovn-controller-config-owner="*) printf '%s\\n' "$owner" > "$STATE" ;;
   *" get Open_vSwitch . external_ids:kube-ovn-ovs-config-owner"*) cat "$STATE" 2>/dev/null || true ;;
@@ -770,6 +829,30 @@ restoreProviderBridgeDefaultFlow
         self.assertEqual(0, resumed.returncode, resumed.stderr)
         self.assertFalse(pending.exists())
         self.assertTrue(added.exists(), "restoration must retry after the barrier clears")
+
+    def test_pending_bridge_restore_does_not_block_takeover_recovery(self):
+        latest_file = self.root / "pending-recovery-latest"
+        latest_file.write_text("4\n")
+        owner_file = self.run / "ovs-vswitchd.owner"
+        db = self.start("ovsdb-server")
+        switch = self.start("ovs-vswitchd", env={
+            "LATEST_REVISION_FILE": str(latest_file), "TEST_OWNER_FILE": str(owner_file),
+        })
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        (self.startup / "ovs-vswitchd.restore-pending").touch()
+        owner_file.write_text("new-pod\n")
+        (self.run / "ovs-vswitchd.pid").write_text(f"{os.getpid()}\n")
+
+        deadline = time.monotonic() + 10
+        while owner_file.read_text().strip() != self.env["POD_NAME"] or (
+            self.startup / "ovs-vswitchd.restore-pending"
+        ).exists():
+            if time.monotonic() >= deadline:
+                self.fail("pending bridge restoration prevented current Pod takeover")
+            time.sleep(0.05)
+        self.assertIsNone(switch.poll())
+        self.assertIsNone(db.poll())
 
     def test_superseded_ordinary_startup_does_not_take_daemon(self):
         owner_file = self.run / "ovs-vswitchd.owner"
@@ -1282,7 +1365,10 @@ case "$*" in
   *"get pod pending-pod"*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
   *"get pod legacy-pod"*"containerStatuses"*) printf 'openvswitch|2026-01-01T00:00:00Z\\n' ;;
   *"get pod legacy-pod"*) printf 'openvswitch\\n' ;;
-  *"get Open_vSwitch . external-ids:ovn-match-northd-version"*) echo true ;;
+  *"get Open_vSwitch . external-ids:ovn-match-northd-version"*)
+    printf '%s\\n' "$*" >> "$EVENTS"
+    echo true
+    ;;
   *" exec "*) printf '%s\\n' "$*" >> "$EVENTS" ;;
 esac
 ''')
@@ -1293,6 +1379,36 @@ esac
                 mixed_calls = mixed_events.read_text()
                 self.assertIn("-c openvswitch -- ovs-vsctl", mixed_calls)
                 self.assertNotIn("pending-pod -c", mixed_calls)
+
+    def test_pre_upgrade_falls_back_to_another_container_in_same_pod(self):
+        bin_dir = self.root / "pre-upgrade-container-fallback"
+        bin_dir.mkdir()
+        events = self.root / "pre-upgrade-container-fallback-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+case "$*" in
+  *"get pod -l app=ovs"*) echo 'ovs-pod|worker|' ;;
+  *"containerStatuses"*) printf 'ovs-vswitchd|2026-01-01T00:00:00Z\\novsdb-server|2026-01-01T00:00:00Z\\n' ;;
+  *"get pod ovs-pod"*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"get Open_vSwitch . external-ids:ovn-match-northd-version"*)
+    printf '%s\\n' "$*" >> "$EVENTS"
+    echo true
+    ;;
+  *" exec "*) printf '%s\\n' "$*" >> "$EVENTS" ;;
+esac
+case "$*" in
+  *"-c ovs-vswitchd -- ovs-vsctl"*) exit 1 ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        subprocess.run(["bash", IMAGES / "pre-upgrade-ovs.sh"], env=env, check=True,
+                       capture_output=True, text=True, timeout=10)
+        calls = events.read_text()
+        self.assertIn("-c ovs-vswitchd -- ovs-vsctl", calls)
+        self.assertIn("-c ovsdb-server -- ovs-vsctl --timeout=10 --no-wait set", calls)
+        self.assertIn("-c ovsdb-server -- ovs-vsctl --timeout=10 get", calls)
 
     def test_legacy_entrypoint_invalidates_split_configuration_owner(self):
         source = (IMAGES / "start-ovs-legacy.sh").read_text()
@@ -1348,15 +1464,16 @@ esac
                 env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", CONTAINERS=containers, EVENTS=str(events))
                 subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, check=True, capture_output=True, text=True, timeout=20)
                 calls = events.read_text()
+                self.assertIn("timeout --kill-after=2s 10s command ovs-vsctl", calls)
                 for container in expected:
                     self.assertIn(container, calls)
                 if expected:
                     self.assertLess(
                         calls.index("-c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling"),
-                        calls.index("-c ovs-vswitchd -- bash /kube-ovn/uninstall.sh"),
+                        calls.index("-c ovs-vswitchd -- bash -c"),
                     )
                 if not expected:
-                    self.assertNotIn(" -c ", calls)
+                    self.assertIn("exec -n kube-system ovs-pod -- bash -c", calls)
                 self.assertIn("delete --ignore-not-found -n kube-system controllerrevision revision", calls)
                 self.assertNotIn("unrelated-pod", calls)
                 self.assertNotIn("unrelated-revision", calls)
@@ -1371,7 +1488,7 @@ esac
                     )
                     self.assertLess(
                         calls.index("delete pod -n kube-system pending-pod --wait=true"),
-                        calls.index("-c ovs-vswitchd -- bash /kube-ovn/uninstall.sh"),
+                        calls.index("-c ovs-vswitchd -- bash -c"),
                     )
 
     def test_cleanup_aborts_when_ovs_discovery_fails(self):
@@ -1429,7 +1546,7 @@ exit 0
         subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, check=True,
                        capture_output=True, text=True, timeout=20)
         calls = events.read_text()
-        self.assertIn("-c ovs-vswitchd -- bash /kube-ovn/uninstall.sh", calls)
+        self.assertIn("-c ovs-vswitchd -- bash -c", calls)
         self.assertIn("delete --ignore-not-found -n kube-system controllerrevision owned-revision", calls)
         self.assertNotIn("unrelated", calls)
 
@@ -1473,7 +1590,8 @@ case "$*" in
   *"get controllerrevision -n kube-system -o jsonpath="*)
     echo 'ovs-ovn-revhash|DaemonSet/ovs-ovn/ds-uid,'
     if [[ -e "$EVENTS.orphaned" ]]; then
-      echo 'ovs-ovn-latehash|DaemonSet/ovs-ovn/ds-uid,'
+      echo 'ovs-ovn-latehash||ovs-ovn'
+      echo 'ovs-ovn-newds|DaemonSet/ovs-ovn/new-owner|ovs-ovn'
     fi ;;
   *"initial --ignore-not-found -o name"*) echo pod/initial ;;
   *"replacement --ignore-not-found -o name"*) echo pod/replacement ;;
@@ -1494,9 +1612,10 @@ exit 0
         calls = events.read_text().splitlines()
         uninstalls = [call for call in calls if "uninstall.sh" in call]
         self.assertEqual(3, len(uninstalls), calls)
-        self.assertTrue(any(" replacement -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh" in call for call in uninstalls), calls)
-        self.assertTrue(any("late-replacement -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh" in call for call in uninstalls), calls)
+        self.assertTrue(any(" replacement -c ovs-vswitchd -- bash -c" in call for call in uninstalls), calls)
+        self.assertTrue(any("late-replacement -c ovs-vswitchd -- bash -c" in call for call in uninstalls), calls)
         self.assertFalse(any("foreign-" in call for call in calls), calls)
+        self.assertFalse(any("delete" in call and "newds" in call for call in calls), calls)
 
     def test_cleanup_runs_mixed_node_cleanup_through_split_container_once(self):
         bin_dir = self.root / "cleanup-mixed"
@@ -1536,7 +1655,7 @@ exit 0
         calls = events.read_text().splitlines()
         uninstalls = [line for line in calls if "uninstall.sh" in line]
         self.assertEqual(1, len(uninstalls), calls)
-        self.assertIn("split -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh", uninstalls[0])
+        self.assertIn("split -c ovs-vswitchd -- bash -c", uninstalls[0])
         self.assertLess(
             calls.index("delete pod -n kube-system legacy --wait=true"),
             calls.index(uninstalls[0]),
@@ -1685,11 +1804,13 @@ printf '%s' "$*" >> "$EVENTS"
         self.assertIn('exec "${pod}" -c "${container}"', command)
         self.assertIn("--no-wait set Open_vSwitch", command)
         self.assertIn("get Open_vSwitch . external-ids:ovn-match-northd-version", command)
+        self.assertIn('for container in "${candidates[@]}"', command)
 
         legacy = (root / "charts" / "kube-ovn" / "templates" /
                   "pre-upgrade-ovs-ovn.yaml").read_text()
         self.assertNotIn("bash /kube-ovn/pre-upgrade-ovs.sh", legacy)
         self.assertIn("for candidate in ovs-vswitchd ovsdb-server openvswitch", legacy)
+        self.assertIn('for container in "${candidates[@]}"', legacy)
 
         hook_bin = self.root / "hook-bin"
         hook_bin.mkdir()
@@ -1946,7 +2067,7 @@ exit 0
         subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, check=True,
                        capture_output=True, text=True, timeout=20)
         calls = events.read_text().splitlines()
-        self.assertIn("exec -n kube-system partial -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh", calls)
+        self.assertTrue(any("exec -n kube-system partial -c ovs-vswitchd -- bash -c" in call for call in calls), calls)
 
     def test_cleanup_uses_running_database_container_from_running_pod(self):
         bin_dir = self.root / "cleanup-running-database-only"
@@ -1975,7 +2096,7 @@ exit 0
                        capture_output=True, text=True, timeout=20)
         calls = events.read_text().splitlines()
         self.assertIn("exec -n kube-system broken -c ovsdb-server -- touch /run/kube-ovn-ovs-startup/uninstalling", calls)
-        self.assertIn("exec -n kube-system broken -c ovsdb-server -- bash /kube-ovn/uninstall.sh", calls)
+        self.assertTrue(any("exec -n kube-system broken -c ovsdb-server -- bash -c" in call for call in calls), calls)
         self.assertFalse(any("-c ovs-vswitchd" in call for call in calls), calls)
 
     def test_cleanup_rollback_uses_the_same_running_fallback_container(self):
@@ -2109,7 +2230,7 @@ exit 0
                        capture_output=True, text=True, timeout=20)
         calls = events.read_text().splitlines()
         uninstall = next(index for index, call in enumerate(calls)
-                         if "exec -n kube-system healthy -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh" in call)
+                         if "exec -n kube-system healthy -c ovs-vswitchd -- bash -c" in call)
         healthy_deletes = [index for index, call in enumerate(calls)
                            if "delete pod -n kube-system healthy" in call]
         self.assertTrue(all(uninstall < index for index in healthy_deletes), calls)

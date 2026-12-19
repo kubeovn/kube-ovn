@@ -52,28 +52,31 @@ for node in "${nodes[@]}"; do
             exit 1
         fi
         [ -n "${container_states}" ] || continue
-        container=
+        candidates=()
         for candidate in ovs-vswitchd ovsdb-server openvswitch; do
             if grep -Fxq "${candidate}" <<< "${containers}" &&
                 grep -Eq "^${candidate}\\|.+" <<< "${container_states}"; then
-                container=${candidate}
-                break
+                candidates+=("${candidate}")
             fi
         done
-        [ -n "${container}" ] || continue
-        if kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \
-            ovs-vsctl --timeout=10 --no-wait set Open_vSwitch . \
-                external-ids:ovn-match-northd-version=true; then
-            value=$(kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \
-                ovs-vsctl --timeout=10 get Open_vSwitch . external-ids:ovn-match-northd-version 2>/dev/null) || value=
-            value=${value//\"/}
-            if [ "${value}" = true ]; then
-                echo "configured ovn-match-northd-version on node ${node} through pod ${pod} container ${container}"
-                configured=true
-                break
+        for container in "${candidates[@]}"; do
+            if kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \
+                ovs-vsctl --timeout=10 --no-wait set Open_vSwitch . \
+                    external-ids:ovn-match-northd-version=true; then
+                value=$(kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \
+                    ovs-vsctl --timeout=10 get Open_vSwitch . external-ids:ovn-match-northd-version 2>/dev/null) || value=
+                value=${value//\"/}
+                if [ "${value}" = true ]; then
+                    echo "configured ovn-match-northd-version on node ${node} through pod ${pod} container ${container}"
+                    configured=true
+                    break
+                fi
             fi
+            echo "failed to configure ovn-match-northd-version through pod ${pod} container ${container}" >&2
+        done
+        if [ "${configured}" = true ]; then
+            break
         fi
-        echo "failed to configure ovn-match-northd-version through pod ${pod} container ${container}" >&2
     done
     if [ "${configured}" != true ]; then
         echo "no usable OVS configuration container found on node ${node}" >&2

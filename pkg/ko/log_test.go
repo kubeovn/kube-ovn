@@ -308,6 +308,38 @@ func TestOVNCollectionUsesSwitchContainerForFilesWhenControllerIsDown(t *testing
 	}
 }
 
+func TestOVNCollectionUsesDatabaseContainerWhenControllerAndSwitchAreDown(t *testing.T) {
+	pod := readyPod("ovs-db-only", "worker-a", "ovsdb-server", map[string]string{"app": "ovs"})
+	pod.Spec.Containers = append(pod.Spec.Containers,
+		corev1.Container{Name: "ovn-controller"},
+		corev1.Container{Name: "ovs-vswitchd"},
+	)
+	for _, name := range []string{"ovn-controller", "ovs-vswitchd"} {
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name: name, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		})
+	}
+	central := readyPod("ovn-central", "worker-c", "ovn-central", map[string]string{"app": "ovn-central"})
+	app, _, _, _ := testApplication(t, pod, central)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	var databaseFiles *collectionTask
+	for i := range tasks {
+		task := &tasks[i]
+		if strings.HasSuffix(filepath.ToSlash(task.Path), "/worker-a/ovn") {
+			databaseFiles = task
+		}
+		if task.Name == "container stdout" && task.Target.Pod == pod.Name {
+			t.Fatal("database container stdout must not be collected as ovn-controller stdout")
+		}
+	}
+	require.NotNil(t, databaseFiles, "shared OVN files must remain collectable when controller and switch are down")
+	require.Equal(t, "ovsdb-server", databaseFiles.Target.Container)
+}
+
 func TestLogsWritesManifestAndRetainsPartialFailures(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		t.Run(strconv.FormatBool(strict), func(t *testing.T) {

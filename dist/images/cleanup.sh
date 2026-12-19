@@ -316,10 +316,10 @@ list_template_ovs_pods() {
 
 list_ovs_controllerrevisions() {
   if ! revision_rows=$(kubectl --request-timeout=5s get controllerrevision -n kube-system \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"\n"}{end}'); then
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"|"}{.metadata.labels.name}{"\n"}{end}'); then
     return 1
   fi
-  printf '%s\n' "$revision_rows" | while IFS='|' read -r revision owner_refs; do
+  printf '%s\n' "$revision_rows" | while IFS='|' read -r revision owner_refs name_label; do
     [ -n "$revision" ] || continue
     revision_owned=false
     if [ -n "$ds_uid" ]; then
@@ -329,6 +329,11 @@ list_ovs_controllerrevisions() {
     else
       case ",$owner_refs" in
         *,DaemonSet/ovs-ovn/*,) revision_owned=true ;;
+      esac
+    fi
+    if [ -z "$owner_refs" ] && [ "$name_label" = ovs-ovn ]; then
+      case "$revision" in
+        ovs-ovn-*) revision_owned=true ;;
       esac
     fi
     [ "$revision_owned" = true ] && printf '%s\n' "$revision"
@@ -525,10 +530,11 @@ for node in $(cat "$cleanup_tmp/nodes"); do
     fi
     kubectl delete pod -n kube-system "$peer" --wait=true
   done
+  bounded_uninstall='function ovs-vsctl() { timeout --kill-after=2s 10s command ovs-vsctl "$@"; }; export -f ovs-vsctl; bash /kube-ovn/uninstall.sh'
   if [ "$cleanup_component" != openvswitch ]; then
-    kubectl exec -n kube-system "$cleanup_pod" -c "$cleanup_component" -- bash /kube-ovn/uninstall.sh
+    kubectl exec -n kube-system "$cleanup_pod" -c "$cleanup_component" -- bash -c "$bounded_uninstall"
   else
-    kubectl exec -n kube-system "$cleanup_pod" -- bash /kube-ovn/uninstall.sh
+    kubectl exec -n kube-system "$cleanup_pod" -- bash -c "$bounded_uninstall"
   fi
   kubectl delete pod -n kube-system "$cleanup_pod" --wait=false
 done

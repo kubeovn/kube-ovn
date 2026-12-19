@@ -263,10 +263,47 @@ function component_configuration_owned {
   if [[ -z "$config_owner_key" ]]; then
     return 0
   fi
-  local owner
-  owner=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . "$config_owner_key") || return 2
-  owner=${owner//\"/}
-  [[ "$owner" == "$POD_NAME" ]]
+  local output remote probe_interval openflow_interval
+  local -a values
+  case "$component" in
+    ovs-vswitchd)
+      output=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . \
+        "$config_owner_key" other_config:hw-offload external_ids:ovn-encap-type) || return 2
+      mapfile -t values <<< "$output"
+      (( ${#values[@]} == 3 )) || return 2
+      values[0]=${values[0]//\"/}
+      values[1]=${values[1]//\"/}
+      values[2]=${values[2]//\"/}
+      [[ "${values[0]}" == "$POD_NAME" &&
+        "${values[1]}" == "$HW_OFFLOAD" &&
+        "${values[2]}" == "$TUNNEL_TYPE" ]] || return 1
+      ;;
+    ovn-controller)
+      remote=${OVN_SB_ADDR:-}
+      if [[ -z "$remote" ]]; then
+        remote=$(gen_conn_str "${KUBE_OVN_SB_PORT:-6642}")
+      fi
+      probe_interval=${OVN_REMOTE_PROBE_INTERVAL:-10000}
+      openflow_interval=${OVN_REMOTE_OPENFLOW_INTERVAL:-180}
+      output=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . \
+        "$config_owner_key" external_ids:ovn-remote external_ids:ovn-remote-probe-interval \
+        external_ids:ovn-openflow-probe-interval external_ids:ovn-match-northd-version \
+        external_ids:ovn-encap-type external_ids:hostname) || return 2
+      mapfile -t values <<< "$output"
+      (( ${#values[@]} == 7 )) || return 2
+      for i in "${!values[@]}"; do
+        values[$i]=${values[$i]//\"/}
+      done
+      [[ "${values[0]}" == "$POD_NAME" &&
+        "${values[1]}" == "$remote" &&
+        "${values[2]}" == "$probe_interval" &&
+        "${values[3]}" == "$openflow_interval" &&
+        "${values[4]}" == true &&
+        "${values[5]}" == "$TUNNEL_TYPE" &&
+        "${values[6]}" == "$NODE_NAME" ]] || return 1
+      ;;
+  esac
+  return 0
 }
 
 function mark_component_configuration {
@@ -626,6 +663,11 @@ if [[ "${2:-}" == "__revision_status" ]]; then
   exit $?
 fi
 
+if [[ "${2:-}" == "__configuration_status" ]]; then
+  component_configuration_owned
+  exit $?
+fi
+
 if [[ "${2:-}" == "__prepare_component" ]]; then
   status=0
   component_needs_restart || status=$?
@@ -708,8 +750,8 @@ while kill -0 "$log_follower" 2>/dev/null; do
       continue
     fi
     if [[ "$component" == ovs-vswitchd && -e "$startup_dir/$component.restore-pending" ]] &&
-      component_healthy; then
-      if owns_daemon && restoreProviderBridgeDefaultFlow; then
+      component_healthy && owns_daemon; then
+      if restoreProviderBridgeDefaultFlow; then
         touch "$startup_dir/$component"
       fi
       if [[ -e "$startup_dir/$component.restore-pending" ]]; then
