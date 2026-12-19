@@ -61,7 +61,8 @@ function write_tls_hash {
   mv -f "$tmp_file" "$TLS_HASH_FILE"
 }
 
-function reload_ovs_tls (
+function reload_ovs_tls {
+  (
   # During a surge update, a newer Pod may already own the controller on
   # the shared host socket. Leave its TLS configuration to its own watcher.
   if [[ "${KUBE_OVN_SPLIT_OVS:-false}" == true ]]; then
@@ -87,7 +88,8 @@ function reload_ovs_tls (
     "${ovn_controller_ssl_groups[@]}" \
     --ovn-controller-wrapper="${DEBUG_WRAPPER:-}" \
     restart_controller 9>&-
-)
+  )
+}
 
 function ovn_central_conn_addr {
   local ip=$1

@@ -61,6 +61,9 @@ function quit {
   if [[ -n "${tls_watcher:-}" ]]; then
     kill "$tls_watcher" 2>/dev/null || true
   fi
+  if [[ -n "${monitor_sleep:-}" ]]; then
+    kill "$monitor_sleep" 2>/dev/null || true
+  fi
   if owns_daemon && latest_revision; then
     (
       flock --timeout 10 9 || exit 1
@@ -302,9 +305,35 @@ function start_ovn_controller {
   fi
   flock --close --timeout 20 "$daemon_lock" "$ovn_ctl" "${args[@]}" restart_controller
   if [[ "$ENABLE_SSL" == true ]]; then
+    if [[ -n "${tls_watcher:-}" ]] && kill -0 "$tls_watcher" 2>/dev/null; then
+      kill "$tls_watcher" 2>/dev/null || true
+      wait "$tls_watcher" 2>/dev/null || true
+    fi
     KUBE_OVN_SPLIT_OVS=true ENABLE_SSL=true bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
     tls_watcher=$!
   fi
+}
+
+function component_healthy {
+  case "$component" in
+    ovsdb-server)
+      ovsdb-client --timeout=5 list-dbs >/dev/null 2>&1
+      ;;
+    ovs-vswitchd)
+      ovs-appctl -T 5 -t ovs-vswitchd version >/dev/null 2>&1
+      ;;
+    ovn-controller)
+      "$ovn_ctl" status_controller >/dev/null 2>&1
+      ;;
+  esac
+}
+
+function restart_component {
+  case "$component" in
+    ovsdb-server) start_ovsdb ;;
+    ovs-vswitchd) start_vswitchd ;;
+    ovn-controller) start_ovn_controller ;;
+  esac
 }
 
 rm -f "$startup_dir/$component"
@@ -322,4 +351,47 @@ esac
 touch "$startup_dir/$component"
 tail --follow=name --retry "$log_dir/$component.log" &
 log_follower=$!
+
+# A newer Pod can take over the shared host daemon during a surge update. The
+# current revision owns the component, while a superseded Pod leaves a healthy
+# daemon alone. Any surviving Pod still restarts the component if its daemon
+# exits.
+ownership_check_attempt=0
+while kill -0 "$log_follower" 2>/dev/null; do
+  sleep 2 &
+  monitor_sleep=$!
+  finished=
+  wait -n -p finished "$log_follower" "$monitor_sleep" 2>/dev/null || true
+  if [[ "$finished" == "$monitor_sleep" ]]; then
+    wait "$monitor_sleep" 2>/dev/null || true
+    monitor_sleep=
+    needs_restart=false
+    if ! component_healthy; then
+      needs_restart=true
+    elif owns_daemon; then
+      ownership_check_attempt=0
+    else
+      ((ownership_check_attempt += 1)) || true
+      if ((ownership_check_attempt >= 5)); then
+        ownership_check_attempt=0
+        if latest_revision; then
+          needs_restart=true
+        fi
+      fi
+    fi
+    if [[ "$needs_restart" == true ]]; then
+      echo "restarting component $component to restore its current owner"
+      if restart_component; then
+        touch "$startup_dir/$component"
+      else
+        echo "failed to restart $component" >&2
+      fi
+    fi
+  else
+    kill "$monitor_sleep" 2>/dev/null || true
+    wait "$monitor_sleep" 2>/dev/null || true
+    monitor_sleep=
+    break
+  fi
+done
 wait "$log_follower"

@@ -21,14 +21,24 @@ class OVSComponentLifecycleTest(unittest.TestCase):
         self.run = self.root / "run"
         self.startup = self.root / "startup"
         self.config = self.root / "config"
+        self.logs = self.root / "logs"
         self.events = self.root / "events"
-        for directory in (self.bin, self.run, self.startup, self.config):
+        for directory in (self.bin, self.run, self.startup, self.config, self.logs):
             directory.mkdir()
         (self.config / "conf.db").touch()
         self.events.touch()
 
-        for name in ("ovs-appctl", "iptables", "ovsdb-client"):
+        for name in ("iptables",):
             (self.bin / name).symlink_to(shutil.which("true"))
+        self.stub("ovsdb-client", 'test -f "$RUNTIME/ovsdb-server.pid"')
+        self.stub("ovs-appctl", '''
+case "$*" in
+  *"vlog/set"*) exit 0 ;;
+  *"-t ovs-vswitchd version"*) test -f "$RUNTIME/ovs-vswitchd.pid" ;;
+  *"-t ovsdb-server version"*) test -f "$RUNTIME/ovsdb-server.pid" ;;
+  *) exit 1 ;;
+esac
+''')
         self.stub("ovs-vsctl", '''
 case "$*" in
   *"external_ids:ovn-ipsec-protection-mark") echo '[]' ;;
@@ -58,7 +68,12 @@ case "$*" in
   *) exit 1 ;;
 esac
 ''')
-        self.stub("tail", "exec sleep 60")
+        self.stub("tail", '''
+if [[ "$1" == "-6" ]]; then
+  exec /usr/bin/tail "$@"
+fi
+exec sleep 60
+''')
         self.script = self.root / "start-ovs.sh"
         self.probe = self.root / "ovs-healthcheck.sh"
         for script in (self.script, self.probe):
@@ -71,6 +86,8 @@ esac
                 "/var/run/ovn": str(self.run),
                 "/run/kube-ovn-ovs-startup": str(self.startup),
                 "/kube-ovn/ovn-db-ssl-options.sh": str(IMAGES / "ovn-db-ssl-options.sh"),
+                "/var/log/ovn": str(self.logs / "ovn"),
+                "/var/log/openvswitch": str(self.logs / "openvswitch"),
             }.items():
                 source = source.replace(original, replacement)
             if script == self.script:
@@ -93,6 +110,15 @@ esac
         ))
         self.processes.callback(self.stop, process)
         return process
+
+    def wait_for_events(self, expected):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            lines = self.events.read_text().splitlines()
+            if expected in lines:
+                return lines
+            time.sleep(0.05)
+        self.fail(f"event {expected!r} not recorded. Events: {self.events.read_text()}")
 
     def stop(self, process):
         if process.poll() is None:
@@ -130,6 +156,109 @@ esac
 
         self.stop(db)
         self.assertNotIn("stop --no-ovs-vswitchd", self.events.read_text())
+
+    def test_watchdog_restarts_a_component_lost_during_takeover(self):
+        db = self.start("ovsdb-server")
+        switch = self.start("ovs-vswitchd")
+        controller = self.start("ovn-controller")
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        self.wait_ready("ovn-controller")
+
+        (self.run / "ovs-vswitchd.pid").unlink()
+        events = self.wait_for_events("ovs-vswitchd")
+        before = events.count("ovs-vswitchd")
+        deadline = time.monotonic() + 10
+        while self.events.read_text().splitlines().count("ovs-vswitchd") <= before:
+            if time.monotonic() >= deadline:
+                self.fail(f"watchdog did not restart ovs-vswitchd. Events: {self.events.read_text()}")
+            time.sleep(0.05)
+
+        self.assertIsNone(db.poll())
+        self.assertIsNone(switch.poll())
+        self.assertIsNone(controller.poll())
+        self.wait_ready("ovs-vswitchd")
+
+    def test_stale_data_reset_uses_the_validated_controller_pid(self):
+        log_dir = self.logs / "ovn"
+        log_dir.mkdir()
+        (log_dir / "ovn-controller.log").write_text("clustered database server has stale data\n")
+        (self.startup / "ovn-controller").touch()
+        pid = os.getpid()
+        (self.run / "ovn-controller.pid").write_text(f"{pid}\n")
+
+        cmp_bin = self.root / "cmp-bin"
+        cmp_bin.mkdir()
+        cmp = cmp_bin / "cmp"
+        cmp.write_text(f'''#!/usr/bin/env bash
+/usr/bin/cmp "$@"
+rc=$?
+if [[ $rc -eq 0 && " $* " == *" /proc/{pid}/cgroup /proc/self/cgroup "* ]]; then
+  echo 999 > "$RUNTIME/ovn-controller.pid"
+fi
+exit $rc
+''')
+        cmp.chmod(0o755)
+        self.stub("ovn-appctl", 'printf "%s\\n" "$*" >> "$EVENTS"')
+        env = dict(self.env, PATH=f"{cmp_bin}:{self.env['PATH']}")
+        result = subprocess.run(["bash", self.probe, "ovn-controller", "readiness"], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        called = self.events.read_text()
+        self.assertIn(f"ovn-controller.{pid}.ctl sb-cluster-state-reset", called)
+        self.assertNotIn("ovn-controller.999.ctl", called)
+
+    def test_pre_upgrade_selects_an_existing_container(self):
+        cases = [
+            ("ovs-vswitchd\novsdb-server\novn-controller\n", "ovs-vswitchd"),
+            ("openvswitch\n", "openvswitch"),
+        ]
+        for containers, selected in cases:
+            with self.subTest(selected=selected):
+                bin_dir = self.root / f"pre-upgrade-{selected}"
+                bin_dir.mkdir()
+                kubectl = bin_dir / "kubectl"
+                kubectl.write_text('''#!/usr/bin/env bash
+case "$*" in
+  *"get pod -l app=ovs"*) echo ovs-pod ;;
+  *"get pod ovs-pod -o jsonpath="*) printf '%s' "$CONTAINERS" ;;
+  *" exec "*) printf '%s\\n' "$*" >> "$EVENTS" ;;
+esac
+''')
+                kubectl.chmod(0o755)
+                events = self.root / f"pre-upgrade-events-{selected}"
+                env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", CONTAINERS=containers, EVENTS=str(events))
+                subprocess.run(["bash", IMAGES / "pre-upgrade-ovs.sh"], env=env, check=True, capture_output=True, text=True, timeout=10)
+                self.assertIn(f"-c {selected} -- ovs-vsctl", events.read_text())
+
+    def test_cleanup_uses_component_container_mounts(self):
+        for containers, expected in [
+            ("ovs-vswitchd\novsdb-server\novn-controller\n", ["-c ovs-vswitchd", "-c ovsdb-server"]),
+            ("openvswitch\n", []),
+        ]:
+            with self.subTest(containers=containers):
+                bin_dir = self.root / f"cleanup-{len(expected)}"
+                bin_dir.mkdir(exist_ok=True)
+                events = self.root / f"cleanup-events-{len(expected)}"
+                kubectl = bin_dir / "kubectl"
+                kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo ovs-pod ;;
+  *"get pod ovs-pod -o jsonpath="*) printf '%s' "$CONTAINERS" ;;
+esac
+''')
+                kubectl.chmod(0o755)
+                sleep = bin_dir / "sleep"
+                sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+                sleep.chmod(0o755)
+                env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", CONTAINERS=containers, EVENTS=str(events))
+                subprocess.run(["bash", IMAGES / "cleanup.sh"], env=env, check=True, capture_output=True, text=True, timeout=20)
+                calls = events.read_text()
+                for container in expected:
+                    self.assertIn(container, calls)
+                if not expected:
+                    self.assertNotIn(" -c ", calls)
 
 
 if __name__ == "__main__":

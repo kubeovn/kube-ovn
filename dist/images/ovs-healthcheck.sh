@@ -17,6 +17,7 @@ fi
 
 function recover_stale_sb_connection {
   # check if ovn-controller can write to ovn sb db
+  local pid=${1:-}
   file="/var/log/ovn/ovn-controller.log"
   if [ -e "$file" ]
   then
@@ -24,7 +25,9 @@ function recover_stale_sb_connection {
     if [[ "$result" =~ "clustered database server has stale data" ]]
     then
       echo "check write to ovn sb db, clustered database server has stale data, run sb-cluster-state-reset command to restore"
-      pid=$(cat /var/run/ovn/ovn-controller.pid)
+      if [[ -z "$pid" ]]; then
+        pid=$(cat /var/run/ovn/ovn-controller.pid)
+      fi
       ovn-appctl -T 5 -t "/var/run/ovn/ovn-controller.$pid.ctl" sb-cluster-state-reset
       echo "finish exec cmd sb-cluster-state-reset"
     else
@@ -47,7 +50,7 @@ if [[ $# -gt 0 ]]; then
       if [[ "${2:-}" == readiness ]]; then
         pid=$(cat /var/run/ovn/ovn-controller.pid)
         if cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
-          recover_stale_sb_connection
+          recover_stale_sb_connection "$pid"
         fi
       fi
       ;;

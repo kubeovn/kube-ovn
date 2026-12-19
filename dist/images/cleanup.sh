@@ -93,7 +93,15 @@ while :; do
 done
 
 for pod in $(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); do
-  kubectl exec -n kube-system "$pod" -- bash /kube-ovn/uninstall.sh
+  containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
+  if grep -Fxq ovs-vswitchd <<< "$containers"; then
+    kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
+  else
+    kubectl exec -n kube-system "$pod" -- bash /kube-ovn/uninstall.sh
+  fi
+  if grep -Fxq ovsdb-server <<< "$containers"; then
+    kubectl exec -n kube-system "$pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
+  fi
 done
 
 kubectl delete --ignore-not-found svc ovn-nb ovn-sb ovn-northd -n kube-system

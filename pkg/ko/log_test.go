@@ -186,6 +186,26 @@ func TestAgentCollectionPreservesComponentStdout(t *testing.T) {
 	require.Equal(t, []string{"/api/v1/namespaces/ovn-system/pods/ovs-a/log", "/api/v1/namespaces/ovn-system/pods/central-a/log"}, logs)
 }
 
+func TestSplitOVSCollectionIncludesDatabaseStdout(t *testing.T) {
+	pod := readyPod("ovs-a", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ovsdb-server"})
+	database := readyPod("unused", "worker", "ovsdb-server", nil)
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, database.Status.ContainerStatuses[0])
+	app, _, _, _ := testApplication(t, pod)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	require.Len(t, tasks, 3)
+	require.Equal(t, "openvswitch files", tasks[0].Name)
+	require.True(t, strings.HasSuffix(filepath.ToSlash(tasks[0].Path), "/worker/openvswitch"))
+	require.Equal(t, "ovs-vswitchd", tasks[1].Target.Container)
+	require.True(t, strings.HasSuffix(tasks[1].Path, "ovs-a.stdout.log"))
+	require.Equal(t, "ovsdb-server", tasks[2].Target.Container)
+	require.True(t, strings.HasSuffix(tasks[2].Path, "ovs-a.ovsdb-server.stdout.log"))
+}
+
 func TestLogsWritesManifestAndRetainsPartialFailures(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		t.Run(strconv.FormatBool(strict), func(t *testing.T) {

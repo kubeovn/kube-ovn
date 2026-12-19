@@ -13,6 +13,18 @@ fi
 
 for pod in "${ovs_pods[@]}"; do
     echo "setting ovn-match-northd-version=true in pod ${pod}"
-    kubectl -n "${POD_NAMESPACE}" exec "${pod}" -- \
+    containers=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
+    container=
+    for candidate in ovs-vswitchd openvswitch; do
+        if grep -Fxq "${candidate}" <<< "${containers}"; then
+            container=${candidate}
+            break
+        fi
+    done
+    if [[ -z "${container}" ]]; then
+        echo "no ovs-vswitchd or openvswitch container found in pod ${pod}" >&2
+        exit 1
+    fi
+    kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \
         ovs-vsctl --timeout=10 set open . external-ids:ovn-match-northd-version=true
 done

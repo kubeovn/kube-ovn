@@ -138,12 +138,16 @@ func (a *Application) collectLogs(ctx context.Context, client *Client, component
 func (c *Client) collectionTasks(ctx context.Context, component string, options collectionOptions) ([]collectionTask, error) {
 	var tasks []collectionTask
 	var failures []error
-	groups := []struct{ component, selector, container, fallback, directory string }{
-		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "", "kube-ovn"},
-		{"ovn", "app=ovs", "ovn-controller", "openvswitch", "ovn"},
-		{"ovn", "app=ovn-central", "ovn-central", "", "ovn"},
-		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", "openvswitch"},
-		{"linux", "app=kube-ovn-cni", "cni-server", "", "linux"},
+	groups := []struct {
+		component, selector, container, fallback, directory string
+		optional, files                                     bool
+	}{
+		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "", "kube-ovn", false, true},
+		{"ovn", "app=ovs", "ovn-controller", "openvswitch", "ovn", false, true},
+		{"ovn", "app=ovn-central", "ovn-central", "", "ovn", false, true},
+		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", "openvswitch", false, true},
+		{"ovs", "app=ovs", "ovsdb-server", "", "openvswitch", true, false},
+		{"linux", "app=kube-ovn-cni", "cni-server", "", "linux", false, false},
 	}
 	for _, group := range groups {
 		if component != "all" && component != group.component {
@@ -163,7 +167,10 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			continue
 		}
 		if len(targets) == 0 {
-			failures = append(failures, fmt.Errorf("no running containers for %s", group.selector))
+			if !group.optional {
+				failures = append(failures, fmt.Errorf("no running containers for %s", group.selector))
+			}
+			continue
 		}
 		for _, target := range targets {
 			source := target
@@ -184,13 +191,19 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			if group.selector == "app=ovn-central" {
 				directory = filepath.Join(directory, "central-"+source.Pod)
 			}
-			tasks = append(tasks, collectionTask{
-				Target: target, Name: group.directory + " files", Path: directory,
-				collect: func(ctx context.Context) error {
-					return c.collectDirectory(ctx, target, "/var/log/"+group.directory, directory, options.maxBytes)
-				},
-			})
-			destination := filepath.Join(directory, source.Pod+".stdout.log")
+			if group.files {
+				tasks = append(tasks, collectionTask{
+					Target: target, Name: group.directory + " files", Path: directory,
+					collect: func(ctx context.Context) error {
+						return c.collectDirectory(ctx, target, "/var/log/"+group.directory, directory, options.maxBytes)
+					},
+				})
+			}
+			stdoutName := source.Pod + ".stdout.log"
+			if group.container == "ovsdb-server" {
+				stdoutName = source.Pod + ".ovsdb-server.stdout.log"
+			}
+			destination := filepath.Join(directory, stdoutName)
 			tasks = append(tasks, collectionTask{
 				Target: source, Name: "container stdout", Path: destination,
 				collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, source, destination, options.maxBytes) },
