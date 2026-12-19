@@ -35,9 +35,10 @@ def validate(text, enabled, debug=False):
             assert "exec sleep infinity" in command[2]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
             probe_command = container[probe]["exec"]["command"]
+            mode = {"startupProbe": "startup", "readinessProbe": "readiness"}.get(probe)
             if name == "ovs-vswitchd" and probe != "livenessProbe":
                 assert probe_command[:2] == ["bash", "-c"]
-                assert f'exec /kube-ovn/ovs-healthcheck.sh "{name}"' in probe_command[2]
+                assert f'exec /kube-ovn/ovs-healthcheck.sh "{name}" "{mode}"' in probe_command[2]
                 assert "/kube-ovn/ovs-healthcheck.sh || exit 1" in probe_command[2]
                 for pid_file in (
                     "/var/run/openvswitch/ovsdb-server.pid",
@@ -45,10 +46,14 @@ def validate(text, enabled, debug=False):
                     "/var/run/ovn/ovn-controller.pid",
                 ):
                     assert pid_file in probe_command[2]
-                assert '[ "$self_cgroup" != "$daemon_cgroup" ]' in probe_command[2]
+                assert 'readlink /proc/self/ns/mnt' in probe_command[2]
+                assert '[ "$self_ns" != "$daemon_ns" ]' in probe_command[2]
                 assert "/run/kube-ovn-ovs-startup/legacy-owner-ready" in probe_command[2]
             else:
-                assert probe_command[:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
+                expected = ["/kube-ovn/ovs-healthcheck.sh", name]
+                if mode:
+                    expected.append(mode)
+                assert probe_command == expected
         mounts = {item["name"] for item in container["volumeMounts"]}
         assert {"ovs-startup", "host-run-ovs", "host-run-ovn"}.issubset(mounts)
         assert ("host-config-openvswitch" in mounts) == (name != "ovn-controller")

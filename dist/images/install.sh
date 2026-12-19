@@ -9372,26 +9372,26 @@ spec:
                 - -c
                 - |
                   if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
-                    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd"
+                    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "startup"
                   fi
                   /kube-ovn/ovs-healthcheck.sh || exit 1
-                  self_cgroup=\$(cat /proc/self/cgroup) || exit 1
+                  self_ns=\$(readlink /proc/self/ns/mnt) || exit 1
                   all_owned=true
                   for pid_file in /var/run/openvswitch/ovsdb-server.pid /var/run/openvswitch/ovs-vswitchd.pid /var/run/ovn/ovn-controller.pid; do
-                    if ! pid=\$(cat "\$pid_file") || ! daemon_cgroup=\$(cat "/proc/\$pid/cgroup"); then
+                    if ! pid=\$(cat "\$pid_file") || ! daemon_ns=\$(readlink "/proc/\$pid/ns/mnt" 2>/dev/null); then
                       all_owned=false
                       break
                     fi
-                    if [ "\$self_cgroup" != "\$daemon_cgroup" ]; then
+                    if [ "\$self_ns" != "\$daemon_ns" ]; then
                       all_owned=false
                     fi
                   done
                   marker=/run/kube-ovn-ovs-startup/legacy-owner-ready
                   if [ "\$all_owned" = true ]; then
-                    printf '%s' "\$self_cgroup" > "\$marker" || exit 1
+                    printf '%s' "\$self_ns" > "\$marker" || exit 1
                     exit 0
                   fi
-                  if [ -f "\$marker" ] && [ "\$(cat "\$marker")" = "\$self_cgroup" ]; then
+                  if [ -f "\$marker" ] && [ "\$(cat "\$marker")" = "\$self_ns" ]; then
                     exit 0
                   fi
                   exit 1
@@ -9408,23 +9408,23 @@ spec:
                     exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "readiness"
                   fi
                   /kube-ovn/ovs-healthcheck.sh || exit 1
-                  self_cgroup=\$(cat /proc/self/cgroup) || exit 1
+                  self_ns=\$(readlink /proc/self/ns/mnt) || exit 1
                   all_owned=true
                   for pid_file in /var/run/openvswitch/ovsdb-server.pid /var/run/openvswitch/ovs-vswitchd.pid /var/run/ovn/ovn-controller.pid; do
-                    if ! pid=\$(cat "\$pid_file") || ! daemon_cgroup=\$(cat "/proc/\$pid/cgroup"); then
+                    if ! pid=\$(cat "\$pid_file") || ! daemon_ns=\$(readlink "/proc/\$pid/ns/mnt" 2>/dev/null); then
                       all_owned=false
                       break
                     fi
-                    if [ "\$self_cgroup" != "\$daemon_cgroup" ]; then
+                    if [ "\$self_ns" != "\$daemon_ns" ]; then
                       all_owned=false
                     fi
                   done
                   marker=/run/kube-ovn-ovs-startup/legacy-owner-ready
                   if [ "\$all_owned" = true ]; then
-                    printf '%s' "\$self_cgroup" > "\$marker" || exit 1
+                    printf '%s' "\$self_ns" > "\$marker" || exit 1
                     exit 0
                   fi
-                  if [ -f "\$marker" ] && [ "\$(cat "\$marker")" = "\$self_cgroup" ]; then
+                  if [ -f "\$marker" ] && [ "\$(cat "\$marker")" = "\$self_ns" ]; then
                     exit 0
                   fi
                   exit 1
@@ -9492,7 +9492,7 @@ spec:
               name: host-log-ovs
           startupProbe:
             exec:
-              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server"]
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server", "startup"]
             periodSeconds: 5
             timeoutSeconds: 10
             failureThreshold: 120
@@ -9575,7 +9575,7 @@ spec:
               name: kube-ovn-tls
           startupProbe:
             exec:
-              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller"]
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller", "startup"]
             periodSeconds: 5
             timeoutSeconds: 10
             failureThreshold: 120

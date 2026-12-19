@@ -47,9 +47,12 @@ case "$component" in
 esac
 
 function owns_daemon {
-  local pid
+  local pid self_ns owner_ns
   pid=$(cat "$run_dir/$component.pid" 2>/dev/null) || return 1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1
+  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1
+  [[ "$self_ns" == "$owner_ns" ]]
 }
 
 function refresh_owner_marker {
@@ -611,6 +614,11 @@ function component_needs_restart {
 # Initial startup and the monitor invoke this mode through flock. Rechecking
 # under that lock prevents a superseded Pod from overwriting shared
 # configuration or taking a daemon back after a replacement restored it.
+if [[ "${2:-}" == "__revision_status" ]]; then
+  latest_revision
+  exit $?
+fi
+
 if [[ "${2:-}" == "__prepare_component" ]]; then
   status=0
   component_needs_restart || status=$?
@@ -679,6 +687,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
     if ! component_healthy; then
       needs_restart=true
     elif owns_daemon; then
+      touch "$startup_dir/$component"
       config_status=0
       component_configuration_owned || config_status=$?
       if ((config_status == 0)); then
@@ -718,6 +727,9 @@ while kill -0 "$log_follower" 2>/dev/null; do
       restart_status=0
       start_locked_component || restart_status=$?
       if ((restart_status == 10)); then
+        if component_healthy && owns_daemon; then
+          touch "$startup_dir/$component"
+        fi
         ownership_check_attempt=0
         continue
       elif ((restart_status != 0)); then

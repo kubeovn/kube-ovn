@@ -43,9 +43,7 @@ function cgroup_match {
   if [ $1 -le 0 ]; then
     return 1
   fi
-  hash1=$(md5sum /proc/"$1"/cgroup | awk '{print $1}')
-  hash2=$(md5sum /proc/"$2"/cgroup | awk '{print $1}')
-  test -n "$hash1" -a "x$hash1" = "x$hash2"
+  [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$(readlink /proc/self/ns/mnt 2>/dev/null)" ]
 }
 
 function quit {

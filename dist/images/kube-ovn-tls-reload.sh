@@ -73,7 +73,7 @@ function reload_ovs_tls {
     fi
     local pid
     pid=$(cat /var/run/ovn/ovn-controller.pid) || return 1
-    if ! cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
+    if [ "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" != "$(readlink /proc/self/ns/mnt 2>/dev/null)" ]; then
       return 1
     fi
   fi

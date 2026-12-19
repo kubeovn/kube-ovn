@@ -131,14 +131,36 @@ exec sleep 60
                 source = source.replace(original, replacement)
             if script == self.script:
                 source = source.replace("set -euo pipefail", "set -euo pipefail\nif [[ -z \"${TEST_PROCESS_PID:-}\" ]]; then export TEST_PROCESS_PID=$BASHPID; fi", 1)
-            source = source.replace(
-                '  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup',
-                '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
-                '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]]\n'
-                '  else\n'
-                '    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup\n'
-                '  fi',
-            )
+            if script == self.script:
+                source = source.replace(
+                    '  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
+                    '  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
+                    '  [[ "$self_ns" == "$owner_ns" ]]',
+                    '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
+                    '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]]\n'
+                    '  else\n'
+                    '    self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
+                    '    owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
+                    '    [[ "$self_ns" == "$owner_ns" ]]\n'
+                    '  fi',
+                )
+            else:
+                source = source.replace(
+                    '  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
+                    '  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
+                    '  if [[ "$self_ns" != "$owner_ns" ]]; then\n'
+                    '    return 1\n'
+                    '  fi\n'
+                    '  checked_pid=$pid',
+                    '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
+                    '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]] || return 1\n'
+                    '  else\n'
+                    '    self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
+                    '    owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
+                    '    [[ "$self_ns" == "$owner_ns" ]] || return 1\n'
+                    '  fi\n'
+                    '  checked_pid=$pid',
+                )
             script.write_text(source)
 
     def _set_env(self):
@@ -487,7 +509,12 @@ echo "$*" >> "$CTL_EVENTS"
         (self.run / "ovn-controller.pid").write_text(f"{os.getpid()}\n")
         hash_file = self.root / "foreign-tls-hash"
         hash_file.write_text("previous\n")
-        self.stub("cmp", "exit 1")
+        self.stub("readlink", '''
+case "$1" in
+  /proc/self/ns/mnt) echo self-ns ;;
+  *) echo foreign-ns ;;
+esac
+''')
         ctl = self.bin / "foreign-ovn-ctl"
         ctl.write_text('''#!/usr/bin/env bash
 echo "$*" >> "$CTL_EVENTS"
@@ -577,7 +604,8 @@ echo "$*" >> "$CTL_EVENTS"
                 time.sleep(0.05)
             self.assertEqual("new-pod", owner_file.read_text().strip())
             self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
-            probe_env = dict(self.env, POD_NAME="old-pod", TEST_OWNER_FILE=str(owner_file))
+            probe_env = dict(self.env, POD_NAME="old-pod", CURRENT_REVISION="4", LATEST_REVISION="5",
+                             TEST_OWNER_FILE=str(owner_file))
             old_probe = self.root / "old-probe.sh"
             old_probe.write_text(self.probe.read_text().replace(str(self.startup), str(old_startup)))
             standby = subprocess.run(["bash", old_probe, "ovs-vswitchd", "readiness"], env=probe_env,
@@ -601,6 +629,29 @@ echo "$*" >> "$CTL_EVENTS"
                                 capture_output=True, text=True, timeout=10)
         self.assertNotEqual(0, result.returncode, "the current owner must not accept a foreign daemon")
         self.assertIsNone(db.poll())
+
+    def test_returning_current_readiness_requires_reclaim_before_ready(self):
+        owner_file = self.run / "ovsdb-server.owner"
+        owner_file.write_text("foreign-pod\n")
+        (self.run / "ovsdb-server.pid").write_text("42\n")
+        (self.startup / "ovsdb-server").touch()
+        env = dict(self.env, POD_NAME="returning-pod", CURRENT_REVISION="4",
+                   LATEST_REVISION="5", TEST_OWNER_FILE=str(owner_file))
+        superseded = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=env,
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, superseded.returncode, superseded.stderr)
+        env["LATEST_REVISION"] = "4"
+        returning = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=env,
+                                   capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(0, returning.returncode,
+                            "a returning current revision must not be ready before reclaiming the daemon")
+        liveness = subprocess.run(["bash", self.probe, "ovsdb-server"], env=env,
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, liveness.returncode, "standby liveness must remain independent of ownership")
+        owner_file.write_text("returning-pod\n")
+        reclaimed = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=env,
+                                   capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, reclaimed.returncode, reclaimed.stderr)
 
     def test_orphaned_revision_keeps_healthy_standby_running(self):
         owner_file = self.run / "ovsdb-server.owner"
@@ -790,7 +841,7 @@ exit 1
         (self.bin / "kubectl").chmod(0o755)
         owner_file.write_text("foreign-pod\n")
         self.assertNotEqual(0, db.wait(timeout=15))
-        result = subprocess.run(["bash", self.probe, "ovsdb-server"], env=self.env,
+        result = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=self.env,
                                 capture_output=True, text=True, timeout=10)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("failed", self.events.read_text().splitlines())
@@ -846,6 +897,53 @@ exit 1
         self.assertIsNone(db.poll())
         self.assertIsNone(switch.poll())
 
+    def test_cancelled_recovery_restores_startup_marker_for_rolled_back_pod(self):
+        self.stub("ovn-controller", "echo 'IPsec output protection version 1'")
+        self.stub("kube-ovn-ipsec", 'echo ipsec-check >> "$EVENTS"; test -e "$ARMED"')
+        armed = self.root / "rollback-armed"
+        armed.touch()
+        ipsec_script = self.root / "rollback-start-ovs.sh"
+        ipsec_script.write_text(self.script.read_text().replace(
+            "/kube-ovn/kube-ovn-ipsec", str(self.bin / "kube-ovn-ipsec")))
+        db = self.start("ovsdb-server")
+        self.wait_ready("ovsdb-server")
+        switch = self.processes.enter_context(subprocess.Popen([
+            "bash", str(ipsec_script), "ovs-vswitchd",
+        ], env=dict(self.env, ENABLE_OVN_IPSEC="true", ARMED=str(armed)),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        self.processes.callback(self.stop, switch)
+        self.wait_ready("ovs-vswitchd")
+        pid_file = self.run / "ovs-vswitchd.pid"
+        original_pid = pid_file.read_bytes()
+        marker = self.startup / "ovs-vswitchd"
+        ipsec_checks = self.events.read_text().splitlines().count("ipsec-check")
+        armed.unlink()
+        pid_file.unlink()
+        deadline = time.monotonic() + 10
+        while marker.exists():
+            if time.monotonic() >= deadline:
+                self.fail("watchdog did not begin component recovery")
+            time.sleep(0.05)
+        deadline = time.monotonic() + 10
+        while self.events.read_text().splitlines().count("ipsec-check") <= ipsec_checks:
+            if time.monotonic() >= deadline:
+                self.fail("recovery did not reach the cancellable IPsec wait")
+            time.sleep(0.05)
+        pid_file.write_bytes(original_pid)
+        uninstall_marker = self.startup / "uninstalling"
+        uninstall_marker.touch()
+        deadline = time.monotonic() + 10
+        while not marker.exists():
+            if time.monotonic() >= deadline:
+                self.fail("cancelled recovery did not restore the startup marker")
+            time.sleep(0.05)
+        uninstall_marker.unlink()
+        ready = subprocess.run(["bash", self.probe, "ovs-vswitchd", "readiness"],
+                               env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, ready.returncode, ready.stderr)
+        self.assertIsNone(switch.poll())
+        self.assertIsNone(db.poll())
+
     def test_uninstall_suspends_watchdog_and_probe(self):
         uninstall = (IMAGES / "uninstall.sh").read_text()
         self.assertLess(uninstall.index("uninstalling"), uninstall.index("/usr/share/openvswitch/scripts/ovs-ctl stop"))
@@ -878,20 +976,22 @@ exit 1
         pid = os.getpid()
         (self.run / "ovn-controller.pid").write_text(f"{pid}\n")
 
-        cmp_bin = self.root / "cmp-bin"
-        cmp_bin.mkdir()
-        cmp = cmp_bin / "cmp"
-        cmp.write_text(f'''#!/usr/bin/env bash
-/usr/bin/cmp "$@"
-rc=$?
-if [[ $rc -eq 0 && " $* " == *" /proc/{pid}/cgroup /proc/self/cgroup "* ]]; then
-  echo 999 > "$RUNTIME/ovn-controller.pid"
-fi
-exit $rc
+        readlink_bin = self.root / "readlink-bin"
+        readlink_bin.mkdir()
+        readlink = readlink_bin / "readlink"
+        readlink.write_text(f'''#!/usr/bin/env bash
+case "$1" in
+  /proc/self/ns/mnt) echo self-ns ;;
+  /proc/{pid}/ns/mnt)
+    echo self-ns
+    echo 999 > "$RUNTIME/ovn-controller.pid"
+    ;;
+  *) exec /usr/bin/readlink "$@" ;;
+esac
 ''')
-        cmp.chmod(0o755)
+        readlink.chmod(0o755)
         self.stub("ovn-appctl", 'printf "%s\\n" "$*" >> "$EVENTS"')
-        env = dict(self.env, PATH=f"{cmp_bin}:{self.env['PATH']}")
+        env = dict(self.env, PATH=f"{readlink_bin}:{self.env['PATH']}")
         result = subprocess.run(["bash", self.probe, "ovn-controller", "readiness"], env=env,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1260,13 +1360,14 @@ printf '%s' "$*" >> "$EVENTS"
 
     def test_legacy_compatibility_probe_requires_current_container_ownership(self):
         root = IMAGES.parents[1]
-        self.stub("cat", '''
+        real_readlink = shutil.which("readlink")
+        self.stub("readlink", f'''
 case "$1" in
-  /proc/self/cgroup) echo self ;;
-  /proc/111/cgroup) echo "${CGROUP_111:-self}" ;;
-  /proc/222/cgroup) echo "${CGROUP_222:-self}" ;;
-  /proc/333/cgroup) echo "${CGROUP_333:-self}" ;;
-  *) exec /bin/cat "$@" ;;
+  /proc/self/ns/mnt) echo self-ns ;;
+  /proc/111/ns/mnt) echo "${{NS_111:-self-ns}}" ;;
+  /proc/222/ns/mnt) echo "${{NS_222:-self-ns}}" ;;
+  /proc/333/ns/mnt) echo "${{NS_333:-self-ns}}" ;;
+  *) exec {real_readlink} "$@" ;;
 esac
 ''')
         healthcheck = self.root / "legacy-healthcheck"
@@ -1298,16 +1399,17 @@ esac
                     replacements[original] = str(pid_file)
                 for original, replacement in replacements.items():
                     script = script.replace(original, replacement)
+                marker.write_text("stale-ns")
                 foreign = subprocess.run(["bash", "-c", script],
-                                         env=dict(self.env, CGROUP_222="foreign"),
+                                         env=dict(self.env, NS_222="foreign-ns"),
                                          capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(0, foreign.returncode)
                 owned = subprocess.run(["bash", "-c", script], env=self.env,
                                        capture_output=True, text=True, timeout=10)
                 self.assertEqual(0, owned.returncode, owned.stderr)
-                self.assertEqual("self", marker.read_text())
+                self.assertEqual("self-ns", marker.read_text())
                 superseded = subprocess.run(["bash", "-c", script],
-                                            env=dict(self.env, CGROUP_222="foreign"),
+                                            env=dict(self.env, NS_222="foreign-ns"),
                                             capture_output=True, text=True, timeout=10)
                 self.assertEqual(0, superseded.returncode, superseded.stderr)
 
@@ -1350,6 +1452,7 @@ exit 0
         kubectl.write_text('''#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$EVENTS"
 case "$*" in
+  *".metadata.deletionTimestamp"*) echo 'ds-uid|' ;;
   *"get ds ovs-ovn --ignore-not-found"*) echo ds-uid ;;
   *"delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan"*) exit 1 ;;
   *"get pod stuck -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
@@ -1371,6 +1474,37 @@ exit 0
         calls = events.read_text().splitlines()
         self.assertIn("delete pod -n kube-system stuck --ignore-not-found --wait=false", calls)
         self.assertIn("deleting only Pods with a confirmed uninstall marker", result.stderr)
+
+    def test_cleanup_preserves_pods_when_orphan_delete_response_is_lost(self):
+        bin_dir = self.root / "cleanup-lost-orphan-response"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-lost-orphan-response-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *".metadata.deletionTimestamp"*) : ;;
+  *"get ds ovs-ovn --ignore-not-found"*) echo ds-uid ;;
+  *"delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan"*) exit 1 ;;
+  *"get pod lost -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo 'lost|Running|DaemonSet/ovs-ovn/ds-uid,' ;;
+  *"get controllerrevision -n kube-system -o jsonpath="*) : ;;
+  *"uninstalling ]; then echo present; else echo absent; fi"*) echo present ;;
+  *"-c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling"*) exit 1 ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        self.assertFalse(any("delete pod -n kube-system lost" in call for call in calls), calls)
+        self.assertIn("preserving suspended Pods so cleanup can be retried", result.stderr)
 
     def test_cleanup_preserves_pods_when_marker_state_is_unknown(self):
         bin_dir = self.root / "cleanup-unknown-marker"

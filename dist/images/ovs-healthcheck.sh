@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
+checked_pid=
 OVN_DB_IPS=${OVN_DB_IPS:-}
 ENABLE_SSL=${ENABLE_SSL:-false}
 
@@ -37,7 +39,7 @@ function recover_stale_sb_connection {
 }
 
 function daemon_owned_by_self {
-  local component=$1 pid_file pid
+  local component=$1 pid_file pid self_ns owner_ns
   case "$component" in
     ovsdb-server) pid_file=/var/run/openvswitch/ovsdb-server.pid ;;
     ovs-vswitchd) pid_file=/var/run/openvswitch/ovs-vswitchd.pid ;;
@@ -45,17 +47,31 @@ function daemon_owned_by_self {
     *) return 1 ;;
   esac
   pid=$(cat "$pid_file" 2>/dev/null) || return 1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1
+  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1
+  if [[ "$self_ns" != "$owner_ns" ]]; then
+    return 1
+  fi
+  checked_pid=$pid
+}
+
+function revision_requires_ownership {
+  local revision_status=0
+  bash "$script_dir/start-ovs.sh" "$1" __revision_status || revision_status=$?
+  ((revision_status != 1))
 }
 
 if [[ $# -gt 0 ]]; then
   if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
     exit 0
   fi
-  if [[ -e "/run/kube-ovn-ovs-startup/$1.current-owner" ]] && ! daemon_owned_by_self "$1"; then
-    exit 1
+  if [[ "${2:-}" == startup || "${2:-}" == readiness ]]; then
+    test -f "/run/kube-ovn-ovs-startup/$1" || exit 1
+    if revision_requires_ownership "$1" && ! daemon_owned_by_self "$1"; then
+      exit 1
+    fi
   fi
-  test -f "/run/kube-ovn-ovs-startup/$1"
   case "$1" in
     ovsdb-server)
       ovsdb-client --timeout=5 list-dbs
@@ -65,9 +81,8 @@ if [[ $# -gt 0 ]]; then
       ;;
     ovn-controller)
       /usr/share/ovn/scripts/ovn-ctl status_controller
-      pid=$(cat /var/run/ovn/ovn-controller.pid)
-      if cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
-        recover_stale_sb_connection "$pid"
+      if [[ -n "$checked_pid" ]] || daemon_owned_by_self ovn-controller; then
+        recover_stale_sb_connection "$checked_pid"
       fi
       ;;
     *) exit 2 ;;

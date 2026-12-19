@@ -140,7 +140,15 @@ recover_cleanup_barrier() {
   echo "cleanup failed; removing the OVS uninstall barrier" >&2
   : > "$rollback_suspended_file"
   if ! unmark_ovs_pods $(cat "$barrier_file"); then
-    if [ "$owner_orphaned" = true ]; then
+    preserve_suspended=true
+    if [ "$owner_orphaned" != true ] && [ -n "$ds_uid" ]; then
+      ds_state=$(kubectl --request-timeout=5s -n kube-system get ds ovs-ovn --ignore-not-found \
+        -o jsonpath='{.metadata.uid}{"|"}{.metadata.deletionTimestamp}') || ds_state=
+      if [ "$ds_state" = "$ds_uid|" ]; then
+        preserve_suspended=false
+      fi
+    fi
+    if [ "$preserve_suspended" = true ]; then
       echo "barrier rollback was incomplete; preserving suspended Pods so cleanup can be retried" >&2
     else
       echo "barrier rollback was incomplete; deleting only Pods with a confirmed uninstall marker" >&2
