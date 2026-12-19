@@ -41,10 +41,14 @@ function owns_daemon {
 }
 
 function refresh_owner_marker {
-  if owns_daemon; then
-    touch "$startup_dir/$component.current-owner"
-  else
+  local status=0
+  latest_revision || status=$?
+  if ((status == 1)); then
     rm -f "$startup_dir/$component.current-owner"
+  else
+    # Current revisions require ownership; on lookup errors err toward
+    # withholding readiness until the revision can be verified.
+    touch "$startup_dir/$component.current-owner"
   fi
 }
 
@@ -176,19 +180,6 @@ function wait_for_ipsec_protection {
     fi
     sleep 1
   done
-}
-
-function wait_for_preconditions {
-  local status=0
-  wait_for_dependencies || status=$?
-  if ((status != 0)); then
-    return "$status"
-  fi
-  if [[ "$component" == ovs-vswitchd ]]; then
-    wait_for_ipsec_protection || status=$?
-    return "$status"
-  fi
-  return 0
 }
 
 function check_kernel {
@@ -461,16 +452,20 @@ function prepare_component {
 
 function start_locked_component {
   while true; do
-    local prepare_status=0 pre_status=0 command_status=0
+    local dependency_status=0 prepare_status=0 ipsec_status=0 command_status=0
+    wait_for_dependencies || dependency_status=$?
+    if ((dependency_status != 0)); then
+      return "$dependency_status"
+    fi
     if [[ "$component" == ovs-vswitchd ]]; then
       flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __prepare_component || prepare_status=$?
       if ((prepare_status != 0)); then
         return "$prepare_status"
       fi
-    fi
-    wait_for_preconditions || pre_status=$?
-    if ((pre_status != 0)); then
-      return "$pre_status"
+      wait_for_ipsec_protection || ipsec_status=$?
+      if ((ipsec_status != 0)); then
+        return "$ipsec_status"
+      fi
     fi
     flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart || command_status=$?
     if ((command_status == 3)); then
@@ -484,15 +479,18 @@ function component_needs_restart {
   if [[ -e "$startup_dir/uninstalling" ]]; then
     return 1
   fi
+  local status=0
+  latest_revision || status=$?
+  if ((status != 0)); then
+    return "$status"
+  fi
   if ! component_healthy; then
     return 0
   fi
   if owns_daemon; then
     return 1
   fi
-  local status=0
-  latest_revision || status=$?
-  return "$status"
+  return 0
 }
 
 # Initial startup and the monitor invoke this mode through flock. Rechecking
@@ -534,10 +532,10 @@ fi
 # that can still be serving on the shared host sockets during a surge update.
 trap quit EXIT
 trap 'exit 0' TERM INT
-touch "$startup_dir/$component"
 if ((start_status == 0)); then
   refresh_owner_marker
 fi
+touch "$startup_dir/$component"
 ensure_tls_watcher
 tail --follow=name --retry "$log_dir/$component.log" &
 log_follower=$!
@@ -591,8 +589,8 @@ while kill -0 "$log_follower" 2>/dev/null; do
         echo "failed to restart $component" >&2
         exit 1
       fi
-      touch "$startup_dir/$component"
       refresh_owner_marker
+      touch "$startup_dir/$component"
     fi
   else
     kill "$monitor_sleep" 2>/dev/null || true

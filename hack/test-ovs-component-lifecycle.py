@@ -144,7 +144,7 @@ exec sleep 60
         binary.chmod(0o755)
 
     def start(self, component, revision=4, check=True, env=None):
-        process_env = dict(self.env, LATEST_REVISION=str(revision))
+        process_env = dict(self.env, CURRENT_REVISION=str(revision), LATEST_REVISION=str(revision))
         if env:
             process_env.update(env)
         process = self.processes.enter_context(subprocess.Popen(
@@ -187,7 +187,9 @@ exec sleep 60
         controller = self.start("ovn-controller")
         switch = self.start("ovs-vswitchd")
         self.assertEqual(self.events.read_text(), "")
-        db = self.start("ovsdb-server", revision=5)
+        latest_file = self.root / "db-latest-revision"
+        latest_file.write_text("4\n")
+        db = self.start("ovsdb-server", env={"LATEST_REVISION_FILE": str(latest_file)})
         self.wait_ready("ovn-controller")
         self.assertEqual(self.events.read_text().splitlines(),
                          ["ovsdb-server", "ovs-vswitchd", "sb-address", "ovn-controller"])
@@ -202,8 +204,35 @@ exec sleep 60
         self.wait_ready("ovs-vswitchd")
         self.wait_ready("ovsdb-server")
 
+        latest_file.write_text("5\n")
         self.stop(db)
         self.assertNotIn("stop --no-ovs-vswitchd", self.events.read_text())
+
+    def test_switch_preparation_waits_for_database(self):
+        self.stub("ovs-vsctl", '''
+case "$*" in
+  *"other_config:hw-offload"*) echo configure-switch >> "$EVENTS" ;;
+  *"external_ids:ovn-ipsec-protection-mark"*) echo '[]' ;;
+esac
+''')
+        switch = self.start("ovs-vswitchd")
+        time.sleep(0.5)
+        self.assertIsNone(switch.poll())
+        self.assertNotIn("configure-switch", self.events.read_text().splitlines())
+        (self.startup / "ovsdb-server").touch()
+        (self.run / "ovsdb-server.pid").touch()
+        self.wait_ready("ovs-vswitchd")
+        self.assertIn("configure-switch", self.events.read_text().splitlines())
+
+    def test_superseded_prepare_mode_skips_configuration(self):
+        self.stub("ovs-vsctl", 'echo configure-switch >> "$EVENTS"')
+        result = subprocess.run([
+            "flock", "--close", "--timeout", "20", str(self.run / "ovs-vswitchd.kube-ovn.lock"),
+            "bash", str(self.script), "ovs-vswitchd", "__prepare_component",
+        ], env=dict(self.env, POD_NAME="old-pod", CURRENT_REVISION="4", LATEST_REVISION="5"),
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("configure-switch", self.events.read_text().splitlines())
 
     def test_watchdog_restarts_a_component_lost_during_takeover(self):
         db = self.start("ovsdb-server")
@@ -233,6 +262,11 @@ exec sleep 60
         self.wait_ready("ovsdb-server")
         self.wait_ready("ovs-vswitchd")
         self.wait_ready("ovn-controller")
+        deadline = time.monotonic() + 10
+        while not self.watcher_log.read_text().splitlines():
+            if time.monotonic() >= deadline:
+                self.fail("TLS watcher did not start")
+            time.sleep(0.05)
         self.assertEqual(1, len(self.watcher_log.read_text().splitlines()))
 
         for _ in range(2):
@@ -358,7 +392,7 @@ echo "$*" >> "$CTL_EVENTS"
 
     def test_current_owner_readiness_requires_owned_daemon(self):
         owner_file = self.run / "ovsdb-server.owner"
-        db = self.start("ovsdb-server", env={
+        db = self.start("ovsdb-server", revision=5, env={
             "POD_NAME": "replacement", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
         })
         self.wait_ready("ovsdb-server")
@@ -383,7 +417,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 ''')
-        standby = self.start("ovsdb-server", env={
+        standby = self.start("ovsdb-server", revision=5, env={
             "POD_NAME": "standby-pod", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
         })
         deadline = time.monotonic() + 10
@@ -498,7 +532,7 @@ esac
 
     def test_periodic_revision_lookup_failure_does_not_stay_ready(self):
         owner_file = self.run / "ovsdb-server.owner"
-        db = self.start("ovsdb-server", check=False, env={
+        db = self.start("ovsdb-server", revision=5, check=False, env={
             "POD_NAME": "replacement", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
         })
         self.wait_ready("ovsdb-server")
