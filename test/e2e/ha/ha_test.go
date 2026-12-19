@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,6 +84,27 @@ func copyDbFiles(node *kind.Node, dir string) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func readNodeFile(node *kind.Node, filePath string) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "kube-ovn-ha-node-file-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "docker", "cp", node.Name()+":"+filePath, dir).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("copy %s from node %s: %w: %s", filePath, node.Name(), err, output)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, filepath.Base(filePath)))
+	if err != nil {
+		return nil, fmt.Errorf("read copied file %s: %w", filePath, err)
+	}
+	return data, nil
 }
 
 type failedCheckCluster struct {
@@ -467,7 +489,7 @@ func parseRaftRecordHeader(header string) (uint64, string, bool) {
 		}
 	}
 	payloadSize, err := strconv.ParseUint(fields[2], 10, 64)
-	if err != nil || payloadSize == 0 || len(fields[3]) != 40 {
+	if err != nil || payloadSize == 0 || payloadSize == math.MaxUint64 || len(fields[3]) != 40 {
 		return 0, "", false
 	}
 	for _, digit := range fields[3] {
@@ -476,6 +498,20 @@ func parseRaftRecordHeader(header string) (uint64, string, bool) {
 		}
 	}
 	return payloadSize, fields[3], true
+}
+
+func validRaftPayloadSizePrefix(size string) bool {
+	const maxUint64 = "18446744073709551615"
+
+	if size == "" || size[0] == '0' {
+		return false
+	}
+	for _, digit := range size {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return len(size) < len(maxUint64) || (len(size) == len(maxUint64) && size < maxUint64)
 }
 
 func validRaftRecordHeaderPrefix(header string) bool {
@@ -488,27 +524,13 @@ func validRaftRecordHeaderPrefix(header string) bool {
 	}
 
 	rest := header[len(prefix):]
-	space := strings.IndexByte(rest, ' ')
-	if space < 0 {
-		if rest[0] == '0' {
-			return false
-		}
-		for _, digit := range rest {
-			if digit < '0' || digit > '9' {
-				return false
-			}
-		}
-		return true
+	size, checksum, ok := strings.Cut(rest, " ")
+	if !ok {
+		return validRaftPayloadSizePrefix(rest)
 	}
-	if space == 0 || rest[0] == '0' {
+	if !validRaftPayloadSizePrefix(size) {
 		return false
 	}
-	for _, digit := range rest[:space] {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	checksum := rest[space+1:]
 	if len(checksum) > 40 {
 		return false
 	}
@@ -570,8 +592,8 @@ func completeRaftRecordOffset(data []byte) (int, error) {
 func ensureCompleteRaftTail(node *kind.Node, dbFileHost string) {
 	ginkgo.GinkgoHelper()
 
-	data, stderr, err := node.Exec("cat", dbFileHost)
-	framework.ExpectNoError(err, fmt.Sprintf("failed to read database %q: stderr = %q", dbFileHost, stderr))
+	data, err := readNodeFile(node, dbFileHost)
+	framework.ExpectNoError(err, fmt.Sprintf("failed to read database %q", dbFileHost))
 	offset, err := completeRaftRecordOffset(data)
 	framework.ExpectNoError(err, fmt.Sprintf("failed to parse Raft records in %q", dbFileHost))
 	framework.ExpectNotZero(offset, "database %q does not contain a complete Raft record", dbFileHost)

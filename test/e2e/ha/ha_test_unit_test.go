@@ -117,8 +117,9 @@ func TestSaveDbFailureDiagnosticsWithoutFailedCheck(t *testing.T) {
 
 func TestCompleteRaftRecordOffset(t *testing.T) {
 	raftRecord := func(payload string) []byte {
-		checksum := sha1.Sum([]byte(payload))
-		return []byte(fmt.Sprintf("OVSDB CLUSTER %d %x\n%s", len(payload), checksum, payload))
+		data := []byte(payload + "\n")
+		checksum := sha1.Sum(data)
+		return []byte(fmt.Sprintf("OVSDB CLUSTER %d %x\n%s", len(data), checksum, data))
 	}
 
 	first := raftRecord("first record")
@@ -128,6 +129,8 @@ func TestCompleteRaftRecordOffset(t *testing.T) {
 	tornHeader := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 12 abc")...)
 	malformedTail := append(append([]byte{}, first...), []byte("garbage\n")...)
 	badChecksum := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 3 0000000000000000000000000000000000000000\nabc")...)
+	maxLengthHeader := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 18446744073709551615 0000000000000000000000000000000000000000\nabc")...)
+	overlongLengthPrefix := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 184467440737095516150")...)
 
 	for _, tt := range []struct {
 		name    string
@@ -141,6 +144,8 @@ func TestCompleteRaftRecordOffset(t *testing.T) {
 		{name: "torn header", data: tornHeader, want: len(first)},
 		{name: "malformed tail", data: malformedTail, wantErr: true},
 		{name: "checksum mismatch", data: badChecksum, wantErr: true},
+		{name: "maximum uint64 length", data: maxLengthHeader, wantErr: true},
+		{name: "overlong length prefix", data: overlongLengthPrefix, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := completeRaftRecordOffset(tt.data)
