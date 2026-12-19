@@ -8223,6 +8223,7 @@ rules:
       - pods
     verbs:
       - get
+      - list
       - patch
   - apiGroups:
       - ""
@@ -8239,6 +8240,7 @@ rules:
   - apiGroups:
       - apps
     resources:
+      - daemonsets
       - controllerrevisions
     verbs:
       - get

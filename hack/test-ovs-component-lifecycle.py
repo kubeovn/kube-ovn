@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+import yaml
+
 IMAGES = Path(__file__).resolve().parents[1] / "dist/images"
 
 
@@ -885,11 +887,15 @@ exit 0
         kubectl = bin_dir / "kubectl"
         kubectl.write_text('''#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$EVENTS"
+if [[ "$*" == *"get pod legacy -o jsonpath="* && -e "$EVENTS.legacy-deleted" ]]; then
+  exit 1
+fi
 case "$*" in
   *".spec.nodeName"*) echo worker ;;
   *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo "legacy split" ;;
   *"get pod legacy -o jsonpath="*) echo openvswitch ;;
   *"get pod split -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"delete pod -n kube-system legacy --wait=true"*) touch "$EVENTS.legacy-deleted" ;;
 esac
 exit 0
 ''')
@@ -907,6 +913,118 @@ exit 0
             calls.index("delete pod -n kube-system legacy --wait=true"),
             calls.index(uninstalls[0]),
         )
+
+    def test_cleanup_rollback_preserves_untouched_nodes(self):
+        bin_dir = self.root / "cleanup-rollback-scope"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-rollback-scope-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"uninstall.sh"*) exit 1 ;;
+  *"get pod failed --ignore-not-found -o name"*) echo pod/failed ;;
+  *"get pod untouched --ignore-not-found -o name"*) echo pod/untouched ;;
+  *"--field-selector=status.phase!=Running"*) : ;;
+  *".spec.nodeName"*) [[ "$*" == *" failed "* ]] && echo node-a || echo node-b ;;
+  *"get pod failed -o jsonpath="*|*"get pod untouched -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo "failed untouched" ;;
+  *"-c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling"*)
+    [[ "$*" == *" failed "* ]] && exit 1
+    ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        self.assertIn("delete pod -n kube-system failed --ignore-not-found --wait=false", calls)
+        self.assertFalse(any("delete pod -n kube-system untouched" in call for call in calls), calls)
+
+    def test_cleanup_tracks_candidate_before_exec_response(self):
+        bin_dir = self.root / "cleanup-ambiguous-mark"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-ambiguous-mark-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"get pod candidate --ignore-not-found -o name"*) echo pod/candidate ;;
+  *"--field-selector=status.phase!=Running"*) : ;;
+  *".spec.nodeName"*) echo worker ;;
+  *"get pod candidate -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo candidate ;;
+  *"-c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling"*) exit 1 ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        touch = next(i for i, call in enumerate(calls)
+                     if "-c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling" in call)
+        rollback = next(i for i, call in enumerate(calls)
+                        if "-c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling" in call)
+        self.assertLess(touch, rollback)
+
+    def test_legacy_startup_dispatches_to_compatible_entrypoint(self):
+        bin_dir = self.root / "legacy-startup-bin"
+        bin_dir.mkdir()
+        entrypoint = bin_dir / "start-ovs.sh"
+        entrypoint.write_text((IMAGES / "start-ovs.sh").read_text())
+        events = self.root / "legacy-startup-events"
+        legacy = bin_dir / "start-ovs-legacy.sh"
+        legacy.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$#" > "$EVENTS"
+printf '%s' "$*" >> "$EVENTS"
+''')
+        legacy.chmod(0o755)
+        env = dict(self.env, EVENTS=str(events))
+        subprocess.run(["bash", entrypoint], env=env, check=True,
+                       capture_output=True, text=True, timeout=10)
+        self.assertEqual("0", events.read_text().strip())
+
+    def test_ovs_service_account_can_read_rollout_state(self):
+        def assert_rbac(documents, source):
+            roles = [doc for doc in documents if doc and doc.get("kind") == "ClusterRole" and
+                     doc.get("metadata", {}).get("name") == "system:ovn-ovs"]
+            self.assertTrue(roles, source)
+            rules = [rule for role in roles for rule in role.get("rules", [])]
+
+            def allows(group, resource, verb):
+                return any(group in rule.get("apiGroups", []) and
+                           resource in rule.get("resources", []) and
+                           verb in rule.get("verbs", []) for rule in rules)
+
+            for verb in ("get", "list"):
+                self.assertTrue(allows("", "pods", verb), f"{source}: pods {verb}")
+            self.assertTrue(allows("apps", "daemonsets", "get"), f"{source}: daemonsets get")
+            self.assertTrue(allows("apps", "controllerrevisions", "get"), f"{source}: revisions get")
+            self.assertTrue(allows("apps", "controllerrevisions", "list"), f"{source}: revisions list")
+
+        root = IMAGES.parents[1]
+        for chart in ("kube-ovn", "kube-ovn-v2"):
+            rendered = subprocess.check_output([
+                "helm", "template", "rbac-test", str(root / "charts" / chart),
+            ], text=True, stderr=subprocess.DEVNULL)
+            assert_rbac(list(yaml.safe_load_all(rendered)), chart)
+
+        installer = (IMAGES / "install.sh").read_text()
+        marker = "cat <<EOF > ovn-ovs-sa.yaml\n"
+        role_yaml = installer.split(marker, 1)[1].split("\nEOF\n", 1)[0]
+        assert_rbac(list(yaml.safe_load_all(role_yaml)), "installer")
 
     def test_cleanup_failure_recovers_suspended_pods(self):
         bin_dir = self.root / "cleanup-rollback"
@@ -935,7 +1053,7 @@ exit 0
                                 capture_output=True, text=True, timeout=20)
         self.assertNotEqual(0, result.returncode)
         calls = events.read_text().splitlines()
-        self.assertIn("delete pod -n kube-system split --wait=false", calls)
+        self.assertIn("delete pod -n kube-system split --ignore-not-found --wait=false", calls)
         self.assertIn("barrier rollback was incomplete", result.stderr)
 
 

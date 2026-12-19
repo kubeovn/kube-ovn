@@ -94,8 +94,14 @@ done
 
 cleanup_tmp=$(mktemp -d)
 barrier_file="$cleanup_tmp/marked-pods"
+rollback_failed_file="$cleanup_tmp/rollback-failed-pods"
 barrier_active=true
 : > "$barrier_file"
+: > "$rollback_failed_file"
+
+record_rollback_failure() {
+  grep -Fxq "$1" "$rollback_failed_file" || printf '%s\n' "$1" >> "$rollback_failed_file"
+}
 
 unmark_ovs_pods() {
   unmark_failed=false
@@ -103,6 +109,7 @@ unmark_ovs_pods() {
     if ! pod_name=$(kubectl -n kube-system get pod "$pod" --ignore-not-found -o name 2>/dev/null); then
       echo "failed to inspect marked Pod $pod for rollback" >&2
       unmark_failed=true
+      record_rollback_failure "$pod"
       continue
     fi
     if [ -z "$pod_name" ]; then
@@ -111,12 +118,14 @@ unmark_ovs_pods() {
     containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || {
       echo "failed to inspect containers in marked Pod $pod" >&2
       unmark_failed=true
+      record_rollback_failure "$pod"
       continue
     }
     if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
       if ! kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling; then
         echo "failed to remove uninstall marker from Pod $pod" >&2
         unmark_failed=true
+        record_rollback_failure "$pod"
       fi
     fi
   done
@@ -126,10 +135,12 @@ unmark_ovs_pods() {
 recover_cleanup_barrier() {
   [ -s "$barrier_file" ] || return 0
   echo "cleanup failed; removing the OVS uninstall barrier" >&2
+  : > "$rollback_failed_file"
   if ! unmark_ovs_pods $(cat "$barrier_file"); then
-    echo "barrier rollback was incomplete; deleting marked Pods to restore recovery" >&2
-    for pod in $(cat "$barrier_file"); do
-      kubectl delete pod -n kube-system "$pod" --wait=false || echo "failed to delete suspended Pod $pod" >&2
+    echo "barrier rollback was incomplete; deleting only Pods whose marker could not be removed" >&2
+    for pod in $(cat "$rollback_failed_file"); do
+      kubectl delete pod -n kube-system "$pod" --ignore-not-found --wait=false ||
+        echo "failed to delete suspended Pod $pod" >&2
     done
   fi
 }
@@ -151,11 +162,13 @@ mark_ovs_pods() {
       return 1
     fi
     if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
+      # Record before the remote command. A lost response does not prove that
+      # the marker was not written, so rollback must include this Pod.
+      grep -Fxq "$pod" "$barrier_file" || printf '%s\n' "$pod" >> "$barrier_file"
       if ! kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling; then
         echo "failed to establish the uninstall barrier in Pod $pod" >&2
         return 1
       fi
-      grep -Fxq "$pod" "$barrier_file" || printf '%s\n' "$pod" >> "$barrier_file"
     fi
   done
 }
@@ -188,9 +201,12 @@ if ! ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?
 fi
 mark_ovs_pods $ovs_pods
 
-: > "$cleanup_tmp/cleaned-nodes"
+: > "$cleanup_tmp/nodes"
 for pod in $ovs_pods; do
   node=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{.spec.nodeName}') || exit 1
+  if ! grep -Fxq "$node" "$cleanup_tmp/nodes"; then
+    printf '%s\n' "$node" >> "$cleanup_tmp/nodes"
+  fi
   if [ -f "$cleanup_tmp/pods-$node" ]; then
     printf '%s\n' "$pod" >> "$cleanup_tmp/pods-$node"
   else
@@ -202,11 +218,7 @@ for pod in $ovs_pods; do
   fi
 done
 
-for pod in $ovs_pods; do
-  node=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{.spec.nodeName}') || exit 1
-  if grep -Fxq "$node" "$cleanup_tmp/cleaned-nodes"; then
-    continue
-  fi
+for node in $(cat "$cleanup_tmp/nodes"); do
   if [ -f "$cleanup_tmp/split-$node" ]; then
     cleanup_pod=$(cat "$cleanup_tmp/split-$node")
   else
@@ -225,7 +237,6 @@ for pod in $ovs_pods; do
     kubectl exec -n kube-system "$cleanup_pod" -- bash /kube-ovn/uninstall.sh
   fi
   kubectl delete pod -n kube-system "$cleanup_pod" --wait=false
-  printf '%s\n' "$node" >> "$cleanup_tmp/cleaned-nodes"
 done
 
 kubectl delete pod -n kube-system -l app=ovs --wait=false

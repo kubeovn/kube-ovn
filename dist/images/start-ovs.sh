@@ -2,6 +2,10 @@
 set -euo pipefail
 
 component=${1:-}
+if [[ -z "$component" ]]; then
+  script_dir=$(cd "$(dirname "$0")" && pwd)
+  exec bash "$script_dir/start-ovs-legacy.sh" "$@"
+fi
 startup_dir=/run/kube-ovn-ovs-startup
 ovs_ctl=/usr/share/openvswitch/scripts/ovs-ctl
 ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
