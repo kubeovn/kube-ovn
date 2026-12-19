@@ -58,13 +58,13 @@ func (c *Client) targets(ctx context.Context, selector, node, container string, 
 	return result, nil
 }
 
-func (c *Client) uniqueTarget(ctx context.Context, selector, node, container string, fallback ...string) (Target, error) {
+func (c *Client) waitForUniqueTarget(ctx context.Context, description string, find func(context.Context) ([]Target, error)) (Target, error) {
 	var result Target
 	var candidates []Target
 	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, c.DiscoveryTimeout, true,
 		func(ctx context.Context) (bool, error) {
 			var err error
-			candidates, err = c.targets(ctx, selector, node, container, true, fallback...)
+			candidates, err = find(ctx)
 			if err != nil {
 				return false, err
 			}
@@ -75,37 +75,27 @@ func (c *Client) uniqueTarget(ctx context.Context, selector, node, container str
 			return true, nil
 		})
 	if err != nil {
-		return Target{}, fmt.Errorf("resolve %s on node %q: expected one ready container %q, found %d: %w", selector, node, container, len(candidates), err)
+		return Target{}, fmt.Errorf("%s: found %d: %w", description, len(candidates), err)
 	}
 	return result, nil
 }
 
+func (c *Client) uniqueTarget(ctx context.Context, selector, node, container string) (Target, error) {
+	description := fmt.Sprintf("resolve %s on node %q: expected one ready container %q", selector, node, container)
+	return c.waitForUniqueTarget(ctx, description, func(ctx context.Context) ([]Target, error) {
+		return c.targets(ctx, selector, node, container, true)
+	})
+}
+
 func (c *Client) uniqueNodeTarget(ctx context.Context, selector, node, preferred, fallback string) (Target, error) {
-	var result Target
-	var candidates []Target
-	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, c.DiscoveryTimeout, true,
-		func(ctx context.Context) (bool, error) {
-			var err error
-			candidates, err = c.targets(ctx, selector, node, preferred, true)
-			if err != nil {
-				return false, err
-			}
-			if len(candidates) == 0 {
-				candidates, err = c.targets(ctx, selector, node, fallback, true)
-				if err != nil {
-					return false, err
-				}
-			}
-			if len(candidates) != 1 {
-				return false, nil
-			}
-			result = candidates[0]
-			return true, nil
-		})
-	if err != nil {
-		return Target{}, fmt.Errorf("resolve %s on node %q: expected one ready %q container (legacy %q fallback), found %d: %w", selector, node, preferred, fallback, len(candidates), err)
-	}
-	return result, nil
+	description := fmt.Sprintf("resolve %s on node %q: expected one ready %q container (legacy %q fallback)", selector, node, preferred, fallback)
+	return c.waitForUniqueTarget(ctx, description, func(ctx context.Context) ([]Target, error) {
+		candidates, err := c.targets(ctx, selector, node, preferred, true)
+		if err != nil || len(candidates) != 0 {
+			return candidates, err
+		}
+		return c.targets(ctx, selector, node, fallback, true)
+	})
 }
 
 func (c *Client) leaderPod(ctx context.Context, role string) (Target, error) {

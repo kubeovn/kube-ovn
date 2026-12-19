@@ -36,9 +36,24 @@ function recover_stale_sb_connection {
   fi
 }
 
+function daemon_owned_by_self {
+  local component=$1 pid_file pid
+  case "$component" in
+    ovsdb-server) pid_file=/var/run/openvswitch/ovsdb-server.pid ;;
+    ovs-vswitchd) pid_file=/var/run/openvswitch/ovs-vswitchd.pid ;;
+    ovn-controller) pid_file=/var/run/ovn/ovn-controller.pid ;;
+    *) return 1 ;;
+  esac
+  pid=$(cat "$pid_file" 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup
+}
+
 if [[ $# -gt 0 ]]; then
   if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
     exit 0
+  fi
+  if [[ -e "/run/kube-ovn-ovs-startup/$1.current-owner" ]] && ! daemon_owned_by_self "$1"; then
+    exit 1
   fi
   test -f "/run/kube-ovn-ovs-startup/$1"
   case "$1" in

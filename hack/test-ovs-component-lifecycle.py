@@ -30,7 +30,11 @@ class OVSComponentLifecycleTest(unittest.TestCase):
         (self.config / "conf.db").touch()
         self.events.touch()
         self.watcher_log.touch()
+        self._write_stubs()
+        self._render_entrypoints()
+        self._set_env()
 
+    def _write_stubs(self):
         for name in ("iptables",):
             (self.bin / name).symlink_to(shutil.which("true"))
         self.stub("ovsdb-client", 'test -f "$RUNTIME/ovsdb-server.pid"')
@@ -94,6 +98,8 @@ echo $$ >> "$WATCHER_LOG"
 exec sleep 60
 ''')
         self.tls_watcher.chmod(0o755)
+
+    def _render_entrypoints(self):
         self.script = self.root / "start-ovs.sh"
         self.probe = self.root / "ovs-healthcheck.sh"
         for script in (self.script, self.probe):
@@ -113,15 +119,17 @@ exec sleep 60
                 source = source.replace(original, replacement)
             if script == self.script:
                 source = source.replace("set -euo pipefail", "set -euo pipefail\nif [[ -z \"${TEST_PROCESS_PID:-}\" ]]; then export TEST_PROCESS_PID=$BASHPID; fi", 1)
-                source = source.replace(
-                    '  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup',
-                    '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
-                    '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]]\n'
-                    '  else\n'
-                    '    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup\n'
-                    '  fi',
-                )
+            source = source.replace(
+                '  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup',
+                '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
+                '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]]\n'
+                '  else\n'
+                '    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup\n'
+                '  fi',
+            )
             script.write_text(source)
+
+    def _set_env(self):
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", EVENTS=str(self.events),
                         RUNTIME=str(self.run), HW_OFFLOAD="false", ENABLE_SSL="false",
                         ENABLE_OVN_IPSEC="false", POD_NAME="ovs-ovn-pod", POD_NAMESPACE="kube-system",
@@ -337,10 +345,57 @@ echo "$*" >> "$CTL_EVENTS"
                 time.sleep(0.05)
             self.assertEqual("new-pod", owner_file.read_text().strip())
             self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
+            probe_env = dict(self.env, POD_NAME="old-pod", TEST_OWNER_FILE=str(owner_file))
+            old_probe = self.root / "old-probe.sh"
+            old_probe.write_text(self.probe.read_text().replace(str(self.startup), str(old_startup)))
+            standby = subprocess.run(["bash", old_probe, "ovs-vswitchd", "readiness"], env=probe_env,
+                                     capture_output=True, text=True, timeout=10)
+            self.assertEqual(0, standby.returncode, standby.stderr)
         finally:
             self.terminate(old)
         self.assertIsNone(db.poll())
         self.assertIsNone(new.poll())
+
+    def test_current_owner_readiness_requires_owned_daemon(self):
+        owner_file = self.run / "ovsdb-server.owner"
+        db = self.start("ovsdb-server", env={
+            "POD_NAME": "replacement", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
+        })
+        self.wait_ready("ovsdb-server")
+        self.assertTrue((self.startup / "ovsdb-server.current-owner").exists())
+        owner_file.write_text("foreign-pod\n")
+        probe_env = dict(self.env, POD_NAME="replacement", TEST_OWNER_FILE=str(owner_file))
+        result = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=probe_env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(0, result.returncode, "the current owner must not accept a foreign daemon")
+        self.assertIsNone(db.poll())
+
+    def test_orphaned_revision_keeps_healthy_standby_running(self):
+        owner_file = self.run / "ovsdb-server.owner"
+        owner_file.write_text("replacement-pod\n")
+        (self.run / "ovsdb-server.pid").write_text("42\n")
+        self.stub("kubectl", '''
+case "$*" in
+  *generateName*) echo ovs-ovn- ;;
+  *controller-revision-hash*) echo oldhash ;;
+  *"--ignore-not-found"*) echo 5 ;;
+  *"--no-headers"*) echo "ovs-ovn-newhash <none> 5" ;;
+  *) exit 1 ;;
+esac
+''')
+        standby = self.start("ovsdb-server", env={
+            "POD_NAME": "standby-pod", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
+        })
+        deadline = time.monotonic() + 10
+        while not (self.startup / "ovsdb-server").exists():
+            if time.monotonic() >= deadline:
+                self.fail("standby did not adopt the existing daemon")
+            time.sleep(0.05)
+        self.assertIsNone(standby.poll())
+        probe_env = dict(self.env, POD_NAME="standby-pod", TEST_OWNER_FILE=str(owner_file))
+        result = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=probe_env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_watchdog_failure_restarts_the_container(self):
         db = self.start("ovsdb-server")
@@ -576,6 +631,7 @@ esac
 printf '%s\\n' "$*" >> "$EVENTS"
 case "$*" in
   *"--field-selector=status.phase!=Running"*) echo pod/pending-pod ;;
+  *".spec.nodeName"*) echo worker ;;
   *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo ovs-pod ;;
   *"get pod ovs-pod -o jsonpath="*) printf '%s' "$CONTAINERS" ;;
 esac
@@ -603,8 +659,12 @@ esac
                 self.assertNotIn("ovs-ovn-dpdk", orphan[0])
                 if expected:
                     self.assertLess(
-                        calls.index("delete pod/pending-pod --wait=true"),
                         calls.index("-c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling"),
+                        calls.index("--cascade=orphan"),
+                    )
+                    self.assertLess(
+                        calls.index("delete -n kube-system pod/pending-pod --wait=true"),
+                        calls.index("-c ovs-vswitchd -- bash /kube-ovn/uninstall.sh"),
                     )
 
     def test_cleanup_aborts_when_ovs_discovery_fails(self):
@@ -627,6 +687,32 @@ exit 0
         result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(0, result.returncode)
         self.assertNotIn("uninstall.sh", events.read_text())
+
+    def test_cleanup_runs_mixed_node_cleanup_through_split_container_once(self):
+        bin_dir = self.root / "cleanup-mixed"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-mixed-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *".spec.nodeName"*) echo worker ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo "legacy split" ;;
+  *"get pod legacy -o jsonpath="*) echo openvswitch ;;
+  *"get pod split -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, check=True, capture_output=True, text=True, timeout=20)
+        calls = events.read_text().splitlines()
+        uninstalls = [line for line in calls if "uninstall.sh" in line]
+        self.assertEqual(1, len(uninstalls), calls)
+        self.assertIn("split -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh", uninstalls[0])
 
 
 if __name__ == "__main__":

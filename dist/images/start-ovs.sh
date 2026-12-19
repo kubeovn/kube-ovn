@@ -40,6 +40,14 @@ function owns_daemon {
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup
 }
 
+function refresh_owner_marker {
+  if owns_daemon; then
+    touch "$startup_dir/$component.current-owner"
+  else
+    rm -f "$startup_dir/$component.current-owner"
+  fi
+}
+
 function latest_revision {
   local gen_name hash revision latest
   local command=(kubectl --request-timeout=5s -n "$POD_NAMESPACE")
@@ -48,8 +56,11 @@ function latest_revision {
   revision=$("${command[@]}" get controllerrevision "${gen_name}${hash}" --ignore-not-found -o jsonpath='{.revision}') || return 2
   latest=$("${command[@]}" get controllerrevision --no-headers |
     awk -v ds="daemonset.apps/${gen_name%-}" '$2 == ds {print $3}' | sort -nr | head -n1) || return 2
-  if [[ -z "$revision" || -z "$latest" ]]; then
+  if [[ -z "$revision" ]]; then
     return 2
+  fi
+  if [[ -z "$latest" ]]; then
+    return 1
   fi
   if [[ "$latest" == "$revision" ]]; then
     return 0
@@ -61,6 +72,7 @@ function quit {
   local status=$?
   trap '' TERM INT
   rm -f "$startup_dir/$component"
+  rm -f "$startup_dir/$component.current-owner"
   if [[ -n "${log_follower:-}" ]]; then
     kill "$log_follower" 2>/dev/null || true
   fi
@@ -223,23 +235,23 @@ function start_ovsdb {
 
 function handle_underlay_bridges() {
   local bridges br
-  bridges=$(ovs-vsctl --no-heading --columns=name find bridge external-ids:vendor=kube-ovn)
+  bridges=$(timeout 5 ovs-vsctl --timeout=5 --no-heading --columns=name find bridge external-ids:vendor=kube-ovn)
   while IFS= read -r br; do
     [[ -n "$br" ]] || continue
     if ! ip link show "$br" >/dev/null; then
       # the bridge does not exist, leave it to be handled by kube-ovn-cni
       echo "deleting ovs bridge $br"
-      ovs-vsctl --no-wait del-br "$br"
+      timeout 5 ovs-vsctl --timeout=5 --no-wait del-br "$br"
     fi
   done <<< "$bridges"
 
-  bridges=$(ovs-vsctl --no-heading --columns=name find bridge external-ids:vendor=kube-ovn external-ids:exchange-link-name=true)
+  bridges=$(timeout 5 ovs-vsctl --timeout=5 --no-heading --columns=name find bridge external-ids:vendor=kube-ovn external-ids:exchange-link-name=true)
   while IFS= read -r br; do
     [[ -n "$br" ]] || continue
     if [[ -z $(ip link show "$br" type openvswitch 2>/dev/null || true) ]]; then
       # the bridge does not exist, leave it to be handled by kube-ovn-cni
       echo "deleting ovs bridge $br"
-      ovs-vsctl --no-wait del-br "$br"
+      timeout 5 ovs-vsctl --timeout=5 --no-wait del-br "$br"
     fi
   done <<< "$bridges"
 }
@@ -250,7 +262,7 @@ function restoreProviderBridgeDefaultFlow() {
     if [[ -e "$startup_dir/uninstalling" ]]; then
       return 0
     fi
-    if mappings=$(ovs-vsctl --if-exists get open . external-ids:ovn-bridge-mappings); then
+    if mappings=$(timeout 5 ovs-vsctl --timeout=5 --if-exists get open . external-ids:ovn-bridge-mappings); then
       break
     fi
     if [ "$i" -eq 10 ]; then
@@ -271,7 +283,7 @@ function restoreProviderBridgeDefaultFlow() {
     if [[ -e "$startup_dir/uninstalling" ]]; then
       return 0
     fi
-    if ovs-vsctl br-exists "$br"; then
+    if timeout 5 ovs-vsctl --timeout=5 br-exists "$br"; then
       :
     else
       rc=$?
@@ -301,7 +313,7 @@ function restoreProviderBridgeDefaultFlow() {
       if [[ -e "$startup_dir/uninstalling" ]]; then
         return 0
       fi
-      if flows=$(ovs-ofctl dump-flows "$br" table=0); then
+      if flows=$(timeout 5 ovs-ofctl dump-flows "$br" table=0); then
         if grep -qE 'priority=0,? actions=NORMAL$' <<< "$flows"; then
           restored=true
           break
@@ -310,7 +322,7 @@ function restoreProviderBridgeDefaultFlow() {
           break
         fi
         echo "restoring default flow on provider bridge $br"
-        ovs-ofctl add-flow "$br" "priority=0,actions=NORMAL" || true
+        timeout 5 ovs-ofctl add-flow "$br" "priority=0,actions=NORMAL" || true
       else
         echo "failed to dump flows of bridge $br, retrying"
       fi
@@ -323,15 +335,15 @@ function restoreProviderBridgeDefaultFlow() {
   done
 }
 
-function start_vswitchd {
+function prepare_vswitchd {
   local HW_OFFLOAD=${HW_OFFLOAD:-false}
 
   # Limit the number of threads on hosts with many cores to reduce RSS.
   # https://bugzilla.redhat.com/show_bug.cgi?id=1571379
   if [[ $(nproc) -gt 12 ]]; then
-    ovs-vsctl --no-wait set Open_vSwitch . other_config:n-revalidator-threads=4 other_config:n-handler-threads=10
+    timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . other_config:n-revalidator-threads=4 other_config:n-handler-threads=10
   fi
-  ovs-vsctl --no-wait set Open_vSwitch . other_config:hw-offload="$HW_OFFLOAD"
+  timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . other_config:hw-offload="$HW_OFFLOAD"
 
   # Select the iptables binaries before opening the Geneve port.
   iptables -V
@@ -339,7 +351,10 @@ function start_vswitchd {
 
   # Persisted marked intent also gates a restart when an old deployment has
   # removed the sidecar. Only the coordinated cleanup may remove that intent.
-  ovs-vsctl --no-wait set Open_vSwitch . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
+  timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
+}
+
+function start_vswitchd {
   local ipsec_status=0
   verify_ipsec_protection || ipsec_status=$?
   if ((ipsec_status != 0)); then
@@ -383,7 +398,7 @@ function start_ovn_controller {
   if [[ -z "$remote" ]]; then
     remote=$(gen_conn_str "${KUBE_OVN_SB_PORT:-6642}")
   fi
-  ovs-vsctl --timeout=30 set Open_vSwitch . \
+  timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \
     external-ids:ovn-remote="$remote" \
     external-ids:ovn-remote-probe-interval="$OVN_REMOTE_PROBE_INTERVAL" \
     external-ids:ovn-openflow-probe-interval="$OVN_REMOTE_OPENFLOW_INTERVAL" \
@@ -438,9 +453,21 @@ function restart_component {
   esac
 }
 
+function prepare_component {
+  case "$component" in
+    ovs-vswitchd) prepare_vswitchd ;;
+  esac
+}
+
 function start_locked_component {
   while true; do
-    local pre_status=0 command_status=0
+    local prepare_status=0 pre_status=0 command_status=0
+    if [[ "$component" == ovs-vswitchd ]]; then
+      flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __prepare_component || prepare_status=$?
+      if ((prepare_status != 0)); then
+        return "$prepare_status"
+      fi
+    fi
     wait_for_preconditions || pre_status=$?
     if ((pre_status != 0)); then
       return "$pre_status"
@@ -471,6 +498,18 @@ function component_needs_restart {
 # Initial startup and the monitor invoke this mode through flock. Rechecking
 # under that lock prevents a superseded Pod from overwriting shared
 # configuration or taking a daemon back after a replacement restored it.
+if [[ "${2:-}" == "__prepare_component" ]]; then
+  status=0
+  component_needs_restart || status=$?
+  if ((status == 0)); then
+    KUBE_OVN_DAEMON_LOCK_HELD=true prepare_component
+  elif ((status == 2)); then
+    echo "failed to determine the current revision for $component" >&2
+    exit 2
+  fi
+  exit 0
+fi
+
 if [[ "${2:-}" == "__monitor_restart" ]]; then
   status=0
   component_needs_restart || status=$?
@@ -496,6 +535,9 @@ fi
 trap quit EXIT
 trap 'exit 0' TERM INT
 touch "$startup_dir/$component"
+if ((start_status == 0)); then
+  refresh_owner_marker
+fi
 ensure_tls_watcher
 tail --follow=name --retry "$log_dir/$component.log" &
 log_follower=$!
@@ -522,6 +564,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
     if ! component_healthy; then
       needs_restart=true
     elif owns_daemon; then
+      touch "$startup_dir/$component.current-owner"
       ownership_check_attempt=0
     else
       ((ownership_check_attempt += 1)) || true
@@ -531,6 +574,8 @@ while kill -0 "$log_follower" 2>/dev/null; do
         latest_revision || latest_status=$?
         if ((latest_status == 0 || latest_status == 2)); then
           needs_restart=true
+        elif ((latest_status == 1)); then
+          rm -f "$startup_dir/$component.current-owner"
         fi
       fi
     fi
@@ -547,6 +592,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
         exit 1
       fi
       touch "$startup_dir/$component"
+      refresh_owner_marker
     fi
   else
     kill "$monitor_sleep" 2>/dev/null || true

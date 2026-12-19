@@ -92,38 +92,79 @@ while :; do
   sleep 1
 done
 
-# Stop the DaemonSet controller from creating replacements while the existing
-# Pods in this stable set are being marked and uninstalled.
-kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan
+cleanup_tmp=$(mktemp -d)
+trap 'rm -rf "$cleanup_tmp"' EXIT
+
+mark_ovs_pods() {
+  for pod in "$@"; do
+    containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || return 1
+    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
+      kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling || return 1
+    fi
+  done
+}
+
+unmark_ovs_pods() {
+  for pod in "$@"; do
+    containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}' 2>/dev/null) || continue
+    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
+      kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+if ! current_ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); then
+  echo "failed to discover running ovs-ovn pods for cleanup" >&2
+  exit 1
+fi
+if ! mark_ovs_pods $current_ovs_pods; then
+  echo "failed to establish the uninstall barrier for running ovs-ovn pods" >&2
+  unmark_ovs_pods $current_ovs_pods
+  exit 1
+fi
+
+# Stop the DaemonSet controller from creating replacements after the current
+# split components have acknowledged shutdown.
+if ! kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan; then
+  unmark_ovs_pods $current_ovs_pods
+  exit 1
+fi
+
 if ! nonrunning_ovs_pods=$(kubectl get pod -n kube-system -l app=ovs --field-selector=status.phase!=Running -o name); then
   echo "failed to discover non-running ovs-ovn pods for cleanup" >&2
   exit 1
 fi
 if [ -n "$nonrunning_ovs_pods" ]; then
-  kubectl delete $nonrunning_ovs_pods --wait=true
+  kubectl delete -n kube-system $nonrunning_ovs_pods --wait=true
 fi
 if ! ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); then
-  echo "failed to discover ovs-ovn pods for cleanup" >&2
+  echo "failed to rediscover running ovs-ovn pods for cleanup" >&2
   exit 1
 fi
+mark_ovs_pods $ovs_pods
 
+: > "$cleanup_tmp/cleaned-nodes"
 for pod in $ovs_pods; do
-  containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
+  node=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{.spec.nodeName}') || exit 1
+  containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || exit 1
   if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-    kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling
+    printf '%s\n' "$pod" > "$cleanup_tmp/split-$node"
   fi
 done
 
 for pod in $ovs_pods; do
-  containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
-  if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-    kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
+  node=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{.spec.nodeName}') || exit 1
+  if grep -Fxq "$node" "$cleanup_tmp/cleaned-nodes"; then
+    continue
+  fi
+  if [ -f "$cleanup_tmp/split-$node" ]; then
+    cleanup_pod=$(cat "$cleanup_tmp/split-$node")
+    kubectl exec -n kube-system "$cleanup_pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
+    kubectl exec -n kube-system "$cleanup_pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
   else
     kubectl exec -n kube-system "$pod" -- bash /kube-ovn/uninstall.sh
   fi
-  if printf '%s\n' "$containers" | grep -Fxq ovsdb-server; then
-    kubectl exec -n kube-system "$pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
-  fi
+  printf '%s\n' "$node" >> "$cleanup_tmp/cleaned-nodes"
 done
 
 kubectl delete pod -n kube-system -l app=ovs --wait=false
