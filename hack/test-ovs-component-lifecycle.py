@@ -75,13 +75,15 @@ esac
         self.stub("grace_stop_ovn_controller", 'echo "stop ovn-controller" >> "$EVENTS"')
         self.stub("kubectl", '''
 case "$*" in
+  *"get pod -l app=ovs"*) echo "candidate-pod|oldhash|Running||False" ;;
   *generateName*) echo ovs-ovn- ;;
   *controller-revision-hash*) echo oldhash ;;
-  *"--ignore-not-found"*) echo "${CURRENT_REVISION:-4}" ;;
-  *"--no-headers"*)
+  *"get daemonset ovs-ovn"*) echo ds-uid ;;
+  *"--ignore-not-found"*) echo "${CURRENT_REVISION:-4}|ds-uid" ;;
+  *"get controllerrevision -o jsonpath="*)
     latest=${LATEST_REVISION:-4}
     [[ -z "${LATEST_REVISION_FILE:-}" ]] || latest=$(cat "$LATEST_REVISION_FILE")
-    echo "ovs-ovn-newhash daemonset.apps/ovs-ovn $latest"
+    echo "ovs-ovn-newhash|ds-uid|$latest"
     ;;
   *) exit 1 ;;
 esac
@@ -226,6 +228,7 @@ esac
 
     def test_superseded_prepare_mode_skips_configuration(self):
         self.stub("ovs-vsctl", 'echo configure-switch >> "$EVENTS"')
+        (self.run / "ovs-vswitchd.pid").touch()
         result = subprocess.run([
             "flock", "--close", "--timeout", "20", str(self.run / "ovs-vswitchd.kube-ovn.lock"),
             "bash", str(self.script), "ovs-vswitchd", "__prepare_component",
@@ -233,6 +236,60 @@ esac
             capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertNotIn("configure-switch", self.events.read_text().splitlines())
+
+    def test_cold_start_continues_when_revision_api_is_unavailable(self):
+        (self.bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 1\n")
+        (self.bin / "kubectl").chmod(0o755)
+        db = self.start("ovsdb-server")
+        self.wait_ready("ovsdb-server")
+        self.assertEqual(["ovsdb-server"], self.events.read_text().splitlines())
+        self.assertIsNone(db.poll())
+
+    def test_superseded_pod_recovers_when_no_successor_is_running(self):
+        self.stub("kubectl", '''
+case "$*" in
+  *generateName*) echo ovs-ovn- ;;
+  *controller-revision-hash*) echo oldhash ;;
+  *"get daemonset ovs-ovn"*) echo ds-uid ;;
+  *"--ignore-not-found"*) echo "4|ds-uid" ;;
+  *"get controllerrevision -o jsonpath="*) echo "ovs-ovn-newhash|ds-uid|5" ;;
+  *".spec.nodeName"*) echo worker ;;
+  *) exit 1 ;;
+esac
+''')
+        db = self.start("ovsdb-server", revision=4, env={
+            "POD_NAME": "candidate-pod", "CURRENT_REVISION": "4", "LATEST_REVISION": "5",
+        })
+        self.wait_ready("ovsdb-server")
+        self.assertIn("ovsdb-server", self.events.read_text().splitlines())
+        self.assertIsNone(db.poll())
+
+    def test_superseded_pod_defers_to_ready_successor(self):
+        self.stub("kubectl", '''
+case "$*" in
+  *"get pod -l app=ovs"*)
+    echo "candidate-pod|oldhash|Running||False"
+    echo "successor-pod|newhash|Running||True"
+    ;;
+  *generateName*) echo ovs-ovn- ;;
+  *controller-revision-hash*) echo oldhash ;;
+  *"get daemonset ovs-ovn"*) echo ds-uid ;;
+  *"--ignore-not-found"*) echo "4|ds-uid" ;;
+  *"get controllerrevision -o jsonpath="*) echo "ovs-ovn-newhash|ds-uid|5" ;;
+  *".spec.nodeName"*) echo worker ;;
+  *) exit 1 ;;
+esac
+''')
+        candidate = self.start("ovsdb-server", revision=4, env={
+            "POD_NAME": "candidate-pod", "CURRENT_REVISION": "4", "LATEST_REVISION": "5",
+        })
+        deadline = time.monotonic() + 10
+        while not (self.startup / "ovsdb-server").exists():
+            if time.monotonic() >= deadline:
+                self.fail("candidate did not finish ownership decision")
+            time.sleep(0.05)
+        self.assertNotIn("ovsdb-server", self.events.read_text().splitlines())
+        self.assertIsNone(candidate.poll())
 
     def test_watchdog_restarts_a_component_lost_during_takeover(self):
         db = self.start("ovsdb-server")
@@ -280,6 +337,52 @@ esac
         self.assertEqual(1, len(self.watcher_log.read_text().splitlines()))
         self.assertIsNone(db.poll())
         self.assertIsNone(switch.poll())
+        self.assertIsNone(controller.poll())
+
+    def test_tls_change_during_controller_start_is_reloaded(self):
+        tls_dir = self.root / "live-tls"
+        tls_dir.mkdir()
+        for name in ("cacert", "cert", "key"):
+            (tls_dir / name).write_text("old")
+        hash_file = self.root / "live-tls-hash"
+        reload_script = self.root / "live-tls-reload.sh"
+        source = (IMAGES / "kube-ovn-tls-reload.sh").read_text()
+        for old, new in {
+            "/kube-ovn/ovn-db-ssl-options.sh": str(IMAGES / "ovn-db-ssl-options.sh"),
+            "/var/run/ovn": str(self.run),
+            "/run/kube-ovn-ovs-startup": str(self.startup),
+            "/usr/share/ovn/scripts/ovn-ctl": str(self.bin / "ovn-ctl"),
+        }.items():
+            source = source.replace(old, new)
+        reload_script.write_text(source)
+        start_script = self.root / "live-start-ovs.sh"
+        start_script.write_text(self.script.read_text().replace(str(self.tls_watcher), str(reload_script)))
+        hold_file = self.root / "hold-controller-restart"
+        hold_file.touch()
+        self.stub("ovn-ctl", '''
+case "${*: -1}" in
+  restart_controller)
+    echo "started-$(cat "$TLS_DIR/cert")" >> "$EVENTS"
+    echo "$TEST_PROCESS_PID" > "$RUNTIME/ovn-controller.pid"
+    if [[ -e "$HOLD_FILE" ]]; then
+      rm -f "$HOLD_FILE"
+      sleep 1
+    fi
+    ;;
+  status_controller) test -f "$RUNTIME/ovn-controller.pid" ;;
+esac
+''')
+        (self.startup / "ovs-vswitchd").touch()
+        (self.run / "ovs-vswitchd.pid").touch()
+        controller = self.processes.enter_context(subprocess.Popen([
+            "bash", str(start_script), "ovn-controller",
+        ], env=dict(self.env, ENABLE_SSL="true", TLS_DIR=str(tls_dir), TLS_HASH_FILE=str(hash_file),
+                    TLS_LOCK_FILE=str(self.root / "live-tls-lock"), TLS_RELOAD_INTERVAL="0.1",
+                    HOLD_FILE=str(hold_file)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        self.processes.callback(self.stop, controller)
+        self.wait_for_events("started-old")
+        (tls_dir / "cert").write_text("new")
+        self.wait_for_events("started-new")
         self.assertIsNone(controller.poll())
 
     def test_tls_reload_does_not_restart_during_uninstall(self):
@@ -412,8 +515,9 @@ echo "$*" >> "$CTL_EVENTS"
 case "$*" in
   *generateName*) echo ovs-ovn- ;;
   *controller-revision-hash*) echo oldhash ;;
-  *"--ignore-not-found"*) echo 5 ;;
-  *"--no-headers"*) echo "ovs-ovn-newhash <none> 5" ;;
+  *"get daemonset ovs-ovn"*) : ;;
+  *"--ignore-not-found"*) echo "5|old-owner" ;;
+  *"get controllerrevision -o jsonpath="*) echo "ovs-ovn-newhash|new-owner|5" ;;
   *) exit 1 ;;
 esac
 ''')
@@ -430,6 +534,34 @@ esac
         result = subprocess.run(["bash", self.probe, "ovsdb-server", "readiness"], env=probe_env,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_recreated_daemonset_revision_does_not_claim_orphan(self):
+        owner_file = self.run / "ovsdb-server.owner"
+        owner_file.write_text("live-pod\n")
+        (self.run / "ovsdb-server.pid").write_text("42\n")
+        self.stub("kubectl", '''
+case "$*" in
+  *generateName*) echo ovs-ovn- ;;
+  *controller-revision-hash*) echo oldhash ;;
+  *"get daemonset ovs-ovn"*) echo new-owner ;;
+  *"--ignore-not-found"*) echo "1|old-owner" ;;
+  *"get controllerrevision -o jsonpath="*)
+    echo "ovs-ovn-oldhash|old-owner|1"
+    echo "ovs-ovn-newhash|new-owner|1"
+    ;;
+  *) exit 1 ;;
+esac
+''')
+        standby = self.start("ovsdb-server", revision=1, env={
+            "POD_NAME": "orphan-pod", "CURRENT_REVISION": "1", "TEST_OWNER_FILE": str(owner_file),
+        })
+        deadline = time.monotonic() + 10
+        while not (self.startup / "ovsdb-server").exists():
+            if time.monotonic() >= deadline:
+                self.fail("standby did not skip recreated DaemonSet")
+            time.sleep(0.05)
+        self.assertEqual("live-pod", owner_file.read_text().strip())
+        self.assertNotIn("ovsdb-server", self.events.read_text().splitlines())
 
     def test_watchdog_failure_restarts_the_container(self):
         db = self.start("ovsdb-server")
@@ -547,6 +679,30 @@ exit 1
                                 capture_output=True, text=True, timeout=10)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("failed", self.events.read_text().splitlines())
+
+    def test_standby_reclaims_after_revision_rolls_back(self):
+        owner_file = self.run / "ovsdb-server.owner"
+        latest_file = self.root / "rollback-latest"
+        latest_file.write_text("4\n")
+        db = self.start("ovsdb-server", revision=4, env={
+            "POD_NAME": "returning-pod", "CURRENT_REVISION": "4", "LATEST_REVISION_FILE": str(latest_file),
+            "TEST_OWNER_FILE": str(owner_file),
+        })
+        self.wait_ready("ovsdb-server")
+        latest_file.write_text("5\n")
+        owner_file.write_text("new-owner\n")
+        deadline = time.monotonic() + 10
+        while (self.startup / "ovsdb-server.current-owner").exists():
+            if time.monotonic() >= deadline:
+                self.fail("standby did not relinquish the current-owner requirement")
+            time.sleep(0.05)
+        latest_file.write_text("4\n")
+        deadline = time.monotonic() + 10
+        while owner_file.read_text().strip() != "returning-pod":
+            if time.monotonic() >= deadline:
+                self.fail("standby did not reclaim the daemon after rollback")
+            time.sleep(0.05)
+        self.assertIsNone(db.poll())
 
     def test_ipsec_wait_does_not_hold_lock_and_uninstall_cancels(self):
         self.stub("ovn-controller", "echo 'IPsec output protection version 1'")
@@ -747,6 +903,40 @@ exit 0
         uninstalls = [line for line in calls if "uninstall.sh" in line]
         self.assertEqual(1, len(uninstalls), calls)
         self.assertIn("split -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh", uninstalls[0])
+        self.assertLess(
+            calls.index("delete pod -n kube-system legacy --wait=true"),
+            calls.index(uninstalls[0]),
+        )
+
+    def test_cleanup_failure_recovers_suspended_pods(self):
+        bin_dir = self.root / "cleanup-rollback"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-rollback-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"uninstall.sh"*) exit 1 ;;
+  *" get pod split --ignore-not-found -o name"*) echo pod/split ;;
+  *"--field-selector=status.phase!=Running"*) : ;;
+  *".spec.nodeName"*) echo worker ;;
+  *"get pod split -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo split ;;
+  *"-c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling"*) exit 1 ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        self.assertIn("delete pod -n kube-system split --wait=false", calls)
+        self.assertIn("barrier rollback was incomplete", result.stderr)
 
 
 if __name__ == "__main__":

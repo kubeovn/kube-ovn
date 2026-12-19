@@ -33,6 +33,9 @@ case "$component" in
 esac
 
 daemon_lock="$run_dir/$component.kube-ovn.lock"
+daemonset_name=
+latest_revision_name=
+latest_revision_hash=
 
 function owns_daemon {
   local pid
@@ -53,13 +56,33 @@ function refresh_owner_marker {
 }
 
 function latest_revision {
-  local gen_name hash revision latest
+  local gen_name hash revision owner_uid ds_uid latest latest_row revision_row
   local command=(kubectl --request-timeout=5s -n "$POD_NAMESPACE")
+  latest_revision_name=
+  latest_revision_hash=
   gen_name=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.metadata.generateName}') || return 2
+  daemonset_name=${gen_name%-}
   hash=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.metadata.labels.controller-revision-hash}') || return 2
-  revision=$("${command[@]}" get controllerrevision "${gen_name}${hash}" --ignore-not-found -o jsonpath='{.revision}') || return 2
-  latest=$("${command[@]}" get controllerrevision --no-headers |
-    awk -v ds="daemonset.apps/${gen_name%-}" '$2 == ds {print $3}' | sort -nr | head -n1) || return 2
+  ds_uid=$("${command[@]}" get daemonset "$daemonset_name" --ignore-not-found -o jsonpath='{.metadata.uid}') || return 2
+  if [[ -z "$ds_uid" ]]; then
+    return 1
+  fi
+  revision_row=$("${command[@]}" get controllerrevision "${gen_name}${hash}" --ignore-not-found -o jsonpath='{.revision}{"|"}{.metadata.ownerReferences[0].uid}') || return 2
+  revision=${revision_row%%|*}
+  owner_uid=${revision_row##*|}
+  if [[ "$owner_uid" != "$ds_uid" ]]; then
+    return 1
+  fi
+  latest_row=$("${command[@]}" get controllerrevision \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.ownerReferences[0].uid}{"|"}{.revision}{"\n"}{end}' |
+    awk -F'|' -v uid="$ds_uid" '$2 == uid && $3 + 0 > max {max = $3 + 0; name = $1} END {if (name != "") print name " " max}') || return 2
+  if [[ -n "$latest_row" ]]; then
+    latest_revision_name=${latest_row%% *}
+    latest=${latest_row##* }
+    latest_revision_hash=${latest_revision_name#"${daemonset_name}-"}
+  else
+    latest=
+  fi
   if [[ -z "$revision" ]]; then
     return 2
   fi
@@ -69,6 +92,23 @@ function latest_revision {
   if [[ "$latest" == "$revision" ]]; then
     return 0
   fi
+  return 1
+}
+
+function successor_pod_exists {
+  local command=(kubectl --request-timeout=5s -n "$POD_NAMESPACE")
+  local node pods name revision phase deleting ready
+  if [[ -z "$latest_revision_hash" ]]; then
+    return 1
+  fi
+  node=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.spec.nodeName}') || return 2
+  pods=$("${command[@]}" get pod -l app=ovs --field-selector "spec.nodeName=$node" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.labels.controller-revision-hash}{"|"}{.status.phase}{"|"}{.metadata.deletionTimestamp}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}') || return 2
+  while IFS='|' read -r name revision phase deleting ready; do
+    if [[ "$name" != "$POD_NAME" && "$revision" == "$latest_revision_hash" && "$phase" == Running && -z "$deleting" && "$ready" == True ]]; then
+      return 0
+    fi
+  done <<< "$pods"
   return 1
 }
 
@@ -451,6 +491,9 @@ function prepare_component {
 }
 
 function start_locked_component {
+  if [[ "$component" == ovn-controller ]]; then
+    ensure_tls_watcher
+  fi
   while true; do
     local dependency_status=0 prepare_status=0 ipsec_status=0 command_status=0
     wait_for_dependencies || dependency_status=$?
@@ -481,14 +524,32 @@ function component_needs_restart {
   fi
   local status=0
   latest_revision || status=$?
-  if ((status != 0)); then
-    return "$status"
-  fi
-  if ! component_healthy; then
+  if ((status == 0)); then
+    if owns_daemon; then
+      return 1
+    fi
     return 0
   fi
-  if owns_daemon; then
+  if ((status == 2)); then
+    if ! component_healthy; then
+      return 0
+    fi
+    if owns_daemon; then
+      return 1
+    fi
+    return 2
+  fi
+  # A superseded Pod remains passive while the shared service is healthy. If
+  # the daemon is down, it may recover only when no running successor exists.
+  if component_healthy; then
     return 1
+  fi
+  local successor_status=0
+  successor_pod_exists || successor_status=$?
+  if ((successor_status == 0)); then
+    return 1
+  elif ((successor_status == 2)); then
+    return 2
   fi
   return 0
 }
@@ -566,7 +627,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
       ownership_check_attempt=0
     else
       ((ownership_check_attempt += 1)) || true
-      if ((ownership_check_attempt >= 5)); then
+      if ((ownership_check_attempt >= 1)); then
         ownership_check_attempt=0
         latest_status=0
         latest_revision || latest_status=$?

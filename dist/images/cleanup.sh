@@ -93,22 +93,69 @@ while :; do
 done
 
 cleanup_tmp=$(mktemp -d)
-trap 'rm -rf "$cleanup_tmp"' EXIT
+barrier_file="$cleanup_tmp/marked-pods"
+barrier_active=true
+: > "$barrier_file"
+
+unmark_ovs_pods() {
+  unmark_failed=false
+  for pod in "$@"; do
+    if ! pod_name=$(kubectl -n kube-system get pod "$pod" --ignore-not-found -o name 2>/dev/null); then
+      echo "failed to inspect marked Pod $pod for rollback" >&2
+      unmark_failed=true
+      continue
+    fi
+    if [ -z "$pod_name" ]; then
+      continue
+    fi
+    containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || {
+      echo "failed to inspect containers in marked Pod $pod" >&2
+      unmark_failed=true
+      continue
+    }
+    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
+      if ! kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling; then
+        echo "failed to remove uninstall marker from Pod $pod" >&2
+        unmark_failed=true
+      fi
+    fi
+  done
+  [ "$unmark_failed" = false ]
+}
+
+recover_cleanup_barrier() {
+  [ -s "$barrier_file" ] || return 0
+  echo "cleanup failed; removing the OVS uninstall barrier" >&2
+  if ! unmark_ovs_pods $(cat "$barrier_file"); then
+    echo "barrier rollback was incomplete; deleting marked Pods to restore recovery" >&2
+    for pod in $(cat "$barrier_file"); do
+      kubectl delete pod -n kube-system "$pod" --wait=false || echo "failed to delete suspended Pod $pod" >&2
+    done
+  fi
+}
+
+cleanup_exit() {
+  status=$?
+  if [ "$barrier_active" = true ]; then
+    recover_cleanup_barrier
+  fi
+  rm -rf "$cleanup_tmp"
+  exit "$status"
+}
+trap cleanup_exit EXIT
 
 mark_ovs_pods() {
   for pod in "$@"; do
-    containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || return 1
-    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-      kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling || return 1
+    if ! containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}'); then
+      echo "failed to inspect OVS Pod $pod while establishing the uninstall barrier" >&2
+      return 1
     fi
-  done
-}
-
-unmark_ovs_pods() {
-  for pod in "$@"; do
-    containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}' 2>/dev/null) || continue
     if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-      kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling >/dev/null 2>&1 || true
+      if ! kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling; then
+        echo "failed to establish the uninstall barrier in Pod $pod" >&2
+        return 1
+      fi
+      grep -Fxq "$pod" "$barrier_file" || printf '%s\n' "$pod" >> "$barrier_file"
     fi
   done
 }
@@ -119,14 +166,12 @@ if ! current_ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={
 fi
 if ! mark_ovs_pods $current_ovs_pods; then
   echo "failed to establish the uninstall barrier for running ovs-ovn pods" >&2
-  unmark_ovs_pods $current_ovs_pods
   exit 1
 fi
 
 # Stop the DaemonSet controller from creating replacements after the current
 # split components have acknowledged shutdown.
 if ! kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan; then
-  unmark_ovs_pods $current_ovs_pods
   exit 1
 fi
 
@@ -146,6 +191,11 @@ mark_ovs_pods $ovs_pods
 : > "$cleanup_tmp/cleaned-nodes"
 for pod in $ovs_pods; do
   node=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{.spec.nodeName}') || exit 1
+  if [ -f "$cleanup_tmp/pods-$node" ]; then
+    printf '%s\n' "$pod" >> "$cleanup_tmp/pods-$node"
+  else
+    printf '%s\n' "$pod" > "$cleanup_tmp/pods-$node"
+  fi
   containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || exit 1
   if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
     printf '%s\n' "$pod" > "$cleanup_tmp/split-$node"
@@ -159,16 +209,28 @@ for pod in $ovs_pods; do
   fi
   if [ -f "$cleanup_tmp/split-$node" ]; then
     cleanup_pod=$(cat "$cleanup_tmp/split-$node")
+  else
+    cleanup_pod=$(sed -n '1p' "$cleanup_tmp/pods-$node")
+  fi
+  for peer in $(cat "$cleanup_tmp/pods-$node"); do
+    if [ "$peer" = "$cleanup_pod" ]; then
+      continue
+    fi
+    kubectl delete pod -n kube-system "$peer" --wait=true
+  done
+  if [ -f "$cleanup_tmp/split-$node" ]; then
     kubectl exec -n kube-system "$cleanup_pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
     kubectl exec -n kube-system "$cleanup_pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
   else
-    kubectl exec -n kube-system "$pod" -- bash /kube-ovn/uninstall.sh
+    kubectl exec -n kube-system "$cleanup_pod" -- bash /kube-ovn/uninstall.sh
   fi
+  kubectl delete pod -n kube-system "$cleanup_pod" --wait=false
   printf '%s\n' "$node" >> "$cleanup_tmp/cleaned-nodes"
 done
 
 kubectl delete pod -n kube-system -l app=ovs --wait=false
 kubectl delete --ignore-not-found -n kube-system controllerrevision -l app=ovs
+barrier_active=false
 
 kubectl delete --ignore-not-found svc ovn-nb ovn-sb ovn-northd -n kube-system
 kubectl delete --ignore-not-found deploy ovn-central -n kube-system
