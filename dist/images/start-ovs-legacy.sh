@@ -7,6 +7,14 @@ set -euo pipefail
 
 HW_OFFLOAD=${HW_OFFLOAD:-false}
 ENABLE_SSL=${ENABLE_SSL:-false}
+
+function invalidate_ovs_configuration_owner {
+  local owner="legacy-${POD_NAME:-legacy}"
+  command ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \
+    external_ids:kube-ovn-ovs-config-owner="$owner" \
+    external_ids:kube-ovn-ovn-controller-config-owner="$owner" \
+    >/dev/null 2>&1 || true
+}
 . /kube-ovn/ovn-db-ssl-options.sh
 ENABLE_OVN_IPSEC=${ENABLE_OVN_IPSEC:-false}
 OVN_DB_IPS=${OVN_DB_IPS:-}
@@ -79,6 +87,7 @@ iptables -V
 # Keep OVSDB sockets group-writable for the non-root TProxy helper, including
 # after monitor restarts. bind() applies the umask even after OVS sets FD mode 0770.
 /usr/share/openvswitch/scripts/ovs-ctl restart --no-ovs-vswitchd --system-id=random --ovsdb-server-umask=0007 --ovsdb-server-wrapper="${DEBUG_WRAPPER}"
+invalidate_ovs_configuration_owner
 # Restrict the number of pthreads ovs-vswitchd creates to reduce the
 # amount of RSS it uses on hosts with many cores
 # https://bugzilla.redhat.com/show_bug.cgi?id=1571379
@@ -230,6 +239,7 @@ function gen_conn_str {
   echo "$x"
 }
 # Set remote ovn-sb for ovn-controller to connect to
+invalidate_ovs_configuration_owner
 ovs-vsctl set open . external-ids:ovn-remote="${OVN_SB_ADDR:-$(gen_conn_str "${KUBE_OVN_SB_PORT:-6642}")}"
 ovs-vsctl set open . external-ids:ovn-remote-probe-interval="${OVN_REMOTE_PROBE_INTERVAL}"
 ovs-vsctl set open . external-ids:ovn-openflow-probe-interval="${OVN_REMOTE_OPENFLOW_INTERVAL}"

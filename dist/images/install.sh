@@ -9377,7 +9377,7 @@ spec:
                 exec /kube-ovn/start-ovs.sh "ovs-vswitchd"
               fi
               ovs-vsctl() {
-                case " $* " in
+                case " \$* " in
                   *" set "*|*" add "*|*" remove "*)
                     command ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \\
                       external_ids:kube-ovn-ovs-config-owner="legacy-\${POD_NAME}" \\

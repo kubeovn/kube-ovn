@@ -6,17 +6,6 @@ checked_pid=
 OVN_DB_IPS=${OVN_DB_IPS:-}
 ENABLE_SSL=${ENABLE_SSL:-false}
 
-. /kube-ovn/ovn-db-ssl-options.sh
-
-SSL_OPTIONS=()
-if [[ "$ENABLE_SSL" != "false" ]]; then
-  ssl_groups=$(ovn_db_ssl_groups) || exit 1
-  SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
-  if [[ -n "$ssl_groups" ]]; then
-    SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
-  fi
-fi
-
 function recover_stale_sb_connection {
   # check if ovn-controller can write to ovn sb db
   local pid=${1:-}
@@ -36,6 +25,15 @@ function recover_stale_sb_connection {
       echo "check write to ovn sb db success"
     fi
   fi
+}
+
+function controller_socket_is_responsive {
+  local pid=${1:-}
+  if [[ -z "$pid" ]]; then
+    pid=$(cat /var/run/ovn/ovn-controller.pid 2>/dev/null) || return 1
+  fi
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  ovn-appctl -T 5 -t "/var/run/ovn/ovn-controller.$pid.ctl" version >/dev/null 2>&1
 }
 
 function daemon_owned_by_self {
@@ -87,7 +85,10 @@ if [[ $# -gt 0 ]]; then
     ovn-controller)
       /usr/share/ovn/scripts/ovn-ctl status_controller
       if [[ -n "$checked_pid" ]] || daemon_owned_by_self ovn-controller; then
+        controller_socket_is_responsive "$checked_pid"
         recover_stale_sb_connection "$checked_pid"
+      else
+        controller_socket_is_responsive
       fi
       ;;
     *) exit 2 ;;
@@ -96,6 +97,15 @@ if [[ $# -gt 0 ]]; then
 fi
 
 # The DPDK DaemonSet uses a single container for all three daemons.
+. /kube-ovn/ovn-db-ssl-options.sh
+SSL_OPTIONS=()
+if [[ "$ENABLE_SSL" != "false" ]]; then
+  ssl_groups=$(ovn_db_ssl_groups) || exit 1
+  SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
+  if [[ -n "$ssl_groups" ]]; then
+    SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
+  fi
+fi
 if [[ "${ENABLE_SSL:-false}" == "false" ]]; then
   ovsdb-client list-dbs
 else
@@ -103,4 +113,5 @@ else
 fi
 /usr/share/openvswitch/scripts/ovs-ctl status
 /usr/share/ovn/scripts/ovn-ctl status_controller
+controller_socket_is_responsive
 recover_stale_sb_connection

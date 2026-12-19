@@ -39,6 +39,7 @@ def validate(text, enabled, debug=False):
         assert f'exec /kube-ovn/start-ovs.sh "{name}"' in command[2]
         if name == "ovs-vswitchd":
             assert "exec /kube-ovn/start-ovs.sh\n" in command[2]
+            assert 'case " $* " in' in command[2]
             assert 'external_ids:kube-ovn-ovs-config-owner="legacy-${POD_NAME}"' in command[2]
             assert 'external_ids:kube-ovn-ovn-controller-config-owner="legacy-${POD_NAME}"' in command[2]
         else:

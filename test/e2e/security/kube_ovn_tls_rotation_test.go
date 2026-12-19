@@ -530,19 +530,23 @@ func podListTLSHashFilesMatch(pods *corev1.PodList, hashFile, name string) (bool
 }
 
 func runTLSCommand(pod corev1.Pod, command string) (string, error) {
-	var output string
-	var err error
-	timer := time.NewTimer(tlsCommandTimeout)
-	defer timer.Stop()
+	deadline := time.Now().Add(tlsCommandTimeout)
+	timer := time.NewTimer(time.Until(deadline))
 	container, err := tlsRuntimeCommandContainer(pod, timer.C)
+	timer.Stop()
 	if err != nil {
 		return "", err
 	}
-	if container != "" {
-		output, err = e2ekubectl.RunKubectl(pod.Namespace, tlsExecArgsForContainer(pod, container, "/bin/sh", "-c", command)...)
-	} else {
-		output, err = e2epodoutput.RunHostCmd(pod.Namespace, pod.Name, command)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return "", context.DeadlineExceeded
 	}
+	timer = time.NewTimer(remaining)
+	defer timer.Stop()
+	output, err := e2ekubectl.NewKubectlCommand(
+		pod.Namespace,
+		tlsExecArgsForContainer(pod, container, "/bin/sh", "-c", command)...,
+	).WithTimeout(timer.C).Exec()
 	return strings.TrimSpace(output), err
 }
 

@@ -506,7 +506,11 @@ function component_healthy {
       ovs-appctl -T 5 -t ovs-vswitchd version >/dev/null 2>&1
       ;;
     ovn-controller)
-      "$ovn_ctl" status_controller >/dev/null 2>&1
+      local pid
+      "$ovn_ctl" status_controller >/dev/null 2>&1 || return 1
+      pid=$(cat "$ovn_run_dir/ovn-controller.pid" 2>/dev/null) || return 1
+      [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+      ovn-appctl -T 5 -t "$ovn_run_dir/ovn-controller.$pid.ctl" version >/dev/null 2>&1
       ;;
   esac
 }
@@ -742,7 +746,10 @@ while kill -0 "$log_follower" 2>/dev/null; do
       restart_status=0
       start_locked_component || restart_status=$?
       if ((restart_status == 10)); then
-        if component_healthy && owns_daemon; then
+        # A replacement can restore the shared daemon after this supervisor
+        # removes its marker. The probe still enforces ownership when this Pod
+        # is current; a healthy superseded standby may publish readiness.
+        if component_healthy; then
           touch "$startup_dir/$component"
         fi
         ownership_check_attempt=0

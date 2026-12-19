@@ -251,6 +251,13 @@ list_captured_ovs_entries() {
 pod_cleanup_component() {
   pod=$1
   pod_phase=$2
+  if ! deletion_timestamp=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
+    -o jsonpath='{.metadata.deletionTimestamp}'); then
+    return 2
+  fi
+  if [ -n "$deletion_timestamp" ]; then
+    return 1
+  fi
   containers=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
     -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || return 2
   if ! container_states=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
@@ -480,6 +487,13 @@ for node in $(cat "$cleanup_tmp/nodes"); do
     echo "no running cleanup container found on node $node; preserving its OVS Pods" >&2
     exit 1
   fi
+  selected_status=0
+  selected_component=$(pod_cleanup_component "$cleanup_pod" "$(cat "$cleanup_tmp/phase-$cleanup_pod")") || selected_status=$?
+  if [ "$selected_status" -ne 0 ]; then
+    echo "cleanup container in Pod $cleanup_pod stopped or became terminating; preserving its OVS Pods" >&2
+    exit 1
+  fi
+  cleanup_component=$selected_component
   for peer in $(cat "$cleanup_tmp/pods-$node"); do
     if [ "$peer" = "$cleanup_pod" ]; then
       continue
