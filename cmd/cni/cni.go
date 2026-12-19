@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
@@ -15,6 +18,11 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 	"github.com/kubeovn/kube-ovn/versions"
+)
+
+const (
+	cniDaemonHeartbeatInterval = 2 * time.Second
+	cniDaemonHeartbeatTimeout  = time.Second
 )
 
 func main() {
@@ -45,6 +53,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 	applyDefaultProvider(netConf, args)
+	podUID, _ := parseValueFromArgs("K8S_POD_UID", args.Args)
 
 	if err = sysctlEnableIPv6(args.Netns); err != nil {
 		return err
@@ -55,6 +64,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
+		PodUID:                     podUID,
 		ContainerID:                args.ContainerID,
 		NetNs:                      args.Netns,
 		IfName:                     args.IfName,
@@ -75,13 +85,79 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if response.Plan == nil {
 		return types.NewError(types.ErrTryAgainLater, "RPC failed", "daemon returned no CNI plan")
 	}
-	executor := cniexec.NewExecutor(cniexec.ExecutorConfig{EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict})
-	execution, err := executor.Add(response.Plan)
+	executorConfig := cniexec.ExecutorConfig{
+		EnableArpDetectIPConflict: response.Plan.EnableArpDetectIPConflict,
+	}
+	lifecycleSupported := true
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), cniDaemonHeartbeatTimeout)
+	probeErr := client.Health(probeCtx)
+	cancelProbe()
+	if errors.Is(probeErr, request.ErrLifecycleUnsupported) {
+		lifecycleSupported = false
+	}
+
+	var executor *cniexec.Executor
+	if lifecycleSupported {
+		executor = cniexec.NewExecutorWithHooks(executorConfig, cniexec.ExecutorHooks{
+			WaitCNIInterfaceInstalled: client.WaitInterfaceInstalledForExecution,
+			WatchCNIInterface:         client.WatchInterfaceForExecution,
+		})
+	} else {
+		executor = cniexec.NewExecutor(executorConfig)
+	}
+
+	watchCtx := context.Background()
+	var cancelWatch context.CancelCauseFunc
+	var watchErrCh chan error
+	var healthDone chan struct{}
+	if lifecycleSupported {
+		watchCtx, cancelWatch = context.WithCancelCause(context.Background())
+		watchErrCh = make(chan error, 1)
+		go func() {
+			watchErr := client.WatchPodWithUID(watchCtx, podName, podNamespace, response.Plan.PodUID)
+			if watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+				cancelWatch(watchErr)
+			}
+			watchErrCh <- watchErr
+		}()
+		healthDone = make(chan struct{})
+		go func() {
+			defer close(healthDone)
+			ticker := time.NewTicker(cniDaemonHeartbeatInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-ticker.C:
+				}
+
+				healthCtx, cancelHealth := context.WithTimeout(watchCtx, cniDaemonHeartbeatTimeout)
+				healthErr := client.Health(healthCtx)
+				cancelHealth()
+				if healthErr != nil && !errors.Is(healthErr, context.Canceled) {
+					cancelWatch(fmt.Errorf("CNI daemon became unavailable: %w", healthErr))
+					return
+				}
+			}
+		}()
+	}
+
+	execution, err := executor.AddContext(watchCtx, response.Plan)
+	var watchErr error
+	if lifecycleSupported {
+		cancelWatch(nil)
+		watchErr = <-watchErrCh
+		<-healthDone
+	}
 	if err != nil {
 		return types.NewError(types.ErrTryAgainLater, "CNI execution failed", err.Error())
 	}
+	if lifecycleSupported && watchErr != nil && !errors.Is(watchErr, context.Canceled) {
+		return types.NewError(types.ErrTryAgainLater, "CNI Pod watch failed", rollbackConfiguredPlan(executor, response.Plan, execution, watchErr).Error())
+	}
 	if err = client.Commit(request.CniRequest{Plan: response.Plan, Execution: execution}); err != nil {
-		return types.NewError(types.ErrTryAgainLater, "CNI commit failed", err.Error())
+		return types.NewError(types.ErrTryAgainLater, "CNI commit failed", rollbackConfiguredPlan(executor, response.Plan, execution, err).Error())
 	}
 
 	result, err := cniexec.ResultFromPlan(response.Plan, execution)
@@ -89,6 +165,13 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 	return types.PrintResult(&result, cniVersion)
+}
+
+func rollbackConfiguredPlan(executor *cniexec.Executor, plan *request.CNIPlan, execution *request.CNIExecutionResult, cause error) error {
+	if cleanupErr := executor.Rollback(plan, execution); cleanupErr != nil {
+		return fmt.Errorf("%w (rollback CNI plan: %w)", cause, cleanupErr)
+	}
+	return cause
 }
 
 func cmdDel(args *skel.CmdArgs) error {
@@ -107,10 +190,12 @@ func cmdDel(args *skel.CmdArgs) error {
 		return err
 	}
 	applyDefaultProvider(netConf, args)
+	podUID, _ := parseValueFromArgs("K8S_POD_UID", args.Args)
 	response, err := client.PrepareDelete(request.CniRequest{
 		CniType:                    netConf.Type,
 		PodName:                    podName,
 		PodNamespace:               podNamespace,
+		PodUID:                     podUID,
 		ContainerID:                args.ContainerID,
 		NetNs:                      args.Netns,
 		IfName:                     args.IfName,
