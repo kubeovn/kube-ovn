@@ -1,5 +1,9 @@
 #!/bin/bash
 
+if [[ -d /run/kube-ovn-ovs-startup ]]; then
+  touch /run/kube-ovn-ovs-startup/uninstalling
+fi
+
 # Remove geneve_sys_6081 interface by setting ovn-encap-type to a deprecated value.
 # Otherwise we need extra permission to remove the interface.
 ovs-vsctl set open . external_ids:ovn-encap-type=stt

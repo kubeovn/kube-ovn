@@ -46,15 +46,18 @@ case "$*" in
 esac
 ''')
         self.stub("ovs-ctl", '''
+if [[ -e "${FAIL_RESTART_FILE:-}" ]]; then
+  exit 1
+fi
 case "$*" in
-  "restart --no-ovs-vswitchd"*) echo ovsdb-server >> "$EVENTS"; echo "$TEST_PROCESS_PID" > "$RUNTIME/ovsdb-server.pid" ;;
-  "restart --no-ovsdb-server"*) echo ovs-vswitchd >> "$EVENTS"; echo "$TEST_PROCESS_PID" > "$RUNTIME/ovs-vswitchd.pid" ;;
+  "restart --no-ovs-vswitchd"*) echo ovsdb-server >> "$EVENTS"; echo "$TEST_PROCESS_PID" > "$RUNTIME/ovsdb-server.pid"; [[ -z "${TEST_OWNER_FILE:-}" ]] || echo "$POD_NAME" > "$RUNTIME/ovsdb-server.owner" ;;
+  "restart --no-ovsdb-server"*) echo ovs-vswitchd >> "$EVENTS"; echo "$TEST_PROCESS_PID" > "$RUNTIME/ovs-vswitchd.pid"; [[ -z "${TEST_OWNER_FILE:-}" ]] || echo "$POD_NAME" > "$RUNTIME/ovs-vswitchd.owner" ;;
   *" stop") echo "stop $1" >> "$EVENTS" ;;
 esac
 ''')
         self.stub("ovn-ctl", '''
 case "${*: -1}" in
-  restart_controller) echo ovn-controller >> "$EVENTS"; echo "$TEST_PROCESS_PID" > "$RUNTIME/ovn-controller.pid" ;;
+  restart_controller) echo ovn-controller >> "$EVENTS"; echo "$TEST_PROCESS_PID" > "$RUNTIME/ovn-controller.pid"; [[ -z "${TEST_OWNER_FILE:-}" ]] || echo "$POD_NAME" > "$RUNTIME/ovn-controller.owner" ;;
   status_controller) test -f "$RUNTIME/ovn-controller.pid" ;;
 esac
 ''')
@@ -63,7 +66,7 @@ esac
 case "$*" in
   *generateName*) echo ovs-ovn- ;;
   *controller-revision-hash*) echo oldhash ;;
-  *"--ignore-not-found"*) echo 4 ;;
+  *"--ignore-not-found"*) echo "${CURRENT_REVISION:-4}" ;;
   *"--no-headers"*) echo "ovs-ovn-newhash daemonset.apps/ovs-ovn $LATEST_REVISION" ;;
   *) exit 1 ;;
 esac
@@ -91,24 +94,36 @@ exec sleep 60
             }.items():
                 source = source.replace(original, replacement)
             if script == self.script:
-                source = source.replace("set -euo pipefail", "set -euo pipefail\nexport TEST_PROCESS_PID=$BASHPID", 1)
+                source = source.replace("set -euo pipefail", "set -euo pipefail\nif [[ -z \"${TEST_PROCESS_PID:-}\" ]]; then export TEST_PROCESS_PID=$BASHPID; fi", 1)
+                source = source.replace(
+                    '  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup',
+                    '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
+                    '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]]\n'
+                    '  else\n'
+                    '    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "/proc/$pid/cgroup" /proc/self/cgroup\n'
+                    '  fi',
+                )
             script.write_text(source)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", EVENTS=str(self.events),
                         RUNTIME=str(self.run), HW_OFFLOAD="false", ENABLE_SSL="false",
                         ENABLE_OVN_IPSEC="false", POD_NAME="ovs-ovn-pod", POD_NAMESPACE="kube-system",
-                        NODE_NAME="worker", OVN_SB_ADDR="tcp:sb.test:6642")
+                        NODE_NAME="worker", OVN_SB_ADDR="tcp:sb.test:6642",
+                        FAIL_RESTART_FILE=str(self.root / "fail-restart"))
 
     def stub(self, name, script):
         binary = self.bin / name
         binary.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + script)
         binary.chmod(0o755)
 
-    def start(self, component, revision=4):
+    def start(self, component, revision=4, check=True, env=None):
+        process_env = dict(self.env, LATEST_REVISION=str(revision))
+        if env:
+            process_env.update(env)
         process = self.processes.enter_context(subprocess.Popen(
-            ["bash", self.script, component], env=dict(self.env, LATEST_REVISION=str(revision)),
+            ["bash", self.script, component], env=process_env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ))
-        self.processes.callback(self.stop, process)
+        self.processes.callback(self.stop if check else self.terminate, process)
         return process
 
     def wait_for_events(self, expected):
@@ -124,6 +139,11 @@ exec sleep 60
         if process.poll() is None:
             process.terminate()
         self.assertEqual(process.wait(timeout=10), 0)
+
+    def terminate(self, process):
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=10)
 
     def wait_ready(self, component):
         deadline = time.monotonic() + 10
@@ -165,9 +185,8 @@ exec sleep 60
         self.wait_ready("ovs-vswitchd")
         self.wait_ready("ovn-controller")
 
+        before = self.events.read_text().splitlines().count("ovs-vswitchd")
         (self.run / "ovs-vswitchd.pid").unlink()
-        events = self.wait_for_events("ovs-vswitchd")
-        before = events.count("ovs-vswitchd")
         deadline = time.monotonic() + 10
         while self.events.read_text().splitlines().count("ovs-vswitchd") <= before:
             if time.monotonic() >= deadline:
@@ -178,6 +197,68 @@ exec sleep 60
         self.assertIsNone(switch.poll())
         self.assertIsNone(controller.poll())
         self.wait_ready("ovs-vswitchd")
+
+    def test_watchdog_revalidates_ownership_under_the_lock(self):
+        owner_file = self.run / "ovs-vswitchd.owner"
+        db = self.start("ovsdb-server", revision=5)
+        new = self.start("ovs-vswitchd", revision=5, env={
+            "POD_NAME": "new-pod", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
+        })
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        self.assertEqual("new-pod", owner_file.read_text().strip())
+        before = self.events.read_text().splitlines().count("ovs-vswitchd")
+
+        def run_restart(current_revision):
+            return subprocess.run([
+                "flock", "--close", "--timeout", "20", str(self.run / "ovs-vswitchd.kube-ovn.lock"),
+                "bash", str(self.script), "ovs-vswitchd", "__monitor_restart",
+            ], env=dict(
+                self.env, POD_NAME="old-pod", TEST_OWNER_FILE=str(owner_file),
+                CURRENT_REVISION=str(current_revision), LATEST_REVISION="5",
+                TEST_PROCESS_PID=(self.run / "ovs-vswitchd.pid").read_text().strip(),
+            ), capture_output=True, text=True, timeout=20)
+
+        superseded = run_restart(4)
+        self.assertEqual(0, superseded.returncode, superseded.stderr)
+        self.assertEqual("new-pod", owner_file.read_text().strip())
+        self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
+
+        rollback = run_restart(5)
+        self.assertEqual(0, rollback.returncode, rollback.stderr)
+        self.assertEqual("old-pod", owner_file.read_text().strip())
+        self.assertEqual(before + 1, self.events.read_text().splitlines().count("ovs-vswitchd"))
+        self.assertIsNone(db.poll())
+        self.assertIsNone(new.poll())
+
+    def test_watchdog_failure_restarts_the_container(self):
+        db = self.start("ovsdb-server")
+        switch = self.start("ovs-vswitchd", check=False)
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        (self.root / "fail-restart").touch()
+        (self.run / "ovs-vswitchd.pid").unlink()
+        self.assertNotEqual(0, switch.wait(timeout=10))
+        self.assertFalse((self.startup / "ovs-vswitchd").exists())
+        self.assertIsNone(db.poll())
+
+    def test_uninstall_suspends_watchdog_and_probe(self):
+        uninstall = (IMAGES / "uninstall.sh").read_text()
+        self.assertLess(uninstall.index("uninstalling"), uninstall.index("/usr/share/openvswitch/scripts/ovs-ctl stop"))
+        db = self.start("ovsdb-server")
+        switch = self.start("ovs-vswitchd")
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        before = self.events.read_text().splitlines().count("ovs-vswitchd")
+        (self.startup / "uninstalling").touch()
+        (self.run / "ovs-vswitchd.pid").unlink()
+        time.sleep(3)
+        self.assertIsNone(switch.poll())
+        self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
+        result = subprocess.run(["bash", self.probe, "ovs-vswitchd"], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIsNone(db.poll())
 
     def test_stale_data_reset_uses_the_validated_controller_pid(self):
         log_dir = self.logs / "ovn"
@@ -253,7 +334,7 @@ esac
                 sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
                 sleep.chmod(0o755)
                 env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", CONTAINERS=containers, EVENTS=str(events))
-                subprocess.run(["bash", IMAGES / "cleanup.sh"], env=env, check=True, capture_output=True, text=True, timeout=20)
+                subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, check=True, capture_output=True, text=True, timeout=20)
                 calls = events.read_text()
                 for container in expected:
                     self.assertIn(container, calls)

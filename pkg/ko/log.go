@@ -161,7 +161,11 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			}
 			continue
 		}
-		targets, err := c.targets(ctx, group.selector, "", group.container, false, group.fallback)
+		fallback := []string{}
+		if group.fallback != "" {
+			fallback = append(fallback, group.fallback)
+		}
+		targets, err := c.targets(ctx, group.selector, "", group.container, false, fallback...)
 		if err != nil {
 			failures = append(failures, err)
 			continue

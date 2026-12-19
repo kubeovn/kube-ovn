@@ -15,6 +15,7 @@ on:
       - 'dist/images/ovs-healthcheck.sh'
       - 'dist/images/pre-upgrade-ovs.sh'
       - 'dist/images/start-ovs.sh'
+      - 'dist/images/uninstall.sh'
       - 'dist/images/Dockerfile'
       - 'dist/images/Dockerfile.base'
       - 'dist/images/patches/**'

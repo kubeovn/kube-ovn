@@ -37,6 +37,9 @@ function recover_stale_sb_connection {
 }
 
 if [[ $# -gt 0 ]]; then
+  if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+    exit 0
+  fi
   test -f "/run/kube-ovn-ovs-startup/$1"
   case "$1" in
     ovsdb-server)

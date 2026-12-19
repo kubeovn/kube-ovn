@@ -94,12 +94,12 @@ done
 
 for pod in $(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); do
   containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
-  if grep -Fxq ovs-vswitchd <<< "$containers"; then
+  if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
     kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
   else
     kubectl exec -n kube-system "$pod" -- bash /kube-ovn/uninstall.sh
   fi
-  if grep -Fxq ovsdb-server <<< "$containers"; then
+  if printf '%s\n' "$containers" | grep -Fxq ovsdb-server; then
     kubectl exec -n kube-system "$pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
   fi
 done

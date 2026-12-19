@@ -109,10 +109,18 @@ function check_kernel {
   fi
 }
 
+function run_locked_command {
+  if [[ "${KUBE_OVN_DAEMON_LOCK_HELD:-false}" == true ]]; then
+    "$@"
+  else
+    flock --close --timeout 20 "$daemon_lock" "$@"
+  fi
+}
+
 function start_ovsdb {
   check_kernel
   # Keep the OVSDB socket group-writable across monitor restarts.
-  flock --close --timeout 20 "$daemon_lock" "$ovs_ctl" restart --no-ovs-vswitchd --system-id=random --ovsdb-server-umask=0007 --ovsdb-server-wrapper="$DEBUG_WRAPPER"
+  run_locked_command "$ovs_ctl" restart --no-ovs-vswitchd --system-id=random --ovsdb-server-umask=0007 --ovsdb-server-wrapper="$DEBUG_WRAPPER"
 
   local pid ctl
   pid=$(cat "$ovs_run_dir/ovsdb-server.pid")
@@ -247,7 +255,7 @@ function start_vswitchd {
   fi
 
   # Start vswitchd. restart will automatically set/unset flow-restore-wait which is not what we want
-  flock --close --timeout 20 "$daemon_lock" "$ovs_ctl" restart --no-ovsdb-server --system-id=random --no-mlockall --ovs-vswitchd-wrapper="$DEBUG_WRAPPER"
+  run_locked_command "$ovs_ctl" restart --no-ovsdb-server --system-id=random --no-mlockall --ovs-vswitchd-wrapper="$DEBUG_WRAPPER"
   "$ovs_ctl" --protocol=udp --dport=6081 enable-protocol
 
   restoreProviderBridgeDefaultFlow
@@ -303,7 +311,7 @@ function start_ovn_controller {
            --ovn-controller-ssl-cert=/var/run/tls/cert
            --ovn-controller-ssl-ca-cert=/var/run/tls/cacert)
   fi
-  flock --close --timeout 20 "$daemon_lock" "$ovn_ctl" "${args[@]}" restart_controller
+  run_locked_command "$ovn_ctl" "${args[@]}" restart_controller
   if [[ "$ENABLE_SSL" == true ]]; then
     if [[ -n "${tls_watcher:-}" ]] && kill -0 "$tls_watcher" 2>/dev/null; then
       kill "$tls_watcher" 2>/dev/null || true
@@ -336,6 +344,26 @@ function restart_component {
   esac
 }
 
+function component_needs_restart {
+  if ! component_healthy; then
+    return 0
+  fi
+  if owns_daemon; then
+    return 1
+  fi
+  latest_revision
+}
+
+# The monitor invokes this mode through flock. Rechecking under that lock
+# prevents a superseded Pod from queuing behind a replacement and taking the
+# daemon back after the replacement has restored it.
+if [[ "${2:-}" == "__monitor_restart" ]]; then
+  if component_needs_restart; then
+    KUBE_OVN_DAEMON_LOCK_HELD=true restart_component
+  fi
+  exit 0
+fi
+
 rm -f "$startup_dir/$component"
 trap quit EXIT
 trap 'exit 0' TERM INT
@@ -365,6 +393,10 @@ while kill -0 "$log_follower" 2>/dev/null; do
   if [[ "$finished" == "$monitor_sleep" ]]; then
     wait "$monitor_sleep" 2>/dev/null || true
     monitor_sleep=
+    if [[ -e "$startup_dir/uninstalling" ]]; then
+      ownership_check_attempt=0
+      continue
+    fi
     needs_restart=false
     if ! component_healthy; then
       needs_restart=true
@@ -381,11 +413,11 @@ while kill -0 "$log_follower" 2>/dev/null; do
     fi
     if [[ "$needs_restart" == true ]]; then
       echo "restarting component $component to restore its current owner"
-      if restart_component; then
-        touch "$startup_dir/$component"
-      else
+      if ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
         echo "failed to restart $component" >&2
+        exit 1
       fi
+      touch "$startup_dir/$component"
     fi
   else
     kill "$monitor_sleep" 2>/dev/null || true
