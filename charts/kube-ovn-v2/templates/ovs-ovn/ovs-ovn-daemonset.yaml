@@ -115,7 +115,18 @@ spec:
         - name: {{ $component }}
           image: {{ $ovsOvnImage.prefix }}{{ $ovsOvnImage.repository }}:{{ $ovsOvnImage.tag }}
           imagePullPolicy: {{ $ovsOvnImage.pullPolicy }}
-          command: ["/kube-ovn/start-ovs.sh", "{{ $component }}"]
+          command:
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "{{ $component }}"
+              fi
+              {{- if eq $component "ovs-vswitchd" }}
+              exec /kube-ovn/start-ovs.sh
+              {{- else }}
+              exec sleep infinity
+              {{- end }}
           securityContext:
             runAsUser: {{ include "kubeovn.runAsUser" $ }}
             runAsGroup: 65534
@@ -145,6 +156,29 @@ spec:
               value: "{{- $.Values.features.enableHardwareOffload }}"
             - name: TUNNEL_TYPE
               value: "{{- $.Values.networking.tunnelType }}"
+            - name: ENABLE_SSL
+              value: "{{ $.Values.networking.enableSsl }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," $.Values.networking.tlsCurvePreferences }}"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- if $.Values.central.hcp.enabled }}
+            - name: OVN_SB_ADDR
+              value: "{{ include "kubeovn.ovnSbAddress" $ }}"
+            {{- else }}
+            - name: OVN_DB_IPS
+              value: "{{ include "kubeovn.ovnDbAddresses" $ }}"
+            {{- end }}
+            - name: OVN_REMOTE_PROBE_INTERVAL
+              value: "{{ $.Values.ovsOvn.ovnRemoteProbeInterval }}"
+            - name: OVN_REMOTE_OPENFLOW_INTERVAL
+              value: "{{ $.Values.ovsOvn.ovnRemoteOpenflowInterval }}"
             {{- else if eq $component "ovn-controller" }}
             - name: ENABLE_SSL
               value: "{{ $.Values.networking.enableSsl }}"
@@ -180,6 +214,8 @@ spec:
               name: ovs-startup
             - mountPath: /var/run/openvswitch
               name: host-run-ovs
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
             - mountPath: /etc/localtime
               name: localtime
               readOnly: true
@@ -194,21 +230,21 @@ spec:
               readOnly: true
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
-            - mountPath: /var/run/ovn
-              name: host-run-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
             - mountPath: /var/run/containerd
               name: cruntime
               readOnly: true
+            - mountPath: /etc/openvswitch
+              name: host-config-openvswitch
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
             {{- else if eq $component "ovsdb-server" }}
             - mountPath: /etc/openvswitch
               name: host-config-openvswitch
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
             {{- else }}
-            - mountPath: /var/run/ovn
-              name: host-run-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
             - mountPath: /var/run/tls

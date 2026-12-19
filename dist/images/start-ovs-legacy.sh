@@ -250,7 +250,7 @@ else
     ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$ssl_groups")
   fi
   /usr/share/ovn/scripts/ovn-ctl --ovn-controller-ssl-key=/var/run/tls/key --ovn-controller-ssl-cert=/var/run/tls/cert --ovn-controller-ssl-ca-cert=/var/run/tls/cacert "${ovn_controller_ssl_groups[@]}" --ovn-controller-wrapper="$DEBUG_WRAPPER" restart_controller
-  bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
+  KUBE_OVN_SPLIT_OVS=true bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
 fi
 
 chmod 600 /etc/openvswitch/*

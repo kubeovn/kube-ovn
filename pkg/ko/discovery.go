@@ -44,14 +44,17 @@ func (c *Client) targets(ctx context.Context, selector, node, container string, 
 			continue
 		}
 		pod := &pods.Items[i]
-		name := container
-		if len(fallback) != 0 && !slices.ContainsFunc(pod.Spec.Containers, func(candidate corev1.Container) bool {
-			return candidate.Name == container
-		}) {
-			name = fallback[0]
-		}
-		if target, ok := podTarget(pod, name, ready); ok {
-			result = append(result, target)
+		candidates := append([]string{container}, fallback...)
+		for _, name := range candidates {
+			if name != container && !slices.ContainsFunc(pod.Spec.Containers, func(candidate corev1.Container) bool {
+				return candidate.Name == name
+			}) {
+				continue
+			}
+			if target, ok := podTarget(pod, name, ready); ok {
+				result = append(result, target)
+				break
+			}
 		}
 	}
 	slices.SortFunc(result, func(a, b Target) int { return strings.Compare(a.Pod, b.Pod) })

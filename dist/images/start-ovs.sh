@@ -40,6 +40,11 @@ daemon_lock="$run_dir/$component.kube-ovn.lock"
 daemonset_name=
 latest_revision_name=
 latest_revision_hash=
+config_owner_key=
+case "$component" in
+  ovs-vswitchd) config_owner_key=external_ids:kube-ovn-ovs-config-owner ;;
+  ovn-controller) config_owner_key=external_ids:kube-ovn-ovn-controller-config-owner ;;
+esac
 
 function owns_daemon {
   local pid
@@ -255,6 +260,23 @@ function run_locked_command {
   fi
 }
 
+function component_configuration_owned {
+  if [[ -z "$config_owner_key" ]]; then
+    return 0
+  fi
+  local owner
+  owner=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . "$config_owner_key") || return 2
+  owner=${owner//\"/}
+  [[ "$owner" == "$POD_NAME" ]]
+}
+
+function mark_component_configuration {
+  if [[ -z "$config_owner_key" ]]; then
+    return 0
+  fi
+  timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . "$config_owner_key=$POD_NAME"
+}
+
 function start_ovsdb {
   check_kernel
   # Keep the OVSDB socket group-writable across monitor restarts.
@@ -373,6 +395,11 @@ function restoreProviderBridgeDefaultFlow() {
 function prepare_vswitchd {
   local HW_OFFLOAD=${HW_OFFLOAD:-false}
 
+  # Mark the shared configuration before the first mutation. If this Pod is
+  # replaced or rolled back before takeover, the revision that resumes
+  # ownership can detect that another supervisor touched OVSDB.
+  mark_component_configuration || return 1
+
   # Limit the number of threads on hosts with many cores to reduce RSS.
   # https://bugzilla.redhat.com/show_bug.cgi?id=1571379
   if [[ $(nproc) -gt 12 ]]; then
@@ -428,23 +455,15 @@ function start_ovn_controller {
   local OVN_REMOTE_PROBE_INTERVAL=${OVN_REMOTE_PROBE_INTERVAL:-10000}
   local OVN_REMOTE_OPENFLOW_INTERVAL=${OVN_REMOTE_OPENFLOW_INTERVAL:-180}
 
-  # Set the remote and chassis configuration before ovn-controller connects.
   local remote=${OVN_SB_ADDR:-}
   if [[ -z "$remote" ]]; then
     remote=$(gen_conn_str "${KUBE_OVN_SB_PORT:-6642}")
   fi
-  timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \
-    external-ids:ovn-remote="$remote" \
-    external-ids:ovn-remote-probe-interval="$OVN_REMOTE_PROBE_INTERVAL" \
-    external-ids:ovn-openflow-probe-interval="$OVN_REMOTE_OPENFLOW_INTERVAL" \
-    external-ids:ovn-match-northd-version=true \
-    external-ids:ovn-encap-type="$TUNNEL_TYPE" \
-    external-ids:hostname="$NODE_NAME"
 
   local args=(--ovn-controller-wrapper="$DEBUG_WRAPPER")
   if [[ "$ENABLE_SSL" == true ]]; then
     local ssl_groups
-    ssl_groups=$(ovn_db_ssl_groups) || exit 1
+    ssl_groups=$(ovn_db_ssl_groups) || return 1
     if [[ -n "$ssl_groups" ]]; then
       args+=(--ovn-controller-ssl-groups="$ssl_groups")
     fi
@@ -452,6 +471,19 @@ function start_ovn_controller {
            --ovn-controller-ssl-cert=/var/run/tls/cert
            --ovn-controller-ssl-ca-cert=/var/run/tls/cacert)
   fi
+
+  # Validate component arguments before mutating the shared database. Mark the
+  # configuration before the first write so rollback can detect a partial
+  # replacement even if this process is killed before restart_controller.
+  mark_component_configuration || return 1
+  timeout 5 ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \
+    external-ids:ovn-remote="$remote" \
+    external-ids:ovn-remote-probe-interval="$OVN_REMOTE_PROBE_INTERVAL" \
+    external-ids:ovn-openflow-probe-interval="$OVN_REMOTE_OPENFLOW_INTERVAL" \
+    external-ids:ovn-match-northd-version=true \
+    external-ids:ovn-encap-type="$TUNNEL_TYPE" \
+    external-ids:hostname="$NODE_NAME" || return 1
+
   run_locked_command "$ovn_ctl" "${args[@]}" restart_controller
 }
 
@@ -529,10 +561,25 @@ function component_needs_restart {
   local status=0
   latest_revision || status=$?
   if ((status == 0)); then
-    if owns_daemon; then
+    if [[ -e "$startup_dir/$component.reconcile" ]]; then
+      return 0
+    fi
+    if ! owns_daemon; then
+      return 0
+    fi
+    local config_status=0
+    component_configuration_owned || config_status=$?
+    if ((config_status == 0)); then
       return 1
     fi
-    return 0
+    if ((config_status == 1)); then
+      touch "$startup_dir/$component.reconcile"
+      return 0
+    fi
+    return 2
+  fi
+  if ((status == 1)); then
+    rm -f "$startup_dir/$component.reconcile"
   fi
   if ((status == 2)); then
     if ! component_healthy; then
@@ -578,6 +625,8 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
   component_needs_restart || status=$?
   if ((status == 0)); then
     KUBE_OVN_DAEMON_LOCK_HELD=true restart_component
+    rm -f "$startup_dir/$component.reconcile"
+    exit 0
   elif ((status == 2)); then
     echo "failed to determine the current revision for $component" >&2
     exit 2
@@ -627,8 +676,26 @@ while kill -0 "$log_follower" 2>/dev/null; do
     if ! component_healthy; then
       needs_restart=true
     elif owns_daemon; then
-      touch "$startup_dir/$component.current-owner"
-      ownership_check_attempt=0
+      config_status=0
+      component_configuration_owned || config_status=$?
+      if ((config_status == 0)); then
+        touch "$startup_dir/$component.current-owner"
+        rm -f "$startup_dir/$component.reconcile"
+        ownership_check_attempt=0
+      elif ((config_status == 1)); then
+        latest_status=0
+        latest_revision || latest_status=$?
+        if ((latest_status == 0)); then
+          touch "$startup_dir/$component.reconcile"
+          needs_restart=true
+        elif ((latest_status == 1)); then
+          rm -f "$startup_dir/$component.current-owner" "$startup_dir/$component.reconcile"
+        else
+          touch "$startup_dir/$component.current-owner"
+        fi
+      else
+        touch "$startup_dir/$component.current-owner"
+      fi
     else
       ((ownership_check_attempt += 1)) || true
       if ((ownership_check_attempt >= 1)); then
@@ -638,7 +705,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
         if ((latest_status == 0 || latest_status == 2)); then
           needs_restart=true
         elif ((latest_status == 1)); then
-          rm -f "$startup_dir/$component.current-owner"
+          rm -f "$startup_dir/$component.current-owner" "$startup_dir/$component.reconcile"
         fi
       fi
     fi

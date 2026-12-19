@@ -9283,7 +9283,14 @@ spec:
         - name: ovs-vswitchd
           image: "$REGISTRY/kube-ovn:$VERSION"
           imagePullPolicy: $IMAGE_PULL_POLICY
-          command: ["/kube-ovn/start-ovs.sh", "ovs-vswitchd"]
+          command:
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "ovs-vswitchd"
+              fi
+              exec /kube-ovn/start-ovs.sh
           securityContext:
             runAsUser: ${RUN_AS_USER}
             runAsGroup: ${RUN_AS_USER}
@@ -9311,6 +9318,24 @@ spec:
               value: "$HW_OFFLOAD"
             - name: TUNNEL_TYPE
               value: "$TUNNEL_TYPE"
+            - name: ENABLE_SSL
+              value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: OVN_DB_IPS
+              value: "$addresses"
+            - name: OVN_REMOTE_PROBE_INTERVAL
+              value: "10000"
+            - name: OVN_REMOTE_OPENFLOW_INTERVAL
+              value: "180"
           volumeMounts:
             - mountPath: /run/kube-ovn-ovs-startup
               name: ovs-startup
@@ -9336,6 +9361,10 @@ spec:
             - mountPath: /var/run/containerd
               name: cruntime
               readOnly: true
+            - mountPath: /etc/openvswitch
+              name: host-config-openvswitch
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
           startupProbe:
             exec:
               command: ["/kube-ovn/ovs-healthcheck.sh", "ovs-vswitchd"]
@@ -9364,7 +9393,14 @@ spec:
         - name: ovsdb-server
           image: "$REGISTRY/kube-ovn:$VERSION"
           imagePullPolicy: $IMAGE_PULL_POLICY
-          command: ["/kube-ovn/start-ovs.sh", "ovsdb-server"]
+          command:
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "ovsdb-server"
+              fi
+              exec sleep infinity
           securityContext:
             runAsUser: ${RUN_AS_USER}
             runAsGroup: ${RUN_AS_USER}
@@ -9391,6 +9427,8 @@ spec:
               name: ovs-startup
             - mountPath: /var/run/openvswitch
               name: host-run-ovs
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
             - mountPath: /etc/localtime
               name: localtime
               readOnly: true
@@ -9418,7 +9456,14 @@ spec:
         - name: ovn-controller
           image: "$REGISTRY/kube-ovn:$VERSION"
           imagePullPolicy: $IMAGE_PULL_POLICY
-          command: ["/kube-ovn/start-ovs.sh", "ovn-controller"]
+          command:
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "ovn-controller"
+              fi
+              exec sleep infinity
           securityContext:
             runAsUser: ${RUN_AS_USER}
             runAsGroup: ${RUN_AS_USER}

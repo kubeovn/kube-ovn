@@ -140,15 +140,16 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 	var failures []error
 	collectedDirectories := make(map[string]struct{})
 	groups := []struct {
-		component, selector, container, fallback, directory string
-		optional, files                                     bool
+		component, selector, container, directory string
+		fallbacks                                 []string
+		optional, files                           bool
 	}{
-		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "", "kube-ovn", false, true},
-		{"ovn", "app=ovs", "ovn-controller", "openvswitch", "ovn", false, true},
-		{"ovn", "app=ovn-central", "ovn-central", "", "ovn", false, true},
-		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", "openvswitch", false, true},
-		{"ovs", "app=ovs", "ovsdb-server", "", "openvswitch", true, true},
-		{"linux", "app=kube-ovn-cni", "cni-server", "", "linux", false, false},
+		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "kube-ovn", nil, false, true},
+		{"ovn", "app=ovs", "ovn-controller", "ovn", []string{"openvswitch", "ovs-vswitchd"}, false, true},
+		{"ovn", "app=ovn-central", "ovn-central", "ovn", nil, false, true},
+		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", []string{"openvswitch"}, false, true},
+		{"ovs", "app=ovs", "ovsdb-server", "openvswitch", nil, true, true},
+		{"linux", "app=kube-ovn-cni", "cni-server", "linux", nil, false, false},
 	}
 	for _, group := range groups {
 		if component != "all" && component != group.component {
@@ -162,11 +163,7 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			}
 			continue
 		}
-		fallback := []string{}
-		if group.fallback != "" {
-			fallback = append(fallback, group.fallback)
-		}
-		targets, err := c.targets(ctx, group.selector, "", group.container, false, fallback...)
+		targets, err := c.targets(ctx, group.selector, "", group.container, false, group.fallbacks...)
 		if err != nil {
 			failures = append(failures, err)
 			continue
@@ -207,15 +204,18 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 					})
 				}
 			}
-			stdoutName := source.Pod + ".stdout.log"
-			if group.container == "ovsdb-server" {
-				stdoutName = source.Pod + ".ovsdb-server.stdout.log"
+			collectStdout := source.Container == group.container || source.Container == "openvswitch"
+			if collectStdout {
+				stdoutName := source.Pod + ".stdout.log"
+				if group.container == "ovsdb-server" {
+					stdoutName = source.Pod + ".ovsdb-server.stdout.log"
+				}
+				destination := filepath.Join(directory, stdoutName)
+				tasks = append(tasks, collectionTask{
+					Target: source, Name: "container stdout", Path: destination,
+					collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, source, destination, options.maxBytes) },
+				})
 			}
-			destination := filepath.Join(directory, stdoutName)
-			tasks = append(tasks, collectionTask{
-				Target: source, Name: "container stdout", Path: destination,
-				collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, source, destination, options.maxBytes) },
-			})
 		}
 	}
 	return tasks, errors.Join(failures...)

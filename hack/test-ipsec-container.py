@@ -26,16 +26,23 @@ def validate(text, enabled, debug=False):
         if name == "ovsdb-server":
             # ovs-ctl executes the file-capability-enabled ovs-vswitchd to get its version.
             assert {"NET_ADMIN", "NET_BIND_SERVICE"}.issubset(security["capabilities"]["add"])
-        assert container["command"] == ["/kube-ovn/start-ovs.sh", name]
+        command = container["command"]
+        assert command[:2] == ["bash", "-c"]
+        assert f'exec /kube-ovn/start-ovs.sh "{name}"' in command[2]
+        if name == "ovs-vswitchd":
+            assert "exec /kube-ovn/start-ovs.sh\n" in command[2]
+        else:
+            assert "exec sleep infinity" in command[2]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
             assert container[probe]["exec"]["command"][:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
         mounts = {item["name"] for item in container["volumeMounts"]}
-        assert {"ovs-startup", "host-run-ovs"}.issubset(mounts)
-        assert ("host-config-openvswitch" in mounts) == (name == "ovsdb-server")
-        assert ("kube-ovn-tls" in mounts) == (name == "ovn-controller")
+        assert {"ovs-startup", "host-run-ovs", "host-run-ovn"}.issubset(mounts)
+        assert ("host-config-openvswitch" in mounts) == (name != "ovn-controller")
+        assert ("kube-ovn-tls" in mounts) == (name != "ovsdb-server")
     ovs_container = ovs_components["ovs-vswitchd"]
     ovs_env = {item["name"]: item for item in ovs_container["env"]}
     assert ovs_env["ENABLE_OVN_IPSEC"]["value"] == str(enabled).lower()
+    assert {"ENABLE_SSL", "NODE_NAME", "OVN_DB_IPS"}.issubset(ovs_env)
     ovs_mounts = {item["name"]: item for item in ovs_container["volumeMounts"]}
     assert ovs_mounts["ipsec-protection"]["readOnly"] is True
     assert ovs_mounts["ipsec-protection"]["mountPath"] == "/run/kube-ovn-ipsec-protection"

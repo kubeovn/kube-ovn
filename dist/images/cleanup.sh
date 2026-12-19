@@ -94,55 +94,141 @@ done
 
 cleanup_tmp=$(mktemp -d)
 barrier_file="$cleanup_tmp/marked-pods"
-rollback_failed_file="$cleanup_tmp/rollback-failed-pods"
+rollback_suspended_file="$cleanup_tmp/rollback-suspended-pods"
+owned_pods_file="$cleanup_tmp/owned-pods"
 barrier_active=true
 : > "$barrier_file"
-: > "$rollback_failed_file"
+: > "$rollback_suspended_file"
+: > "$owned_pods_file"
 
-record_rollback_failure() {
-  grep -Fxq "$1" "$rollback_failed_file" || printf '%s\n' "$1" >> "$rollback_failed_file"
+record_rollback_suspension() {
+  grep -Fxq "$1" "$rollback_suspended_file" || printf '%s\n' "$1" >> "$rollback_suspended_file"
 }
 
 unmark_ovs_pods() {
-  unmark_failed=false
+  marker_suspended=false
   for pod in "$@"; do
-    if ! pod_name=$(kubectl -n kube-system get pod "$pod" --ignore-not-found -o name 2>/dev/null); then
-      echo "failed to inspect marked Pod $pod for rollback" >&2
-      unmark_failed=true
-      record_rollback_failure "$pod"
+    if kubectl --request-timeout=5s exec -n kube-system "$pod" -c ovs-vswitchd -- \
+      rm -f /run/kube-ovn-ovs-startup/uninstalling; then
       continue
     fi
-    if [ -z "$pod_name" ]; then
-      continue
-    fi
-    containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || {
-      echo "failed to inspect containers in marked Pod $pod" >&2
-      unmark_failed=true
-      record_rollback_failure "$pod"
-      continue
-    }
-    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-      if ! kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling; then
-        echo "failed to remove uninstall marker from Pod $pod" >&2
-        unmark_failed=true
-        record_rollback_failure "$pod"
-      fi
-    fi
+    marker_state=$(kubectl --request-timeout=5s exec -n kube-system "$pod" -c ovs-vswitchd -- \
+      sh -c 'if [ -e /run/kube-ovn-ovs-startup/uninstalling ]; then echo present; else echo absent; fi' \
+      2>/dev/null) || marker_state=unknown
+    case "$marker_state" in
+      present)
+        echo "uninstall marker remains in Pod $pod" >&2
+        marker_suspended=true
+        record_rollback_suspension "$pod"
+        ;;
+      absent) ;;
+      *)
+        # An API or exec failure does not prove that this Pod is suspended.
+        # Preserve it so a cleanup rerun can recover without losing a node.
+        echo "could not verify whether Pod $pod is suspended; preserving it" >&2
+        ;;
+    esac
   done
-  [ "$unmark_failed" = false ]
+  [ "$marker_suspended" = false ]
 }
 
 recover_cleanup_barrier() {
   [ -s "$barrier_file" ] || return 0
   echo "cleanup failed; removing the OVS uninstall barrier" >&2
-  : > "$rollback_failed_file"
+  : > "$rollback_suspended_file"
   if ! unmark_ovs_pods $(cat "$barrier_file"); then
-    echo "barrier rollback was incomplete; deleting only Pods whose marker could not be removed" >&2
-    for pod in $(cat "$rollback_failed_file"); do
+    echo "barrier rollback was incomplete; deleting only Pods with a confirmed uninstall marker" >&2
+    for pod in $(cat "$rollback_suspended_file"); do
       kubectl delete pod -n kube-system "$pod" --ignore-not-found --wait=false ||
         echo "failed to delete suspended Pod $pod" >&2
     done
   fi
+}
+
+ds_uid=
+list_ovs_pods() {
+  requested_phase=$1
+  if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system -l app=ovs \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"\n"}{end}'); then
+    return 1
+  fi
+  printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase owner_refs; do
+    [ -n "$pod" ] || continue
+    case "$requested_phase" in
+      running) [ "$pod_phase" = Running ] || continue ;;
+      nonrunning) [ "$pod_phase" != Running ] || continue ;;
+    esac
+    pod_owned=false
+    if [ -n "$ds_uid" ]; then
+      case ",$owner_refs" in
+        *,"DaemonSet/ovs-ovn/$ds_uid",*) pod_owned=true ;;
+      esac
+    else
+      # A rerun after the DaemonSet was orphaned has no UID to compare, but
+      # the controller name still identifies its retained dependents.
+      case ",$owner_refs" in
+        *,DaemonSet/ovs-ovn/*,) pod_owned=true ;;
+      esac
+    fi
+    [ "$pod_owned" = true ] && printf '%s\n' "$pod"
+  done
+  if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system \
+    -l app=ovs,kube-ovn.io/cleanup=ovs-ovn \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|}{"\n"}{end}'); then
+    return 1
+  fi
+  printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase _; do
+    [ -n "$pod" ] || continue
+    case "$requested_phase" in
+      running) [ "$pod_phase" = Running ] && printf '%s\n' "$pod" ;;
+      nonrunning) [ "$pod_phase" != Running ] && printf '%s\n' "$pod" ;;
+      all) printf '%s\n' "$pod" ;;
+    esac
+  done
+  return 0
+}
+
+list_captured_ovs_pods() {
+  requested_phase=$1
+  if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system -l app=ovs \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{"\n"}{end}'); then
+    return 1
+  fi
+  printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase _; do
+    [ -n "$pod" ] && grep -Fxq "$pod" "$owned_pods_file" || continue
+    case "$requested_phase" in
+      running) [ "$pod_phase" = Running ] && printf '%s\n' "$pod" ;;
+      nonrunning) [ "$pod_phase" != Running ] && printf '%s\n' "$pod" ;;
+    esac
+  done
+  return 0
+}
+
+list_ovs_controllerrevisions() {
+  if ! revision_rows=$(kubectl --request-timeout=5s get controllerrevision -n kube-system \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"\n"}{end}'); then
+    return 1
+  fi
+  printf '%s\n' "$revision_rows" | while IFS='|' read -r revision owner_refs; do
+    [ -n "$revision" ] || continue
+    revision_owned=false
+    if [ -n "$ds_uid" ]; then
+      case ",$owner_refs" in
+        *,"DaemonSet/ovs-ovn/$ds_uid",*) revision_owned=true ;;
+      esac
+    else
+      case ",$owner_refs" in
+        *,DaemonSet/ovs-ovn/*,) revision_owned=true ;;
+      esac
+    fi
+    [ "$revision_owned" = true ] && printf '%s\n' "$revision"
+  done
+  if ! labelled_revisions=$(kubectl --request-timeout=5s get controllerrevision -n kube-system \
+    -l kube-ovn.io/cleanup=ovs-ovn -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); then
+    return 1
+  fi
+  printf '%s\n' "$labelled_revisions"
+  return 0
 }
 
 cleanup_exit() {
@@ -173,10 +259,30 @@ mark_ovs_pods() {
   done
 }
 
-if ! current_ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); then
+if ! ds_uid=$(kubectl --request-timeout=5s -n kube-system get ds ovs-ovn --ignore-not-found -o jsonpath='{.metadata.uid}'); then
+  echo "failed to inspect ovs-ovn DaemonSet ownership for cleanup" >&2
+  exit 1
+fi
+if ! current_ovs_pods=$(list_ovs_pods running); then
   echo "failed to discover running ovs-ovn pods for cleanup" >&2
   exit 1
 fi
+if ! owned_ovs_pods=$(list_ovs_pods all); then
+  echo "failed to discover ovs-ovn pods before orphaning" >&2
+  exit 1
+fi
+if ! controllerrevisions=$(list_ovs_controllerrevisions); then
+  echo "failed to discover ovs-ovn ControllerRevisions for cleanup" >&2
+  exit 1
+fi
+for pod in $owned_ovs_pods; do
+  kubectl --request-timeout=5s label --overwrite -n kube-system pod "$pod" kube-ovn.io/cleanup=ovs-ovn
+  grep -Fxq "$pod" "$owned_pods_file" || printf '%s\n' "$pod" >> "$owned_pods_file"
+done
+for revision in $controllerrevisions; do
+  kubectl --request-timeout=5s label --overwrite -n kube-system controllerrevision "$revision" \
+    kube-ovn.io/cleanup=ovs-ovn
+done
 if ! mark_ovs_pods $current_ovs_pods; then
   echo "failed to establish the uninstall barrier for running ovs-ovn pods" >&2
   exit 1
@@ -188,14 +294,14 @@ if ! kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orpha
   exit 1
 fi
 
-if ! nonrunning_ovs_pods=$(kubectl get pod -n kube-system -l app=ovs --field-selector=status.phase!=Running -o name); then
+if ! nonrunning_ovs_pods=$(list_captured_ovs_pods nonrunning); then
   echo "failed to discover non-running ovs-ovn pods for cleanup" >&2
   exit 1
 fi
 if [ -n "$nonrunning_ovs_pods" ]; then
   kubectl delete -n kube-system $nonrunning_ovs_pods --wait=true
 fi
-if ! ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); then
+if ! ovs_pods=$(list_captured_ovs_pods running); then
   echo "failed to rediscover running ovs-ovn pods for cleanup" >&2
   exit 1
 fi
@@ -239,8 +345,12 @@ for node in $(cat "$cleanup_tmp/nodes"); do
   kubectl delete pod -n kube-system "$cleanup_pod" --wait=false
 done
 
-kubectl delete pod -n kube-system -l app=ovs --wait=false
-kubectl delete --ignore-not-found -n kube-system controllerrevision -l app=ovs
+if [ -n "$ovs_pods" ]; then
+  kubectl delete --ignore-not-found -n kube-system pod $ovs_pods --wait=false
+fi
+if [ -n "$controllerrevisions" ]; then
+  kubectl delete --ignore-not-found -n kube-system controllerrevision $controllerrevisions
+fi
 barrier_active=false
 
 kubectl delete --ignore-not-found svc ovn-nb ovn-sb ovn-northd -n kube-system

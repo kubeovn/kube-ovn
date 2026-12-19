@@ -274,6 +274,40 @@ func TestOVSCollectionUsesDatabaseContainerWhenSwitchIsUnavailable(t *testing.T)
 	require.Equal(t, "ovsdb-server", databaseFiles.Target.Container)
 }
 
+func TestOVNCollectionUsesSwitchContainerForFilesWhenControllerIsDown(t *testing.T) {
+	down := readyPod("ovs-down", "worker-a", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	down.Spec.Containers = append(down.Spec.Containers, corev1.Container{Name: "ovn-controller"})
+	down.Status.ContainerStatuses = append(down.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name: "ovn-controller", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	})
+	healthy := readyPod("ovs-healthy", "worker-b", "ovn-controller", map[string]string{"app": "ovs"})
+	central := readyPod("ovn-central", "worker-c", "ovn-central", map[string]string{"app": "ovn-central"})
+	app, _, _, _ := testApplication(t, down, healthy, central)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	var downFiles, healthyStdout *collectionTask
+	for i := range tasks {
+		task := &tasks[i]
+		switch {
+		case strings.HasSuffix(filepath.ToSlash(task.Path), "/worker-a/ovn"):
+			downFiles = task
+		case strings.HasSuffix(task.Path, "ovs-healthy.stdout.log"):
+			healthyStdout = task
+		}
+	}
+	require.NotNil(t, downFiles, "shared OVN files must remain collectable when the controller is down")
+	require.Equal(t, "ovs-vswitchd", downFiles.Target.Container)
+	require.NotNil(t, healthyStdout)
+	for _, task := range tasks {
+		if task.Name == "container stdout" && task.Target.Pod == "ovs-down" {
+			t.Fatal("switch container stdout must not be collected as ovn-controller stdout")
+		}
+	}
+}
+
 func TestLogsWritesManifestAndRetainsPartialFailures(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		t.Run(strconv.FormatBool(strict), func(t *testing.T) {
