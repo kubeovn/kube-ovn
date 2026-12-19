@@ -223,6 +223,85 @@ TLS arguments for kube-ovn components that expose HTTPS endpoints.
   65534
 {{- end -}}
 
+{{- define "kubeovn.ovsProbeScript" -}}
+#!/bin/bash
+set -euo pipefail
+
+mode=${1:-readiness}
+case "$mode" in
+  startup|readiness|liveness) ;;
+  *) exit 2 ;;
+esac
+
+if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+  if [[ "$mode" == liveness ]]; then
+    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd"
+  fi
+  exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "$mode"
+fi
+
+/kube-ovn/ovs-healthcheck.sh || exit 1
+
+function revision_status {
+  local meta hash ds_name ds_uid rows current latest
+  meta=$(kubectl --request-timeout=2s -n "$POD_NAMESPACE" get pod "$POD_NAME" \
+    -o jsonpath='{.metadata.labels.controller-revision-hash}{"|"}{.metadata.ownerReferences[0].name}{"|"}{.metadata.ownerReferences[0].uid}') || return 2
+  IFS='|' read -r hash ds_name ds_uid <<< "$meta"
+  [ -n "$hash" ] && [ -n "$ds_name" ] && [ -n "$ds_uid" ] || return 2
+  rows=$(kubectl --request-timeout=2s -n "$POD_NAMESPACE" get controllerrevision \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.ownerReferences[0].uid}{"|"}{.revision}{"\n"}{end}') || return 2
+  current_latest=$(awk -F'|' -v uid="$ds_uid" -v expected="${ds_name}-${hash}" '
+    $2 == uid {
+      if ($1 == expected) current = $3
+      if ($3 + 0 > max) max = $3 + 0
+    }
+    END {
+      if (current == "" || max == 0) exit 1
+      print current " " max
+    }
+  ' <<< "$rows") || return 2
+  current=${current_latest%% *}
+  latest=${current_latest##* }
+  [ "$current" = "$latest" ]
+}
+
+self_instance=$(readlink /proc/self/ns/mnt) || exit 1
+self_cgroup=$(cat /proc/self/cgroup) || exit 1
+all_owned=true
+for pid_file in \
+  /var/run/openvswitch/ovsdb-server.pid \
+  /var/run/openvswitch/ovs-vswitchd.pid \
+  /var/run/ovn/ovn-controller.pid; do
+  if ! pid=$(cat "$pid_file") || ! daemon_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null); then
+    all_owned=false
+    break
+  fi
+  [ "$self_cgroup" = "$daemon_cgroup" ] || all_owned=false
+done
+marker=/run/kube-ovn-ovs-startup/legacy-owner-ready
+
+if [ "$mode" = liveness ]; then
+  [ "$all_owned" = true ] && exit 0
+  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$self_instance" ]; then
+    status=0
+    revision_status || status=$?
+    [ "$status" -eq 0 ] && exit 1
+  fi
+  exit 0
+fi
+
+if [ "$all_owned" = true ]; then
+  printf '%s' "$self_instance" > "$marker" || exit 1
+  exit 0
+fi
+if [ -f "$marker" ] && [ "$(cat "$marker")" = "$self_instance" ]; then
+  status=0
+  revision_status || status=$?
+  [ "$status" -eq 1 ] && exit 0
+fi
+exit 1
+{{- end -}}
+
 {{- define "kubeovn.imageSpec" -}}
   {{- $root := .root -}}
   {{- $image := .image | default dict -}}

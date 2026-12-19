@@ -123,7 +123,32 @@ spec:
             - |
               touch /var/log/kube-ovn/pre-upgrade-ovs.log
               chmod 640 /var/log/kube-ovn/pre-upgrade-ovs.log
-              bash /kube-ovn/pre-upgrade-ovs.sh 2>&1 | tee -a /var/log/kube-ovn/pre-upgrade-ovs.log
+              {
+                mapfile -t ovs_pods < <(kubectl -n "${POD_NAMESPACE}" get pod -l app=ovs \
+                  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+                if [ "${#ovs_pods[@]}" -eq 0 ]; then
+                  echo "no ovs-ovn pods found in namespace ${POD_NAMESPACE}, skip pre-upgrade ovn-match-northd-version setup"
+                  exit 0
+                fi
+                for pod in "${ovs_pods[@]}"; do
+                  echo "setting ovn-match-northd-version=true in pod ${pod}"
+                  containers=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" \
+                    -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
+                  container=
+                  for candidate in ovs-vswitchd openvswitch; do
+                    if grep -Fxq "${candidate}" <<< "${containers}"; then
+                      container=${candidate}
+                      break
+                    fi
+                  done
+                  if [[ -z "${container}" ]]; then
+                    echo "no ovs-vswitchd or openvswitch container found in pod ${pod}" >&2
+                    exit 1
+                  fi
+                  kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \
+                    ovs-vsctl --timeout=10 set open . external-ids:ovn-match-northd-version=true
+                done
+              } 2>&1 | tee -a /var/log/kube-ovn/pre-upgrade-ovs.log
           volumeMounts:
             - mountPath: /var/log/kube-ovn
               name: kube-ovn-log

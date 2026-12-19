@@ -43,7 +43,7 @@ function cgroup_match {
   if [ $1 -le 0 ]; then
     return 1
   fi
-  [ "$(readlink "/proc/$1/ns/mnt" 2>/dev/null)" = "$(readlink /proc/self/ns/mnt 2>/dev/null)" ]
+  [ "$(cat "/proc/$1/cgroup" 2>/dev/null)" = "$(cat /proc/self/cgroup 2>/dev/null)" ]
 }
 
 function quit {

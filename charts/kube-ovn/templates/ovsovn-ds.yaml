@@ -57,6 +57,10 @@ spec:
               chown -R nobody: /var/run/ovn /var/log/ovn /etc/openvswitch /var/run/openvswitch /var/log/openvswitch
               chown 0:65534 /run/kube-ovn-ipsec-protection
               chmod 0750 /run/kube-ovn-ipsec-protection
+              cat <<'OVS_PROBE_EOF' > /run/kube-ovn-ovs-startup/ovs-probe.sh
+{{ include "kubeovn.ovsProbeScript" . | indent 14 }}
+              OVS_PROBE_EOF
+              chmod 0644 /run/kube-ovn-ovs-startup/ovs-probe.sh
               iptables -V
               {{- if not .Values.DISABLE_MODULES_MANAGEMENT }}
               /usr/share/openvswitch/scripts/ovs-ctl load-kmod
@@ -242,69 +246,21 @@ spec:
           {{- if eq $component "ovs-vswitchd" }}
           startupProbe:
             exec:
-              command:
-                - bash
-                - -c
-                - |
-                  if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
-                    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "startup"
-                  fi
-                  /kube-ovn/ovs-healthcheck.sh || exit 1
-                  self_ns=$(readlink /proc/self/ns/mnt) || exit 1
-                  all_owned=true
-                  for pid_file in /var/run/openvswitch/ovsdb-server.pid /var/run/openvswitch/ovs-vswitchd.pid /var/run/ovn/ovn-controller.pid; do
-                    if ! pid=$(cat "$pid_file") || ! daemon_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null); then
-                      all_owned=false
-                      break
-                    fi
-                    if [ "$self_ns" != "$daemon_ns" ]; then
-                      all_owned=false
-                    fi
-                  done
-                  marker=/run/kube-ovn-ovs-startup/legacy-owner-ready
-                  if [ "$all_owned" = true ]; then
-                    printf '%s' "$self_ns" > "$marker" || exit 1
-                    exit 0
-                  fi
-                  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$self_ns" ]; then
-                    exit 0
-                  fi
-                  exit 1
+              command: ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", "startup"]
             periodSeconds: 5
             timeoutSeconds: 10
             failureThreshold: 120
           readinessProbe:
             exec:
-              command:
-                - bash
-                - -c
-                - |
-                  if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
-                    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "readiness"
-                  fi
-                  /kube-ovn/ovs-healthcheck.sh || exit 1
-                  self_ns=$(readlink /proc/self/ns/mnt) || exit 1
-                  all_owned=true
-                  for pid_file in /var/run/openvswitch/ovsdb-server.pid /var/run/openvswitch/ovs-vswitchd.pid /var/run/ovn/ovn-controller.pid; do
-                    if ! pid=$(cat "$pid_file") || ! daemon_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null); then
-                      all_owned=false
-                      break
-                    fi
-                    if [ "$self_ns" != "$daemon_ns" ]; then
-                      all_owned=false
-                    fi
-                  done
-                  marker=/run/kube-ovn-ovs-startup/legacy-owner-ready
-                  if [ "$all_owned" = true ]; then
-                    printf '%s' "$self_ns" > "$marker" || exit 1
-                    exit 0
-                  fi
-                  if [ -f "$marker" ] && [ "$(cat "$marker")" = "$self_ns" ]; then
-                    exit 0
-                  fi
-                  exit 1
+              command: ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", "readiness"]
             periodSeconds: 5
             timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", "liveness"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 5
           {{- else }}
           startupProbe:
             exec:
@@ -317,13 +273,13 @@ spec:
               command: ["/kube-ovn/ovs-healthcheck.sh", "{{ $component }}", "readiness"]
             periodSeconds: 5
             timeoutSeconds: 10
-          {{- end }}
           livenessProbe:
             exec:
               command: ["/kube-ovn/ovs-healthcheck.sh", "{{ $component }}"]
             periodSeconds: 5
             timeoutSeconds: 10
             failureThreshold: 5
+          {{- end }}
           {{- if eq $component "ovs-vswitchd" }}
           resources:
             requests:

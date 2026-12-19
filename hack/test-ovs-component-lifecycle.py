@@ -133,31 +133,31 @@ exec sleep 60
                 source = source.replace("set -euo pipefail", "set -euo pipefail\nif [[ -z \"${TEST_PROCESS_PID:-}\" ]]; then export TEST_PROCESS_PID=$BASHPID; fi", 1)
             if script == self.script:
                 source = source.replace(
-                    '  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
-                    '  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
-                    '  [[ "$self_ns" == "$owner_ns" ]]',
+                    '  self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1\n'
+                    '  owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1\n'
+                    '  [[ "$self_cgroup" == "$owner_cgroup" ]]',
                     '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
                     '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]]\n'
                     '  else\n'
-                    '    self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
-                    '    owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
-                    '    [[ "$self_ns" == "$owner_ns" ]]\n'
+                    '    self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1\n'
+                    '    owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1\n'
+                    '    [[ "$self_cgroup" == "$owner_cgroup" ]]\n'
                     '  fi',
                 )
             else:
                 source = source.replace(
-                    '  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
-                    '  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
-                    '  if [[ "$self_ns" != "$owner_ns" ]]; then\n'
+                    '  self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1\n'
+                    '  owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1\n'
+                    '  if [[ "$self_cgroup" != "$owner_cgroup" ]]; then\n'
                     '    return 1\n'
                     '  fi\n'
                     '  checked_pid=$pid',
                     '  if [[ -n "${TEST_OWNER_FILE:-}" ]]; then\n'
                     '    [[ $(cat "$TEST_OWNER_FILE" 2>/dev/null) == "$POD_NAME" ]] || return 1\n'
                     '  else\n'
-                    '    self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1\n'
-                    '    owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1\n'
-                    '    [[ "$self_ns" == "$owner_ns" ]] || return 1\n'
+                    '    self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1\n'
+                    '    owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1\n'
+                    '    [[ "$self_cgroup" == "$owner_cgroup" ]] || return 1\n'
                     '  fi\n'
                     '  checked_pid=$pid',
                 )
@@ -295,7 +295,11 @@ esac
                 events = self.root / f"reconcile-events-{component}"
                 state = self.run / f"{component}.config-owner"
                 owner_file = self.root / f"owner-{component}"
-                self.stub("ovs-vsctl", '''
+                component_bin = self.root / f"reconcile-bin-{component}"
+                component_bin.mkdir()
+                component_ovs_vsctl = component_bin / "ovs-vsctl"
+                component_ovs_vsctl.write_text('''#!/usr/bin/env bash
+set -euo pipefail
 owner=
 for arg in "$@"; do
   case "$arg" in external_ids:kube-ovn-*-config-owner=*) owner=${arg#*=} ;; esac
@@ -309,7 +313,9 @@ case "$*" in
   *" get Open_vSwitch . external_ids:kube-ovn-ovn-controller-config-owner"*) cat "$STATE" 2>/dev/null || true ;;
 esac
 ''')
-                env = dict(self.env, EVENTS=str(events), STATE=str(state), TEST_OWNER_FILE=str(owner_file))
+                component_ovs_vsctl.chmod(0o755)
+                env = dict(self.env, EVENTS=str(events), STATE=str(state), TEST_OWNER_FILE=str(owner_file),
+                           PATH=f"{component_bin}:{self.env['PATH']}")
                 if component == "ovs-vswitchd":
                     db = self.start("ovsdb-server", check=False)
                     self.wait_ready("ovsdb-server")
@@ -509,10 +515,11 @@ echo "$*" >> "$CTL_EVENTS"
         (self.run / "ovn-controller.pid").write_text(f"{os.getpid()}\n")
         hash_file = self.root / "foreign-tls-hash"
         hash_file.write_text("previous\n")
-        self.stub("readlink", '''
+        self.stub("cat", '''
 case "$1" in
-  /proc/self/ns/mnt) echo self-ns ;;
-  *) echo foreign-ns ;;
+  /proc/self/cgroup) echo self-cgroup ;;
+  /proc/*/cgroup) echo foreign-cgroup ;;
+  *) exec /bin/cat "$@" ;;
 esac
 ''')
         ctl = self.bin / "foreign-ovn-ctl"
@@ -976,22 +983,22 @@ exit 1
         pid = os.getpid()
         (self.run / "ovn-controller.pid").write_text(f"{pid}\n")
 
-        readlink_bin = self.root / "readlink-bin"
-        readlink_bin.mkdir()
-        readlink = readlink_bin / "readlink"
-        readlink.write_text(f'''#!/usr/bin/env bash
+        cat_bin = self.root / "cat-bin"
+        cat_bin.mkdir()
+        cat = cat_bin / "cat"
+        cat.write_text(f'''#!/usr/bin/env bash
 case "$1" in
-  /proc/self/ns/mnt) echo self-ns ;;
-  /proc/{pid}/ns/mnt)
-    echo self-ns
+  /proc/self/cgroup) echo self-cgroup ;;
+  /proc/{pid}/cgroup)
+    echo self-cgroup
     echo 999 > "$RUNTIME/ovn-controller.pid"
     ;;
-  *) exec /usr/bin/readlink "$@" ;;
+  *) exec /bin/cat "$@" ;;
 esac
 ''')
-        readlink.chmod(0o755)
+        cat.chmod(0o755)
         self.stub("ovn-appctl", 'printf "%s\\n" "$*" >> "$EVENTS"')
-        env = dict(self.env, PATH=f"{readlink_bin}:{self.env['PATH']}")
+        env = dict(self.env, PATH=f"{cat_bin}:{self.env['PATH']}")
         result = subprocess.run(["bash", self.probe, "ovn-controller", "readiness"], env=env,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1088,7 +1095,7 @@ esac
                         calls.index("--cascade=orphan"),
                     )
                     self.assertLess(
-                        calls.index("delete -n kube-system pod pending-pod --wait=true"),
+                        calls.index("delete pod -n kube-system pending-pod --wait=true"),
                         calls.index("-c ovs-vswitchd -- bash /kube-ovn/uninstall.sh"),
                     )
 
@@ -1358,16 +1365,51 @@ printf '%s' "$*" >> "$EVENTS"
                 f"{readme} must update ovn-ovs RBAC before applying split Pods",
             )
 
+    def test_pre_upgrade_hook_selects_available_ovs_container_without_image_script(self):
+        root = IMAGES.parents[1]
+        rendered = subprocess.check_output([
+            "helm", "template", "upgrade-test", str(root / "charts" / "kube-ovn-v2"),
+            "--set", "ovsOvn.upgrade.enabled=true",
+            "--show-only", "templates/hooks/pre-upgrade-ovs-ovn.yaml",
+        ], text=True, stderr=subprocess.DEVNULL)
+        job = next(item for item in yaml.safe_load_all(rendered)
+                   if item and item.get("kind") == "Job")
+        command = job["spec"]["template"]["spec"]["containers"][0]["command"][-1]
+        self.assertNotIn("/kube-ovn/pre-upgrade-ovs.sh", command)
+        self.assertIn("for candidate in ovs-vswitchd openvswitch", command)
+        self.assertIn('exec "${pod}" -c "${container}"', command)
+
+        legacy = (root / "charts" / "kube-ovn" / "templates" /
+                  "pre-upgrade-ovs-ovn.yaml").read_text()
+        self.assertNotIn("bash /kube-ovn/pre-upgrade-ovs.sh", legacy)
+        self.assertIn("for candidate in ovs-vswitchd openvswitch", legacy)
+
     def test_legacy_compatibility_probe_requires_current_container_ownership(self):
         root = IMAGES.parents[1]
         real_readlink = shutil.which("readlink")
         self.stub("readlink", f'''
 case "$1" in
-  /proc/self/ns/mnt) echo self-ns ;;
-  /proc/111/ns/mnt) echo "${{NS_111:-self-ns}}" ;;
-  /proc/222/ns/mnt) echo "${{NS_222:-self-ns}}" ;;
-  /proc/333/ns/mnt) echo "${{NS_333:-self-ns}}" ;;
+  /proc/self/ns/mnt) echo self-instance ;;
   *) exec {real_readlink} "$@" ;;
+esac
+''')
+        self.stub("cat", '''
+case "$1" in
+  /proc/self/cgroup) echo self-cgroup ;;
+  /proc/111/cgroup) echo "${CGROUP_111:-self-cgroup}" ;;
+  /proc/222/cgroup) echo "${CGROUP_222:-self-cgroup}" ;;
+  /proc/333/cgroup) echo "${CGROUP_333:-self-cgroup}" ;;
+  *) exec /bin/cat "$@" ;;
+esac
+''')
+        self.stub("kubectl", '''
+case "$*" in
+  *".metadata.ownerReferences[0].name"*) echo 'oldhash|ovs-ovn|ds-uid' ;;
+  *"get controllerrevision -o"*)
+    echo 'ovs-ovn-oldhash|ds-uid|4'
+    echo "ovs-ovn-newhash|ds-uid|${LATEST_REVISION:-4}"
+    ;;
+  *) exit 1 ;;
 esac
 ''')
         healthcheck = self.root / "legacy-healthcheck"
@@ -1381,9 +1423,10 @@ esac
                 documents = [item for item in yaml.safe_load_all(rendered) if item]
                 ovs = next(item for item in documents if item.get("kind") == "DaemonSet" and
                            item["metadata"]["name"] == "ovs-ovn")
-                container = next(item for item in ovs["spec"]["template"]["spec"]["containers"]
-                                 if item["name"] == "ovs-vswitchd")
-                script = container["startupProbe"]["exec"]["command"][2]
+                init_command = next(item for item in ovs["spec"]["template"]["spec"]["initContainers"]
+                                    if item["name"] == "hostpath-init")["command"][2]
+                start_marker = "cat <<'OVS_PROBE_EOF' > /run/kube-ovn-ovs-startup/ovs-probe.sh\n"
+                script = init_command.split(start_marker, 1)[1].split("\nOVS_PROBE_EOF", 1)[0]
                 script = script.replace("/kube-ovn/start-ovs-legacy.sh", str(self.root / "no-legacy-entrypoint"))
                 script = script.replace("/kube-ovn/ovs-healthcheck.sh", str(healthcheck))
                 marker = self.root / f"legacy-owner-ready-{chart}"
@@ -1399,19 +1442,35 @@ esac
                     replacements[original] = str(pid_file)
                 for original, replacement in replacements.items():
                     script = script.replace(original, replacement)
-                marker.write_text("stale-ns")
-                foreign = subprocess.run(["bash", "-c", script],
-                                         env=dict(self.env, NS_222="foreign-ns"),
+                probe = self.root / f"legacy-probe-{chart}.sh"
+                probe.write_text(script)
+                probe.chmod(0o755)
+                marker.write_text("stale-instance")
+                env = dict(self.env, CURRENT_REVISION="4", LATEST_REVISION="4")
+                foreign = subprocess.run(["bash", probe, "readiness"],
+                                         env=dict(env, CGROUP_222="foreign-cgroup"),
                                          capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(0, foreign.returncode)
-                owned = subprocess.run(["bash", "-c", script], env=self.env,
+                owned = subprocess.run(["bash", probe, "readiness"], env=env,
                                        capture_output=True, text=True, timeout=10)
                 self.assertEqual(0, owned.returncode, owned.stderr)
-                self.assertEqual("self-ns", marker.read_text())
-                superseded = subprocess.run(["bash", "-c", script],
-                                            env=dict(self.env, NS_222="foreign-ns"),
+                self.assertEqual("self-instance", marker.read_text())
+                superseded = subprocess.run(["bash", probe, "readiness"],
+                                            env=dict(env, CGROUP_222="foreign-cgroup", LATEST_REVISION="5"),
                                             capture_output=True, text=True, timeout=10)
                 self.assertEqual(0, superseded.returncode, superseded.stderr)
+                returning = subprocess.run(["bash", probe, "readiness"],
+                                           env=dict(env, CGROUP_222="foreign-cgroup", LATEST_REVISION="4"),
+                                           capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(0, returning.returncode)
+                restart = subprocess.run(["bash", probe, "liveness"],
+                                         env=dict(env, CGROUP_222="foreign-cgroup", LATEST_REVISION="4"),
+                                         capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(0, restart.returncode)
+                standby_live = subprocess.run(["bash", probe, "liveness"],
+                                              env=dict(env, CGROUP_222="foreign-cgroup", LATEST_REVISION="5"),
+                                              capture_output=True, text=True, timeout=10)
+                self.assertEqual(0, standby_live.returncode, standby_live.stderr)
 
     def test_cleanup_preserves_suspended_pods_after_orphaning(self):
         bin_dir = self.root / "cleanup-rollback"
@@ -1505,6 +1564,63 @@ exit 0
         calls = events.read_text().splitlines()
         self.assertFalse(any("delete pod -n kube-system lost" in call for call in calls), calls)
         self.assertIn("preserving suspended Pods so cleanup can be retried", result.stderr)
+
+    def test_cleanup_uses_running_container_from_pending_pod(self):
+        bin_dir = self.root / "cleanup-pending-partial"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-pending-partial-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"get ds ovs-ovn --ignore-not-found"*) echo ds-uid ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo 'partial|Pending|DaemonSet/ovs-ovn/ds-uid,' ;;
+  *"get controllerrevision -n kube-system -o jsonpath="*) : ;;
+  *".spec.nodeName"*) echo worker ;;
+  *"containerStatuses"*) printf 'ovsdb-server|2026-01-01T00:00:00Z\\novs-vswitchd|2026-01-01T00:00:00Z\\n' ;;
+  *"get pod partial -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env, check=True,
+                       capture_output=True, text=True, timeout=20)
+        calls = events.read_text().splitlines()
+        self.assertIn("exec -n kube-system partial -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh", calls)
+
+    def test_cleanup_preserves_node_without_running_cleanup_container(self):
+        bin_dir = self.root / "cleanup-pending-no-container"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-pending-no-container-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"get ds ovs-ovn --ignore-not-found"*) echo ds-uid ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo 'partial|Pending|DaemonSet/ovs-ovn/ds-uid,' ;;
+  *"get controllerrevision -n kube-system -o jsonpath="*) : ;;
+  *".spec.nodeName"*) echo worker ;;
+  *"containerStatuses"*) printf 'ovn-controller|\\n' ;;
+  *"get pod partial -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        self.assertFalse(any("delete pod -n kube-system partial" in call for call in calls), calls)
+        self.assertFalse(any("uninstall.sh" in call for call in calls), calls)
+        self.assertIn("no running cleanup container found on node worker", result.stderr)
 
     def test_cleanup_preserves_pods_when_marker_state_is_unknown(self):
         bin_dir = self.root / "cleanup-unknown-marker"

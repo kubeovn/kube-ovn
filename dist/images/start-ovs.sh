@@ -47,12 +47,12 @@ case "$component" in
 esac
 
 function owns_daemon {
-  local pid self_ns owner_ns
+  local pid self_cgroup owner_cgroup
   pid=$(cat "$run_dir/$component.pid" 2>/dev/null) || return 1
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1
-  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1
-  [[ "$self_ns" == "$owner_ns" ]]
+  self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1
+  owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1
+  [[ "$self_cgroup" == "$owner_cgroup" ]]
 }
 
 function refresh_owner_marker {

@@ -39,7 +39,7 @@ function recover_stale_sb_connection {
 }
 
 function daemon_owned_by_self {
-  local component=$1 pid_file pid self_ns owner_ns
+  local component=$1 pid_file pid self_cgroup owner_cgroup
   case "$component" in
     ovsdb-server) pid_file=/var/run/openvswitch/ovsdb-server.pid ;;
     ovs-vswitchd) pid_file=/var/run/openvswitch/ovs-vswitchd.pid ;;
@@ -48,9 +48,9 @@ function daemon_owned_by_self {
   esac
   pid=$(cat "$pid_file" 2>/dev/null) || return 1
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-  self_ns=$(readlink /proc/self/ns/mnt 2>/dev/null) || return 1
-  owner_ns=$(readlink "/proc/$pid/ns/mnt" 2>/dev/null) || return 1
-  if [[ "$self_ns" != "$owner_ns" ]]; then
+  self_cgroup=$(cat /proc/self/cgroup 2>/dev/null) || return 1
+  owner_cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 1
+  if [[ "$self_cgroup" != "$owner_cgroup" ]]; then
     return 1
   fi
   checked_pid=$pid
@@ -58,7 +58,7 @@ function daemon_owned_by_self {
 
 function revision_requires_ownership {
   local revision_status=0
-  bash "$script_dir/start-ovs.sh" "$1" __revision_status || revision_status=$?
+  timeout 4s bash "$script_dir/start-ovs.sh" "$1" __revision_status || revision_status=$?
   ((revision_status != 1))
 }
 
@@ -68,8 +68,10 @@ if [[ $# -gt 0 ]]; then
   fi
   if [[ "${2:-}" == startup || "${2:-}" == readiness ]]; then
     test -f "/run/kube-ovn-ovs-startup/$1" || exit 1
-    if revision_requires_ownership "$1" && ! daemon_owned_by_self "$1"; then
-      exit 1
+    if ! daemon_owned_by_self "$1"; then
+      if revision_requires_ownership "$1"; then
+        exit 1
+      fi
     fi
   fi
   case "$1" in

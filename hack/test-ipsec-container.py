@@ -20,6 +20,14 @@ def validate(text, enabled, debug=False):
     ovs_pod = ovs["spec"]["template"]["spec"]
     ovs_components = {container["name"]: container for container in ovs_pod["containers"]}
     assert set(ovs_components) == {"ovsdb-server", "ovs-vswitchd", "ovn-controller"}
+    init_command = next(item for item in ovs_pod["initContainers"] if item["name"] == "hostpath-init")["command"][2]
+    script_start = "cat <<'OVS_PROBE_EOF' > /run/kube-ovn-ovs-startup/ovs-probe.sh\n"
+    probe_script = init_command.split(script_start, 1)[1].split("\nOVS_PROBE_EOF", 1)[0]
+    assert "/kube-ovn/start-ovs-legacy.sh" in probe_script
+    assert "readlink /proc/self/ns/mnt" in probe_script
+    assert 'cat "/proc/$pid/cgroup"' in probe_script
+    assert "controllerrevision" in probe_script
+    assert "/run/kube-ovn-ovs-startup/legacy-owner-ready" in probe_script
     for name, container in ovs_components.items():
         security = container["securityContext"]
         assert security["runAsUser"] == security["runAsGroup"] == (0 if debug else 65534)
@@ -35,23 +43,12 @@ def validate(text, enabled, debug=False):
             assert "exec sleep infinity" in command[2]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
             probe_command = container[probe]["exec"]["command"]
-            mode = {"startupProbe": "startup", "readinessProbe": "readiness"}.get(probe)
-            if name == "ovs-vswitchd" and probe != "livenessProbe":
-                assert probe_command[:2] == ["bash", "-c"]
-                assert f'exec /kube-ovn/ovs-healthcheck.sh "{name}" "{mode}"' in probe_command[2]
-                assert "/kube-ovn/ovs-healthcheck.sh || exit 1" in probe_command[2]
-                for pid_file in (
-                    "/var/run/openvswitch/ovsdb-server.pid",
-                    "/var/run/openvswitch/ovs-vswitchd.pid",
-                    "/var/run/ovn/ovn-controller.pid",
-                ):
-                    assert pid_file in probe_command[2]
-                assert 'readlink /proc/self/ns/mnt' in probe_command[2]
-                assert '[ "$self_ns" != "$daemon_ns" ]' in probe_command[2]
-                assert "/run/kube-ovn-ovs-startup/legacy-owner-ready" in probe_command[2]
+            mode = {"startupProbe": "startup", "readinessProbe": "readiness"}.get(probe, "liveness")
+            if name == "ovs-vswitchd":
+                assert probe_command == ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", mode]
             else:
                 expected = ["/kube-ovn/ovs-healthcheck.sh", name]
-                if mode:
+                if probe != "livenessProbe":
                     expected.append(mode)
                 assert probe_command == expected
         mounts = {item["name"] for item in container["volumeMounts"]}

@@ -203,7 +203,7 @@ list_ovs_pods() {
   return 0
 }
 
-list_captured_ovs_pods() {
+list_captured_ovs_entries() {
   requested_phase=$1
   if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system -l app=ovs \
     -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{"\n"}{end}'); then
@@ -212,11 +212,45 @@ list_captured_ovs_pods() {
   printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase _; do
     [ -n "$pod" ] && grep -Fxq "$pod" "$owned_pods_file" || continue
     case "$requested_phase" in
-      running) [ "$pod_phase" = Running ] && printf '%s\n' "$pod" ;;
-      nonrunning) [ "$pod_phase" != Running ] && printf '%s\n' "$pod" ;;
+      running) [ "$pod_phase" = Running ] && printf '%s\n' "$pod|$pod_phase" ;;
+      nonrunning) [ "$pod_phase" != Running ] && printf '%s\n' "$pod|$pod_phase" ;;
+      all) printf '%s\n' "$pod|$pod_phase" ;;
     esac
   done
   return 0
+}
+
+pod_cleanup_component() {
+  pod=$1
+  pod_phase=$2
+  containers=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
+    -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || return 2
+  if [ "$pod_phase" = Running ]; then
+    if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
+      echo ovs-vswitchd
+      return 0
+    fi
+    if printf '%s\n' "$containers" | grep -Fxq openvswitch; then
+      echo openvswitch
+      return 0
+    fi
+    return 1
+  fi
+  if ! container_states=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
+    -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+    return 2
+  fi
+  if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd &&
+    printf '%s\n' "$container_states" | grep -Eq '^ovs-vswitchd\|.+'; then
+    echo ovs-vswitchd
+    return 0
+  fi
+  if printf '%s\n' "$containers" | grep -Fxq openvswitch &&
+    printf '%s\n' "$container_states" | grep -Eq '^openvswitch\|.+'; then
+    echo openvswitch
+    return 0
+  fi
+  return 1
 }
 
 list_template_ovs_pods() {
@@ -365,22 +399,21 @@ for pod in $orphaned_ovs_pods; do
   grep -Fxq "$pod" "$owned_pods_file" || printf '%s\n' "$pod" >> "$owned_pods_file"
 done
 
-if ! nonrunning_ovs_pods=$(list_captured_ovs_pods nonrunning); then
-  echo "failed to discover non-running ovs-ovn pods for cleanup" >&2
+if ! captured_entries=$(list_captured_ovs_entries all); then
+  echo "failed to discover ovs-ovn pods for cleanup" >&2
   exit 1
 fi
-if [ -n "$nonrunning_ovs_pods" ]; then
-  kubectl delete -n kube-system pod $nonrunning_ovs_pods --wait=true
-fi
-if ! ovs_pods=$(list_captured_ovs_pods running); then
-  echo "failed to rediscover running ovs-ovn pods for cleanup" >&2
-  exit 1
-fi
-mark_ovs_pods $ovs_pods
 
 : > "$cleanup_tmp/nodes"
-for pod in $ovs_pods; do
+all_controlled_pods=
+while IFS='|' read -r pod pod_phase; do
+  [ -n "$pod" ] || continue
+  all_controlled_pods="$all_controlled_pods $pod"
   node=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{.spec.nodeName}') || exit 1
+  if [ -z "$node" ]; then
+    kubectl delete pod -n kube-system "$pod" --wait=true
+    continue
+  fi
   if ! grep -Fxq "$node" "$cleanup_tmp/nodes"; then
     printf '%s\n' "$node" >> "$cleanup_tmp/nodes"
   fi
@@ -389,17 +422,34 @@ for pod in $ovs_pods; do
   else
     printf '%s\n' "$pod" > "$cleanup_tmp/pods-$node"
   fi
-  containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') || exit 1
-  if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-    printf '%s\n' "$pod" > "$cleanup_tmp/split-$node"
-  fi
-done
+  printf '%s\n' "$pod_phase" > "$cleanup_tmp/phase-$pod"
+done <<< "$captured_entries"
 
 for node in $(cat "$cleanup_tmp/nodes"); do
-  if [ -f "$cleanup_tmp/split-$node" ]; then
-    cleanup_pod=$(cat "$cleanup_tmp/split-$node")
-  else
-    cleanup_pod=$(sed -n '1p' "$cleanup_tmp/pods-$node")
+  cleanup_pod=
+  cleanup_component=
+  for candidate in $(cat "$cleanup_tmp/pods-$node"); do
+    candidate_phase=$(cat "$cleanup_tmp/phase-$candidate")
+    component_status=0
+    candidate_component=$(pod_cleanup_component "$candidate" "$candidate_phase") || component_status=$?
+    if ((component_status == 2)); then
+      echo "failed to inspect OVS containers in Pod $candidate" >&2
+      exit 1
+    elif ((component_status != 0)); then
+      continue
+    fi
+    if [ "$candidate_component" = ovs-vswitchd ]; then
+      mark_ovs_pods "$candidate" || exit 1
+    fi
+    if [ -z "$cleanup_pod" ] ||
+      { [ "$candidate_component" = ovs-vswitchd ] && [ "$cleanup_component" != ovs-vswitchd ]; }; then
+      cleanup_pod=$candidate
+      cleanup_component=$candidate_component
+    fi
+  done
+  if [ -z "$cleanup_pod" ]; then
+    echo "no running cleanup container found on node $node; preserving its OVS Pods" >&2
+    exit 1
   fi
   for peer in $(cat "$cleanup_tmp/pods-$node"); do
     if [ "$peer" = "$cleanup_pod" ]; then
@@ -407,7 +457,7 @@ for node in $(cat "$cleanup_tmp/nodes"); do
     fi
     kubectl delete pod -n kube-system "$peer" --wait=true
   done
-  if [ -f "$cleanup_tmp/split-$node" ]; then
+  if [ "$cleanup_component" = ovs-vswitchd ]; then
     kubectl exec -n kube-system "$cleanup_pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
   else
     kubectl exec -n kube-system "$cleanup_pod" -- bash /kube-ovn/uninstall.sh
@@ -415,8 +465,8 @@ for node in $(cat "$cleanup_tmp/nodes"); do
   kubectl delete pod -n kube-system "$cleanup_pod" --wait=false
 done
 
-if [ -n "$ovs_pods" ]; then
-  kubectl delete --ignore-not-found -n kube-system pod $ovs_pods --wait=false
+if [ -n "$all_controlled_pods" ]; then
+  kubectl delete --ignore-not-found -n kube-system pod $all_controlled_pods --wait=false
 fi
 if [ -n "$controllerrevisions" ]; then
   kubectl delete --ignore-not-found -n kube-system controllerrevision $controllerrevisions
