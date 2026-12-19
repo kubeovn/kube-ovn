@@ -576,6 +576,30 @@ func TestSplitOVSPodTargets(t *testing.T) {
 	}
 }
 
+func TestNodeTargetPrefersSplitLayoutDuringMixedSurge(t *testing.T) {
+	legacy := readyPod("ovs-legacy", "worker", "openvswitch", map[string]string{"app": "ovs"})
+	replacement := readyPod("ovs-replacement", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	app, _, _, _ := testApplication(t, &corev1.Node{Name: "worker"}, legacy, replacement)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	target, err := client.nodeTarget(t.Context(), "worker", "ovs")
+	require.NoError(t, err)
+	require.Equal(t, "ovs-replacement", target.Pod)
+	require.Equal(t, "ovs-vswitchd", target.Container)
+}
+
+func TestNodeTargetRetainsSplitLayoutAmbiguity(t *testing.T) {
+	first := readyPod("ovs-a", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	second := readyPod("ovs-b", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	app, _, _, _ := testApplication(t, &corev1.Node{Name: "worker"}, first, second)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	_, err = client.nodeTarget(t.Context(), "worker", "ovs")
+	require.ErrorContains(t, err, `found 2`)
+}
+
 func TestMulticastPodNamespaceUsesCNIContainer(t *testing.T) {
 	app, executor, _, _ := testApplication(t,
 		&corev1.Node{Name: "worker"},

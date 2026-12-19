@@ -312,14 +312,17 @@ function start_ovn_controller {
            --ovn-controller-ssl-ca-cert=/var/run/tls/cacert)
   fi
   run_locked_command "$ovn_ctl" "${args[@]}" restart_controller
-  if [[ "$ENABLE_SSL" == true ]]; then
-    if [[ -n "${tls_watcher:-}" ]] && kill -0 "$tls_watcher" 2>/dev/null; then
-      kill "$tls_watcher" 2>/dev/null || true
-      wait "$tls_watcher" 2>/dev/null || true
-    fi
-    KUBE_OVN_SPLIT_OVS=true ENABLE_SSL=true bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
-    tls_watcher=$!
+}
+
+function ensure_tls_watcher {
+  if [[ "$ENABLE_SSL" != true ]]; then
+    return 0
   fi
+  if [[ -n "${tls_watcher:-}" ]] && kill -0 "$tls_watcher" 2>/dev/null; then
+    return 0
+  fi
+  KUBE_OVN_SPLIT_OVS=true ENABLE_SSL=true bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
+  tls_watcher=$!
 }
 
 function component_healthy {
@@ -345,6 +348,9 @@ function restart_component {
 }
 
 function component_needs_restart {
+  if [[ -e "$startup_dir/uninstalling" ]]; then
+    return 1
+  fi
   if ! component_healthy; then
     return 0
   fi
@@ -354,9 +360,9 @@ function component_needs_restart {
   latest_revision
 }
 
-# The monitor invokes this mode through flock. Rechecking under that lock
-# prevents a superseded Pod from queuing behind a replacement and taking the
-# daemon back after the replacement has restored it.
+# Initial startup and the monitor invoke this mode through flock. Rechecking
+# under that lock prevents a superseded Pod from overwriting shared
+# configuration or taking a daemon back after a replacement restored it.
 if [[ "${2:-}" == "__monitor_restart" ]]; then
   if component_needs_restart; then
     KUBE_OVN_DAEMON_LOCK_HELD=true restart_component
@@ -365,18 +371,17 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
 fi
 
 rm -f "$startup_dir/$component"
-trap quit EXIT
-trap 'exit 0' TERM INT
-
-case "$component" in
-  ovsdb-server) start_ovsdb ;;
-  ovs-vswitchd) start_vswitchd ;;
-  ovn-controller) start_ovn_controller ;;
-esac
+if ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
+  echo "failed to start component $component" >&2
+  exit 1
+fi
 
 # Pod-local state distinguishes this startup from a previous Pod's daemons
 # that can still be serving on the shared host sockets during a surge update.
+trap quit EXIT
+trap 'exit 0' TERM INT
 touch "$startup_dir/$component"
+ensure_tls_watcher
 tail --follow=name --retry "$log_dir/$component.log" &
 log_follower=$!
 
@@ -397,6 +402,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
       ownership_check_attempt=0
       continue
     fi
+    ensure_tls_watcher
     needs_restart=false
     if ! component_healthy; then
       needs_restart=true

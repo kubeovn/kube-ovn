@@ -138,6 +138,7 @@ func (a *Application) collectLogs(ctx context.Context, client *Client, component
 func (c *Client) collectionTasks(ctx context.Context, component string, options collectionOptions) ([]collectionTask, error) {
 	var tasks []collectionTask
 	var failures []error
+	collectedDirectories := make(map[string]struct{})
 	groups := []struct {
 		component, selector, container, fallback, directory string
 		optional, files                                     bool
@@ -196,12 +197,15 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 				directory = filepath.Join(directory, "central-"+source.Pod)
 			}
 			if group.files {
-				tasks = append(tasks, collectionTask{
-					Target: target, Name: group.directory + " files", Path: directory,
-					collect: func(ctx context.Context) error {
-						return c.collectDirectory(ctx, target, "/var/log/"+group.directory, directory, options.maxBytes)
-					},
-				})
+				if _, collected := collectedDirectories[directory]; !collected {
+					collectedDirectories[directory] = struct{}{}
+					tasks = append(tasks, collectionTask{
+						Target: target, Name: group.directory + " files", Path: directory,
+						collect: func(ctx context.Context) error {
+							return c.collectDirectory(ctx, target, "/var/log/"+group.directory, directory, options.maxBytes)
+						},
+					})
+				}
 			}
 			stdoutName := source.Pod + ".stdout.log"
 			if group.container == "ovsdb-server" {

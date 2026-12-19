@@ -2,6 +2,7 @@
 """Exercise the ovs-ovn entrypoints with a shared host runtime and Pod-local startup state."""
 
 from contextlib import ExitStack
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -23,10 +24,12 @@ class OVSComponentLifecycleTest(unittest.TestCase):
         self.config = self.root / "config"
         self.logs = self.root / "logs"
         self.events = self.root / "events"
+        self.watcher_log = self.root / "watchers"
         for directory in (self.bin, self.run, self.startup, self.config, self.logs):
             directory.mkdir()
         (self.config / "conf.db").touch()
         self.events.touch()
+        self.watcher_log.touch()
 
         for name in ("iptables",):
             (self.bin / name).symlink_to(shutil.which("true"))
@@ -77,6 +80,12 @@ if [[ "$1" == "-6" ]]; then
 fi
 exec sleep 60
 ''')
+        self.tls_watcher = self.root / "kube-ovn-tls-reload.sh"
+        self.tls_watcher.write_text('''#!/usr/bin/env bash
+echo $$ >> "$WATCHER_LOG"
+exec sleep 60
+''')
+        self.tls_watcher.chmod(0o755)
         self.script = self.root / "start-ovs.sh"
         self.probe = self.root / "ovs-healthcheck.sh"
         for script in (self.script, self.probe):
@@ -89,6 +98,7 @@ exec sleep 60
                 "/var/run/ovn": str(self.run),
                 "/run/kube-ovn-ovs-startup": str(self.startup),
                 "/kube-ovn/ovn-db-ssl-options.sh": str(IMAGES / "ovn-db-ssl-options.sh"),
+                "/kube-ovn/kube-ovn-tls-reload.sh": str(self.tls_watcher),
                 "/var/log/ovn": str(self.logs / "ovn"),
                 "/var/log/openvswitch": str(self.logs / "openvswitch"),
             }.items():
@@ -108,7 +118,7 @@ exec sleep 60
                         RUNTIME=str(self.run), HW_OFFLOAD="false", ENABLE_SSL="false",
                         ENABLE_OVN_IPSEC="false", POD_NAME="ovs-ovn-pod", POD_NAMESPACE="kube-system",
                         NODE_NAME="worker", OVN_SB_ADDR="tcp:sb.test:6642",
-                        FAIL_RESTART_FILE=str(self.root / "fail-restart"))
+                        FAIL_RESTART_FILE=str(self.root / "fail-restart"), WATCHER_LOG=str(self.watcher_log))
 
     def stub(self, name, script):
         binary = self.bin / name
@@ -198,6 +208,28 @@ exec sleep 60
         self.assertIsNone(controller.poll())
         self.wait_ready("ovs-vswitchd")
 
+    def test_tls_watcher_is_reused_across_controller_recovery(self):
+        db = self.start("ovsdb-server")
+        switch = self.start("ovs-vswitchd")
+        controller = self.start("ovn-controller", env={"ENABLE_SSL": "true"})
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        self.wait_ready("ovn-controller")
+        self.assertEqual(1, len(self.watcher_log.read_text().splitlines()))
+
+        for _ in range(2):
+            before = self.events.read_text().splitlines().count("ovn-controller")
+            (self.run / "ovn-controller.pid").unlink()
+            deadline = time.monotonic() + 10
+            while self.events.read_text().splitlines().count("ovn-controller") <= before:
+                if time.monotonic() >= deadline:
+                    self.fail("controller recovery did not finish")
+                time.sleep(0.05)
+        self.assertEqual(1, len(self.watcher_log.read_text().splitlines()))
+        self.assertIsNone(db.poll())
+        self.assertIsNone(switch.poll())
+        self.assertIsNone(controller.poll())
+
     def test_watchdog_revalidates_ownership_under_the_lock(self):
         owner_file = self.run / "ovs-vswitchd.owner"
         db = self.start("ovsdb-server", revision=5)
@@ -231,6 +263,40 @@ exec sleep 60
         self.assertIsNone(db.poll())
         self.assertIsNone(new.poll())
 
+    def test_superseded_ordinary_startup_does_not_take_daemon(self):
+        owner_file = self.run / "ovs-vswitchd.owner"
+        db = self.start("ovsdb-server", revision=5)
+        new = self.start("ovs-vswitchd", revision=5, env={
+            "POD_NAME": "new-pod", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
+        })
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        before = self.events.read_text().splitlines().count("ovs-vswitchd")
+
+        old_startup = self.root / "old-startup"
+        old_startup.mkdir()
+        (old_startup / "ovsdb-server").touch()
+        old_script = self.root / "old-start-ovs.sh"
+        old_script.write_text(self.script.read_text().replace(str(self.startup), str(old_startup)))
+        old = subprocess.Popen([
+            "bash", str(old_script), "ovs-vswitchd",
+        ], env=dict(
+            self.env, POD_NAME="old-pod", CURRENT_REVISION="4", LATEST_REVISION="5",
+            TEST_OWNER_FILE=str(owner_file), TEST_PROCESS_PID=(self.run / "ovs-vswitchd.pid").read_text().strip(),
+        ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while not (old_startup / "ovs-vswitchd").exists():
+                if time.monotonic() >= deadline:
+                    self.fail("superseded Pod did not finish startup")
+                time.sleep(0.05)
+            self.assertEqual("new-pod", owner_file.read_text().strip())
+            self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
+        finally:
+            self.terminate(old)
+        self.assertIsNone(db.poll())
+        self.assertIsNone(new.poll())
+
     def test_watchdog_failure_restarts_the_container(self):
         db = self.start("ovsdb-server")
         switch = self.start("ovs-vswitchd", check=False)
@@ -245,14 +311,19 @@ exec sleep 60
     def test_uninstall_suspends_watchdog_and_probe(self):
         uninstall = (IMAGES / "uninstall.sh").read_text()
         self.assertLess(uninstall.index("uninstalling"), uninstall.index("/usr/share/openvswitch/scripts/ovs-ctl stop"))
+        self.assertLess(uninstall.index("uninstalling"), uninstall.index("flock --timeout"))
         db = self.start("ovsdb-server")
         switch = self.start("ovs-vswitchd")
         self.wait_ready("ovsdb-server")
         self.wait_ready("ovs-vswitchd")
         before = self.events.read_text().splitlines().count("ovs-vswitchd")
-        (self.startup / "uninstalling").touch()
-        (self.run / "ovs-vswitchd.pid").unlink()
-        time.sleep(3)
+        with (self.run / "ovs-vswitchd.kube-ovn.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.run / "ovs-vswitchd.pid").unlink()
+            time.sleep(2.5)
+            (self.startup / "uninstalling").touch()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        time.sleep(1)
         self.assertIsNone(switch.poll())
         self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
         result = subprocess.run(["bash", self.probe, "ovs-vswitchd"], env=self.env,
@@ -338,6 +409,11 @@ esac
                 calls = events.read_text()
                 for container in expected:
                     self.assertIn(container, calls)
+                if expected:
+                    self.assertLess(
+                        calls.index("-c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling"),
+                        calls.index("-c ovs-vswitchd -- bash /kube-ovn/uninstall.sh"),
+                    )
                 if not expected:
                     self.assertNotIn(" -c ", calls)
 

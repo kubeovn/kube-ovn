@@ -80,6 +80,34 @@ func (c *Client) uniqueTarget(ctx context.Context, selector, node, container str
 	return result, nil
 }
 
+func (c *Client) uniqueNodeTarget(ctx context.Context, selector, node, preferred, fallback string) (Target, error) {
+	var result Target
+	var candidates []Target
+	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, c.DiscoveryTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			var err error
+			candidates, err = c.targets(ctx, selector, node, preferred, true)
+			if err != nil {
+				return false, err
+			}
+			if len(candidates) == 0 {
+				candidates, err = c.targets(ctx, selector, node, fallback, true)
+				if err != nil {
+					return false, err
+				}
+			}
+			if len(candidates) != 1 {
+				return false, nil
+			}
+			result = candidates[0]
+			return true, nil
+		})
+	if err != nil {
+		return Target{}, fmt.Errorf("resolve %s on node %q: expected one ready %q container (legacy %q fallback), found %d: %w", selector, node, preferred, fallback, len(candidates), err)
+	}
+	return result, nil
+}
+
 func (c *Client) leaderPod(ctx context.Context, role string) (Target, error) {
 	container := "ovn-central"
 	if strings.HasPrefix(role, "ic-") {
@@ -106,7 +134,7 @@ func (c *Client) nodeTarget(ctx context.Context, node, component string) (Target
 	if component == "kube-ovn-cni" {
 		return c.uniqueTarget(ctx, "app="+component, node, "cni-server")
 	}
-	return c.uniqueTarget(ctx, "app="+component, node, "ovs-vswitchd", "openvswitch")
+	return c.uniqueNodeTarget(ctx, "app="+component, node, "ovs-vswitchd", "openvswitch")
 }
 
 func (c *Client) agentTarget(ctx context.Context, node string) (Target, error) {

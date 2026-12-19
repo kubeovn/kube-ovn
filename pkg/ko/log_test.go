@@ -222,10 +222,10 @@ func TestOVSCollectionUsesDatabaseStdoutOnlyForSplitPods(t *testing.T) {
 	})
 
 	t.Run("mixed", func(t *testing.T) {
-		legacy := readyPod("ovs-legacy", "worker-a", "openvswitch", map[string]string{"app": "ovs"})
-		split := readyPod("ovs-split", "worker-b", "ovs-vswitchd", map[string]string{"app": "ovs"})
+		legacy := readyPod("ovs-legacy", "worker", "openvswitch", map[string]string{"app": "ovs"})
+		split := readyPod("ovs-split", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
 		split.Spec.Containers = append(split.Spec.Containers, corev1.Container{Name: "ovsdb-server"})
-		database := readyPod("unused", "worker-b", "ovsdb-server", nil)
+		database := readyPod("unused", "worker", "ovsdb-server", nil)
 		split.Status.ContainerStatuses = append(split.Status.ContainerStatuses, database.Status.ContainerStatuses[0])
 		app, _, _, _ := testApplication(t, legacy, split)
 		client, err := app.newClient()
@@ -233,9 +233,13 @@ func TestOVSCollectionUsesDatabaseStdoutOnlyForSplitPods(t *testing.T) {
 
 		tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
 		require.NoError(t, err)
-		require.Len(t, tasks, 5)
+		require.Len(t, tasks, 4)
 		databaseStdout := 0
+		fileTasks := 0
 		for _, task := range tasks {
+			if task.Name == "openvswitch files" {
+				fileTasks++
+			}
 			if strings.HasSuffix(task.Path, "ovsdb-server.stdout.log") {
 				databaseStdout++
 				require.Equal(t, "ovs-split", task.Target.Pod)
@@ -243,6 +247,7 @@ func TestOVSCollectionUsesDatabaseStdoutOnlyForSplitPods(t *testing.T) {
 			}
 		}
 		require.Equal(t, 1, databaseStdout)
+		require.Equal(t, 1, fileTasks)
 	})
 }
 

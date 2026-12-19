@@ -1,8 +1,21 @@
 #!/bin/bash
 
 if [[ -d /run/kube-ovn-ovs-startup ]]; then
-  touch /run/kube-ovn-ovs-startup/uninstalling
+  if ! touch /run/kube-ovn-ovs-startup/uninstalling; then
+    echo "failed to mark OVS components for uninstall" >&2
+    exit 1
+  fi
 fi
+
+for lock in \
+  /var/run/openvswitch/ovsdb-server.kube-ovn.lock \
+  /var/run/openvswitch/ovs-vswitchd.kube-ovn.lock \
+  /var/run/ovn/ovn-controller.kube-ovn.lock; do
+  if [[ -d ${lock%/*} ]] && ! flock --timeout 20 "$lock" true; then
+    echo "timed out waiting for ${lock##*/}" >&2
+    exit 1
+  fi
+done
 
 # Remove geneve_sys_6081 interface by setting ovn-encap-type to a deprecated value.
 # Otherwise we need extra permission to remove the interface.
