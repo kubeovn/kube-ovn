@@ -65,7 +65,7 @@ function reload_ovs_tls {
   (
   # During a surge update, a newer Pod may already own the controller on
   # the shared host socket. Leave its TLS configuration to its own watcher.
-  if [[ "${KUBE_OVN_SPLIT_OVS:-false}" == true ]]; then
+  if [[ "${KUBE_OVN_SPLIT_OVS:-false}" == true || -d /run/kube-ovn-ovs-startup ]]; then
     exec 9>/var/run/ovn/ovn-controller.kube-ovn.lock
     flock --timeout 20 9 || return 1
     if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then

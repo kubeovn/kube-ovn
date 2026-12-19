@@ -94,7 +94,14 @@ done
 
 # Stop the DaemonSet controller from creating replacements while the existing
 # Pods in this stable set are being marked and uninstalled.
-kubectl delete --ignore-not-found -n kube-system ds ovs-ovn ovs-ovn-dpdk --cascade=orphan
+kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan
+if ! nonrunning_ovs_pods=$(kubectl get pod -n kube-system -l app=ovs --field-selector=status.phase!=Running -o name); then
+  echo "failed to discover non-running ovs-ovn pods for cleanup" >&2
+  exit 1
+fi
+if [ -n "$nonrunning_ovs_pods" ]; then
+  kubectl delete $nonrunning_ovs_pods --wait=true
+fi
 if ! ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); then
   echo "failed to discover ovs-ovn pods for cleanup" >&2
   exit 1
@@ -120,6 +127,7 @@ for pod in $ovs_pods; do
 done
 
 kubectl delete pod -n kube-system -l app=ovs --wait=false
+kubectl delete --ignore-not-found -n kube-system controllerrevision -l app=ovs
 
 kubectl delete --ignore-not-found svc ovn-nb ovn-sb ovn-northd -n kube-system
 kubectl delete --ignore-not-found deploy ovn-central -n kube-system

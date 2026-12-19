@@ -265,8 +265,7 @@ echo "$*" >> "$CTL_EVENTS"
         (self.startup / "uninstalling").touch()
         ctl_events = self.root / "ctl-events"
         env = dict(self.env, ENABLE_SSL="true", TLS_DIR=str(tls_dir), TLS_HASH_FILE=str(hash_file),
-                   TLS_LOCK_FILE=str(self.root / "tls-lock"), KUBE_OVN_SPLIT_OVS="true",
-                   OVN_CTL=str(ctl), CTL_EVENTS=str(ctl_events))
+                   TLS_LOCK_FILE=str(self.root / "tls-lock"), OVN_CTL=str(ctl), CTL_EVENTS=str(ctl_events))
 
         once = subprocess.run(["bash", script, "ovs", "once"], env=env,
                               capture_output=True, text=True, timeout=10)
@@ -425,10 +424,73 @@ echo "$*" >> "$CTL_EVENTS"
         self.assertIsNone(db.poll())
         self.assertIsNone(switch.poll())
 
+    def test_recovery_withdraws_readiness_while_waiting_for_lock(self):
+        db = self.start("ovsdb-server")
+        switch = self.start("ovs-vswitchd")
+        self.wait_ready("ovsdb-server")
+        self.wait_ready("ovs-vswitchd")
+        with (self.run / "ovs-vswitchd.kube-ovn.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (self.run / "ovs-vswitchd.pid").unlink()
+            time.sleep(2.6)
+            result = subprocess.run(["bash", self.probe, "ovs-vswitchd"], env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(0, result.returncode, "queued recovery must withdraw readiness")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        self.wait_ready("ovs-vswitchd")
+        self.assertIsNone(db.poll())
+        self.assertIsNone(switch.poll())
+
+    def test_periodic_revision_lookup_failure_does_not_stay_ready(self):
+        owner_file = self.run / "ovsdb-server.owner"
+        db = self.start("ovsdb-server", check=False, env={
+            "POD_NAME": "replacement", "CURRENT_REVISION": "5", "TEST_OWNER_FILE": str(owner_file),
+        })
+        self.wait_ready("ovsdb-server")
+        (self.bin / "kubectl").write_text('''#!/usr/bin/env bash
+echo failed >> "$EVENTS"
+exit 1
+''')
+        (self.bin / "kubectl").chmod(0o755)
+        owner_file.write_text("foreign-pod\n")
+        self.assertNotEqual(0, db.wait(timeout=15))
+        result = subprocess.run(["bash", self.probe, "ovsdb-server"], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("failed", self.events.read_text().splitlines())
+
+    def test_ipsec_wait_does_not_hold_lock_and_uninstall_cancels(self):
+        self.stub("ovn-controller", "echo 'IPsec output protection version 1'")
+        self.stub("kube-ovn-ipsec", 'echo ipsec-check >> "$EVENTS"; test -e "$ARMED"')
+        armed = self.root / "armed"
+        ipsec_script = self.root / "ipsec-start-ovs.sh"
+        ipsec_script.write_text(self.script.read_text().replace("/kube-ovn/kube-ovn-ipsec", str(self.bin / "kube-ovn-ipsec")))
+        db = self.start("ovsdb-server")
+        self.wait_ready("ovsdb-server")
+        switch = self.processes.enter_context(subprocess.Popen([
+            "bash", str(ipsec_script), "ovs-vswitchd",
+        ], env=dict(self.env, ENABLE_OVN_IPSEC="true", ARMED=str(armed)),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        self.processes.callback(self.stop, switch)
+        self.wait_for_events("ipsec-check")
+        with (self.run / "ovs-vswitchd.kube-ovn.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        (self.startup / "uninstalling").touch()
+        deadline = time.monotonic() + 10
+        while not (self.startup / "ovs-vswitchd").exists():
+            if time.monotonic() >= deadline:
+                self.fail("uninstall did not cancel the IPsec wait")
+            time.sleep(0.05)
+        self.assertNotIn("ovs-vswitchd", self.events.read_text().splitlines())
+        self.assertIsNone(db.poll())
+        self.assertIsNone(switch.poll())
+
     def test_uninstall_suspends_watchdog_and_probe(self):
         uninstall = (IMAGES / "uninstall.sh").read_text()
         self.assertLess(uninstall.index("uninstalling"), uninstall.index("/usr/share/openvswitch/scripts/ovs-ctl stop"))
         self.assertLess(uninstall.index("uninstalling"), uninstall.index("flock --timeout"))
+        self.assertIn("ovs-vsctl --timeout=5 --no-wait set", uninstall)
         db = self.start("ovsdb-server")
         switch = self.start("ovs-vswitchd")
         self.wait_ready("ovsdb-server")
@@ -513,6 +575,7 @@ esac
                 kubectl.write_text('''#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$EVENTS"
 case "$*" in
+  *"--field-selector=status.phase!=Running"*) echo pod/pending-pod ;;
   *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo ovs-pod ;;
   *"get pod ovs-pod -o jsonpath="*) printf '%s' "$CONTAINERS" ;;
 esac
@@ -533,6 +596,16 @@ esac
                     )
                 if not expected:
                     self.assertNotIn(" -c ", calls)
+                self.assertIn("controllerrevision -l app=ovs", calls)
+                orphan = [line for line in calls.splitlines() if "--cascade=orphan" in line]
+                self.assertEqual(1, len(orphan))
+                self.assertIn(" ds ovs-ovn --cascade=orphan", orphan[0])
+                self.assertNotIn("ovs-ovn-dpdk", orphan[0])
+                if expected:
+                    self.assertLess(
+                        calls.index("delete pod/pending-pod --wait=true"),
+                        calls.index("-c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling"),
+                    )
 
     def test_cleanup_aborts_when_ovs_discovery_fails(self):
         bin_dir = self.root / "cleanup-discovery-failure"

@@ -89,7 +89,7 @@ function wait_for_startup {
   local dependency=$1
   while true; do
     if [[ -e "$startup_dir/uninstalling" ]]; then
-      return 1
+      return 10
     fi
     if [[ -f "$startup_dir/$dependency" ]] &&
       ovs-vsctl --timeout=5 --no-wait get Open_vSwitch . _uuid >/dev/null &&
@@ -106,6 +106,77 @@ function wait_for_dependencies {
     ovs-vswitchd) wait_for_startup ovsdb-server ;;
     ovn-controller) wait_for_startup ovs-vswitchd ;;
   esac
+}
+
+function ipsec_protection_needed {
+  local protection_mark
+  if ! protection_mark=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . external_ids:ovn-ipsec-protection-mark); then
+    return 2
+  fi
+  if [[ "$ENABLE_OVN_IPSEC" == true || "$protection_mark" != '[]' && -n "$protection_mark" || -e /run/kube-ovn-ipsec-protection/required || -L /run/kube-ovn-ipsec-protection/required ]]; then
+    return 0
+  fi
+  return 1
+}
+
+function verify_ipsec_protection {
+  local status=0 protection_ovs_uuid
+  ipsec_protection_needed || status=$?
+  if ((status == 1)); then
+    return 0
+  elif ((status != 0)); then
+    return 2
+  fi
+  protection_ovs_uuid=$(ovs-vsctl --timeout=5 get Open_vSwitch . _uuid) || return 2
+  if ! /kube-ovn/kube-ovn-ipsec --check=startup --ovs-uuid="$protection_ovs_uuid"; then
+    return 3
+  fi
+}
+
+function wait_for_ipsec_protection {
+  local status=0 protection_ovs_uuid
+  ipsec_protection_needed || status=$?
+  if ((status == 1)); then
+    return 0
+  elif ((status != 0)); then
+    return 2
+  fi
+  if ! ovn-controller --version | grep -Fx 'IPsec output protection version 1'; then
+    return 2
+  fi
+  echo 'Waiting for IPsec preparation or live protection before restoring the OVS datapath'
+  while true; do
+    if [[ -e "$startup_dir/uninstalling" ]]; then
+      return 10
+    fi
+    if protection_ovs_uuid=$(ovs-vsctl --timeout=5 get Open_vSwitch . _uuid) &&
+      /kube-ovn/kube-ovn-ipsec --check=startup --ovs-uuid="$protection_ovs_uuid"; then
+      return 0
+    fi
+    # A finite cleanup init may have released protection and exited between
+    # our first read and the probe. Recheck the disabled startup condition.
+    status=0
+    ipsec_protection_needed || status=$?
+    if ((status == 1)); then
+      return 0
+    elif ((status != 0)); then
+      return 2
+    fi
+    sleep 1
+  done
+}
+
+function wait_for_preconditions {
+  local status=0
+  wait_for_dependencies || status=$?
+  if ((status != 0)); then
+    return "$status"
+  fi
+  if [[ "$component" == ovs-vswitchd ]]; then
+    wait_for_ipsec_protection || status=$?
+    return "$status"
+  fi
+  return 0
 }
 
 function check_kernel {
@@ -174,8 +245,11 @@ function handle_underlay_bridges() {
 }
 
 function restoreProviderBridgeDefaultFlow() {
-  local mappings br flows restored rc i
+  local mappings br flows restored rc i bridge_ready
   for i in $(seq 1 10); do
+    if [[ -e "$startup_dir/uninstalling" ]]; then
+      return 0
+    fi
     if mappings=$(ovs-vsctl --if-exists get open . external-ids:ovn-bridge-mappings); then
       break
     fi
@@ -194,6 +268,9 @@ function restoreProviderBridgeDefaultFlow() {
   fi
 
   for br in $(echo "$mappings" | tr ',' '\n' | awk -F: 'NF == 2 && $2 != "" {print $2}' | sort -u); do
+    if [[ -e "$startup_dir/uninstalling" ]]; then
+      return 0
+    fi
     if ovs-vsctl br-exists "$br"; then
       :
     else
@@ -204,13 +281,26 @@ function restoreProviderBridgeDefaultFlow() {
       echo "failed to check whether bridge $br exists"
       return 1
     fi
-    if ! ovs-vsctl --timeout=30 wait-until bridge "$br" datapath_id!='[]'; then
+    bridge_ready=false
+    for i in $(seq 1 6); do
+      if timeout 5 ovs-vsctl --timeout=5 wait-until bridge "$br" datapath_id!='[]'; then
+        bridge_ready=true
+        break
+      fi
+      if [[ -e "$startup_dir/uninstalling" ]]; then
+        return 0
+      fi
+    done
+    if [[ "$bridge_ready" != true ]]; then
       echo "bridge $br is not ready"
       return 1
     fi
 
     restored=false
     for i in $(seq 1 11); do
+      if [[ -e "$startup_dir/uninstalling" ]]; then
+        return 0
+      fi
       if flows=$(ovs-ofctl dump-flows "$br" table=0); then
         if grep -qE 'priority=0,? actions=NORMAL$' <<< "$flows"; then
           restored=true
@@ -235,8 +325,6 @@ function restoreProviderBridgeDefaultFlow() {
 
 function start_vswitchd {
   local HW_OFFLOAD=${HW_OFFLOAD:-false}
-  local ENABLE_OVN_IPSEC=${ENABLE_OVN_IPSEC:-false}
-  local protection_mark protection_ovs_uuid
 
   # Limit the number of threads on hosts with many cores to reduce RSS.
   # https://bugzilla.redhat.com/show_bug.cgi?id=1571379
@@ -252,25 +340,10 @@ function start_vswitchd {
   # Persisted marked intent also gates a restart when an old deployment has
   # removed the sidecar. Only the coordinated cleanup may remove that intent.
   ovs-vsctl --no-wait set Open_vSwitch . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
-  protection_mark=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-ipsec-protection-mark)
-  if [[ "$ENABLE_OVN_IPSEC" == true || "$protection_mark" != '[]' && -n "$protection_mark" || -e /run/kube-ovn-ipsec-protection/required || -L /run/kube-ovn-ipsec-protection/required ]]; then
-    ovn-controller --version | grep -Fx 'IPsec output protection version 1'
-    echo 'Waiting for IPsec preparation or live protection before restoring the OVS datapath'
-    while true; do
-      protection_ovs_uuid=$(ovs-vsctl get Open_vSwitch . _uuid)
-      if /kube-ovn/kube-ovn-ipsec --check=startup --ovs-uuid="$protection_ovs_uuid"; then
-        break
-      fi
-      # A finite cleanup init may have released protection and exited between
-      # our first read and the probe. Recheck the disabled startup condition.
-      if [[ "$ENABLE_OVN_IPSEC" != true && ! -e /run/kube-ovn-ipsec-protection/required && ! -L /run/kube-ovn-ipsec-protection/required ]]; then
-        protection_mark=$(ovs-vsctl --if-exists get Open_vSwitch . external_ids:ovn-ipsec-protection-mark)
-        if [[ "$protection_mark" == '[]' || -z "$protection_mark" ]]; then
-          break
-        fi
-      fi
-      sleep 1
-    done
+  local ipsec_status=0
+  verify_ipsec_protection || ipsec_status=$?
+  if ((ipsec_status != 0)); then
+    return "$ipsec_status"
   fi
 
   # Start vswitchd. restart will automatically set/unset flow-restore-wait which is not what we want
@@ -365,6 +438,21 @@ function restart_component {
   esac
 }
 
+function start_locked_component {
+  while true; do
+    local pre_status=0 command_status=0
+    wait_for_preconditions || pre_status=$?
+    if ((pre_status != 0)); then
+      return "$pre_status"
+    fi
+    flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart || command_status=$?
+    if ((command_status == 3)); then
+      continue
+    fi
+    return "$command_status"
+  done
+}
+
 function component_needs_restart {
   if [[ -e "$startup_dir/uninstalling" ]]; then
     return 1
@@ -387,7 +475,6 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
   status=0
   component_needs_restart || status=$?
   if ((status == 0)); then
-    rm -f "$startup_dir/$component"
     KUBE_OVN_DAEMON_LOCK_HELD=true restart_component
   elif ((status == 2)); then
     echo "failed to determine the current revision for $component" >&2
@@ -397,11 +484,9 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
 fi
 
 rm -f "$startup_dir/$component"
-skip_start=false
-if ! wait_for_dependencies; then
-  skip_start=true
-fi
-if [[ "$skip_start" != true ]] && ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
+start_status=0
+start_locked_component || start_status=$?
+if ((start_status != 0 && start_status != 10)); then
   echo "failed to start component $component" >&2
   exit 1
 fi
@@ -442,18 +527,22 @@ while kill -0 "$log_follower" 2>/dev/null; do
       ((ownership_check_attempt += 1)) || true
       if ((ownership_check_attempt >= 5)); then
         ownership_check_attempt=0
-        if latest_revision; then
+        latest_status=0
+        latest_revision || latest_status=$?
+        if ((latest_status == 0 || latest_status == 2)); then
           needs_restart=true
         fi
       fi
     fi
     if [[ "$needs_restart" == true ]]; then
       echo "restarting component $component to restore its current owner"
-      if ! wait_for_dependencies; then
+      rm -f "$startup_dir/$component"
+      restart_status=0
+      start_locked_component || restart_status=$?
+      if ((restart_status == 10)); then
         ownership_check_attempt=0
         continue
-      fi
-      if ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
+      elif ((restart_status != 0)); then
         echo "failed to restart $component" >&2
         exit 1
       fi
