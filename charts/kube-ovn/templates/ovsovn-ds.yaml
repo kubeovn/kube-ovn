@@ -220,6 +220,9 @@ spec:
             requests:
               cpu: {{ index $.Values "ovs-ovn" "requests" "cpu" }}
               memory: {{ index $.Values "ovs-ovn" "requests" "memory" }}
+              {{- with (index $.Values "ovs-ovn" "requests" "ephemeral-storage") }}
+              ephemeral-storage: {{ . }}
+              {{- end }}
             limits:
               cpu: {{ index $.Values "ovs-ovn" "limits" "cpu" }}
               memory: {{ index $.Values "ovs-ovn" "limits" "memory" }}

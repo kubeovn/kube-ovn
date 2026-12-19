@@ -43,12 +43,18 @@ function owns_daemon {
 function latest_revision {
   local gen_name hash revision latest
   local command=(kubectl --request-timeout=5s -n "$POD_NAMESPACE")
-  gen_name=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.metadata.generateName}') || return 1
-  hash=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.metadata.labels.controller-revision-hash}') || return 1
-  revision=$("${command[@]}" get controllerrevision "${gen_name}${hash}" --ignore-not-found -o jsonpath='{.revision}') || return 1
+  gen_name=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.metadata.generateName}') || return 2
+  hash=$("${command[@]}" get pod "$POD_NAME" -o jsonpath='{.metadata.labels.controller-revision-hash}') || return 2
+  revision=$("${command[@]}" get controllerrevision "${gen_name}${hash}" --ignore-not-found -o jsonpath='{.revision}') || return 2
   latest=$("${command[@]}" get controllerrevision --no-headers |
-    awk -v ds="daemonset.apps/${gen_name%-}" '$2 == ds {print $3}' | sort -nr | head -n1) || return 1
-  [[ -z "$revision" || "$latest" == "$revision" ]]
+    awk -v ds="daemonset.apps/${gen_name%-}" '$2 == ds {print $3}' | sort -nr | head -n1) || return 2
+  if [[ -z "$revision" || -z "$latest" ]]; then
+    return 2
+  fi
+  if [[ "$latest" == "$revision" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 function quit {
@@ -81,11 +87,25 @@ function quit {
 
 function wait_for_startup {
   local dependency=$1
-  until [[ -f "$startup_dir/$dependency" ]] &&
-    ovs-vsctl --timeout=5 --no-wait get Open_vSwitch . _uuid >/dev/null &&
-    ovs-appctl -T 5 -t "$dependency" version >/dev/null; do
+  while true; do
+    if [[ -e "$startup_dir/uninstalling" ]]; then
+      return 1
+    fi
+    if [[ -f "$startup_dir/$dependency" ]] &&
+      ovs-vsctl --timeout=5 --no-wait get Open_vSwitch . _uuid >/dev/null &&
+      ovs-appctl -T 5 -t "$dependency" version >/dev/null; then
+      return 0
+    fi
     sleep 1
   done
+}
+
+function wait_for_dependencies {
+  case "$component" in
+    ovsdb-server) return 0 ;;
+    ovs-vswitchd) wait_for_startup ovsdb-server ;;
+    ovn-controller) wait_for_startup ovs-vswitchd ;;
+  esac
 }
 
 function check_kernel {
@@ -217,7 +237,6 @@ function start_vswitchd {
   local HW_OFFLOAD=${HW_OFFLOAD:-false}
   local ENABLE_OVN_IPSEC=${ENABLE_OVN_IPSEC:-false}
   local protection_mark protection_ovs_uuid
-  wait_for_startup ovsdb-server
 
   # Limit the number of threads on hosts with many cores to reduce RSS.
   # https://bugzilla.redhat.com/show_bug.cgi?id=1571379
@@ -285,7 +304,6 @@ function start_ovn_controller {
   local OVN_DB_IPS=${OVN_DB_IPS:-}
   local OVN_REMOTE_PROBE_INTERVAL=${OVN_REMOTE_PROBE_INTERVAL:-10000}
   local OVN_REMOTE_OPENFLOW_INTERVAL=${OVN_REMOTE_OPENFLOW_INTERVAL:-180}
-  wait_for_startup ovs-vswitchd
 
   # Set the remote and chassis configuration before ovn-controller connects.
   local remote=${OVN_SB_ADDR:-}
@@ -357,21 +375,33 @@ function component_needs_restart {
   if owns_daemon; then
     return 1
   fi
-  latest_revision
+  local status=0
+  latest_revision || status=$?
+  return "$status"
 }
 
 # Initial startup and the monitor invoke this mode through flock. Rechecking
 # under that lock prevents a superseded Pod from overwriting shared
 # configuration or taking a daemon back after a replacement restored it.
 if [[ "${2:-}" == "__monitor_restart" ]]; then
-  if component_needs_restart; then
+  status=0
+  component_needs_restart || status=$?
+  if ((status == 0)); then
+    rm -f "$startup_dir/$component"
     KUBE_OVN_DAEMON_LOCK_HELD=true restart_component
+  elif ((status == 2)); then
+    echo "failed to determine the current revision for $component" >&2
+    exit 2
   fi
   exit 0
 fi
 
 rm -f "$startup_dir/$component"
-if ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
+skip_start=false
+if ! wait_for_dependencies; then
+  skip_start=true
+fi
+if [[ "$skip_start" != true ]] && ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
   echo "failed to start component $component" >&2
   exit 1
 fi
@@ -419,6 +449,10 @@ while kill -0 "$log_follower" 2>/dev/null; do
     fi
     if [[ "$needs_restart" == true ]]; then
       echo "restarting component $component to restore its current owner"
+      if ! wait_for_dependencies; then
+        ownership_check_attempt=0
+        continue
+      fi
       if ! flock --close --timeout 20 "$daemon_lock" bash "$0" "$component" __monitor_restart; then
         echo "failed to restart $component" >&2
         exit 1

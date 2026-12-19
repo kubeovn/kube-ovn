@@ -68,6 +68,9 @@ function reload_ovs_tls {
   if [[ "${KUBE_OVN_SPLIT_OVS:-false}" == true ]]; then
     exec 9>/var/run/ovn/ovn-controller.kube-ovn.lock
     flock --timeout 20 9 || return 1
+    if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+      return 1
+    fi
     local pid
     pid=$(cat /var/run/ovn/ovn-controller.pid) || return 1
     if ! cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
@@ -244,6 +247,9 @@ if [[ "$MODE" == "once" ]]; then
 fi
 
 while true; do
+  if [[ "$COMPONENT" == ovs && -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+    exit 0
+  fi
   check_tls_once || true
   sleep "$TLS_RELOAD_INTERVAL"
 done

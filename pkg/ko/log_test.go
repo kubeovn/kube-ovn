@@ -251,6 +251,29 @@ func TestOVSCollectionUsesDatabaseStdoutOnlyForSplitPods(t *testing.T) {
 	})
 }
 
+func TestOVSCollectionUsesDatabaseContainerWhenSwitchIsUnavailable(t *testing.T) {
+	legacy := readyPod("ovs-legacy", "worker-a", "openvswitch", map[string]string{"app": "ovs"})
+	split := readyPod("ovs-split", "worker-b", "ovsdb-server", map[string]string{"app": "ovs"})
+	split.Spec.Containers = append(split.Spec.Containers, corev1.Container{Name: "ovs-vswitchd"})
+	split.Status.ContainerStatuses = append(split.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name: "ovs-vswitchd", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	})
+	app, _, _, _ := testApplication(t, legacy, split)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	var databaseFiles *collectionTask
+	for i := range tasks {
+		if strings.HasSuffix(filepath.ToSlash(tasks[i].Path), "/worker-b/openvswitch") {
+			databaseFiles = &tasks[i]
+		}
+	}
+	require.NotNil(t, databaseFiles, "shared OVS files must remain collectable when vswitchd is down")
+	require.Equal(t, "ovsdb-server", databaseFiles.Target.Container)
+}
+
 func TestLogsWritesManifestAndRetainsPartialFailures(t *testing.T) {
 	for _, strict := range []bool{false, true} {
 		t.Run(strconv.FormatBool(strict), func(t *testing.T) {

@@ -336,6 +336,16 @@ def main():
             assert chart_policy == installer_issuer_policy()
         rendered = subprocess.check_output(args + ["--set", f"{switch}=false"], text=True, stderr=subprocess.DEVNULL)
         validate_csr_permissions(rendered, False)
+        resource_arg = ("ovs-ovn.requests.ephemeral-storage=123Mi" if chart == "kube-ovn"
+                        else "ovsOvn.resources.requests.ephemeral-storage=123Mi")
+        rendered = subprocess.check_output([
+            "helm", "template", "resources-test", str(ROOT / "charts" / chart), "--set", resource_arg,
+        ], text=True, stderr=subprocess.DEVNULL)
+        documents = [item for item in yaml.safe_load_all(rendered) if item]
+        ovs = next(item for item in documents if item.get("kind") == "DaemonSet" and item["metadata"]["name"] == "ovs-ovn")
+        vswitchd = next(container for container in ovs["spec"]["template"]["spec"]["containers"]
+                        if container["name"] == "ovs-vswitchd")
+        assert vswitchd["resources"]["requests"]["ephemeral-storage"] == "123Mi"
     for enabled in (False, True):
         for cert_manager in (False, True):
             validate_csr_permissions(installer_csr_permissions(enabled, cert_manager), enabled)

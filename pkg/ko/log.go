@@ -147,7 +147,7 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 		{"ovn", "app=ovs", "ovn-controller", "openvswitch", "ovn", false, true},
 		{"ovn", "app=ovn-central", "ovn-central", "", "ovn", false, true},
 		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", "openvswitch", false, true},
-		{"ovs", "app=ovs", "ovsdb-server", "", "openvswitch", true, false},
+		{"ovs", "app=ovs", "ovsdb-server", "", "openvswitch", true, true},
 		{"linux", "app=kube-ovn-cni", "cni-server", "", "linux", false, false},
 	}
 	for _, group := range groups {

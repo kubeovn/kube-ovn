@@ -92,14 +92,22 @@ while :; do
   sleep 1
 done
 
-for pod in $(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); do
+# Stop the DaemonSet controller from creating replacements while the existing
+# Pods in this stable set are being marked and uninstalled.
+kubectl delete --ignore-not-found -n kube-system ds ovs-ovn ovs-ovn-dpdk --cascade=orphan
+if ! ovs_pods=$(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); then
+  echo "failed to discover ovs-ovn pods for cleanup" >&2
+  exit 1
+fi
+
+for pod in $ovs_pods; do
   containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
   if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
     kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- touch /run/kube-ovn-ovs-startup/uninstalling
   fi
 done
 
-for pod in $(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.status.phase=="Running")].metadata.name}'); do
+for pod in $ovs_pods; do
   containers=$(kubectl -n kube-system get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
   if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
     kubectl exec -n kube-system "$pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
@@ -110,6 +118,8 @@ for pod in $(kubectl get pod -n kube-system -l app=ovs -o 'jsonpath={.items[?(@.
     kubectl exec -n kube-system "$pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
   fi
 done
+
+kubectl delete pod -n kube-system -l app=ovs --wait=false
 
 kubectl delete --ignore-not-found svc ovn-nb ovn-sb ovn-northd -n kube-system
 kubectl delete --ignore-not-found deploy ovn-central -n kube-system
