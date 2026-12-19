@@ -1,6 +1,7 @@
 package cni
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -18,19 +19,44 @@ type ExecutorConfig struct {
 	EnableArpDetectIPConflict bool
 }
 
+// ExecutorHooks connects the executor to daemon-side lifecycle cancellation.
+// They are separate from ExecutorConfig so the existing config type remains
+// source-compatible and comparable.
+type ExecutorHooks struct {
+	WaitCNIInterfaceInstalled func(context.Context, string, string, string) error
+	WatchCNIInterface         func(context.Context, string, string, string) error
+}
+
 // Executor applies Pod network plans in the process that the runtime starts.
 type Executor struct {
 	handler executionHandler
 }
 
 func NewExecutor(config ExecutorConfig) *Executor {
-	return &Executor{handler: executionHandler{Config: &executionConfig{EnableArpDetectIPConflict: config.EnableArpDetectIPConflict}}}
+	return NewExecutorWithHooks(config, ExecutorHooks{})
+}
+
+func NewExecutorWithHooks(config ExecutorConfig, hooks ExecutorHooks) *Executor {
+	return &Executor{handler: executionHandler{Config: &executionConfig{
+		EnableArpDetectIPConflict: config.EnableArpDetectIPConflict,
+		WaitCNIInterfaceInstalled: hooks.WaitCNIInterfaceInstalled,
+		WatchCNIInterface:         hooks.WatchCNIInterface,
+	}}}
 }
 
 // Add applies a prepared plan and returns facts observed after configuration.
 func (e *Executor) Add(plan *request.CNIPlan) (*request.CNIExecutionResult, error) {
+	return e.AddContext(context.Background(), plan)
+}
+
+// AddContext applies a prepared plan and aborts promptly when the owning Pod
+// is deleted or the caller otherwise cancels the operation.
+func (e *Executor) AddContext(ctx context.Context, plan *request.CNIPlan) (*request.CNIExecutionResult, error) {
 	if err := validateCNIPlan(plan); err != nil {
 		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, context.Cause(ctx)
 	}
 	if plan.IPAMOnly {
 		if err := removePlanDefaultRoutes(&e.handler, plan); err != nil {
@@ -48,24 +74,38 @@ func (e *Executor) Add(plan *request.CNIPlan) (*request.CNIExecutionResult, erro
 
 	execution := &request.CNIExecutionResult{}
 	var routes []request.Route
+	removeShortSharedDir := false
 	if plan.NicType == util.DpdkType {
 		if plan.ShortSharedDir == "" || plan.OriginSharedDir == "" {
 			return nil, errors.New("DPDK CNI plan has no shared directory paths")
 		}
-		if err = createShortSharedDirAt(plan.ShortSharedDir, plan.OriginSharedDir, plan.VhostUserSocketConsumption); err != nil {
+		if plan.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := shortSharedDirOwner(plan.ContainerID, plan.IfName, plan.Provider)
+			removeShortSharedDir, err = createShortSharedDirWithUser(plan.ShortSharedDir, plan.OriginSharedDir, plan.VhostUserSocketConsumption, owner)
+		} else {
+			removeShortSharedDir, err = createShortSharedDirAt(plan.ShortSharedDir, plan.OriginSharedDir, plan.VhostUserSocketConsumption)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("prepare DPDK shared directory: %w", err)
 		}
+		execution.ShortSharedDirCreated = removeShortSharedDir
 		err = e.handler.configureDpdkNic(plan.PodName, plan.PodNamespace, plan.Provider, plan.NetNs, plan.ContainerID, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.ShortSharedDir, plan.VhostUserSocketName, plan.VhostUserSocketConsumption)
+		if err != nil {
+			err = e.rollbackConfiguredPlan(plan, err, removeShortSharedDir)
+		}
 	} else {
-		routes, err = e.handler.configureNic(plan.PodName, plan.PodNamespace, plan.Provider, plan.NetNs, plan.ContainerID, plan.VfDriver, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.IsDefaultRoute, plan.VMMigration, plan.Routes, plan.DNS.Nameservers, plan.DNS.Search, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.DeviceID, plan.Latency, plan.Limit, plan.Loss, plan.Jitter, plan.GatewayCheckMode, plan.U2OInterconnectionIP, plan.OldPodName, plan.EncapIP, plan.LocalnetSubnet, plan.AppendIfName, plan.RoutedSubnet, execution)
+		routes, err = e.handler.configureNic(ctx, plan.PodName, plan.PodNamespace, plan.Provider, plan.NicType, plan.NetNs, plan.ContainerID, plan.VfDriver, plan.IfName, plan.MacAddress, plan.MTU, plan.IPAddr, plan.Gateway, plan.IsDefaultRoute, plan.VMMigration, plan.Routes, plan.DNS.Nameservers, plan.DNS.Search, plan.Ingress, plan.Egress, plan.IngressBurst, plan.EgressBurst, plan.DeviceID, plan.Latency, plan.Limit, plan.Loss, plan.Jitter, plan.GatewayCheckMode, plan.U2OInterconnectionIP, plan.OldPodName, plan.EncapIP, plan.LocalnetSubnet, plan.AppendIfName, plan.RoutedSubnet, execution)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
 	}
+	if err = cniContextError(ctx); err != nil {
+		return nil, fmt.Errorf("apply CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, e.rollbackConfiguredPlan(plan, err, removeShortSharedDir))
+	}
 
 	ifaceID := ovs.PodNameToPortName(plan.PodName, plan.PodNamespace, plan.Provider)
 	if err := client.ConfigureCNIMirror(plan.MirrorEnabled, plan.MirrorControl, ifaceID); err != nil {
-		return nil, fmt.Errorf("configure interface mirror: %w", err)
+		return nil, fmt.Errorf("configure interface mirror: %w", e.rollbackConfiguredPlan(plan, err, removeShortSharedDir))
 	}
 	execution.Routes = routes
 	return execution, nil
@@ -73,6 +113,17 @@ func (e *Executor) Add(plan *request.CNIPlan) (*request.CNIExecutionResult, erro
 
 // Delete removes only resources identified by the prepared plan.
 func (e *Executor) Delete(plan *request.CNIPlan) error {
+	return e.delete(plan, true)
+}
+
+// Rollback removes resources created by a successful configure step without
+// deleting a DPDK shared directory that this execution did not create.
+func (e *Executor) Rollback(plan *request.CNIPlan, execution *request.CNIExecutionResult) error {
+	removeShortSharedDir := plan != nil && plan.NicType == util.DpdkType && execution != nil && execution.ShortSharedDirCreated
+	return e.delete(plan, removeShortSharedDir)
+}
+
+func (e *Executor) delete(plan *request.CNIPlan, removeShortSharedDir bool) error {
 	if err := validateCNIPlan(plan); err != nil {
 		return err
 	}
@@ -86,8 +137,19 @@ func (e *Executor) Delete(plan *request.CNIPlan) error {
 	defer client.Close()
 	e.handler.ovsClient = client
 
+	return e.deletePlan(plan, removeShortSharedDir)
+}
+
+func (e *Executor) deletePlan(plan *request.CNIPlan, removeShortSharedDir bool) error {
 	if plan.NicType == util.DpdkType && plan.ShortSharedDir != "" {
-		if err := removeShortSharedDirAt(plan.ShortSharedDir, plan.VhostUserSocketConsumption); err != nil {
+		var err error
+		if plan.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := shortSharedDirOwner(plan.ContainerID, plan.IfName, plan.Provider)
+			err = releaseShortSharedDirUser(plan.ShortSharedDir, owner)
+		} else if removeShortSharedDir {
+			err = removeShortSharedDirAt(plan.ShortSharedDir, plan.VhostUserSocketConsumption)
+		}
+		if err != nil {
 			return fmt.Errorf("remove DPDK shared directory: %w", err)
 		}
 	}
@@ -95,6 +157,13 @@ func (e *Executor) Delete(plan *request.CNIPlan) error {
 		return fmt.Errorf("delete CNI plan for %s/%s: %w", plan.PodNamespace, plan.PodName, err)
 	}
 	return nil
+}
+
+func (e *Executor) rollbackConfiguredPlan(plan *request.CNIPlan, cause error, removeShortSharedDir bool) error {
+	if cleanupErr := e.deletePlan(plan, removeShortSharedDir); cleanupErr != nil {
+		return fmt.Errorf("%w (rollback CNI plan: %w)", cause, cleanupErr)
+	}
+	return cause
 }
 
 func validateCNIPlan(plan *request.CNIPlan) error {
