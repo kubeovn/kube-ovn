@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/spf13/pflag"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -34,6 +35,9 @@ func init() {
 	}
 	if err := ovnv1.AddToScheme(scheme); err != nil {
 		util.LogFatalAndExit(err, "failed to add ovn v1 scheme")
+	}
+	if err := nadv1.AddToScheme(scheme); err != nil {
+		util.LogFatalAndExit(err, "failed to add network attachment definition v1 scheme")
 	}
 }
 
