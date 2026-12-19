@@ -353,7 +353,7 @@ func (suite *OvnClientTestSuite) testDeleteLoadBalancerVIPsIfUnchanged() {
 			require.NoError(t, nb.CreateLoadBalancer(name, "tcp"))
 			require.NoError(t, nb.LoadBalancerAddVip(name, releasedVIP, backend))
 			require.NoError(t, nb.LoadBalancerAddVip(name, otherVIP, backend))
-			require.NoError(t, nb.AddLoadBalancerHealthCheck(name, releasedVIP, nil))
+			require.NoError(t, nb.AddLoadBalancerHealthCheck(name, releasedVIP, nil, nil))
 			observed, hc, err := nb.GetLoadBalancerHealthCheck(name, releasedVIP, false)
 			require.NoError(t, err)
 			require.NotNil(t, hc)
@@ -917,7 +917,7 @@ func newTemplateVIPTransactionFixture(t *testing.T, nbClient *OVNNbClient) templ
 	}
 	require.NoError(t, nbClient.UpdateLoadBalancer(oldLB, &oldLB.Vips, &oldLB.IPPortMappings, &oldLB.ExternalIDs))
 	for _, migration := range fixture.migrations {
-		require.NoError(t, nbClient.AddLoadBalancerHealthCheck(fixture.oldLB, migration.OldVIP, nil))
+		require.NoError(t, nbClient.AddLoadBalancerHealthCheck(fixture.oldLB, migration.OldVIP, nil, nil))
 	}
 	staleVIP := "^" + prefix + "stale:82"
 	require.NoError(t, nbClient.LoadBalancerAddVip(fixture.newLB, staleVIP, "^"+prefix+"stale_backends"))
@@ -1195,7 +1195,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerAddHealthCheck() {
 				require.NoError(t, err)
 
 				ignoreHealthCheck := false
-				err = nbClient.LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, mappings, nil)
+				err = nbClient.LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, mappings, nil, nil)
 				require.NoError(t, err)
 
 				lb, err := nbClient.GetLoadBalancer(lbName, false)
@@ -1295,7 +1295,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerDeleteVip() {
 	require.NotContains(t, lb.ExternalIDs, localExternalVIPKeyPrefix+markedVIP)
 	require.NotContains(t, lb.IPPortMappings, "192.168.20.3")
 
-	err = nbClient.LoadBalancerAddHealthCheck(lbName, "10.107.43.239:8080", false, nil, nil)
+	err = nbClient.LoadBalancerAddHealthCheck(lbName, "10.107.43.239:8080", false, nil, nil, nil)
 	require.NoError(t, err)
 
 	err = nbClient.LoadBalancerDeleteVip(lbName, "10.107.43.239:8080", false)
@@ -1350,7 +1350,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerMigrateVIP() {
 	require.NoError(t, nbClient.CreateLoadBalancer(newLBName, "tcp"))
 	require.NoError(t, nbClient.CreateBareLogicalSwitch(lsName))
 	require.NoError(t, nbClient.LoadBalancerAddVip(oldLBName, oldVIP, backend))
-	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(oldLBName, oldVIP, false, map[string]string{"10.0.0.2": "backend.default"}, nil))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(oldLBName, oldVIP, false, map[string]string{"10.0.0.2": "backend.default"}, nil, nil))
 
 	require.NoError(t, nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
 		newLBName,
@@ -1361,6 +1361,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerMigrateVIP() {
 		[]LoadBalancerAttachment{{LogicalSwitch: lsName, Operation: ovsdb.MutateOperationInsert}},
 		map[string]string{"10.0.0.2": "backend.default"},
 		false,
+		nil,
 		nil,
 	))
 
@@ -1404,7 +1405,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerMigrateVIPClearsEmptyMapping() 
 	// Cluster mode has no distributed backend mapping. Reconcile must still
 	// clear a mapping left behind when the VIP previously used Local mode.
 	require.NoError(t, nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
-		lbName, vip, []string{backend}, vip, nil, nil, nil, true, nil,
+		lbName, vip, []string{backend}, vip, nil, nil, nil, true, nil, nil,
 	))
 
 	lb, err := nbClient.GetLoadBalancer(lbName, false)
@@ -2048,7 +2049,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerWithHealthCheck() {
 	vip = "10.96.0.6:443"
 	t.Run("add new health check to load balancer",
 		func(t *testing.T) {
-			err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+			err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 			require.NoError(t, err)
 
 			lb, err = nbClient.GetLoadBalancer(lbName, false)
@@ -2062,7 +2063,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerWithHealthCheck() {
 
 	t.Run("add new health check to load balancer repeatedly",
 		func(t *testing.T) {
-			err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{})
+			err = nbClient.AddLoadBalancerHealthCheck(lbName, vip, map[string]string{}, nil)
 			require.NoError(t, err)
 			lb, err = nbClient.GetLoadBalancer(lbName, false)
 			require.NoError(t, err)
@@ -2234,10 +2235,10 @@ func testLoadBalancerDisableHealthCheck(t *testing.T, nbClient *OVNNbClient, met
 	for _, name := range []string{lbName, otherLBName} {
 		require.NoError(t, nbClient.CreateLoadBalancer(name, "tcp"))
 		require.NoError(t, nbClient.LoadBalancerAddVip(name, vip, backend))
-		require.NoError(t, nbClient.LoadBalancerAddHealthCheck(name, vip, false, mapping, nil))
+		require.NoError(t, nbClient.LoadBalancerAddHealthCheck(name, vip, false, mapping, nil, nil))
 	}
 	require.NoError(t, nbClient.LoadBalancerAddVip(lbName, otherVIP, backend))
-	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, otherVIP, false, mapping, nil))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, otherVIP, false, mapping, nil, nil))
 	_, oldHC, err := nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
 	require.NoError(t, err)
 	_, otherHC, err := nbClient.GetLoadBalancerHealthCheck(lbName, otherVIP, false)
@@ -2248,10 +2249,10 @@ func testLoadBalancerDisableHealthCheck(t *testing.T, nbClient *OVNNbClient, met
 	reconcile := func(ignoreHealthCheck bool) {
 		t.Helper()
 		if method == "add" {
-			require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, mapping, nil))
+			require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, mapping, nil, nil))
 		} else {
 			require.NoError(t, nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
-				lbName, vip, []string{backend}, vip, nil, nil, mapping, ignoreHealthCheck, nil,
+				lbName, vip, []string{backend}, vip, nil, nil, mapping, ignoreHealthCheck, nil, nil,
 			))
 		}
 	}
@@ -2311,11 +2312,11 @@ func TestLoadBalancerAddHealthCheckDisableIsAtomic(t *testing.T) {
 	newMapping := map[string]string{"10.0.0.2": "new-backend.default"}
 	require.NoError(t, nbClient.CreateLoadBalancer(lbName, "tcp"))
 	require.NoError(t, nbClient.LoadBalancerAddVip(lbName, vip, backend))
-	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, false, oldMapping, nil))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, false, oldMapping, nil, nil))
 
 	recorder := &recordingOVSDBClient{Client: nbClient.Client}
 	nbClient.Database = table.NewDatabase(recorder, nbClient.Timeout, table.RetryPolicy{})
-	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, true, newMapping, nil))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, true, newMapping, nil, nil))
 	require.Len(t, recorder.transactions, 1, "disabling a health check should use one transaction")
 	var hasMappingMutation, hasHealthCheckDelete bool
 	for _, op := range recorder.transactions[0] {
@@ -2328,4 +2329,54 @@ func TestLoadBalancerAddHealthCheckDisableIsAtomic(t *testing.T) {
 	}
 	require.True(t, hasMappingMutation, "the transaction should update IP port mappings")
 	require.True(t, hasHealthCheckDelete, "the transaction should delete the health check row")
+}
+
+func TestLoadBalancerHealthCheckOptionsPerVIPPaths(t *testing.T) {
+	dbModel, err := ovnnb.FullDatabaseModel()
+	require.NoError(t, err)
+	_, socket := newOVSDBServer(t, fmt.Sprintf("hc-options-%d", time.Now().UnixNano()), dbModel, ovnnb.Schema())
+	nbClient, err := newOvnNbClient(t, "unix:"+socket, 10)
+	require.NoError(t, err)
+	t.Cleanup(nbClient.Close)
+
+	const backend = "10.0.0.2:8080"
+	mapping := map[string]string{"10.0.0.2": "backend.default:10.0.0.254"}
+	configured := map[string]string{"interval": "7", "timeout": "30", "success_count": "2", "failure_count": "4"}
+	updated := map[string]string{"interval": "7", "timeout": "30", "success_count": "2", "failure_count": "6"}
+
+	paths := map[string]func(lbName, vip string, options map[string]string) error{
+		"add": func(lbName, vip string, options map[string]string) error {
+			return nbClient.LoadBalancerAddHealthCheck(lbName, vip, false, mapping, nil, options)
+		},
+		"migrate": func(lbName, vip string, options map[string]string) error {
+			return nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip, []string{backend}, vip, nil, nil, mapping, false, nil, options)
+		},
+	}
+	for name, apply := range paths {
+		t.Run(name, func(t *testing.T) {
+			lbName, vip := "hc-options-"+name, "10.96.0.40:80"
+			if name == "migrate" {
+				vip = "10.96.0.41:80"
+			}
+			require.NoError(t, nbClient.CreateLoadBalancer(lbName, "tcp"))
+			require.NoError(t, nbClient.LoadBalancerAddVip(lbName, vip, backend))
+
+			require.NoError(t, apply(lbName, vip, configured))
+			_, created, err := nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
+			require.NoError(t, err)
+			require.Equal(t, configured, created.Options, "a new health check must use the configured options")
+
+			require.NoError(t, apply(lbName, vip, updated))
+			_, changed, err := nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
+			require.NoError(t, err)
+			require.Equal(t, created.UUID, changed.UUID, "options must be updated in place")
+			require.Equal(t, updated, changed.Options)
+
+			require.NoError(t, apply(lbName, vip, nil))
+			_, restored, err := nbClient.GetLoadBalancerHealthCheck(lbName, vip, false)
+			require.NoError(t, err)
+			require.Equal(t, created.UUID, restored.UUID, "defaults must be restored in place")
+			require.Equal(t, DefaultLoadBalancerHealthCheckOptions(), restored.Options)
+		})
+	}
 }

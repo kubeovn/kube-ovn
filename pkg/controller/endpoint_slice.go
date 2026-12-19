@@ -184,6 +184,7 @@ type endpointSliceServiceProfile struct {
 	externalVIPNode      string
 	serviceL2StatusReady bool
 	healthCheckVIPs      map[string]bool
+	healthCheckOptions   map[string]string
 	distributedLocal     bool
 }
 
@@ -203,17 +204,18 @@ type endpointSliceReconcileContext struct {
 }
 
 type serviceEndpointVIPState struct {
-	port         v1.ServicePort
-	lbVip        string
-	lb           string
-	vip          string
-	backends     []string
-	mapping      IPPortMapping
-	externals    map[string]string
-	trafficClass serviceLBTrafficClass
-	distributed  bool
-	template     bool
-	healthCheck  bool
+	port               v1.ServicePort
+	lbVip              string
+	lb                 string
+	vip                string
+	backends           []string
+	mapping            IPPortMapping
+	externals          map[string]string
+	healthCheckOptions map[string]string
+	trafficClass       serviceLBTrafficClass
+	distributed        bool
+	template           bool
+	healthCheck        bool
 }
 
 func (c *Controller) handleUpdateEndpointSlice(key string) error {
@@ -332,6 +334,7 @@ func (c *Controller) endpointSliceServiceProfile(svc *v1.Service) (endpointSlice
 		trafficClasses:       make(map[string]serviceLBTrafficClass),
 		serviceL2StatusReady: true,
 		healthCheckVIPs:      make(map[string]bool),
+		healthCheckOptions:   serviceHealthCheckOptions(svc),
 		distributedLocal:     serviceUsesDistributedLB(svc),
 	}
 
@@ -575,6 +578,7 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 	state.distributed = profile.distributedLocal && !isExternalVIP
 	state.template = serviceUsesTemplateLB(svc) && !isExternalVIP
 	state.healthCheck = profile.healthCheckVIPs[lbVip]
+	state.healthCheckOptions = profile.healthCheckOptions
 	if isExternalVIP {
 		state.lb = serviceScopedExternalLBName(svc, port.Protocol, lbVip)
 	}
@@ -661,11 +665,11 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 		return err
 	}
 	if serviceLB, ok := c.OVNNbClient.(interface {
-		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error
+		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals, healthCheckOptions map[string]string) error
 	}); ok {
 		if err := serviceLB.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
 			state.lb, state.vip, state.backends, state.vip, candidates, reconcileCtx.scopedLBAttachments,
-			state.mapping, !state.healthCheck, state.externals,
+			state.mapping, !state.healthCheck, state.externals, state.healthCheckOptions,
 		); err != nil {
 			return fmt.Errorf("reconcile vip %s: %w", state.vip, err)
 		}
@@ -679,7 +683,7 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 		); err != nil {
 			return fmt.Errorf("migrate vip %s: %w", state.vip, err)
 		}
-		if err := c.OVNNbClient.LoadBalancerAddHealthCheck(state.lb, state.vip, !state.healthCheck, state.mapping, state.externals); err != nil {
+		if err := c.OVNNbClient.LoadBalancerAddHealthCheck(state.lb, state.vip, !state.healthCheck, state.mapping, state.externals, state.healthCheckOptions); err != nil {
 			return fmt.Errorf("reconcile health check for vip %s on load balancer %s: %w", state.vip, state.lb, err)
 		}
 	}

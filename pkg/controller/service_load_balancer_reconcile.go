@@ -137,7 +137,8 @@ func (c *Controller) planServiceScopedLoadBalancers(ctx *endpointSliceReconcileC
 				}
 				ctx.lbReconciliation.desired[config.Name] = &ovs.LoadBalancerDesiredState{
 					Config: config, VIPs: make(map[string]string), IPPortMappings: make(map[string]string),
-					HealthChecks: make(map[string]map[string]string), LogicalSwitches: switches, LogicalRouters: routers,
+					HealthChecks: make(map[string]map[string]string), HealthCheckOptions: make(map[string]map[string]string),
+					LogicalSwitches: switches, LogicalRouters: routers,
 				}
 				if family == "" && (class == serviceLBInternalTraffic || owner.kind != serviceLBOwnerKind) {
 					ctx.loadBalancers[port.Protocol] = config.Name
@@ -204,6 +205,7 @@ func (c *Controller) planServiceEndpointVIP(ctx *endpointSliceReconcileContext, 
 		maps.Copy(lb.IPPortMappings, state.mapping)
 		if state.healthCheck {
 			lb.HealthChecks[state.vip] = maps.Clone(state.externals)
+			lb.HealthCheckOptions[state.vip] = maps.Clone(state.healthCheckOptions)
 		}
 	}
 	for _, name := range candidates {

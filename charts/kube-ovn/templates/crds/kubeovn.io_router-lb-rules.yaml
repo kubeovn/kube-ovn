@@ -61,6 +61,39 @@ spec:
                 items:
                   type: string
                 type: array
+              healthCheck:
+                description: Health check options of the OVN load balancer health
+                  check created for the rule VIPs
+                properties:
+                  failureCount:
+                    default: 3
+                    description: Number of failed checks after which a backend is
+                      considered offline
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  interval:
+                    default: 5
+                    description: Interval in seconds between two health checks
+                    format: int32
+                    maximum: 3600
+                    minimum: 1
+                    type: integer
+                  successCount:
+                    default: 3
+                    description: Number of successful checks after which a backend
+                      is considered online
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    default: 20
+                    description: Timeout in seconds of a health check
+                    format: int32
+                    maximum: 3600
+                    minimum: 1
+                    type: integer
+                type: object
               namespace:
                 type: string
               ovnEip:

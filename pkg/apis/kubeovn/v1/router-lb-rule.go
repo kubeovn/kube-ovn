@@ -42,6 +42,9 @@ type RouterLBRuleSpec struct {
 	// Bounded for the static endpoint CEL rule.
 	// +kubebuilder:validation:MaxItems=200000
 	Ports []RouterLBRulePort `json:"ports"`
+	// Health check options of the OVN load balancer health check created for the rule VIPs
+	// +optional
+	HealthCheck *LBRuleHealthCheck `json:"healthCheck,omitempty"`
 }
 
 type RouterLBRulePort struct {

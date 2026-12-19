@@ -641,6 +641,7 @@ func generateRlrHeadlessService(rlr *kubeovnv1.RouterLBRule, oldSvc *corev1.Serv
 			},
 		}
 	}
+	setServiceHealthCheckOptionAnnotations(svc, rlr.Spec.HealthCheck)
 	setServiceScopedLBOwner(svc, routerLBRuleLBOwnerKind, rlr.Name, string(rlr.UID))
 	return svc
 }
