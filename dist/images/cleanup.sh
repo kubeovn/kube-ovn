@@ -316,10 +316,10 @@ list_template_ovs_pods() {
 
 list_ovs_controllerrevisions() {
   if ! revision_rows=$(kubectl --request-timeout=5s get controllerrevision -n kube-system \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"|"}{.metadata.labels.name}{"\n"}{end}'); then
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"|"}{.metadata.labels.app}{"|"}{.metadata.labels.component}{"|"}{.metadata.labels.type}{"|"}{.metadata.labels.controller-revision-hash}{"\n"}{end}'); then
     return 1
   fi
-  printf '%s\n' "$revision_rows" | while IFS='|' read -r revision owner_refs name_label; do
+  printf '%s\n' "$revision_rows" | while IFS='|' read -r revision owner_refs app_label component_label type_label hash_label; do
     [ -n "$revision" ] || continue
     revision_owned=false
     if [ -n "$ds_uid" ]; then
@@ -331,11 +331,15 @@ list_ovs_controllerrevisions() {
         *,DaemonSet/ovs-ovn/*,) revision_owned=true ;;
       esac
     fi
-    if [ -z "$owner_refs" ] && [ "$name_label" = ovs-ovn ]; then
-      case "$revision" in
-        ovs-ovn-*) revision_owned=true ;;
-      esac
-    fi
+    case "$revision" in
+      ovs-ovn-*)
+        if [ -z "$owner_refs" ] && [ "$app_label" = ovs ] &&
+          [ "$component_label" = network ] && [ "$type_label" = infra ] &&
+          [ "$hash_label" = "${revision#ovs-ovn-}" ]; then
+          revision_owned=true
+        fi
+        ;;
+    esac
     [ "$revision_owned" = true ] && printf '%s\n' "$revision"
   done
   if ! labelled_revisions=$(kubectl --request-timeout=5s get controllerrevision -n kube-system \
@@ -524,18 +528,18 @@ for node in $(cat "$cleanup_tmp/nodes"); do
     exit 1
   fi
   cleanup_component=$selected_component
+  bounded_uninstall='ovs_vsctl_bin=$(command -v ovs-vsctl); cleanup_flag=/tmp/kube-ovn-cleanup-ovs-vsctl-failed; rm -f "$cleanup_flag"; export ovs_vsctl_bin cleanup_flag; function ovs-vsctl() { if ! timeout --kill-after=2s 10s "$ovs_vsctl_bin" "$@"; then touch "$cleanup_flag"; return 1; fi; }; export -f ovs-vsctl; bash /kube-ovn/uninstall.sh; uninstall_status=$?; if [ -e "$cleanup_flag" ]; then exit 1; fi; exit "$uninstall_status"'
+  if [ "$cleanup_component" != openvswitch ]; then
+    kubectl exec -n kube-system "$cleanup_pod" -c "$cleanup_component" -- bash -c "$bounded_uninstall"
+  else
+    kubectl exec -n kube-system "$cleanup_pod" -- bash -c "$bounded_uninstall"
+  fi
   for peer in $(cat "$cleanup_tmp/pods-$node"); do
     if [ "$peer" = "$cleanup_pod" ]; then
       continue
     fi
     kubectl delete pod -n kube-system "$peer" --wait=true
   done
-  bounded_uninstall='function ovs-vsctl() { timeout --kill-after=2s 10s command ovs-vsctl "$@"; }; export -f ovs-vsctl; bash /kube-ovn/uninstall.sh'
-  if [ "$cleanup_component" != openvswitch ]; then
-    kubectl exec -n kube-system "$cleanup_pod" -c "$cleanup_component" -- bash -c "$bounded_uninstall"
-  else
-    kubectl exec -n kube-system "$cleanup_pod" -- bash -c "$bounded_uninstall"
-  fi
   kubectl delete pod -n kube-system "$cleanup_pod" --wait=false
 done
 

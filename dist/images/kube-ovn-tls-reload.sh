@@ -246,6 +246,12 @@ if [[ "$MODE" == "once" ]]; then
   exit $?
 fi
 
+if [[ "$MODE" == "baseline" ]]; then
+  current_hash=$(tls_files_hash) || exit 1
+  write_tls_hash "$current_hash"
+  exit 0
+fi
+
 while true; do
   if [[ "$COMPONENT" == ovs && -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
     exit 0

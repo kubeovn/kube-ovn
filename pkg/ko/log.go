@@ -176,6 +176,21 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 		}
 		for _, target := range targets {
 			source := target
+			compatibilityStdout := false
+			if group.component == "ovn" && group.selector == "app=ovs" && source.Container == "ovn-controller" {
+				if !c.ComponentFree {
+					_, probeErr := c.capture(ctx, source, "test", "-f", "/kube-ovn/start-ovs-legacy.sh")
+					if code, remote := remoteExitCode(probeErr); remote && code == 1 {
+						pod, getErr := c.Kubernetes.CoreV1().Pods(c.Namespace).Get(ctx, source.Pod, metav1.GetOptions{})
+						if getErr == nil {
+							if fallback, ok := podTarget(pod, "ovs-vswitchd", false); ok {
+								source = fallback
+								compatibilityStdout = true
+							}
+						}
+					}
+				}
+			}
 			if c.ComponentFree {
 				target, err = c.agentTarget(ctx, target.Node)
 				if err != nil {
@@ -204,7 +219,7 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 					})
 				}
 			}
-			collectStdout := source.Container == group.container || source.Container == "openvswitch"
+			collectStdout := source.Container == group.container || source.Container == "openvswitch" || compatibilityStdout
 			if collectStdout {
 				stdoutName := source.Pod + ".stdout.log"
 				if group.container == "ovsdb-server" {
@@ -215,6 +230,19 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 					Target: source, Name: "container stdout", Path: destination,
 					collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, source, destination, options.maxBytes) },
 				})
+			}
+			if c.ComponentFree && group.component == "ovn" && group.selector == "app=ovs" &&
+				target.Container == "ovn-controller" {
+				pod, getErr := c.Kubernetes.CoreV1().Pods(c.Namespace).Get(ctx, target.Pod, metav1.GetOptions{})
+				if getErr == nil {
+					if fallback, ok := podTarget(pod, "ovs-vswitchd", false); ok {
+						destination := filepath.Join(directory, target.Pod+".ovs-vswitchd.stdout.log")
+						tasks = append(tasks, collectionTask{
+							Target: fallback, Name: "compatibility supervisor stdout", Path: destination,
+							collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, fallback, destination, options.maxBytes) },
+						})
+					}
+				}
 			}
 		}
 	}

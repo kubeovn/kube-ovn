@@ -115,8 +115,13 @@ if [[ $# -gt 0 ]]; then
   exit 0
 fi
 
-# The DPDK DaemonSet uses a single container for all three daemons.
-all_daemons_owned_by_self
+# The DPDK and legacy single-container layouts own all three daemons. A
+# superseded Pod stays alive without taking them back from its replacement.
+if ! all_daemons_owned_by_self; then
+  if revision_requires_ownership ovs-vswitchd; then
+    exit 1
+  fi
+fi
 . /kube-ovn/ovn-db-ssl-options.sh
 SSL_OPTIONS=()
 if [[ "$ENABLE_SSL" != "false" ]]; then

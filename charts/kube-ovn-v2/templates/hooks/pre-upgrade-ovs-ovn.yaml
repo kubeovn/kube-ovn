@@ -134,10 +134,20 @@ spec:
                   exit 0
                 fi
                 mapfile -t ovs_pod_rows <<< "${pod_rows}"
+                scheduled_nodes=()
                 nodes=()
                 for pod_row in "${ovs_pod_rows[@]}"; do
                   IFS='|' read -r pod node deletion_timestamp <<< "${pod_row}"
-                  [ -n "${node}" ] && [ -z "${deletion_timestamp}" ] || continue
+                  [ -n "${node}" ] || continue
+                  scheduled_seen=false
+                  for seen_node in "${scheduled_nodes[@]}"; do
+                    if [ "${seen_node}" = "${node}" ]; then
+                      scheduled_seen=true
+                      break
+                    fi
+                  done
+                  [ "${scheduled_seen}" = true ] || scheduled_nodes+=("${node}")
+                  [ -z "${deletion_timestamp}" ] || continue
                   node_seen=false
                   for seen_node in "${nodes[@]}"; do
                     if [ "${seen_node}" = "${node}" ]; then
@@ -147,10 +157,23 @@ spec:
                   done
                   [ "${node_seen}" = true ] || nodes+=("${node}")
                 done
-                if [ "${#nodes[@]}" -eq 0 ]; then
+                if [ "${#scheduled_nodes[@]}" -eq 0 ]; then
                   echo "no scheduled non-terminating ovs-ovn pods found, skip pre-upgrade ovn-match-northd-version setup"
                   exit 0
                 fi
+                for node in "${scheduled_nodes[@]}"; do
+                  node_available=false
+                  for seen_node in "${nodes[@]}"; do
+                    if [ "${seen_node}" = "${node}" ]; then
+                      node_available=true
+                      break
+                    fi
+                  done
+                  if [ "${node_available}" != true ]; then
+                    echo "ovs-ovn Pods on node ${node} are all terminating; retry after replacement becomes available" >&2
+                    exit 1
+                  fi
+                done
                 for node in "${nodes[@]}"; do
                   configured=false
                   for pod_row in "${ovs_pod_rows[@]}"; do

@@ -175,6 +175,7 @@ var _ = framework.Describe("[group:security] kube-ovn TLS rotation", func() {
 		assertDeploymentContainerNotRestarted(cs, monitorDeploy, kubeOVNMonitorContainer, monitorRestartCounts, "kube-ovn-monitor")
 		assertDaemonSetContainerNotRestarted(daemonSetClient, pingerDS, kubeOVNPingerContainer, pingerRestartCounts, "kube-ovn-pinger")
 		assertDeploymentContainerNotRestarted(cs, centralDeploy, ovnCentralContainer, centralRestartCounts, "ovn-central")
+		assertActiveOVSControllerContinuity(f, initialOVSContainers)
 		assertExistingOVSPodsNotRestarted(f, initialOVSContainers)
 	})
 })
@@ -705,6 +706,26 @@ func assertExistingOVSPodsNotRestarted(f *framework.Framework, previous map[stri
 			}
 		}
 	}
+}
+
+func activeOVSControllerContinuity(active []corev1.Pod, initial map[string]map[string]int32) bool {
+	for _, pod := range active {
+		if _, ok := initial[pod.Name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func assertActiveOVSControllerContinuity(f *framework.Framework, initial map[string]map[string]int32) {
+	ginkgo.GinkgoHelper()
+
+	pods, err := listOVSPods(f)
+	framework.ExpectNoError(err)
+	active, err := activeOVNControllerPods(pods)
+	framework.ExpectNoError(err)
+	framework.ExpectTrue(activeOVSControllerContinuity(active, initial),
+		"all active ovn-controller owners were replaced; live TLS reload was not exercised")
 }
 
 func activeOVNControllerPods(pods []corev1.Pod) ([]corev1.Pod, error) {

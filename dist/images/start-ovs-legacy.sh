@@ -54,6 +54,28 @@ function cgroup_match {
   [ "$(cat "/proc/$1/cgroup" 2>/dev/null)" = "$(cat /proc/self/cgroup 2>/dev/null)" ]
 }
 
+function shared_daemons_healthy {
+  local controller_pid
+  ovsdb-client --timeout=5 list-dbs >/dev/null 2>&1 || return 1
+  ovs-appctl -T 5 -t ovs-vswitchd version >/dev/null 2>&1 || return 1
+  /usr/share/ovn/scripts/ovn-ctl status_controller >/dev/null 2>&1 || return 1
+  controller_pid=$(cat /var/run/ovn/ovn-controller.pid 2>/dev/null) || return 1
+  [[ "$controller_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  ovn-appctl -T 5 -t "/var/run/ovn/ovn-controller.$controller_pid.ctl" version >/dev/null 2>&1
+}
+
+function current_revision_status {
+  local status=0
+  timeout 4s bash /kube-ovn/start-ovs.sh ovs-vswitchd __revision_status || status=$?
+  return "$status"
+}
+
+function legacy_startup_should_stay_passive {
+  local status=0
+  current_revision_status || status=$?
+  ((status == 1)) && shared_daemons_healthy
+}
+
 function quit {
   set -x
   gen_name=$(kubectl -n "${POD_NAMESPACE}" get pod "${POD_NAME}" -o jsonpath='{.metadata.generateName}')
@@ -80,6 +102,15 @@ function quit {
   exit 0
 }
 trap quit EXIT
+
+# A replacement may already own the shared daemons while this legacy container
+# is starting. Do not undo that takeover when the Pod is superseded.
+if legacy_startup_should_stay_passive; then
+  echo "legacy supervisor is superseded by a healthy replacement; staying passive"
+  while true; do
+    sleep 60
+  done
+fi
 
 # update links to point to the iptables binaries
 iptables -V

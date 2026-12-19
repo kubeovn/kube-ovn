@@ -44,6 +44,18 @@ func TestSelectActiveOVNControllerPods(t *testing.T) {
 	}
 }
 
+func TestActiveOVSControllerContinuity(t *testing.T) {
+	t.Parallel()
+
+	initial := map[string]map[string]int32{"initial-pod": {}}
+	if activeOVSControllerContinuity([]corev1.Pod{{Name: "replacement"}}, initial) {
+		t.Fatal("all-replacement surge must not prove live TLS reload")
+	}
+	if !activeOVSControllerContinuity([]corev1.Pod{{Name: "initial-pod"}}, initial) {
+		t.Fatal("an initial active controller must retain identity continuity")
+	}
+}
+
 func TestRestoreKubeOVNTLSStateWaitsForStability(t *testing.T) {
 	t.Parallel()
 

@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	utilexec "k8s.io/utils/exec"
 )
 
 func TestLogsCollectAndPreserveValgrindFiles(t *testing.T) {
@@ -338,6 +339,48 @@ func TestOVNCollectionUsesDatabaseContainerWhenControllerAndSwitchAreDown(t *tes
 	}
 	require.NotNil(t, databaseFiles, "shared OVN files must remain collectable when controller and switch are down")
 	require.Equal(t, "ovsdb-server", databaseFiles.Target.Container)
+}
+
+func TestOVNCollectionSelectsCompatibilitySupervisorStdout(t *testing.T) {
+	for _, legacyImage := range []bool{false, true} {
+		name := "split image"
+		if legacyImage {
+			name = "compatibility image"
+		}
+		t.Run(name, func(t *testing.T) {
+			pod := readyPod("ovs-split", "worker-a", "ovn-controller", map[string]string{"app": "ovs"})
+			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ovs-vswitchd"})
+			switchStatus := readyPod("unused", "worker-a", "ovs-vswitchd", nil).Status.ContainerStatuses[0]
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, switchStatus)
+			central := readyPod("ovn-central", "worker-c", "ovn-central", map[string]string{"app": "ovn-central"})
+			app, executor, _, _ := testApplication(t, pod, central)
+			client, err := app.newClient()
+			require.NoError(t, err)
+			executor.run = func(_ context.Context, target Target, argv []string, _ Streams) error {
+				if len(argv) == 3 && argv[0] == "test" && argv[1] == "-f" && target.Container == "ovn-controller" {
+					if legacyImage {
+						return utilexec.CodeExitError{Err: errors.New("file not found"), Code: 1}
+					}
+					return nil
+				}
+				return nil
+			}
+
+			tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+			require.NoError(t, err)
+			var stdoutTarget string
+			for i := range tasks {
+				if tasks[i].Name == "container stdout" && tasks[i].Target.Pod == pod.Name {
+					stdoutTarget = tasks[i].Target.Container
+				}
+			}
+			want := "ovn-controller"
+			if legacyImage {
+				want = "ovs-vswitchd"
+			}
+			require.Equal(t, want, stdoutTarget)
+		})
+	}
 }
 
 func TestLogsWritesManifestAndRetainsPartialFailures(t *testing.T) {

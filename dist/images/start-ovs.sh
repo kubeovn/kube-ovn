@@ -125,6 +125,7 @@ function quit {
   rm -f "$startup_dir/$component"
   rm -f "$startup_dir/$component.current-owner"
   rm -f "$startup_dir/$component.prepared"
+  rm -f "$startup_dir/$component.dependency-ready"
   if [[ -n "${log_follower:-}" ]]; then
     kill "$log_follower" 2>/dev/null || true
   fi
@@ -151,11 +152,14 @@ function quit {
 
 function wait_for_startup {
   local dependency=$1
+  local wait_marker="$startup_dir/$component.dependency-wait"
+  touch "$wait_marker"
   while true; do
     if [[ -e "$startup_dir/uninstalling" ]]; then
       return 10
     fi
-    if [[ -f "$startup_dir/$dependency" ]] &&
+    if [[ -f "$startup_dir/$dependency.dependency-ready" ]] &&
+      [[ "$startup_dir/$dependency.dependency-ready" -nt "$wait_marker" ]] &&
       ovs-vsctl --timeout=5 --no-wait get Open_vSwitch . _uuid >/dev/null &&
       ovs-appctl -T 5 -t "$dependency" version >/dev/null; then
       return 0
@@ -267,10 +271,12 @@ function component_configuration_owned {
   local -a values
   case "$component" in
     ovs-vswitchd)
-      output=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . \
-        "$config_owner_key" other_config:hw-offload external_ids:ovn-encap-type) || return 2
+      output=$( { ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . \
+        "$config_owner_key" other_config:hw-offload external_ids:ovn-encap-type &&
+        printf '__KUBE_OVN_CONFIG_END__'; } ) || return 2
       mapfile -t values <<< "$output"
-      (( ${#values[@]} == 3 )) || return 2
+      (( ${#values[@]} == 4 )) || return 2
+      values=("${values[@]:0:3}")
       values[0]=${values[0]//\"/}
       values[1]=${values[1]//\"/}
       values[2]=${values[2]//\"/}
@@ -285,12 +291,14 @@ function component_configuration_owned {
       fi
       probe_interval=${OVN_REMOTE_PROBE_INTERVAL:-10000}
       openflow_interval=${OVN_REMOTE_OPENFLOW_INTERVAL:-180}
-      output=$(ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . \
+      output=$( { ovs-vsctl --timeout=5 --no-wait --if-exists get Open_vSwitch . \
         "$config_owner_key" external_ids:ovn-remote external_ids:ovn-remote-probe-interval \
         external_ids:ovn-openflow-probe-interval external_ids:ovn-match-northd-version \
-        external_ids:ovn-encap-type external_ids:hostname) || return 2
+        external_ids:ovn-encap-type external_ids:hostname &&
+        printf '__KUBE_OVN_CONFIG_END__'; } ) || return 2
       mapfile -t values <<< "$output"
-      (( ${#values[@]} == 7 )) || return 2
+      (( ${#values[@]} == 8 )) || return 2
+      values=("${values[@]:0:7}")
       for i in "${!values[@]}"; do
         values[$i]=${values[$i]//\"/}
       done
@@ -710,6 +718,11 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
   exit 0
 fi
 
+if [[ "$component" == ovn-controller && "$ENABLE_SSL" == true ]]; then
+  ENABLE_SSL=true bash /kube-ovn/kube-ovn-tls-reload.sh ovs baseline ||
+    { echo "failed to record the initial TLS hash for $component" >&2; exit 1; }
+fi
+
 rm -f "$startup_dir/$component"
 start_status=0
 start_locked_component || start_status=$?
@@ -724,6 +737,7 @@ trap quit EXIT
 trap 'exit 0' TERM INT
 if ((start_status == 0)); then
   refresh_owner_marker
+  touch "$startup_dir/$component.dependency-ready"
 fi
 if [[ ! -e "$startup_dir/$component.restore-pending" ]]; then
   touch "$startup_dir/$component"
@@ -762,6 +776,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
     ensure_tls_watcher
     needs_restart=false
     if ! component_healthy; then
+      rm -f "$startup_dir/$component.dependency-ready"
       needs_restart=true
     elif owns_daemon; then
       touch "$startup_dir/$component"
@@ -769,6 +784,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
       component_configuration_owned || config_status=$?
       if ((config_status == 0)); then
         touch "$startup_dir/$component.current-owner"
+        touch "$startup_dir/$component.dependency-ready"
         rm -f "$startup_dir/$component.reconcile"
         ownership_check_attempt=0
       elif ((config_status == 1)); then
@@ -776,16 +792,21 @@ while kill -0 "$log_follower" 2>/dev/null; do
         latest_revision || latest_status=$?
         if ((latest_status == 0)); then
           touch "$startup_dir/$component.reconcile"
+          rm -f "$startup_dir/$component.dependency-ready"
           needs_restart=true
         elif ((latest_status == 1)); then
           rm -f "$startup_dir/$component.current-owner" "$startup_dir/$component.reconcile"
+          rm -f "$startup_dir/$component.dependency-ready"
         else
+          rm -f "$startup_dir/$component.dependency-ready"
           touch "$startup_dir/$component.current-owner"
         fi
       else
+        rm -f "$startup_dir/$component.dependency-ready"
         touch "$startup_dir/$component.current-owner"
       fi
     else
+      rm -f "$startup_dir/$component.dependency-ready"
       ((ownership_check_attempt += 1)) || true
       if ((ownership_check_attempt >= 1)); then
         ownership_check_attempt=0
@@ -801,6 +822,7 @@ while kill -0 "$log_follower" 2>/dev/null; do
     if [[ "$needs_restart" == true ]]; then
       echo "restarting component $component to restore its current owner"
       rm -f "$startup_dir/$component"
+      rm -f "$startup_dir/$component.dependency-ready"
       restart_status=0
       start_locked_component || restart_status=$?
       if ((restart_status == 10)); then
@@ -819,6 +841,9 @@ while kill -0 "$log_follower" 2>/dev/null; do
       refresh_owner_marker
       if [[ ! -e "$startup_dir/$component.restore-pending" ]]; then
         touch "$startup_dir/$component"
+      fi
+      if owns_daemon && component_healthy; then
+        touch "$startup_dir/$component.dependency-ready"
       fi
     fi
   else
