@@ -113,12 +113,11 @@ func (c *Controller) handleAddOrUpdateSwitchLBRuleLocked(key string) error {
 	klog.V(3).Infof("handleAddOrUpdateSwitchLBRule %s", key)
 
 	var (
-		slr                              *kubeovnv1.SwitchLBRule
-		oldSvc                           *corev1.Service
-		oldEps                           *corev1.Endpoints
-		svcName                          string
-		needToCreateSvc, needToCreateEps bool
-		err                              error
+		slr             *kubeovnv1.SwitchLBRule
+		oldSvc          *corev1.Service
+		svcName         string
+		needToCreateSvc bool
+		err             error
 	)
 
 	if slr, err = c.switchLBRuleLister.Get(key); err != nil {
@@ -138,24 +137,13 @@ func (c *Controller) handleAddOrUpdateSwitchLBRuleLocked(key string) error {
 	if oldSvc, err = c.servicesLister.Services(slr.Spec.Namespace).Get(svcName); err != nil {
 		if k8serrors.IsNotFound(err) {
 			needToCreateSvc = true
-			needToCreateEps = true
 		} else {
 			klog.Errorf("failed to create service '%s', err: %v", svcName, err)
 			return err
 		}
 	}
 
-	if oldEps, err = c.config.KubeClient.CoreV1().Endpoints(slr.Spec.Namespace).Get(context.Background(), svcName, metav1.GetOptions{}); err != nil {
-		if k8serrors.IsNotFound(err) {
-			needToCreateEps = true
-		} else {
-			klog.Errorf("failed to get service endpoints '%s', err: %v", svcName, err)
-			return err
-		}
-	}
-
 	var (
-		eps           *corev1.Endpoints
 		svc           *corev1.Service
 		slrForService = slr
 	)
@@ -170,37 +158,31 @@ func (c *Controller) handleAddOrUpdateSwitchLBRuleLocked(key string) error {
 
 	svc = generateHeadlessService(slrForService, oldSvc)
 	if needToCreateSvc {
-		if _, err = c.config.KubeClient.CoreV1().Services(slr.Spec.Namespace).Create(context.Background(), svc, metav1.CreateOptions{}); err != nil {
-			err = fmt.Errorf("failed to create service '%s', err: %w", svc, err)
+		if svc, err = c.config.KubeClient.CoreV1().Services(slr.Spec.Namespace).Create(context.Background(), svc, metav1.CreateOptions{}); err != nil {
+			err = fmt.Errorf("failed to create service '%s': %w", svcName, err)
 			klog.Error(err)
 			return err
 		}
 	} else {
-		if _, err = c.config.KubeClient.CoreV1().Services(slr.Spec.Namespace).Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
-			err = fmt.Errorf("failed to update service '%s', err: %w", svc, err)
+		if svc, err = c.config.KubeClient.CoreV1().Services(slr.Spec.Namespace).Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+			err = fmt.Errorf("failed to update service '%s': %w", svcName, err)
 			klog.Error(err)
 			return err
 		}
 	}
 
-	// User-defined endpoints are used for static IPs which cannot be selected
-	// from pods. Write them after the Service no longer has a selector, so the
-	// Endpoints mirror produces a fresh EndpointSlice for the intended targets.
-	if len(slr.Spec.Endpoints) > 0 {
-		eps = generateEndpoints(slr, oldEps)
-		if needToCreateEps {
-			if _, err = c.config.KubeClient.CoreV1().Endpoints(slr.Spec.Namespace).Create(context.Background(), eps, metav1.CreateOptions{}); err != nil {
-				err = fmt.Errorf("failed to create endpoints '%s', err: %w", eps, err)
-				klog.Error(err)
-				return err
-			}
-		} else {
-			if _, err = c.config.KubeClient.CoreV1().Endpoints(slr.Spec.Namespace).Update(context.Background(), eps, metav1.UpdateOptions{}); err != nil {
-				err = fmt.Errorf("failed to update endpoints '%s', err: %w", eps, err)
-				klog.Error(err)
-				return err
-			}
-		}
+	ports := make([]staticEndpointSlicePort, 0, len(slr.Spec.Ports))
+	for _, port := range slr.Spec.Ports {
+		ports = append(ports, staticEndpointSlicePort{
+			Name:       port.Name,
+			Protocol:   port.Protocol,
+			TargetPort: port.TargetPort,
+		})
+	}
+	if err = c.reconcileStaticEndpointSlices(svc, slr.Spec.Endpoints, ports); err != nil {
+		err = fmt.Errorf("reconcile static EndpointSlices for SwitchLBRule %s: %w", slr.Name, err)
+		klog.Error(err)
+		return err
 	}
 
 	var (
@@ -575,61 +557,6 @@ func setHealthCheckAnnotation(service *corev1.Service, slr *kubeovnv1.SwitchLBRu
 	if healthcheck := slr.Annotations[util.ServiceHealthCheck]; healthcheck != "" {
 		service.Annotations[util.ServiceHealthCheck] = healthcheck
 	}
-}
-
-func generateEndpoints(slr *kubeovnv1.SwitchLBRule, oldEps *corev1.Endpoints) *corev1.Endpoints {
-	var (
-		name    string
-		newEps  *corev1.Endpoints
-		ports   []corev1.EndpointPort
-		addrs   []corev1.EndpointAddress
-		subsets []corev1.EndpointSubset
-	)
-
-	for _, port := range slr.Spec.Ports {
-		ports = append(
-			ports,
-			corev1.EndpointPort{
-				Name:     port.Name,
-				Protocol: corev1.Protocol(port.Protocol),
-				Port:     port.TargetPort,
-			},
-		)
-	}
-
-	for _, endpoint := range slr.Spec.Endpoints {
-		addrs = append(
-			addrs,
-			corev1.EndpointAddress{
-				IP: endpoint,
-				TargetRef: &corev1.ObjectReference{
-					Namespace: slr.Spec.Namespace,
-				},
-			},
-		)
-	}
-
-	subsets = []corev1.EndpointSubset{
-		{
-			Addresses: addrs,
-			Ports:     ports,
-		},
-	}
-
-	name = generateSvcName(slr.Name)
-	if oldEps != nil {
-		newEps = oldEps.DeepCopy()
-		newEps.Name = name
-		newEps.Namespace = slr.Spec.Namespace
-		newEps.Subsets = subsets
-	} else {
-		newEps = &corev1.Endpoints{
-			Name:      name,
-			Namespace: slr.Spec.Namespace,
-			Subsets:   subsets,
-		}
-	}
-	return newEps
 }
 
 // getIPFamilies returns the IP families (IPv6/IPv4) for a set of IPs within a VIP
