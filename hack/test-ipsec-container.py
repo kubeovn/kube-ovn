@@ -17,12 +17,52 @@ def validate(text, enabled, debug=False):
     daemonset = next(item for item in documents if item.get("kind") == "DaemonSet" and item["metadata"]["name"] == "kube-ovn-cni")
     assert daemonset["spec"]["updateStrategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
     ovs = next(item for item in documents if item.get("kind") == "DaemonSet" and item["metadata"]["name"] == "ovs-ovn")
-    ovs_security = ovs["spec"]["template"]["spec"]["containers"][0]["securityContext"]
-    assert ovs_security["runAsUser"] == ovs_security["runAsGroup"] == (0 if debug else 65534)
     ovs_pod = ovs["spec"]["template"]["spec"]
-    ovs_container = ovs_pod["containers"][0]
+    ovs_components = {container["name"]: container for container in ovs_pod["containers"]}
+    assert set(ovs_components) == {"ovsdb-server", "ovs-vswitchd", "ovn-controller"}
+    init_command = next(item for item in ovs_pod["initContainers"] if item["name"] == "hostpath-init")["command"][2]
+    script_start = "cat <<'OVS_PROBE_EOF' > /run/kube-ovn-ovs-startup/ovs-probe.sh\n"
+    probe_script = init_command.split(script_start, 1)[1].split("\nOVS_PROBE_EOF", 1)[0]
+    assert "/kube-ovn/start-ovs-legacy.sh" in probe_script
+    assert "readlink /proc/self/ns/mnt" in probe_script
+    assert 'cat "/proc/$pid/cgroup"' in probe_script
+    assert "controllerrevision" in probe_script
+    assert "/run/kube-ovn-ovs-startup/legacy-owner-ready" in probe_script
+    for name, container in ovs_components.items():
+        security = container["securityContext"]
+        assert security["runAsUser"] == security["runAsGroup"] == (0 if debug else 65534)
+        if name == "ovsdb-server":
+            # ovs-ctl executes the file-capability-enabled ovs-vswitchd to get its version.
+            assert {"NET_ADMIN", "NET_BIND_SERVICE"}.issubset(security["capabilities"]["add"])
+        assert "NET_RAW" in security["capabilities"]["add"]
+        command = container["command"]
+        assert command[:2] == ["bash", "-c"]
+        assert f'exec /kube-ovn/start-ovs.sh "{name}"' in command[2]
+        if name == "ovs-vswitchd":
+            assert "exec /kube-ovn/start-ovs.sh\n" in command[2]
+            assert 'case " $* " in' in command[2]
+            assert 'external_ids:kube-ovn-ovs-config-owner="legacy-${POD_NAME}"' in command[2]
+            assert 'external_ids:kube-ovn-ovn-controller-config-owner="legacy-${POD_NAME}"' in command[2]
+        else:
+            assert "exec sleep infinity" in command[2]
+        for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+            probe_command = container[probe]["exec"]["command"]
+            mode = {"startupProbe": "startup", "readinessProbe": "readiness"}.get(probe, "liveness")
+            if name == "ovs-vswitchd":
+                assert probe_command == ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", mode]
+            else:
+                expected = ["/kube-ovn/ovs-healthcheck.sh", name]
+                if probe != "livenessProbe":
+                    expected.append(mode)
+                assert probe_command == expected
+        mounts = {item["name"] for item in container["volumeMounts"]}
+        assert {"ovs-startup", "host-run-ovs", "host-run-ovn", "host-log-ovn"}.issubset(mounts)
+        assert ("host-config-openvswitch" in mounts) == (name != "ovn-controller")
+        assert ("kube-ovn-tls" in mounts) == (name != "ovsdb-server")
+    ovs_container = ovs_components["ovs-vswitchd"]
     ovs_env = {item["name"]: item for item in ovs_container["env"]}
     assert ovs_env["ENABLE_OVN_IPSEC"]["value"] == str(enabled).lower()
+    assert {"ENABLE_SSL", "NODE_NAME", "OVN_DB_IPS"}.issubset(ovs_env)
     ovs_mounts = {item["name"]: item for item in ovs_container["volumeMounts"]}
     assert ovs_mounts["ipsec-protection"]["readOnly"] is True
     assert ovs_mounts["ipsec-protection"]["mountPath"] == "/run/kube-ovn-ipsec-protection"
@@ -159,7 +199,9 @@ def installer(enabled, debug=False):
     rendering = source[start:end]
     start = source.index("kind: DaemonSet", end)
     end = source.index("\n---\nkind: Deployment", start)
-    defaults = source[source.index("# debug\n"):source.index("CNI_SERVER_CAPABILITIES=")]
+    tls_defaults = source[source.index("TLS_MIN_VERSION="):source.index("ENABLE_VLAN=")]
+    tls_helpers = source[source.index("function component_tls_args"):source.index("# Single-replica ovn-central")]
+    defaults = tls_defaults + tls_helpers + source[source.index("# debug\n"):source.index("CNI_SERVER_CAPABILITIES=")]
     ovs_start = source.index("kind: DaemonSet\napiVersion: apps/v1\nmetadata:\n  name: ovs-ovn\n")
     ovs_end = source.index("\nEOF", ovs_start)
     script = defaults + "cat <<EOF\n" + source[ovs_start:ovs_end] + "\n---\nEOF\n" + rendering + "cat <<EOF\n" + source[start:end] + "\nEOF\n"
@@ -323,6 +365,16 @@ def main():
             assert chart_policy == installer_issuer_policy()
         rendered = subprocess.check_output(args + ["--set", f"{switch}=false"], text=True, stderr=subprocess.DEVNULL)
         validate_csr_permissions(rendered, False)
+        resource_arg = ("ovs-ovn.requests.ephemeral-storage=123Mi" if chart == "kube-ovn"
+                        else "ovsOvn.resources.requests.ephemeral-storage=123Mi")
+        rendered = subprocess.check_output([
+            "helm", "template", "resources-test", str(ROOT / "charts" / chart), "--set", resource_arg,
+        ], text=True, stderr=subprocess.DEVNULL)
+        documents = [item for item in yaml.safe_load_all(rendered) if item]
+        ovs = next(item for item in documents if item.get("kind") == "DaemonSet" and item["metadata"]["name"] == "ovs-ovn")
+        vswitchd = next(container for container in ovs["spec"]["template"]["spec"]["containers"]
+                        if container["name"] == "ovs-vswitchd")
+        assert vswitchd["resources"]["requests"]["ephemeral-storage"] == "123Mi"
     for enabled in (False, True):
         for cert_manager in (False, True):
             validate_csr_permissions(installer_csr_permissions(enabled, cert_manager), enabled)

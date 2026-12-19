@@ -8,8 +8,19 @@ on:
       - '.github/workflows/helm-testing.yaml'
       - 'hack/kubectl-ko-chart-test.sh'
       - 'hack/test-kubectl-ko-chart.py'
+      - 'hack/test-ipsec-container.py'
       - 'hack/test-nm-helper-container.py'
       - 'hack/test-non-root-nft.sh'
+      - 'hack/test-ovs-component-lifecycle.py'
+      - 'hack/test-tproxy-container.py'
+      - 'dist/images/cleanup.sh'
+      - 'dist/images/kube-ovn-tls-reload.sh'
+      - 'dist/images/ovs-healthcheck.sh'
+      - 'dist/images/ovsdb-inspect.sh'
+      - 'dist/images/pre-upgrade-ovs.sh'
+      - 'dist/images/start-ovs-legacy.sh'
+      - 'dist/images/start-ovs.sh'
+      - 'dist/images/uninstall.sh'
       - 'dist/images/Dockerfile'
       - 'dist/images/Dockerfile.base'
       - 'dist/images/patches/**'
@@ -55,6 +66,7 @@ jobs:
           python3 hack/test-nm-helper-container.py
           python3 hack/test-kubectl-ko-chart.py
           python3 hack/test-ipsec-container.py
+          python3 hack/test-ovs-component-lifecycle.py
           ct lint --target-branch ${{ github.event.repository.default_branch }} --config charts/kube-ovn-v2/ct.yaml
           # Lint the legacy chart separately; it is intentionally not installed in the shared Kind cluster.
           ct lint --target-branch ${{ github.event.repository.default_branch }} --config charts/kube-ovn/ct.yaml

@@ -153,7 +153,7 @@ After both installs, on the tenant cluster:
 kubectl --context=tenant -n kube-system rollout status deploy/kube-ovn-controller
 
 # Active TCP connection from ovn-controller (in the ovs-ovn DS) to the LB
-kubectl --context=tenant -n kube-system exec ds/ovs-ovn -- \
+kubectl --context=tenant -n kube-system exec ds/ovs-ovn -c ovn-controller -- \
   ss -tnp | grep ':6642'
 
 # Should show ESTAB ... <node IP>:<port> 10.99.99.99:6642 users:(("ovn-controller",...))

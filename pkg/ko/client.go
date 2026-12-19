@@ -183,8 +183,8 @@ func ExitCode(err error) int {
 	if err == nil {
 		return 0
 	}
-	if remote, ok := errors.AsType[utilexec.ExitError](err); ok {
-		return remote.ExitStatus()
+	if code, ok := remoteExitCode(err); ok {
+		return code
 	}
 	if errors.Is(err, context.Canceled) {
 		return 130
@@ -193,6 +193,14 @@ func ExitCode(err error) int {
 		return 2
 	}
 	return 1
+}
+
+func remoteExitCode(err error) (int, bool) {
+	remote, ok := errors.AsType[utilexec.ExitError](err)
+	if !ok {
+		return 0, false
+	}
+	return remote.ExitStatus(), true
 }
 
 type usageError struct{ error }

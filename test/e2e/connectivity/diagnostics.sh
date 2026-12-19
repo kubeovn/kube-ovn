@@ -88,7 +88,7 @@ snapshot() {
   run_logged timeout 5 kubectl --request-timeout=4s -n kube-system get pods -l app=ovs \
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' > "$dest/ovs-pods.txt" 2> "$dest/ovs-discovery.log"
   while read -r pod; do
-    collect "$dest/$pod-ovs.txt" kubectl --request-timeout=5s -n kube-system exec "$pod" -c openvswitch -- bash -c "$(declare -f run_logged)"'
+    collect "$dest/$pod-ovs.txt" kubectl --request-timeout=5s -n kube-system exec "$pod" -- bash -c "$(declare -f run_logged)"'
       run_logged timeout 3 ovs-vsctl show
       run_logged timeout 3 ovs-vsctl --columns=name,ofport,link_state,error,external_ids list Interface
       run_logged timeout 3 ovs-ofctl -O OpenFlow13 dump-flows br-int

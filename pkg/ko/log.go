@@ -138,12 +138,18 @@ func (a *Application) collectLogs(ctx context.Context, client *Client, component
 func (c *Client) collectionTasks(ctx context.Context, component string, options collectionOptions) ([]collectionTask, error) {
 	var tasks []collectionTask
 	var failures []error
-	groups := []struct{ component, selector, container, directory string }{
-		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "kube-ovn"},
-		{"ovn", "app=ovs", "openvswitch", "ovn"},
-		{"ovn", "app=ovn-central", "ovn-central", "ovn"},
-		{"ovs", "app=ovs", "openvswitch", "openvswitch"},
-		{"linux", "app=kube-ovn-cni", "cni-server", "linux"},
+	collectedDirectories := make(map[string]struct{})
+	groups := []struct {
+		component, selector, container, directory string
+		fallbacks                                 []string
+		optional, files                           bool
+	}{
+		{"kube-ovn", "app=kube-ovn-cni", "cni-server", "kube-ovn", nil, false, true},
+		{"ovn", "app=ovs", "ovn-controller", "ovn", []string{"openvswitch", "ovs-vswitchd", "ovsdb-server"}, false, true},
+		{"ovn", "app=ovn-central", "ovn-central", "ovn", nil, false, true},
+		{"ovs", "app=ovs", "ovs-vswitchd", "openvswitch", []string{"openvswitch"}, false, true},
+		{"ovs", "app=ovs", "ovsdb-server", "openvswitch", nil, true, true},
+		{"linux", "app=kube-ovn-cni", "cni-server", "linux", nil, false, false},
 	}
 	for _, group := range groups {
 		if component != "all" && component != group.component {
@@ -157,16 +163,34 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			}
 			continue
 		}
-		targets, err := c.targets(ctx, group.selector, "", group.container, false)
+		targets, err := c.targets(ctx, group.selector, "", group.container, false, group.fallbacks...)
 		if err != nil {
 			failures = append(failures, err)
 			continue
 		}
 		if len(targets) == 0 {
-			failures = append(failures, fmt.Errorf("no running containers for %s", group.selector))
+			if !group.optional {
+				failures = append(failures, fmt.Errorf("no running containers for %s", group.selector))
+			}
+			continue
 		}
 		for _, target := range targets {
 			source := target
+			compatibilityStdout := false
+			if group.component == "ovn" && group.selector == "app=ovs" && source.Container == "ovn-controller" {
+				if !c.ComponentFree {
+					_, probeErr := c.capture(ctx, source, "test", "-f", "/kube-ovn/start-ovs-legacy.sh")
+					if code, remote := remoteExitCode(probeErr); remote && code == 1 {
+						pod, getErr := c.Kubernetes.CoreV1().Pods(c.Namespace).Get(ctx, source.Pod, metav1.GetOptions{})
+						if getErr == nil {
+							if fallback, ok := podTarget(pod, "ovs-vswitchd", false); ok {
+								source = fallback
+								compatibilityStdout = true
+							}
+						}
+					}
+				}
+			}
 			if c.ComponentFree {
 				target, err = c.agentTarget(ctx, target.Node)
 				if err != nil {
@@ -184,17 +208,42 @@ func (c *Client) collectionTasks(ctx context.Context, component string, options 
 			if group.selector == "app=ovn-central" {
 				directory = filepath.Join(directory, "central-"+source.Pod)
 			}
-			tasks = append(tasks, collectionTask{
-				Target: target, Name: group.directory + " files", Path: directory,
-				collect: func(ctx context.Context) error {
-					return c.collectDirectory(ctx, target, "/var/log/"+group.directory, directory, options.maxBytes)
-				},
-			})
-			destination := filepath.Join(directory, source.Pod+".stdout.log")
-			tasks = append(tasks, collectionTask{
-				Target: source, Name: "container stdout", Path: destination,
-				collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, source, destination, options.maxBytes) },
-			})
+			if group.files {
+				if _, collected := collectedDirectories[directory]; !collected {
+					collectedDirectories[directory] = struct{}{}
+					tasks = append(tasks, collectionTask{
+						Target: target, Name: group.directory + " files", Path: directory,
+						collect: func(ctx context.Context) error {
+							return c.collectDirectory(ctx, target, "/var/log/"+group.directory, directory, options.maxBytes)
+						},
+					})
+				}
+			}
+			collectStdout := source.Container == group.container || source.Container == "openvswitch" || compatibilityStdout
+			if collectStdout {
+				stdoutName := source.Pod + ".stdout.log"
+				if group.container == "ovsdb-server" {
+					stdoutName = source.Pod + ".ovsdb-server.stdout.log"
+				}
+				destination := filepath.Join(directory, stdoutName)
+				tasks = append(tasks, collectionTask{
+					Target: source, Name: "container stdout", Path: destination,
+					collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, source, destination, options.maxBytes) },
+				})
+			}
+			if c.ComponentFree && group.component == "ovn" && group.selector == "app=ovs" &&
+				target.Container == "ovn-controller" {
+				pod, getErr := c.Kubernetes.CoreV1().Pods(c.Namespace).Get(ctx, target.Pod, metav1.GetOptions{})
+				if getErr == nil {
+					if fallback, ok := podTarget(pod, "ovs-vswitchd", false); ok {
+						destination := filepath.Join(directory, target.Pod+".ovs-vswitchd.stdout.log")
+						tasks = append(tasks, collectionTask{
+							Target: fallback, Name: "compatibility supervisor stdout", Path: destination,
+							collect: func(ctx context.Context) error { return c.collectPodLogs(ctx, fallback, destination, options.maxBytes) },
+						})
+					}
+				}
+			}
 		}
 	}
 	return tasks, errors.Join(failures...)
