@@ -45,7 +45,8 @@ def validate(text, enabled, debug=False):
                     "/var/run/ovn/ovn-controller.pid",
                 ):
                     assert pid_file in probe_command[2]
-                assert '[ "$self_cgroup" = "$daemon_cgroup" ]' in probe_command[2]
+                assert '[ "$self_cgroup" != "$daemon_cgroup" ]' in probe_command[2]
+                assert "/run/kube-ovn-ovs-startup/legacy-owner-ready" in probe_command[2]
             else:
                 assert probe_command[:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
         mounts = {item["name"] for item in container["volumeMounts"]}

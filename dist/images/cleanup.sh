@@ -96,10 +96,13 @@ cleanup_tmp=$(mktemp -d)
 barrier_file="$cleanup_tmp/marked-pods"
 rollback_suspended_file="$cleanup_tmp/rollback-suspended-pods"
 owned_pods_file="$cleanup_tmp/owned-pods"
+revision_hashes_file="$cleanup_tmp/controllerrevision-hashes"
 barrier_active=true
+owner_orphaned=false
 : > "$barrier_file"
 : > "$rollback_suspended_file"
 : > "$owned_pods_file"
+: > "$revision_hashes_file"
 
 record_rollback_suspension() {
   grep -Fxq "$1" "$rollback_suspended_file" || printf '%s\n' "$1" >> "$rollback_suspended_file"
@@ -137,11 +140,15 @@ recover_cleanup_barrier() {
   echo "cleanup failed; removing the OVS uninstall barrier" >&2
   : > "$rollback_suspended_file"
   if ! unmark_ovs_pods $(cat "$barrier_file"); then
-    echo "barrier rollback was incomplete; deleting only Pods with a confirmed uninstall marker" >&2
-    for pod in $(cat "$rollback_suspended_file"); do
-      kubectl delete pod -n kube-system "$pod" --ignore-not-found --wait=false ||
-        echo "failed to delete suspended Pod $pod" >&2
-    done
+    if [ "$owner_orphaned" = true ]; then
+      echo "barrier rollback was incomplete; preserving suspended Pods so cleanup can be retried" >&2
+    else
+      echo "barrier rollback was incomplete; deleting only Pods with a confirmed uninstall marker" >&2
+      for pod in $(cat "$rollback_suspended_file"); do
+        kubectl delete pod -n kube-system "$pod" --ignore-not-found --wait=false ||
+          echo "failed to delete suspended Pod $pod" >&2
+      done
+    fi
   fi
 }
 
@@ -208,11 +215,21 @@ list_template_ovs_pods() {
   requested_phase=$1
   if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system \
     -l app=ovs,component=network,type=infra \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{.metadata.labels.controller-revision-hash}{"|"}{range .spec.containers[*]}{.name}{","}{end}{"\n"}{end}'); then
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{.metadata.labels.controller-revision-hash}{"|"}{range .metadata.ownerReferences[*]}{.kind}{"/"}{.name}{"/"}{.uid}{","}{end}{"|"}{range .spec.containers[*]}{.name}{","}{end}{"\n"}{end}'); then
     return 1
   fi
-  printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase revision_hash container_names; do
+  printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase revision_hash owner_refs container_names; do
     [ -n "$pod" ] && [ -n "$revision_hash" ] || continue
+    grep -Fxq "$revision_hash" "$revision_hashes_file" || continue
+    pod_owner_ok=false
+    if [ -z "$owner_refs" ]; then
+      pod_owner_ok=true
+    elif [ -n "$ds_uid" ]; then
+      case ",$owner_refs" in
+        ",DaemonSet/ovs-ovn/$ds_uid,") pod_owner_ok=true ;;
+      esac
+    fi
+    [ "$pod_owner_ok" = true ] || continue
     case ",$container_names" in
       *,ovs-vswitchd,*|*,openvswitch,*) ;;
       *) continue ;;
@@ -302,6 +319,9 @@ for pod in $owned_ovs_pods; do
   grep -Fxq "$pod" "$owned_pods_file" || printf '%s\n' "$pod" >> "$owned_pods_file"
 done
 for revision in $controllerrevisions; do
+  case "$revision" in
+    ovs-ovn-*) printf '%s\n' "${revision#ovs-ovn-}" >> "$revision_hashes_file" ;;
+  esac
   kubectl --request-timeout=5s label --overwrite -n kube-system controllerrevision "$revision" \
     kube-ovn.io/cleanup=ovs-ovn
 done
@@ -315,6 +335,7 @@ fi
 if ! kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan; then
   exit 1
 fi
+owner_orphaned=true
 
 # A DaemonSet can finish creating a replacement while the inventory above is
 # being labeled. Once the owner is gone, identify those in-flight Pods by the

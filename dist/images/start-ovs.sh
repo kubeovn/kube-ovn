@@ -488,7 +488,7 @@ function start_ovn_controller {
 }
 
 function ensure_tls_watcher {
-  if [[ "$ENABLE_SSL" != true ]]; then
+  if [[ "$component" != ovn-controller || "$ENABLE_SSL" != true ]]; then
     return 0
   fi
   if [[ -n "${tls_watcher:-}" ]] && kill -0 "$tls_watcher" 2>/dev/null; then

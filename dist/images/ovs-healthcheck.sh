@@ -65,11 +65,9 @@ if [[ $# -gt 0 ]]; then
       ;;
     ovn-controller)
       /usr/share/ovn/scripts/ovn-ctl status_controller
-      if [[ "${2:-}" == readiness ]]; then
-        pid=$(cat /var/run/ovn/ovn-controller.pid)
-        if cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
-          recover_stale_sb_connection "$pid"
-        fi
+      pid=$(cat /var/run/ovn/ovn-controller.pid)
+      if cmp -s "/proc/$pid/cgroup" /proc/self/cgroup; then
+        recover_stale_sb_connection "$pid"
       fi
       ;;
     *) exit 2 ;;

@@ -372,8 +372,8 @@ esac
         self.wait_ready("ovs-vswitchd")
 
     def test_tls_watcher_is_reused_across_controller_recovery(self):
-        db = self.start("ovsdb-server")
-        switch = self.start("ovs-vswitchd")
+        db = self.start("ovsdb-server", env={"ENABLE_SSL": "true"})
+        switch = self.start("ovs-vswitchd", env={"ENABLE_SSL": "true"})
         controller = self.start("ovn-controller", env={"ENABLE_SSL": "true"})
         self.wait_ready("ovsdb-server")
         self.wait_ready("ovs-vswitchd")
@@ -899,6 +899,20 @@ exit $rc
         self.assertIn(f"ovn-controller.{pid}.ctl sb-cluster-state-reset", called)
         self.assertNotIn("ovn-controller.999.ctl", called)
 
+    def test_stale_data_recovery_failure_fails_liveness_and_readiness(self):
+        log_dir = self.logs / "ovn"
+        log_dir.mkdir()
+        (log_dir / "ovn-controller.log").write_text("clustered database server has stale data\n")
+        (self.startup / "ovn-controller").touch()
+        (self.run / "ovn-controller.pid").write_text(f"{os.getpid()}\n")
+        self.stub("ovn-appctl", "exit 1")
+        for args in (["ovn-controller"], ["ovn-controller", "readiness"]):
+            with self.subTest(args=args):
+                result = subprocess.run(["bash", self.probe, *args], env=self.env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(0, result.returncode,
+                                    "failed stale-SB recovery must fail liveness and readiness")
+
     def test_pre_upgrade_selects_an_existing_container(self):
         cases = [
             ("ovs-vswitchd\novsdb-server\novn-controller\n", "ovs-vswitchd"),
@@ -1047,7 +1061,11 @@ case "$*" in
   *".spec.nodeName"*) [[ "$*" == *" replacement "* ]] && echo worker-b || echo worker-a ;;
   *"get pod -n kube-system -l app=ovs,component=network,type=infra -o jsonpath="*)
     if [[ -e "$EVENTS.orphaned" ]]; then
-      printf '%s\\n' 'initial|Running|revhash|ovs-vswitchd,ovsdb-server,ovn-controller,' 'replacement|Running|revhash|ovs-vswitchd,ovsdb-server,ovn-controller,'
+      printf '%s\\n' \
+        'initial|Running|revhash|DaemonSet/ovs-ovn/ds-uid,|ovs-vswitchd,ovsdb-server,ovn-controller,' \
+        'replacement|Running|revhash||ovs-vswitchd,ovsdb-server,ovn-controller,' \
+        'foreign-owner|Running|revhash|DaemonSet/other/other-uid,|ovs-vswitchd,ovsdb-server,ovn-controller,' \
+        'foreign-revision|Running|foreignhash||ovs-vswitchd,ovsdb-server,ovn-controller,'
     fi ;;
   *"get pod -n kube-system -l app=ovs,kube-ovn.io/cleanup=ovs-ovn -o jsonpath="*) : ;;
   *"get pod -n kube-system -l app=ovs -o jsonpath="*)
@@ -1077,6 +1095,7 @@ exit 0
         uninstalls = [call for call in calls if "uninstall.sh" in call]
         self.assertEqual(2, len(uninstalls), calls)
         self.assertTrue(any(" replacement -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh" in call for call in uninstalls), calls)
+        self.assertFalse(any("foreign-" in call for call in calls), calls)
 
     def test_cleanup_runs_mixed_node_cleanup_through_split_container_once(self):
         bin_dir = self.root / "cleanup-mixed"
@@ -1147,8 +1166,9 @@ exit 0
                                 capture_output=True, text=True, timeout=20)
         self.assertNotEqual(0, result.returncode)
         calls = events.read_text().splitlines()
-        self.assertIn("delete pod -n kube-system failed --ignore-not-found --wait=false", calls)
+        self.assertFalse(any("delete pod -n kube-system failed" in call for call in calls), calls)
         self.assertFalse(any("delete pod -n kube-system untouched" in call for call in calls), calls)
+        self.assertIn("preserving suspended Pods so cleanup can be retried", result.stderr)
 
     def test_cleanup_tracks_candidate_before_exec_response(self):
         bin_dir = self.root / "cleanup-ambiguous-mark"
@@ -1265,6 +1285,8 @@ esac
                 script = container["startupProbe"]["exec"]["command"][2]
                 script = script.replace("/kube-ovn/start-ovs-legacy.sh", str(self.root / "no-legacy-entrypoint"))
                 script = script.replace("/kube-ovn/ovs-healthcheck.sh", str(healthcheck))
+                marker = self.root / f"legacy-owner-ready-{chart}"
+                script = script.replace("/run/kube-ovn-ovs-startup/legacy-owner-ready", str(marker))
                 replacements = {}
                 for pid, original in (
                     (111, "/var/run/openvswitch/ovsdb-server.pid"),
@@ -1276,15 +1298,20 @@ esac
                     replacements[original] = str(pid_file)
                 for original, replacement in replacements.items():
                     script = script.replace(original, replacement)
-                owned = subprocess.run(["bash", "-c", script], env=self.env,
-                                       capture_output=True, text=True, timeout=10)
-                self.assertEqual(0, owned.returncode, owned.stderr)
                 foreign = subprocess.run(["bash", "-c", script],
                                          env=dict(self.env, CGROUP_222="foreign"),
                                          capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(0, foreign.returncode)
+                owned = subprocess.run(["bash", "-c", script], env=self.env,
+                                       capture_output=True, text=True, timeout=10)
+                self.assertEqual(0, owned.returncode, owned.stderr)
+                self.assertEqual("self", marker.read_text())
+                superseded = subprocess.run(["bash", "-c", script],
+                                            env=dict(self.env, CGROUP_222="foreign"),
+                                            capture_output=True, text=True, timeout=10)
+                self.assertEqual(0, superseded.returncode, superseded.stderr)
 
-    def test_cleanup_failure_recovers_suspended_pods(self):
+    def test_cleanup_preserves_suspended_pods_after_orphaning(self):
         bin_dir = self.root / "cleanup-rollback"
         bin_dir.mkdir()
         events = self.root / "cleanup-rollback-events"
@@ -1312,8 +1339,38 @@ exit 0
                                 capture_output=True, text=True, timeout=20)
         self.assertNotEqual(0, result.returncode)
         calls = events.read_text().splitlines()
-        self.assertIn("delete pod -n kube-system split --ignore-not-found --wait=false", calls)
-        self.assertIn("barrier rollback was incomplete", result.stderr)
+        self.assertFalse(any("delete pod -n kube-system split" in call for call in calls), calls)
+        self.assertIn("preserving suspended Pods so cleanup can be retried", result.stderr)
+
+    def test_cleanup_replaces_stuck_pod_while_daemonset_still_owns_nodes(self):
+        bin_dir = self.root / "cleanup-owner-present"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-owner-present-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"get ds ovs-ovn --ignore-not-found"*) echo ds-uid ;;
+  *"delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orphan"*) exit 1 ;;
+  *"get pod stuck -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo 'stuck|Running|DaemonSet/ovs-ovn/ds-uid,' ;;
+  *"get controllerrevision -n kube-system -o jsonpath="*) : ;;
+  *"uninstalling ]; then echo present; else echo absent; fi"*) echo present ;;
+  *"-c ovs-vswitchd -- rm -f /run/kube-ovn-ovs-startup/uninstalling"*) exit 1 ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        self.assertIn("delete pod -n kube-system stuck --ignore-not-found --wait=false", calls)
+        self.assertIn("deleting only Pods with a confirmed uninstall marker", result.stderr)
 
     def test_cleanup_preserves_pods_when_marker_state_is_unknown(self):
         bin_dir = self.root / "cleanup-unknown-marker"
