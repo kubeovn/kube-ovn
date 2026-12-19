@@ -567,6 +567,9 @@ function component_needs_restart {
     if ! owns_daemon; then
       return 0
     fi
+    if ! component_healthy; then
+      return 0
+    fi
     local config_status=0
     component_configuration_owned || config_status=$?
     if ((config_status == 0)); then

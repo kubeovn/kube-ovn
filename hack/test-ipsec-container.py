@@ -34,7 +34,20 @@ def validate(text, enabled, debug=False):
         else:
             assert "exec sleep infinity" in command[2]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
-            assert container[probe]["exec"]["command"][:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
+            probe_command = container[probe]["exec"]["command"]
+            if name == "ovs-vswitchd" and probe != "livenessProbe":
+                assert probe_command[:2] == ["bash", "-c"]
+                assert f'exec /kube-ovn/ovs-healthcheck.sh "{name}"' in probe_command[2]
+                assert "/kube-ovn/ovs-healthcheck.sh || exit 1" in probe_command[2]
+                for pid_file in (
+                    "/var/run/openvswitch/ovsdb-server.pid",
+                    "/var/run/openvswitch/ovs-vswitchd.pid",
+                    "/var/run/ovn/ovn-controller.pid",
+                ):
+                    assert pid_file in probe_command[2]
+                assert '[ "$self_cgroup" = "$daemon_cgroup" ]' in probe_command[2]
+            else:
+                assert probe_command[:2] == ["/kube-ovn/ovs-healthcheck.sh", name]
         mounts = {item["name"] for item in container["volumeMounts"]}
         assert {"ovs-startup", "host-run-ovs", "host-run-ovn"}.issubset(mounts)
         assert ("host-config-openvswitch" in mounts) == (name != "ovn-controller")

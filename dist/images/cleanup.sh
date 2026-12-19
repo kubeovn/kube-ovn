@@ -174,7 +174,7 @@ list_ovs_pods() {
   done
   if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system \
     -l app=ovs,kube-ovn.io/cleanup=ovs-ovn \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|}{"\n"}{end}'); then
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{"\n"}{end}'); then
     return 1
   fi
   printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase _; do
@@ -199,6 +199,28 @@ list_captured_ovs_pods() {
     case "$requested_phase" in
       running) [ "$pod_phase" = Running ] && printf '%s\n' "$pod" ;;
       nonrunning) [ "$pod_phase" != Running ] && printf '%s\n' "$pod" ;;
+    esac
+  done
+  return 0
+}
+
+list_template_ovs_pods() {
+  requested_phase=$1
+  if ! pod_rows=$(kubectl --request-timeout=5s get pod -n kube-system \
+    -l app=ovs,component=network,type=infra \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{.metadata.labels.controller-revision-hash}{"|"}{range .spec.containers[*]}{.name}{","}{end}{"\n"}{end}'); then
+    return 1
+  fi
+  printf '%s\n' "$pod_rows" | while IFS='|' read -r pod pod_phase revision_hash container_names; do
+    [ -n "$pod" ] && [ -n "$revision_hash" ] || continue
+    case ",$container_names" in
+      *,ovs-vswitchd,*|*,openvswitch,*) ;;
+      *) continue ;;
+    esac
+    case "$requested_phase" in
+      running) [ "$pod_phase" = Running ] && printf '%s\n' "$pod" ;;
+      nonrunning) [ "$pod_phase" != Running ] && printf '%s\n' "$pod" ;;
+      all) printf '%s\n' "$pod" ;;
     esac
   done
   return 0
@@ -294,12 +316,32 @@ if ! kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orpha
   exit 1
 fi
 
+# A DaemonSet can finish creating a replacement while the inventory above is
+# being labeled. Once the owner is gone, identify those in-flight Pods by the
+# immutable template labels and the controller-revision-hash added by the
+# DaemonSet controller, then carry their exact names through the rest of the
+# cleanup.
+if ! orphaned_ovs_pods=$(list_template_ovs_pods all); then
+  echo "failed to discover ovs-ovn replacements after orphaning" >&2
+  exit 1
+fi
+for pod in $orphaned_ovs_pods; do
+  if ! pod_name=$(kubectl --request-timeout=5s get pod -n kube-system "$pod" \
+    --ignore-not-found -o name); then
+    echo "failed to inspect replacement OVS Pod $pod" >&2
+    exit 1
+  fi
+  [ -n "$pod_name" ] || continue
+  kubectl --request-timeout=5s label --overwrite -n kube-system pod "$pod" kube-ovn.io/cleanup=ovs-ovn
+  grep -Fxq "$pod" "$owned_pods_file" || printf '%s\n' "$pod" >> "$owned_pods_file"
+done
+
 if ! nonrunning_ovs_pods=$(list_captured_ovs_pods nonrunning); then
   echo "failed to discover non-running ovs-ovn pods for cleanup" >&2
   exit 1
 fi
 if [ -n "$nonrunning_ovs_pods" ]; then
-  kubectl delete -n kube-system $nonrunning_ovs_pods --wait=true
+  kubectl delete -n kube-system pod $nonrunning_ovs_pods --wait=true
 fi
 if ! ovs_pods=$(list_captured_ovs_pods running); then
   echo "failed to rediscover running ovs-ovn pods for cleanup" >&2
@@ -338,7 +380,6 @@ for node in $(cat "$cleanup_tmp/nodes"); do
   done
   if [ -f "$cleanup_tmp/split-$node" ]; then
     kubectl exec -n kube-system "$cleanup_pod" -c ovs-vswitchd -- bash /kube-ovn/uninstall.sh
-    kubectl exec -n kube-system "$cleanup_pod" -c ovsdb-server -- sh -c 'rm -rf /etc/openvswitch/*'
   else
     kubectl exec -n kube-system "$cleanup_pod" -- bash /kube-ovn/uninstall.sh
   fi

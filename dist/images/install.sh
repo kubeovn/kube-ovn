@@ -9367,13 +9367,39 @@ spec:
               name: kube-ovn-tls
           startupProbe:
             exec:
-              command: ["/kube-ovn/ovs-healthcheck.sh", "ovs-vswitchd"]
+              command:
+                - bash
+                - -c
+                - |
+                  if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd"
+                  fi
+                  /kube-ovn/ovs-healthcheck.sh || exit 1
+                  self_cgroup=\$(cat /proc/self/cgroup) || exit 1
+                  for pid_file in /var/run/openvswitch/ovsdb-server.pid /var/run/openvswitch/ovs-vswitchd.pid /var/run/ovn/ovn-controller.pid; do
+                    pid=\$(cat "\$pid_file") || exit 1
+                    daemon_cgroup=\$(cat "/proc/\$pid/cgroup") || exit 1
+                    [ "\$self_cgroup" = "\$daemon_cgroup" ] || exit 1
+                  done
             periodSeconds: 5
             timeoutSeconds: 10
             failureThreshold: 120
           readinessProbe:
             exec:
-              command: ["/kube-ovn/ovs-healthcheck.sh", "ovs-vswitchd", "readiness"]
+              command:
+                - bash
+                - -c
+                - |
+                  if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                    exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "readiness"
+                  fi
+                  /kube-ovn/ovs-healthcheck.sh || exit 1
+                  self_cgroup=\$(cat /proc/self/cgroup) || exit 1
+                  for pid_file in /var/run/openvswitch/ovsdb-server.pid /var/run/openvswitch/ovs-vswitchd.pid /var/run/ovn/ovn-controller.pid; do
+                    pid=\$(cat "\$pid_file") || exit 1
+                    daemon_cgroup=\$(cat "/proc/\$pid/cgroup") || exit 1
+                    [ "\$self_cgroup" = "\$daemon_cgroup" ] || exit 1
+                  done
             periodSeconds: 5
             timeoutSeconds: 10
           livenessProbe:
