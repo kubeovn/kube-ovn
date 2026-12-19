@@ -1,11 +1,14 @@
 package ha
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
 	"errors"
 	"flag"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +84,27 @@ func copyDbFiles(node *kind.Node, dir string) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+func readNodeFile(node *kind.Node, filePath string) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "kube-ovn-ha-node-file-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "docker", "cp", node.Name()+":"+filePath, dir).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("copy %s from node %s: %w: %s", filePath, node.Name(), err, output)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, filepath.Base(filePath)))
+	if err != nil {
+		return nil, fmt.Errorf("read copied file %s: %w", filePath, err)
+	}
+	return data, nil
 }
 
 type failedCheckCluster struct {
@@ -451,6 +475,137 @@ func getRecoveryBackupFiles(node *kind.Node, dbFileHost string) set.Set[string] 
 	return backups
 }
 
+func parseRaftRecordHeader(header string) (uint64, string, bool) {
+	fields := strings.Split(header, " ")
+	if len(fields) != 4 || fields[0] != "OVSDB" || fields[1] != "CLUSTER" {
+		return 0, "", false
+	}
+	if len(fields[2]) == 0 || fields[2][0] == '0' {
+		return 0, "", false
+	}
+	for _, digit := range fields[2] {
+		if digit < '0' || digit > '9' {
+			return 0, "", false
+		}
+	}
+	payloadSize, err := strconv.ParseUint(fields[2], 10, 64)
+	if err != nil || payloadSize == 0 || payloadSize == math.MaxUint64 || len(fields[3]) != 40 {
+		return 0, "", false
+	}
+	for _, digit := range fields[3] {
+		if !isLowerHexDigit(digit) {
+			return 0, "", false
+		}
+	}
+	return payloadSize, fields[3], true
+}
+
+func validRaftPayloadSizePrefix(size string) bool {
+	const maxUint64 = "18446744073709551615"
+
+	if size == "" || size[0] == '0' {
+		return false
+	}
+	for _, digit := range size {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return len(size) < len(maxUint64) || (len(size) == len(maxUint64) && size < maxUint64)
+}
+
+func validRaftRecordHeaderPrefix(header string) bool {
+	const prefix = "OVSDB CLUSTER "
+	if len(header) <= len(prefix) {
+		return strings.HasPrefix(prefix, header)
+	}
+	if !strings.HasPrefix(header, prefix) {
+		return false
+	}
+
+	rest := header[len(prefix):]
+	size, checksum, ok := strings.Cut(rest, " ")
+	if !ok {
+		return validRaftPayloadSizePrefix(rest)
+	}
+	if !validRaftPayloadSizePrefix(size) {
+		return false
+	}
+	if len(checksum) > 40 {
+		return false
+	}
+	for _, digit := range checksum {
+		if !isLowerHexDigit(digit) {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHexDigit(digit rune) bool {
+	return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f')
+}
+
+func completeRaftRecordOffset(data []byte) (int, error) {
+	offset := 0
+	for offset < len(data) {
+		remaining := data[offset:]
+		if offset > 0 {
+			allZero := true
+			for _, value := range remaining {
+				if value != 0 {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				return offset, nil
+			}
+		}
+
+		newline := bytes.IndexByte(remaining, '\n')
+		if newline < 0 {
+			if offset > 0 && validRaftRecordHeaderPrefix(string(remaining)) {
+				return offset, nil
+			}
+			return 0, fmt.Errorf("malformed Raft record header at offset %d", offset)
+		}
+
+		header := string(remaining[:newline])
+		payloadSize, checksum, ok := parseRaftRecordHeader(header)
+		if !ok {
+			return 0, fmt.Errorf("invalid Raft record header at offset %d: %q", offset, header)
+		}
+		payloadStart := offset + newline + 1
+		if payloadSize > uint64(len(data)-payloadStart) {
+			return offset, nil
+		}
+		payloadEnd := payloadStart + int(payloadSize)
+		if actual := fmt.Sprintf("%x", sha1.Sum(data[payloadStart:payloadEnd])); actual != checksum {
+			return 0, fmt.Errorf("Raft record checksum mismatch at offset %d: got %s, want %s", offset, actual, checksum)
+		}
+		offset = payloadEnd
+	}
+	return offset, nil
+}
+
+func ensureCompleteRaftTail(node *kind.Node, dbFileHost string) {
+	ginkgo.GinkgoHelper()
+
+	data, err := readNodeFile(node, dbFileHost)
+	framework.ExpectNoError(err, fmt.Sprintf("failed to read database %q", dbFileHost))
+	offset, err := completeRaftRecordOffset(data)
+	framework.ExpectNoError(err, fmt.Sprintf("failed to parse Raft records in %q", dbFileHost))
+	framework.ExpectNotZero(offset, "database %q does not contain a complete Raft record", dbFileHost)
+	if offset == len(data) {
+		return
+	}
+
+	framework.Logf("removing %d trailing byte(s) after the last complete Raft record in %s", len(data)-offset, dbFileHost)
+	stdout, stderr, err := node.Exec("truncate", "--no-create", "--size="+strconv.Itoa(offset), dbFileHost)
+	framework.ExpectNoError(err, fmt.Sprintf("failed to normalize database %q: stdout = %q, stderr = %q", dbFileHost, stdout, stderr))
+}
+
 type dbRecoveryMode int
 
 const (
@@ -530,6 +685,10 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.ExpectHaveKey(kindNodes, nodeName, "getting kind node by name")
 	ginkgo.By("Waiting for the removed ovn-central database process to stop")
 	waitForDatabaseProcessToStop(kindNodes[nodeName], dbFileHost)
+	if recoveryMode == dbRecoveryPreserve {
+		ginkgo.By("Ensuring the stopped database ends with a complete Raft record")
+		ensureCompleteRaftTail(kindNodes[nodeName], dbFileHost)
+	}
 
 	ginkgo.By("Getting file info of db file " + dbFileHost + " on node " + nodeName + " before corruption")
 	birth, size := getFileInfo(kindNodes[nodeName], dbFileHost)
