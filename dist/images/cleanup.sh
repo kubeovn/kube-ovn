@@ -341,6 +341,30 @@ list_ovs_controllerrevisions() {
   return 0
 }
 
+record_ovs_controllerrevisions() {
+  if ! discovered_revisions=$(list_ovs_controllerrevisions); then
+    return 1
+  fi
+  for revision in $discovered_revisions; do
+    case "$revision" in
+      ovs-ovn-*)
+        revision_hash=${revision#ovs-ovn-}
+        grep -Fxq "$revision_hash" "$revision_hashes_file" ||
+          printf '%s\n' "$revision_hash" >> "$revision_hashes_file"
+        ;;
+    esac
+    case " $controllerrevisions " in
+      *" $revision "*) ;;
+      *) controllerrevisions="${controllerrevisions:+$controllerrevisions }$revision" ;;
+    esac
+    if ! kubectl --request-timeout=5s label --overwrite -n kube-system controllerrevision "$revision" \
+      kube-ovn.io/cleanup=ovs-ovn >/dev/null; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 cleanup_exit() {
   status=$?
   if [ "$barrier_active" = true ]; then
@@ -389,20 +413,14 @@ if ! owned_ovs_pods=$(list_ovs_pods all); then
   echo "failed to discover ovs-ovn pods before orphaning" >&2
   exit 1
 fi
-if ! controllerrevisions=$(list_ovs_controllerrevisions); then
+controllerrevisions=
+if ! record_ovs_controllerrevisions; then
   echo "failed to discover ovs-ovn ControllerRevisions for cleanup" >&2
   exit 1
 fi
 for pod in $owned_ovs_pods; do
   kubectl --request-timeout=5s label --overwrite -n kube-system pod "$pod" kube-ovn.io/cleanup=ovs-ovn
   grep -Fxq "$pod" "$owned_pods_file" || printf '%s\n' "$pod" >> "$owned_pods_file"
-done
-for revision in $controllerrevisions; do
-  case "$revision" in
-    ovs-ovn-*) printf '%s\n' "${revision#ovs-ovn-}" >> "$revision_hashes_file" ;;
-  esac
-  kubectl --request-timeout=5s label --overwrite -n kube-system controllerrevision "$revision" \
-    kube-ovn.io/cleanup=ovs-ovn
 done
 if ! mark_ovs_pods $current_ovs_pods; then
   echo "failed to establish the uninstall barrier for running ovs-ovn pods" >&2
@@ -415,6 +433,13 @@ if ! kubectl delete --ignore-not-found -n kube-system ds ovs-ovn --cascade=orpha
   exit 1
 fi
 owner_orphaned=true
+
+# The DaemonSet controller can create one more revision and Pod while the
+# orphan request is in flight. Merge that inventory before destructive cleanup.
+if ! record_ovs_controllerrevisions; then
+  echo "failed to reconcile ovs-ovn ControllerRevisions after orphaning" >&2
+  exit 1
+fi
 
 # A DaemonSet can finish creating a replacement while the inventory above is
 # being labeled. Once the owner is gone, identify those in-flight Pods by the

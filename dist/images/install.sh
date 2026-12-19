@@ -9328,11 +9328,6 @@ spec:
                 printf '%s' "\$self_instance" > "\$marker" || exit 1
                 exit 0
               fi
-              if [ -f "\$marker" ] && [ "\$(cat "\$marker")" = "\$self_instance" ]; then
-                status=0
-                revision_status || status=\$?
-                [ "\$status" -eq 1 ] && exit 0
-              fi
               exit 1
               OVS_PROBE_EOF
               chmod 0644 /run/kube-ovn-ovs-startup/ovs-probe.sh
@@ -9506,6 +9501,8 @@ spec:
               add:
                 # ovs-ctl reads ovs-vswitchd --version when initializing OVSDB.
                 - NET_ADMIN
+                # Cleanup may use any running component as the fallback executor.
+                - NET_RAW
                 - NET_BIND_SERVICE
                 - SYS_NICE
           env:

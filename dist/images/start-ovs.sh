@@ -314,6 +314,8 @@ function handle_underlay_bridges() {
 
 function restoreProviderBridgeDefaultFlow() {
   local mappings br flows restored rc i bridge_ready
+  local restore_marker="$startup_dir/ovs-vswitchd.restore-pending"
+  touch "$restore_marker" || return 1
   for i in $(seq 1 10); do
     if [[ -e "$startup_dir/uninstalling" ]]; then
       return 0
@@ -332,6 +334,7 @@ function restoreProviderBridgeDefaultFlow() {
   mappings=$(echo "$mappings" | tr -d '"')
   if [ -z "$mappings" ]; then
     echo "no provider bridge mapping found, skip restoring default flows"
+    rm -f "$restore_marker"
     return 0
   fi
 
@@ -389,6 +392,7 @@ function restoreProviderBridgeDefaultFlow() {
       return 1
     fi
   done
+  rm -f "$restore_marker"
 }
 
 function prepare_vswitchd {
@@ -679,7 +683,9 @@ trap 'exit 0' TERM INT
 if ((start_status == 0)); then
   refresh_owner_marker
 fi
-touch "$startup_dir/$component"
+if [[ ! -e "$startup_dir/$component.restore-pending" ]]; then
+  touch "$startup_dir/$component"
+fi
 ensure_tls_watcher
 tail --follow=name --retry "$log_dir/$component.log" &
 log_follower=$!
@@ -700,6 +706,16 @@ while kill -0 "$log_follower" 2>/dev/null; do
     if [[ -e "$startup_dir/uninstalling" ]]; then
       ownership_check_attempt=0
       continue
+    fi
+    if [[ "$component" == ovs-vswitchd && -e "$startup_dir/$component.restore-pending" ]] &&
+      component_healthy; then
+      if owns_daemon && restoreProviderBridgeDefaultFlow; then
+        touch "$startup_dir/$component"
+      fi
+      if [[ -e "$startup_dir/$component.restore-pending" ]]; then
+        ownership_check_attempt=0
+        continue
+      fi
     fi
     ensure_tls_watcher
     needs_restart=false
@@ -747,8 +763,8 @@ while kill -0 "$log_follower" 2>/dev/null; do
       start_locked_component || restart_status=$?
       if ((restart_status == 10)); then
         # A replacement can restore the shared daemon after this supervisor
-        # removes its marker. The probe still enforces ownership when this Pod
-        # is current; a healthy superseded standby may publish readiness.
+        # removes its marker. Restore the supervisor marker; readiness still
+        # requires this Pod to own the shared daemon and configuration.
         if component_healthy; then
           touch "$startup_dir/$component"
         fi
@@ -759,7 +775,9 @@ while kill -0 "$log_follower" 2>/dev/null; do
         exit 1
       fi
       refresh_owner_marker
-      touch "$startup_dir/$component"
+      if [[ ! -e "$startup_dir/$component.restore-pending" ]]; then
+        touch "$startup_dir/$component"
+      fi
     fi
   else
     kill "$monitor_sleep" 2>/dev/null || true

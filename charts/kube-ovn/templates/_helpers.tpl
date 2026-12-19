@@ -432,10 +432,5 @@ if [ "$all_owned" = true ]; then
   printf '%s' "$self_instance" > "$marker" || exit 1
   exit 0
 fi
-if [ -f "$marker" ] && [ "$(cat "$marker")" = "$self_instance" ]; then
-  status=0
-  revision_status || status=$?
-  [ "$status" -eq 1 ] && exit 0
-fi
 exit 1
 {{- end -}}

@@ -155,13 +155,18 @@ spec:
                   for pod_row in "${ovs_pod_rows[@]}"; do
                     IFS='|' read -r pod pod_node deletion_timestamp <<< "${pod_row}"
                     [ "${pod_node}" = "${node}" ] && [ -z "${deletion_timestamp}" ] || continue
-                    if ! containers=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" \
-                      -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') ||
-                      ! container_states=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" \
-                      -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+                    if ! containers=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" --ignore-not-found \
+                      -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}'); then
                       echo "failed to inspect containers in pod ${pod}" >&2
                       exit 1
                     fi
+                    [ -n "${containers}" ] || continue
+                    if ! container_states=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" --ignore-not-found \
+                      -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+                      echo "failed to inspect container state in pod ${pod}" >&2
+                      exit 1
+                    fi
+                    [ -n "${container_states}" ] || continue
                     container=
                     for candidate in ovs-vswitchd ovsdb-server openvswitch; do
                       if grep -Fxq "${candidate}" <<< "${containers}" &&

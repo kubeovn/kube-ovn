@@ -34,6 +34,7 @@ def validate(text, enabled, debug=False):
         if name == "ovsdb-server":
             # ovs-ctl executes the file-capability-enabled ovs-vswitchd to get its version.
             assert {"NET_ADMIN", "NET_BIND_SERVICE"}.issubset(security["capabilities"]["add"])
+        assert "NET_RAW" in security["capabilities"]["add"]
         command = container["command"]
         assert command[:2] == ["bash", "-c"]
         assert f'exec /kube-ovn/start-ovs.sh "{name}"' in command[2]

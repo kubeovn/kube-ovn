@@ -8,6 +8,42 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+func TestSelectActiveOVNControllerPods(t *testing.T) {
+	t.Parallel()
+
+	pods := []corev1.Pod{
+		{Name: "old-node1", Spec: corev1.PodSpec{NodeName: "node1"}},
+		{Name: "new-node1", Spec: corev1.PodSpec{NodeName: "node1"}},
+		{Name: "active-node2", Spec: corev1.PodSpec{NodeName: "node2"}},
+	}
+	owners := map[string]bool{"new-node1": true, "active-node2": true}
+	active, err := selectActiveOVNControllerPods(pods, func(pod corev1.Pod) (bool, error) {
+		return owners[pod.Name], nil
+	})
+	if err != nil {
+		t.Fatalf("select active owners: %v", err)
+	}
+	var names []string
+	for _, pod := range active {
+		names = append(names, pod.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"active-node2", "new-node1"}; !slices.Equal(names, want) {
+		t.Fatalf("active owners = %v, want %v", names, want)
+	}
+
+	if _, err := selectActiveOVNControllerPods(pods, func(corev1.Pod) (bool, error) {
+		return false, nil
+	}); err == nil {
+		t.Fatal("expected an error when no controller owner is active")
+	}
+	if _, err := selectActiveOVNControllerPods(pods, func(pod corev1.Pod) (bool, error) {
+		return pod.Spec.NodeName == "node1", nil
+	}); err == nil {
+		t.Fatal("expected an error when a node has multiple controller owners")
+	}
+}
+
 func TestRestoreKubeOVNTLSStateWaitsForStability(t *testing.T) {
 	t.Parallel()
 

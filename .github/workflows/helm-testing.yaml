@@ -18,6 +18,7 @@ on:
       - 'dist/images/ovs-healthcheck.sh'
       - 'dist/images/ovsdb-inspect.sh'
       - 'dist/images/pre-upgrade-ovs.sh'
+      - 'dist/images/start-ovs-legacy.sh'
       - 'dist/images/start-ovs.sh'
       - 'dist/images/uninstall.sh'
       - 'dist/images/Dockerfile'

@@ -132,9 +132,8 @@ spec:
               add:
                 # ovs-ctl reads ovs-vswitchd --version when initializing OVSDB.
                 - NET_ADMIN
-                {{- if ne $component "ovsdb-server" }}
+                # Cleanup may use any running component as the fallback executor.
                 - NET_RAW
-                {{- end }}
                 - NET_BIND_SERVICE
                 - SYS_NICE
           env:
