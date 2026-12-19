@@ -108,14 +108,42 @@ record_rollback_suspension() {
   grep -Fxq "$1" "$rollback_suspended_file" || printf '%s\n' "$1" >> "$rollback_suspended_file"
 }
 
+running_ovs_container() {
+  pod=$1
+  if ! container_states=$(kubectl --request-timeout=5s -n kube-system get pod "$pod" \
+    -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+    return 2
+  fi
+  for running_candidate in ovs-vswitchd ovsdb-server ovn-controller; do
+    if printf '%s\n' "$container_states" | grep -Eq "^${running_candidate}\\|.+"; then
+      echo "$running_candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 unmark_ovs_pods() {
   marker_suspended=false
   for pod in "$@"; do
-    if kubectl --request-timeout=5s exec -n kube-system "$pod" -c ovs-vswitchd -- \
-      rm -f /run/kube-ovn-ovs-startup/uninstalling; then
+    container_status=0
+    marker_container=$(running_ovs_container "$pod") || container_status=$?
+    if [ "$container_status" -eq 1 ]; then
+      continue
+    elif [ "$container_status" -ne 0 ]; then
+      echo "could not find a running container in Pod $pod for rollback; preserving it" >&2
       continue
     fi
-    marker_state=$(kubectl --request-timeout=5s exec -n kube-system "$pod" -c ovs-vswitchd -- \
+    if ! kubectl --request-timeout=5s exec -n kube-system "$pod" -c "$marker_container" -- \
+      rm -f /run/kube-ovn-ovs-startup/uninstalling; then
+      container_status=0
+      marker_container=$(running_ovs_container "$pod") || container_status=$?
+      if [ "$container_status" -ne 0 ]; then
+        echo "could not verify whether Pod $pod is suspended; preserving it" >&2
+        continue
+      fi
+    fi
+    marker_state=$(kubectl --request-timeout=5s exec -n kube-system "$pod" -c "$marker_container" -- \
       sh -c 'if [ -e /run/kube-ovn-ovs-startup/uninstalling ]; then echo present; else echo absent; fi' \
       2>/dev/null) || marker_state=unknown
     case "$marker_state" in
@@ -323,19 +351,12 @@ mark_ovs_pods() {
       return 1
     fi
     if printf '%s\n' "$containers" | grep -Fxq ovs-vswitchd; then
-      if ! container_states=$(kubectl -n kube-system get pod "$pod" \
-        -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+      marker_status=0
+      marker_container=$(running_ovs_container "$pod") || marker_status=$?
+      if [ "$marker_status" -eq 2 ]; then
         echo "failed to inspect running containers in OVS Pod $pod" >&2
         return 1
-      fi
-      marker_container=
-      for marker_candidate in ovs-vswitchd ovsdb-server ovn-controller; do
-        if printf '%s\n' "$container_states" | grep -Eq "^${marker_candidate}\\|.+"; then
-          marker_container=$marker_candidate
-          break
-        fi
-      done
-      if [ -z "$marker_container" ]; then
+      elif [ "$marker_status" -ne 0 ]; then
         continue
       fi
       # Record before the remote command. A lost response does not prove that

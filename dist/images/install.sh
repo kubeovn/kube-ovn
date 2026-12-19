@@ -9376,6 +9376,17 @@ spec:
               if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
                 exec /kube-ovn/start-ovs.sh "ovs-vswitchd"
               fi
+              ovs-vsctl() {
+                case " $* " in
+                  *" set "*|*" add "*|*" remove "*)
+                    command ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \\
+                      external_ids:kube-ovn-ovs-config-owner="legacy-\${POD_NAME}" \\
+                      external_ids:kube-ovn-ovn-controller-config-owner="legacy-\${POD_NAME}" \\
+                      >/dev/null 2>&1 || true ;;
+                esac
+                command ovs-vsctl "\$@"
+              }
+              export -f ovs-vsctl
               exec /kube-ovn/start-ovs.sh
           securityContext:
             runAsUser: ${RUN_AS_USER}
@@ -9522,6 +9533,8 @@ spec:
               name: host-config-openvswitch
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
           startupProbe:
             exec:
               command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server", "startup"]

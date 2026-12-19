@@ -68,7 +68,7 @@ function refresh_owner_marker {
 }
 
 function latest_revision {
-  local gen_name hash revision owner_uid ds_uid latest latest_row revision_row
+  local gen_name hash revision ds_uid rest latest latest_row revision_rows
   local command=(kubectl --request-timeout=5s -n "$POD_NAMESPACE")
   latest_revision_name=
   latest_revision_hash=
@@ -79,28 +79,23 @@ function latest_revision {
   if [[ -z "$ds_uid" ]]; then
     return 1
   fi
-  revision_row=$("${command[@]}" get controllerrevision "${gen_name}${hash}" --ignore-not-found -o jsonpath='{.revision}{"|"}{.metadata.ownerReferences[0].uid}') || return 2
-  revision=${revision_row%%|*}
-  owner_uid=${revision_row##*|}
-  if [[ "$owner_uid" != "$ds_uid" ]]; then
-    return 1
-  fi
-  latest_row=$("${command[@]}" get controllerrevision \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.ownerReferences[0].uid}{"|"}{.revision}{"\n"}{end}' |
-    awk -F'|' -v uid="$ds_uid" '$2 == uid && $3 + 0 > max {max = $3 + 0; name = $1} END {if (name != "") print name " " max}') || return 2
-  if [[ -n "$latest_row" ]]; then
-    latest_revision_name=${latest_row%% *}
-    latest=${latest_row##* }
-    latest_revision_hash=${latest_revision_name#"${daemonset_name}-"}
-  else
-    latest=
-  fi
-  if [[ -z "$revision" ]]; then
-    return 2
-  fi
-  if [[ -z "$latest" ]]; then
-    return 1
-  fi
+  revision_rows=$("${command[@]}" get controllerrevision \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.ownerReferences[0].uid}{"|"}{.revision}{"\n"}{end}') || return 2
+  latest_row=$(printf '%s\n' "$revision_rows" | awk -F'|' -v uid="$ds_uid" -v expected="${gen_name}${hash}" '
+    $2 == uid {
+      if ($1 == expected) current = $3
+      if ($3 + 0 > max) { max = $3 + 0; name = $1 }
+    }
+    END {
+      if (current == "") exit 1
+      if (name == "") exit 1
+      print current "|" max "|" name
+    }') || return 1
+  revision=${latest_row%%|*}
+  rest=${latest_row#*|}
+  latest=${rest%%|*}
+  latest_revision_name=${rest#*|}
+  latest_revision_hash=${latest_revision_name#"${daemonset_name}-"}
   if [[ "$latest" == "$revision" ]]; then
     return 0
   fi
@@ -629,7 +624,7 @@ if [[ "${2:-}" == "__prepare_component" ]]; then
   if ((status == 0)); then
     KUBE_OVN_DAEMON_LOCK_HELD=true prepare_component
     if [[ "$component" == ovs-vswitchd ]]; then
-      printf '%s' "$latest_revision_hash" > "$startup_dir/$component.prepared"
+      printf '%s' "${latest_revision_hash:-unverified}" > "$startup_dir/$component.prepared"
     fi
   elif ((status == 1)); then
     exit 10
@@ -646,7 +641,8 @@ if [[ "${2:-}" == "__monitor_restart" ]]; then
   if ((status == 0)); then
     if [[ "$component" == ovs-vswitchd ]]; then
       prepared_revision=$(cat "$startup_dir/$component.prepared" 2>/dev/null) || exit 3
-      if [[ -z "$latest_revision_hash" || "$prepared_revision" != "$latest_revision_hash" ]] ||
+      expected_revision=${latest_revision_hash:-unverified}
+      if [[ "$prepared_revision" != "$expected_revision" ]] ||
         ! component_configuration_owned; then
         exit 3
       fi

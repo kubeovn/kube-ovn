@@ -109,6 +109,17 @@ spec:
                 exec /kube-ovn/start-ovs.sh "{{ $component }}"
               fi
               {{- if eq $component "ovs-vswitchd" }}
+              ovs-vsctl() {
+                case " $* " in
+                  *" set "*|*" add "*|*" remove "*)
+                    command ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \
+                      external_ids:kube-ovn-ovs-config-owner="legacy-${POD_NAME}" \
+                      external_ids:kube-ovn-ovn-controller-config-owner="legacy-${POD_NAME}" \
+                      >/dev/null 2>&1 || true ;;
+                esac
+                command ovs-vsctl "$@"
+              }
+              export -f ovs-vsctl
               exec /kube-ovn/start-ovs.sh
               {{- else }}
               exec sleep infinity
@@ -237,6 +248,8 @@ spec:
               name: host-config-openvswitch
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
             {{- else }}
             - mountPath: /var/log/ovn
               name: host-log-ovn

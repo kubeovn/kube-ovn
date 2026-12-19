@@ -61,6 +61,8 @@ def validate(manifest, enabled, recompute_enabled=False):
 
 def installer_manifest(enabled, recompute_enabled=False, run_as_user=65534):
     text = (ROOT / "dist/images/install.sh").read_text()
+    tls_defaults = text[text.index("TLS_MIN_VERSION="):text.index("ENABLE_VLAN=")]
+    tls_helpers = text[text.index("function component_tls_args"):text.index("# Single-replica ovn-central")]
     start = text.index('TPROXY_CONTAINER=""')
     end = text.index("cat <<EOF > kube-ovn.yaml", start)
     rendering = text[start:end]
@@ -69,7 +71,7 @@ def installer_manifest(enabled, recompute_enabled=False, run_as_user=65534):
     cni = text[cni_start:cni_end]
     # Supply only interpolation values, then execute the rendering fragment.
     # Do not source install.sh: it invokes kubectl and modifies the cluster.
-    script = rendering + "cat <<EOF\n" + cni + "\nEOF\n"
+    script = tls_defaults + tls_helpers + rendering + "cat <<EOF\n" + cni + "\nEOF\n"
     env = dict(os.environ, ENABLE_TPROXY=str(enabled).lower(), ENABLE_RECOMPUTE=str(recompute_enabled).lower(), REGISTRY="registry.test/kubeovn", VERSION="test",
                IMAGE_PULL_POLICY="IfNotPresent", RUN_AS_USER=str(run_as_user), KUBELET_DIR="/var/lib/kubelet",
                CNI_SERVER_CAPABILITIES="                - NET_ADMIN\n                - NET_BIND_SERVICE\n                - NET_RAW")

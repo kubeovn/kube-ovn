@@ -93,7 +93,11 @@ case "$*" in
   *"get controllerrevision -o jsonpath="*)
     latest=${LATEST_REVISION:-4}
     [[ -z "${LATEST_REVISION_FILE:-}" ]] || latest=$(cat "$LATEST_REVISION_FILE")
-    echo "ovs-ovn-newhash|ds-uid|$latest"
+    current=${CURRENT_REVISION:-4}
+    echo "ovs-ovn-oldhash|ds-uid|$current"
+    if [[ "$latest" != "$current" ]]; then
+      echo "ovs-ovn-newhash|ds-uid|$latest"
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -286,9 +290,13 @@ esac
         (self.bin / "kubectl").write_text("#!/usr/bin/env bash\nexit 1\n")
         (self.bin / "kubectl").chmod(0o755)
         db = self.start("ovsdb-server")
-        self.wait_ready("ovsdb-server")
-        self.assertEqual(["ovsdb-server"], self.events.read_text().splitlines())
+        switch = self.start("ovs-vswitchd")
+        controller = self.start("ovn-controller")
+        for component in ("ovsdb-server", "ovs-vswitchd", "ovn-controller"):
+            self.wait_ready(component)
         self.assertIsNone(db.poll())
+        self.assertIsNone(switch.poll())
+        self.assertIsNone(controller.poll())
 
     def test_controller_validates_tls_before_mutating_ovsdb(self):
         env = dict(self.env, ENABLE_SSL="true", TLS_CURVE_PREFERENCES="P-256,",
@@ -352,7 +360,10 @@ case "$*" in
   *controller-revision-hash*) echo oldhash ;;
   *"get daemonset ovs-ovn"*) echo ds-uid ;;
   *"--ignore-not-found"*) echo "4|ds-uid" ;;
-  *"get controllerrevision -o jsonpath="*) echo "ovs-ovn-newhash|ds-uid|5" ;;
+  *"get controllerrevision -o jsonpath="*)
+    echo "ovs-ovn-oldhash|ds-uid|4"
+    echo "ovs-ovn-newhash|ds-uid|5"
+    ;;
   *".spec.nodeName"*) echo worker ;;
   *) exit 1 ;;
 esac
@@ -375,7 +386,10 @@ case "$*" in
   *controller-revision-hash*) echo oldhash ;;
   *"get daemonset ovs-ovn"*) echo ds-uid ;;
   *"--ignore-not-found"*) echo "4|ds-uid" ;;
-  *"get controllerrevision -o jsonpath="*) echo "ovs-ovn-newhash|ds-uid|5" ;;
+  *"get controllerrevision -o jsonpath="*)
+    echo "ovs-ovn-oldhash|ds-uid|4"
+    echo "ovs-ovn-newhash|ds-uid|5"
+    ;;
   *".spec.nodeName"*) echo worker ;;
   *) exit 1 ;;
 esac
@@ -588,7 +602,7 @@ echo "$*" >> "$CTL_EVENTS"
         self.assertEqual("new-pod", owner_file.read_text().strip())
         self.assertEqual(before, self.events.read_text().splitlines().count("ovs-vswitchd"))
 
-        (self.startup / "ovs-vswitchd.prepared").write_text("newhash")
+        (self.startup / "ovs-vswitchd.prepared").write_text("oldhash")
         (self.run / "ovs-vswitchd.config-owner").write_text("old-pod")
         rollback = run_restart(5)
         self.assertEqual(0, rollback.returncode, rollback.stderr)
@@ -745,7 +759,7 @@ esac
     def test_locked_recovery_rechecks_unhealthy_owned_daemon(self):
         owner_file = self.root / "unhealthy-owner"
         owner_file.write_text(self.env["POD_NAME"] + "\n")
-        (self.startup / "ovs-vswitchd.prepared").write_text("newhash")
+        (self.startup / "ovs-vswitchd.prepared").write_text("oldhash")
         (self.run / "ovs-vswitchd.config-owner").write_text(self.env["POD_NAME"])
         for component, pid_file, failing_binary in (
             ("ovsdb-server", "ovsdb-server.pid", "ovsdb-client"),
@@ -1053,10 +1067,13 @@ esac
 
     def test_pre_upgrade_selects_an_existing_container(self):
         cases = [
-            ("ovs-vswitchd\novsdb-server\novn-controller\n", "ovs-vswitchd"),
-            ("openvswitch\n", "openvswitch"),
+            ("ovs-vswitchd\novsdb-server\novn-controller\n",
+             "ovs-vswitchd|2026-01-01T00:00:00Z\novsdb-server|2026-01-01T00:00:00Z\n", "ovs-vswitchd"),
+            ("openvswitch\n", "openvswitch|2026-01-01T00:00:00Z\n", "openvswitch"),
+            ("ovs-vswitchd\novsdb-server\novn-controller\n",
+             "ovsdb-server|2026-01-01T00:00:00Z\n", "ovsdb-server"),
         ]
-        for containers, selected in cases:
+        for containers, statuses, selected in cases:
             with self.subTest(selected=selected):
                 bin_dir = self.root / f"pre-upgrade-{selected}"
                 bin_dir.mkdir()
@@ -1064,13 +1081,15 @@ esac
                 kubectl.write_text('''#!/usr/bin/env bash
 case "$*" in
   *"get pod -l app=ovs"*) echo ovs-pod ;;
+  *"containerStatuses"*) printf '%s' "$STATUSES" ;;
   *"get pod ovs-pod -o jsonpath="*) printf '%s' "$CONTAINERS" ;;
   *" exec "*) printf '%s\\n' "$*" >> "$EVENTS" ;;
 esac
 ''')
                 kubectl.chmod(0o755)
                 events = self.root / f"pre-upgrade-events-{selected}"
-                env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", CONTAINERS=containers, EVENTS=str(events))
+                env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", CONTAINERS=containers,
+                           STATUSES=statuses, EVENTS=str(events))
                 subprocess.run(["bash", IMAGES / "pre-upgrade-ovs.sh"], env=env, check=True, capture_output=True, text=True, timeout=10)
                 self.assertIn(f"-c {selected} -- ovs-vsctl", events.read_text())
 
@@ -1428,13 +1447,13 @@ printf '%s' "$*" >> "$EVENTS"
                    if item and item.get("kind") == "Job")
         command = job["spec"]["template"]["spec"]["containers"][0]["command"][-1]
         self.assertNotIn("/kube-ovn/pre-upgrade-ovs.sh", command)
-        self.assertIn("for candidate in ovs-vswitchd openvswitch", command)
+        self.assertIn("for candidate in ovs-vswitchd ovsdb-server openvswitch", command)
         self.assertIn('exec "${pod}" -c "${container}"', command)
 
         legacy = (root / "charts" / "kube-ovn" / "templates" /
                   "pre-upgrade-ovs-ovn.yaml").read_text()
         self.assertNotIn("bash /kube-ovn/pre-upgrade-ovs.sh", legacy)
-        self.assertIn("for candidate in ovs-vswitchd openvswitch", legacy)
+        self.assertIn("for candidate in ovs-vswitchd ovsdb-server openvswitch", legacy)
 
         hook_bin = self.root / "hook-bin"
         hook_bin.mkdir()
@@ -1695,6 +1714,39 @@ exit 0
         self.assertIn("exec -n kube-system broken -c ovsdb-server -- touch /run/kube-ovn-ovs-startup/uninstalling", calls)
         self.assertIn("exec -n kube-system broken -c ovsdb-server -- bash /kube-ovn/uninstall.sh", calls)
         self.assertFalse(any("-c ovs-vswitchd" in call for call in calls), calls)
+
+    def test_cleanup_rollback_uses_the_same_running_fallback_container(self):
+        bin_dir = self.root / "cleanup-rollback-database-fallback"
+        bin_dir.mkdir()
+        events = self.root / "cleanup-rollback-database-fallback-events"
+        kubectl = bin_dir / "kubectl"
+        kubectl.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$EVENTS"
+case "$*" in
+  *"uninstall.sh"*) exit 1 ;;
+  *"containerStatuses"*) echo 'ovsdb-server|2026-01-01T00:00:00Z' ;;
+  *"get ds ovs-ovn --ignore-not-found"*) echo ds-uid ;;
+  *"get pod -n kube-system -l app=ovs -o jsonpath="*) echo 'fallback|Running|DaemonSet/ovs-ovn/ds-uid,' ;;
+  *"get controllerrevision -n kube-system -o jsonpath="*) : ;;
+  *".spec.nodeName"*) echo worker ;;
+  *"get pod fallback -o jsonpath="*) printf 'ovs-vswitchd\\novsdb-server\\novn-controller\\n' ;;
+  *"-c ovsdb-server -- rm -f /run/kube-ovn-ovs-startup/uninstalling"*) exit 1 ;;
+  *"uninstalling ]; then echo present; else echo absent; fi"*) echo present ;;
+esac
+exit 0
+''')
+        kubectl.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\nexit 0\n")
+        sleep.chmod(0o755)
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}", EVENTS=str(events))
+        result = subprocess.run(["sh", IMAGES / "cleanup.sh"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        calls = events.read_text().splitlines()
+        self.assertIn("--request-timeout=5s exec -n kube-system fallback -c ovsdb-server -- rm -f /run/kube-ovn-ovs-startup/uninstalling", calls)
+        self.assertFalse(any("-c ovs-vswitchd" in call for call in calls), calls)
+        self.assertIn("preserving suspended Pods so cleanup can be retried", result.stderr)
 
     def test_cleanup_preserves_node_without_running_cleanup_container(self):
         bin_dir = self.root / "cleanup-pending-no-container"

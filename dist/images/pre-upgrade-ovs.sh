@@ -18,16 +18,21 @@ mapfile -t ovs_pods <<< "${pod_list}"
 
 for pod in "${ovs_pods[@]}"; do
     echo "setting ovn-match-northd-version=true in pod ${pod}"
-    containers=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
+    if ! containers=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}') ||
+        ! container_states=$(kubectl -n "${POD_NAMESPACE}" get pod "${pod}" -o jsonpath='{range .status.containerStatuses[*]}{.name}{"|"}{.state.running.startedAt}{"\n"}{end}'); then
+        echo "failed to inspect containers in pod ${pod}" >&2
+        exit 1
+    fi
     container=
-    for candidate in ovs-vswitchd openvswitch; do
-        if grep -Fxq "${candidate}" <<< "${containers}"; then
+    for candidate in ovs-vswitchd ovsdb-server openvswitch; do
+        if grep -Fxq "${candidate}" <<< "${containers}" &&
+            grep -Eq "^${candidate}\\|.+" <<< "${container_states}"; then
             container=${candidate}
             break
         fi
     done
     if [[ -z "${container}" ]]; then
-        echo "no ovs-vswitchd or openvswitch container found in pod ${pod}" >&2
+        echo "no running OVS configuration container found in pod ${pod}" >&2
         exit 1
     fi
     kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c "${container}" -- \

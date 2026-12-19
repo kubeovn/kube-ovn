@@ -39,6 +39,8 @@ def validate(text, enabled, debug=False):
         assert f'exec /kube-ovn/start-ovs.sh "{name}"' in command[2]
         if name == "ovs-vswitchd":
             assert "exec /kube-ovn/start-ovs.sh\n" in command[2]
+            assert 'external_ids:kube-ovn-ovs-config-owner="legacy-${POD_NAME}"' in command[2]
+            assert 'external_ids:kube-ovn-ovn-controller-config-owner="legacy-${POD_NAME}"' in command[2]
         else:
             assert "exec sleep infinity" in command[2]
         for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
@@ -52,7 +54,7 @@ def validate(text, enabled, debug=False):
                     expected.append(mode)
                 assert probe_command == expected
         mounts = {item["name"] for item in container["volumeMounts"]}
-        assert {"ovs-startup", "host-run-ovs", "host-run-ovn"}.issubset(mounts)
+        assert {"ovs-startup", "host-run-ovs", "host-run-ovn", "host-log-ovn"}.issubset(mounts)
         assert ("host-config-openvswitch" in mounts) == (name != "ovn-controller")
         assert ("kube-ovn-tls" in mounts) == (name != "ovsdb-server")
     ovs_container = ovs_components["ovs-vswitchd"]
@@ -195,7 +197,9 @@ def installer(enabled, debug=False):
     rendering = source[start:end]
     start = source.index("kind: DaemonSet", end)
     end = source.index("\n---\nkind: Deployment", start)
-    defaults = source[source.index("# debug\n"):source.index("CNI_SERVER_CAPABILITIES=")]
+    tls_defaults = source[source.index("TLS_MIN_VERSION="):source.index("ENABLE_VLAN=")]
+    tls_helpers = source[source.index("function component_tls_args"):source.index("# Single-replica ovn-central")]
+    defaults = tls_defaults + tls_helpers + source[source.index("# debug\n"):source.index("CNI_SERVER_CAPABILITIES=")]
     ovs_start = source.index("kind: DaemonSet\napiVersion: apps/v1\nmetadata:\n  name: ovs-ovn\n")
     ovs_end = source.index("\nEOF", ovs_start)
     script = defaults + "cat <<EOF\n" + source[ovs_start:ovs_end] + "\n---\nEOF\n" + rendering + "cat <<EOF\n" + source[start:end] + "\nEOF\n"

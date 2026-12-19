@@ -44,6 +44,7 @@ const (
 	ovsOVNDaemonSet             = "ovs-ovn"
 	ovnCentralTLSHashFile       = "/tmp/kube-ovn-central-tls.hash"
 	ovsOVNTLSHashFile           = "/tmp/kube-ovn-tls.hash"
+	tlsCommandTimeout           = 30 * time.Second
 
 	kubeOVNTLSCertHashAnnotation = "kube-ovn.io/kube-ovn-tls-cert-hash"
 )
@@ -431,9 +432,18 @@ func podTLSFileHashes(pod corev1.Pod, deadline time.Time) (map[string]string, er
 	if remaining <= 0 {
 		return nil, context.DeadlineExceeded
 	}
+	detectTimer := time.NewTimer(remaining)
+	container, err := tlsRuntimeCommandContainer(pod, detectTimer.C)
+	detectTimer.Stop()
+	if err != nil {
+		return nil, err
+	}
+	remaining = time.Until(deadline)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
 	timer := time.NewTimer(remaining)
 	defer timer.Stop()
-	container := tlsRuntimeCommandContainer(pod)
 	output, err := e2ekubectl.NewKubectlCommand(
 		pod.Namespace,
 		tlsExecArgsForContainer(pod, container, "/bin/sh", "-x", "-c", `set -eu
@@ -522,7 +532,12 @@ func podListTLSHashFilesMatch(pods *corev1.PodList, hashFile, name string) (bool
 func runTLSCommand(pod corev1.Pod, command string) (string, error) {
 	var output string
 	var err error
-	container := tlsRuntimeCommandContainer(pod)
+	timer := time.NewTimer(tlsCommandTimeout)
+	defer timer.Stop()
+	container, err := tlsRuntimeCommandContainer(pod, timer.C)
+	if err != nil {
+		return "", err
+	}
 	if container != "" {
 		output, err = e2ekubectl.RunKubectl(pod.Namespace, tlsExecArgsForContainer(pod, container, "/bin/sh", "-c", command)...)
 	} else {
@@ -555,14 +570,30 @@ func tlsCommandContainerForLegacy(pod corev1.Pod, legacy bool) string {
 	return container
 }
 
-func tlsRuntimeCommandContainer(pod corev1.Pod) string {
+func tlsCommandContainerFromProbe(pod corev1.Pod, output string) (string, error) {
+	switch strings.TrimSpace(output) {
+	case "present":
+		return tlsCommandContainerForLegacy(pod, false), nil
+	case "absent":
+		return tlsCommandContainerForLegacy(pod, true), nil
+	default:
+		return "", fmt.Errorf("unexpected legacy-entrypoint probe output %q for pod %s/%s", output, pod.Namespace, pod.Name)
+	}
+}
+
+func tlsRuntimeCommandContainer(pod corev1.Pod, timeout <-chan time.Time) (string, error) {
 	container := tlsCommandContainer(pod)
 	if container != "ovn-controller" {
-		return container
+		return container, nil
 	}
-	_, err := e2ekubectl.RunKubectl(pod.Namespace, "exec", pod.Name, "-c", container, "--",
-		"/bin/sh", "-c", "test -f /kube-ovn/start-ovs-legacy.sh")
-	return tlsCommandContainerForLegacy(pod, err != nil)
+	output, err := e2ekubectl.NewKubectlCommand(pod.Namespace,
+		"exec", pod.Name, "-c", container, "--", "/bin/sh", "-c",
+		"if test -f /kube-ovn/start-ovs-legacy.sh; then echo present; else echo absent; fi",
+	).WithTimeout(timeout).Exec()
+	if err != nil {
+		return "", fmt.Errorf("detect OVS compatibility image in pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	return tlsCommandContainerFromProbe(pod, output)
 }
 
 func tlsExecArgs(pod corev1.Pod, command ...string) []string {

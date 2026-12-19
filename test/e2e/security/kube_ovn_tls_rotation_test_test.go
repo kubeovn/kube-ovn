@@ -87,4 +87,16 @@ func TestTLSCommandContainerSelectsLegacySupervisor(t *testing.T) {
 	if got := tlsCommandContainerForLegacy(legacy, true); got != "" {
 		t.Fatalf("single-container legacy pod should use default container, got %q", got)
 	}
+	for output, want := range map[string]string{"present\n": "ovn-controller", "absent\n": "ovs-vswitchd"} {
+		got, err := tlsCommandContainerFromProbe(split, output)
+		if err != nil {
+			t.Fatalf("probe output %q: %v", output, err)
+		}
+		if got != want {
+			t.Fatalf("probe output %q selected %q, want %q", output, got, want)
+		}
+	}
+	if _, err := tlsCommandContainerFromProbe(split, "garbled"); err == nil {
+		t.Fatal("unexpected probe output must not be treated as a legacy image")
+	}
 }
