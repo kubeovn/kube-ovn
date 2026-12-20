@@ -8,10 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/exp/collection/set"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega/format"
 
 	"github.com/kubeovn/kube-ovn/test/e2e/framework"
 	"github.com/kubeovn/kube-ovn/test/e2e/framework/kind"
@@ -68,11 +70,11 @@ type zeroTailNode interface {
 }
 
 type zeroTailMember struct {
-	node     zeroTailNode
-	backup   string
-	inode    string
-	identity string
-	backedUp bool
+	node            zeroTailNode
+	backup          string
+	identity        string
+	recoveryBackups set.Set[string]
+	backedUp        bool
 }
 
 func restoreZeroTailFiles(members map[string]*zeroTailMember, path string) error {
@@ -130,7 +132,12 @@ func injectZeroTails(f *framework.Framework, deploy *appsv1.Deployment, pods []c
 		framework.ExpectEqual(members[pod.Spec.NodeName] == nil, true, "central members must use distinct nodes")
 		identity := runZeroTailDBCommand(f, pod, fmt.Sprintf("ovsdb-tool db-cid %q && ovsdb-tool db-sid %q", dbFilePath(db), dbFilePath(db)))
 		framework.ExpectHaveLen(strings.Fields(identity), 2)
-		members[pod.Spec.NodeName] = &zeroTailMember{node: nodes[pod.Spec.NodeName], backup: path + suffix, identity: identity}
+		members[pod.Spec.NodeName] = &zeroTailMember{
+			node:            nodes[pod.Spec.NodeName],
+			backup:          path + suffix,
+			identity:        identity,
+			recoveryBackups: getRecoveryBackupFiles(nodes[pod.Spec.NodeName], path),
+		}
 	}
 	recovered := false
 	ginkgo.DeferCleanup(func() {
@@ -164,9 +171,6 @@ func injectZeroTails(f *framework.Framework, deploy *appsv1.Deployment, pods []c
 		stdout, stderr, err := member.node.Exec("cp", path, member.backup)
 		framework.ExpectNoError(err, "back up %s: stdout=%s stderr=%s", member.node.Name(), stdout, stderr)
 		member.backedUp = true
-		stdout, stderr, err = member.node.Exec("stat", "--format=%i", path)
-		framework.ExpectNoError(err, "stat database: stdout=%s stderr=%s", stdout, stderr)
-		member.inode = strings.TrimSpace(string(stdout))
 		command := fmt.Sprintf("dd if=/dev/zero bs=80 count=1 oflag=append conv=notrunc status=none of=%q", path)
 		stdout, stderr, err = member.node.Exec("bash", "-ec", command)
 		framework.ExpectNoError(err, "append zero tail: stdout=%s stderr=%s", stdout, stderr)
@@ -180,9 +184,12 @@ func injectZeroTails(f *framework.Framework, deploy *appsv1.Deployment, pods []c
 			member := members[pod.Spec.NodeName]
 			identity := runZeroTailDBCommand(f, pod, fmt.Sprintf("ovsdb-tool db-cid %q && ovsdb-tool db-sid %q", dbFilePath(db), dbFilePath(db)))
 			framework.ExpectEqual(identity, member.identity, "Raft cluster and server identity must survive")
-			stdout, stderr, err := member.node.Exec("stat", "--format=%i", path)
-			framework.ExpectNoError(err, "stat recovered database: stdout=%s stderr=%s", stdout, stderr)
-			framework.ExpectEqual(strings.TrimSpace(string(stdout)), member.inode, "startup must preserve the original member file")
+			// Snapshot installation and log compaction can atomically replace a
+			// member file. Kube-OVN's rebuild path is identified by the recovery
+			// backup it leaves behind.
+			currentRecoveryBackups := getRecoveryBackupFiles(member.node, path)
+			framework.ExpectTrue(currentRecoveryBackups.Equal(member.recoveryBackups), "startup must not create a database rebuild backup:\nbefore:\n%s\nafter:\n%s",
+				format.Object(member.recoveryBackups, 2), format.Object(currentRecoveryBackups, 2))
 		}
 		recovered = true
 	}

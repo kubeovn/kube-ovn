@@ -459,7 +459,7 @@ func getDbSids(f *framework.Framework, deploy *appsv1.Deployment) map[string]set
 	return dbSids
 }
 
-func getRecoveryBackupFiles(node *kind.Node, dbFileHost string) set.Set[string] {
+func getRecoveryBackupFiles(node zeroTailNode, dbFileHost string) set.Set[string] {
 	ginkgo.GinkgoHelper()
 
 	command := fmt.Sprintf(`shopt -s nullglob; for file in %q.backup-*; do printf '%%s\n' "$file"; done`, dbFileHost)
