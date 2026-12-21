@@ -216,54 +216,60 @@ func (c *OVNNbClient) DeleteNatForFinalization(lrName, natType, externalIP, logi
 	if err := c.DeleteNat(lrName, natType, externalIP, logicalIP); err != nil {
 		return logErr(fmt.Errorf("delete %s NAT %s -> %s on logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
 	}
-	match := func(column, value string) ovsdb.Condition {
-		return ovsdb.NewCondition(column, ovsdb.ConditionEqual, value)
-	}
-	where := []ovsdb.Condition{match("type", natType), match("external_ip", externalIP)}
-	if logicalIP != "" {
-		where = append(where, match("logical_ip", logicalIP))
-	}
-	ops := []ovsdb.Operation{
-		{Op: ovsdb.OperationSelect, Table: ovnnb.LogicalRouterTable, Where: []ovsdb.Condition{match("name", lrName)}, Columns: []string{"nat"}},
-		{Op: ovsdb.OperationSelect, Table: ovnnb.NATTable, Where: where, Columns: []string{"_uuid"}},
-	}
-	results, err := c.TransactResults(context.Background(), ops...)
+	routerWhere := []ovsdb.Condition{ovsdb.NewCondition("name", ovsdb.ConditionEqual, lrName)}
+	results, err := c.TransactResults(context.Background(), ovsdb.Operation{
+		Op: ovsdb.OperationSelect, Table: ovnnb.LogicalRouterTable, Where: routerWhere, Columns: []string{"nat"},
+	})
 	if err != nil {
-		return logErr(fmt.Errorf("verify %s NAT %s -> %s removal from logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
+		return logErr(fmt.Errorf("read NAT references of logical router %s: %w", lrName, err))
 	}
-	if len(results[0].Rows) > 1 {
-		return logErr(fmt.Errorf("unexpected NAT verification result for router %s", lrName))
-	}
-	if len(results[0].Rows) == 0 || len(results[1].Rows) == 0 {
+	if len(results[0].Rows) == 0 {
 		return nil
 	}
-	candidates := make(map[string]bool, len(results[1].Rows))
-	for _, row := range results[1].Rows {
-		id, ok := row["_uuid"].(ovsdb.UUID)
-		if !ok {
-			return logErr(fmt.Errorf("unexpected NAT UUID in router %s verification", lrName))
-		}
-		candidates[id.GoUUID] = true
+	if len(results[0].Rows) > 1 {
+		return logErr(fmt.Errorf("more than one logical router named %s", lrName))
 	}
 
 	// OVSDB permits a singleton set of UUIDs to be encoded as a bare atom.
-	value := results[0].Rows[0]["nat"]
 	var refs []any
-	switch v := value.(type) {
+	switch v := results[0].Rows[0]["nat"].(type) {
 	case ovsdb.UUID:
 		refs = []any{v}
 	case ovsdb.OvsSet:
 		refs = v.GoSet
 	default:
-		return logErr(fmt.Errorf("unexpected NAT reference set on router %s", lrName))
+		return logErr(fmt.Errorf("unexpected NAT reference set on logical router %s", lrName))
 	}
+	if len(refs) == 0 {
+		return nil
+	}
+
+	// Look up only the referenced rows by _uuid, and fail the transaction if
+	// the router's references changed since they were read.
+	ops := make([]ovsdb.Operation, 0, len(refs)+1)
+	ops = append(ops, ovsdb.Operation{
+		Op: ovsdb.OperationWait, Table: ovnnb.LogicalRouterTable, Where: routerWhere, Columns: []string{"nat"},
+		Rows: []ovsdb.Row{{"nat": ovsdb.OvsSet{GoSet: refs}}}, Until: string(ovsdb.WaitConditionEqual), Timeout: new(0),
+	})
 	for _, ref := range refs {
 		id, ok := ref.(ovsdb.UUID)
 		if !ok {
-			return logErr(fmt.Errorf("unexpected NAT reference on router %s", lrName))
+			return logErr(fmt.Errorf("unexpected NAT reference on logical router %s", lrName))
 		}
-		if candidates[id.GoUUID] {
-			return logErr(fmt.Errorf("router %s still references the requested NAT", lrName))
+		ops = append(ops, ovsdb.Operation{
+			Op: ovsdb.OperationSelect, Table: ovnnb.NATTable, Where: []ovsdb.Condition{ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, id)},
+			Columns: []string{"type", "external_ip", "logical_ip"},
+		})
+	}
+	results, err = c.TransactResults(context.Background(), ops...)
+	if err != nil {
+		return logErr(fmt.Errorf("verify %s NAT %s -> %s removal from logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
+	}
+	for _, result := range results[1:] {
+		for _, row := range result.Rows {
+			if row["type"] == natType && row["external_ip"] == externalIP && (logicalIP == "" || row["logical_ip"] == logicalIP) {
+				return logErr(fmt.Errorf("logical router %s still references %s NAT %s -> %s", lrName, natType, externalIP, logicalIP))
+			}
 		}
 	}
 	return nil
