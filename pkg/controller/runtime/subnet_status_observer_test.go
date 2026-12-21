@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/internal"
@@ -39,6 +40,37 @@ func TestSubnetStatusObserverComparesOnlyIPFields(t *testing.T) {
 	var after kubeovnv1.Subnet
 	require.NoError(t, api.Get(t.Context(), clientKey(subnet.Name), &after))
 	require.Equal(t, before, after, "neither matching nor drifting observations may write")
+}
+
+func TestSubnetStatusWriterUpdatesOnlyIPFields(t *testing.T) {
+	subnet := testSubnet("")
+	subnet.Spec.CIDRBlock = "192.0.2.0/24"
+	subnet.Status.U2OInterconnectionIP = "192.0.2.2"
+	subnet.Status.McastQuerierMAC = "00:00:5e:00:53:01"
+	scheme, err := NewScheme()
+	require.NoError(t, err)
+	api := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(subnet).WithObjects(subnet).Build()
+	projected := &kubeovnv1.SubnetStatus{V4UsingIPs: internal.NewBigInt(2)}
+	gate := SubnetWriterGate{Recovery: func(context.Context) error { return nil }}
+	var queuedPoolsFor []string
+	reconciler := &SubnetStatusReconciler{
+		Reader: api, Projector: observationProjector(projected),
+		writerForContext: func(ctx context.Context) SubnetStatusWriter {
+			return &subnetStatusWriter{ctx: ctx, client: api, reader: api, gate: gate}
+		},
+		refreshIPPoolUse: func(name string) error {
+			queuedPoolsFor = append(queuedPoolsFor, name)
+			return nil
+		},
+	}
+	_, err = reconciler.Reconcile(t.Context(), SubnetStatusRequest{Name: subnet.Name})
+	require.NoError(t, err)
+	var current kubeovnv1.Subnet
+	require.NoError(t, api.Get(t.Context(), clientKey(subnet.Name), &current))
+	require.True(t, current.Status.V4UsingIPs.EqualInt64(2))
+	require.Equal(t, []string{subnet.Name}, queuedPoolsFor)
+	require.Equal(t, subnet.Status.U2OInterconnectionIP, current.Status.U2OInterconnectionIP)
+	require.Equal(t, subnet.Status.McastQuerierMAC, current.Status.McastQuerierMAC)
 }
 
 func TestSubnetStatusObserverDetectsEachIPField(t *testing.T) {
@@ -141,9 +173,16 @@ func TestSubnetStatusObserverSkipsDeletion(t *testing.T) {
 				calls++
 				return NewSubnetStatusProjection(snapshot, &subnet.Status)
 			})}
+			var requeued []string
+			reconciler.onTerminating = func(name string) { requeued = append(requeued, name) }
 			outcome, err := reconciler.observeStatus(t.Context(), SubnetStatusRequest{Name: subnet.Name})
 			require.NoError(t, err)
 			require.Equal(t, want, outcome)
+			if outcome == "terminating" {
+				require.Equal(t, []string{subnet.Name}, requeued)
+			} else {
+				require.Empty(t, requeued)
+			}
 			if reader.changeFirst {
 				require.Zero(t, calls, "terminating Subnets must not reach the calculator")
 			}

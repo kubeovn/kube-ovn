@@ -1106,6 +1106,16 @@ func (c *Controller) getHealthCheckVip(subnetName, lbVip string) (string, error)
 				Subnet: subnetName,
 			},
 		}
+		if controllerRuntimeSubnetWriterEnabled(c.config) {
+			subnet, err := c.config.KubeOvnClient.KubeovnV1().Subnets().Get(context.Background(), subnetName, metav1.GetOptions{})
+			if err != nil {
+				return "", fmt.Errorf("get Subnet %s for health check VIP: %w", subnetName, err)
+			}
+			if !subnet.DeletionTimestamp.IsZero() {
+				return "", fmt.Errorf("subnet %s is terminating", subnetName)
+			}
+			vip.OwnerReferences = []metav1.OwnerReference{*subnetOwnerReference(subnet)}
+		}
 		if _, err = c.config.KubeOvnClient.KubeovnV1().Vips().Create(context.Background(), vip, metav1.CreateOptions{}); err != nil {
 			if !k8serrors.IsAlreadyExists(err) {
 				klog.Errorf("failed to create health check vip %s, %v", vipName, err)

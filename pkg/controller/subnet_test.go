@@ -70,6 +70,335 @@ func TestSubnetRuntimeHelpersHonorCanceledContext(t *testing.T) {
 	require.ErrorIs(t, err, fenceErr)
 }
 
+func TestSubnetPolicyRouteWritersStopWhenRuntimeFenceIsLost(t *testing.T) {
+	fenceErr := errors.New("subnet writer fence lost")
+	controller := &Controller{subnetRuntimeFence: func(context.Context) error { return fenceErr }}
+	require.ErrorIs(t, controller.updatePolicyRouteForCentralizedSubnet("subnet-a", "10.0.0.0/24", nil, nil), fenceErr)
+	require.ErrorIs(t, controller.deletePolicyRouteByGatewayType(&kubeovnv1.Subnet{Name: "subnet-a"}, kubeovnv1.GWCentralizedType, false), fenceErr)
+}
+
+func TestSubnetRuntimeWritersReplaceDirectStatusAndFinalizerPatches(t *testing.T) {
+	var statusCalls, gatewayCalls, finalizerCalls int
+	controller := &Controller{}
+	err := controller.SetSubnetRuntimeWriters(
+		func(_ context.Context, subnet *kubeovnv1.Subnet) error {
+			statusCalls++
+			subnet.Status.GatewayMAC = "00:11:22:33:44:55"
+			return nil
+		},
+		func(_ context.Context, _ *kubeovnv1.Subnet) error { return nil },
+		func(_ context.Context, _ *kubeovnv1.Subnet, _ string) error {
+			gatewayCalls++
+			return nil
+		},
+		func(_ context.Context, subnet *kubeovnv1.Subnet, remove bool) (*kubeovnv1.Subnet, error) {
+			finalizerCalls++
+			updated := subnet.DeepCopy()
+			if remove {
+				updated.Finalizers = nil
+			} else {
+				updated.Finalizers = []string{util.KubeOVNControllerFinalizer}
+			}
+			return updated, nil
+		},
+		func(_ context.Context, _ *kubeovnv1.Subnet, _ SubnetRuntimeDomainOperation, apply func(context.Context) error) error {
+			return apply(t.Context())
+		},
+		func(_ context.Context, _ *kubeovnv1.Subnet, _ SubnetRuntimeDomainOperation, apply func(context.Context) error) error {
+			return apply(t.Context())
+		},
+	)
+	require.NoError(t, err)
+	require.Error(t, controller.SetSubnetRuntimeWriters(nil, nil, nil, nil, nil, nil))
+
+	active := &kubeovnv1.Subnet{Name: "subnet-a"}
+	require.NoError(t, controller.patchSubnetStatusWithContext(t.Context(), active, "SetNonOvnSubnetSuccess", ""))
+	require.Equal(t, 1, statusCalls)
+
+	terminating := active.DeepCopy()
+	deletionTimestamp := metav1.Now()
+	terminating.DeletionTimestamp = &deletionTimestamp
+	terminating.Finalizers = []string{util.KubeOVNControllerFinalizer}
+	updated, removed, err := controller.handleSubnetFinalizerWithContext(t.Context(), terminating)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.Empty(t, updated.Finalizers)
+	require.Equal(t, 1, finalizerCalls)
+
+	require.NoError(t, controller.patchSubnetGatewayMACWithContext(t.Context(), active, "00:11:22:33:44:55"))
+	require.Equal(t, 1, gatewayCalls)
+}
+
+func TestSubnetRuntimeOVNMutationWriterOverridesGenericDomainWriter(t *testing.T) {
+	controller := &Controller{}
+	var genericCalls, mutationCalls int
+	require.NoError(t, controller.SetSubnetRuntimePhaseWriter(func(_ context.Context, _ *kubeovnv1.Subnet, _ SubnetRuntimeDomainOperation, _ SubnetRuntimePhase, apply func(context.Context) error) error {
+		return apply(t.Context())
+	}))
+	require.NoError(t, controller.SetSubnetRuntimeOVNMutationWriter(func(_ context.Context, subnet *kubeovnv1.Subnet, operation SubnetRuntimeOVNMutationOperation, apply func(context.Context) error) error {
+		require.Equal(t, "subnet-a", subnet.Name)
+		require.Equal(t, SubnetRuntimeOVNAllocateMutationOperation, operation)
+		mutationCalls++
+		return apply(t.Context())
+	}))
+	require.Error(t, controller.SetSubnetRuntimeOVNMutationWriter(func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeOVNMutationOperation, func(context.Context) error) error {
+		return nil
+	}))
+	applyCalls := 0
+	require.NoError(t, controller.runSubnetRuntimeDomainWriters(t.Context(), &kubeovnv1.Subnet{Name: "subnet-a"}, func(context.Context) error {
+		applyCalls++
+		return nil
+	}))
+	controller.subnetRuntimeOVNWriter = func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeDomainOperation, func(context.Context) error) error {
+		genericCalls++
+		return nil
+	}
+	require.NoError(t, controller.runSubnetRuntimeDomainWriters(t.Context(), &kubeovnv1.Subnet{Name: "subnet-a"}, func(context.Context) error {
+		applyCalls++
+		return nil
+	}))
+	require.Equal(t, 2, mutationCalls)
+	require.Zero(t, genericCalls)
+	require.Equal(t, 2, applyCalls)
+}
+
+func TestSubnetRuntimeDomainWritersRejectOVNMutationWithoutPhaseWriter(t *testing.T) {
+	controller := &Controller{}
+	require.NoError(t, controller.SetSubnetRuntimeOVNMutationWriter(func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeOVNMutationOperation, func(context.Context) error) error {
+		return nil
+	}))
+
+	err := controller.runSubnetRuntimeDomainWriters(t.Context(), &kubeovnv1.Subnet{Name: "subnet-a"}, func(context.Context) error {
+		return nil
+	})
+	require.EqualError(t, err, "subnet runtime OVN mutation writer requires a phase writer")
+}
+
+func TestSubnetRuntimePhaseRejectsOVNMutationWithoutPhaseWriter(t *testing.T) {
+	controller := &Controller{}
+	require.NoError(t, controller.SetSubnetRuntimeOVNMutationWriter(func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeOVNMutationOperation, func(context.Context) error) error {
+		return nil
+	}))
+
+	err := controller.runSubnetRuntimePhase(t.Context(), &kubeovnv1.Subnet{Name: "subnet-a"}, SubnetRuntimeOVNPreparePhase, func(context.Context) error {
+		return nil
+	})
+	require.EqualError(t, err, "subnet runtime OVN mutation writer requires a phase writer")
+}
+
+func TestSubnetRuntimePhaseWriterCarriesPhaseAndOperation(t *testing.T) {
+	controller := &Controller{}
+	var gotPhase SubnetRuntimePhase
+	var gotOperation SubnetRuntimeDomainOperation
+	applyCalls := 0
+	require.NoError(t, controller.SetSubnetRuntimePhaseWriter(func(_ context.Context, subnet *kubeovnv1.Subnet, operation SubnetRuntimeDomainOperation, phase SubnetRuntimePhase, apply func(context.Context) error) error {
+		require.Equal(t, "subnet-a", subnet.Name)
+		gotOperation = operation
+		gotPhase = phase
+		return apply(t.Context())
+	}))
+	require.Error(t, controller.SetSubnetRuntimePhaseWriter(func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeDomainOperation, SubnetRuntimePhase, func(context.Context) error) error {
+		return nil
+	}))
+
+	subnet := &kubeovnv1.Subnet{Name: "subnet-a"}
+	require.NoError(t, controller.runSubnetRuntimePhase(t.Context(), subnet, SubnetRuntimeOVNPreparePhase, func(context.Context) error {
+		applyCalls++
+		return nil
+	}))
+	require.Equal(t, SubnetRuntimeOVNAllocateOperation, gotOperation)
+	require.Equal(t, SubnetRuntimeOVNPreparePhase, gotPhase)
+	require.Equal(t, 1, applyCalls)
+
+	deletionTimestamp := metav1.Now()
+	subnet.DeletionTimestamp = &deletionTimestamp
+	require.NoError(t, controller.runSubnetRuntimePhase(t.Context(), subnet, SubnetRuntimeDeleteFinalizerPhase, func(context.Context) error {
+		applyCalls++
+		return nil
+	}))
+	require.Equal(t, SubnetRuntimeOVNCleanupOperation, gotOperation)
+	require.Equal(t, SubnetRuntimeDeleteFinalizerPhase, gotPhase)
+	require.Equal(t, 2, applyCalls)
+}
+
+func TestSubnetRuntimePhaseRoutesOVNMutationWriter(t *testing.T) {
+	tests := []struct {
+		name          string
+		phase         SubnetRuntimePhase
+		deleting      bool
+		wantMutation  bool
+		wantOperation SubnetRuntimeOVNMutationOperation
+	}{
+		{
+			name:         "validation does not use OVN mutation",
+			phase:        SubnetRuntimeValidationPhase,
+			wantMutation: false,
+		},
+		{
+			name:         "IPAM does not use OVN mutation",
+			phase:        SubnetRuntimeIPAMPhase,
+			wantMutation: false,
+		},
+		{
+			name:         "finalizer does not use OVN mutation",
+			phase:        SubnetRuntimeFinalizerPhase,
+			wantMutation: false,
+		},
+		{
+			name:         "non OVN status does not use OVN mutation",
+			phase:        SubnetRuntimeNonOVNStatusPhase,
+			wantMutation: false,
+		},
+		{
+			name:          "OVN prepare uses allocation mutation",
+			phase:         SubnetRuntimeOVNPreparePhase,
+			wantMutation:  true,
+			wantOperation: SubnetRuntimeOVNAllocateMutationOperation,
+		},
+		{
+			name:          "OVN finish uses a distinct mutation",
+			phase:         SubnetRuntimeOVNFinishPhase,
+			wantMutation:  true,
+			wantOperation: SubnetRuntimeOVNFinishMutationOperation,
+		},
+		{
+			name:          "delete cleanup uses cleanup mutation",
+			phase:         SubnetRuntimeDeleteCleanupPhase,
+			deleting:      true,
+			wantMutation:  true,
+			wantOperation: SubnetRuntimeOVNCleanupMutationOperation,
+		},
+		{
+			name:         "delete finalizer does not use OVN mutation",
+			phase:        SubnetRuntimeDeleteFinalizerPhase,
+			deleting:     true,
+			wantMutation: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			controller := &Controller{}
+			var mutationCalls, phaseCalls, applyCalls int
+			var gotMutation SubnetRuntimeOVNMutationOperation
+			var gotPhase SubnetRuntimePhase
+			require.NoError(t, controller.SetSubnetRuntimePhaseWriter(func(_ context.Context, _ *kubeovnv1.Subnet, _ SubnetRuntimeDomainOperation, phase SubnetRuntimePhase, apply func(context.Context) error) error {
+				phaseCalls++
+				gotPhase = phase
+				return apply(t.Context())
+			}))
+			require.NoError(t, controller.SetSubnetRuntimeOVNMutationWriter(func(_ context.Context, _ *kubeovnv1.Subnet, operation SubnetRuntimeOVNMutationOperation, apply func(context.Context) error) error {
+				mutationCalls++
+				gotMutation = operation
+				return apply(t.Context())
+			}))
+
+			subnet := &kubeovnv1.Subnet{Name: "subnet-a"}
+			if test.deleting {
+				deletionTimestamp := metav1.Now()
+				subnet.DeletionTimestamp = &deletionTimestamp
+			}
+			require.NoError(t, controller.runSubnetRuntimePhase(t.Context(), subnet, test.phase, func(context.Context) error {
+				applyCalls++
+				return nil
+			}))
+
+			require.Equal(t, 1, phaseCalls)
+			if test.wantMutation {
+				require.Equal(t, 1, mutationCalls)
+			} else {
+				require.Zero(t, mutationCalls)
+			}
+			if test.wantMutation {
+				require.Equal(t, test.wantOperation, gotMutation)
+			}
+			require.Equal(t, test.phase, gotPhase)
+			require.Equal(t, 1, applyCalls)
+		})
+	}
+}
+
+func TestSubnetRuntimePhaseOVNMutationWriterStopsBeforePhase(t *testing.T) {
+	controller := &Controller{}
+	multiplexErr := errors.New("OVN mutation rejected")
+	phaseCalls := 0
+	applyCalls := 0
+	require.NoError(t, controller.SetSubnetRuntimePhaseWriter(func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeDomainOperation, SubnetRuntimePhase, func(context.Context) error) error {
+		phaseCalls++
+		return nil
+	}))
+	require.NoError(t, controller.SetSubnetRuntimeOVNMutationWriter(func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeOVNMutationOperation, func(context.Context) error) error {
+		return multiplexErr
+	}))
+
+	err := controller.runSubnetRuntimePhase(t.Context(), &kubeovnv1.Subnet{Name: "subnet-a"}, SubnetRuntimeOVNPreparePhase, func(context.Context) error {
+		applyCalls++
+		return nil
+	})
+	require.ErrorIs(t, err, multiplexErr)
+	require.Zero(t, phaseCalls)
+	require.Zero(t, applyCalls)
+}
+
+func TestSubnetRuntimeOVNMutationIntentUsesPatchPortRows(t *testing.T) {
+	subnet := &kubeovnv1.Subnet{
+		Name:       "subnet-a",
+		Generation: 3,
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:       util.DefaultVpc,
+			CIDRBlock: "10.0.0.0/24,fd00::/64",
+			Gateway:   "10.0.0.1,fd00::1",
+		},
+	}
+	vpc := &kubeovnv1.Vpc{Name: util.DefaultVpc, Status: kubeovnv1.VpcStatus{Default: true, Standby: true, Router: "ovn-cluster"}}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{vpc}, Subnets: []*kubeovnv1.Subnet{subnet}})
+	require.NoError(t, err)
+
+	intent, err := fc.fakeController.SubnetRuntimeOVNMutationIntent(t.Context(), subnet)
+	require.NoError(t, err)
+	require.Equal(t, "subnet-a", intent.LogicalSwitchName)
+	require.Equal(t, "ovn-cluster", intent.LogicalRouterName)
+	require.Equal(t, "ovn-cluster-subnet-a", intent.LogicalRouterPortName)
+	require.Equal(t, "subnet-a-ovn-cluster", intent.LogicalSwitchPortName)
+	require.Equal(t, []string{"10.0.0.1/24", "fd00::1/64"}, intent.LogicalRouterNetworks)
+	require.True(t, intent.RequirePatchPorts)
+
+	subnet.Spec.U2OInterconnection = true
+	subnet.Spec.Vlan = "vlan-a"
+	subnet.Status.U2OInterconnectionIP = ""
+	subnet.Status.U2OInterconnectionMAC = ""
+	pendingIntent, err := fc.fakeController.SubnetRuntimeOVNMutationIntent(t.Context(), subnet)
+	require.NoError(t, err)
+	require.True(t, pendingIntent.RequirePatchPorts)
+	require.Empty(t, pendingIntent.LogicalRouterNetworks)
+	require.Empty(t, pendingIntent.GatewayMAC)
+
+	subnet.Spec.U2OInterconnection = false
+	subnet.Spec.Vlan = "vlan-a"
+	plainIntent, err := fc.fakeController.SubnetRuntimeOVNMutationIntent(t.Context(), subnet)
+	require.NoError(t, err)
+	require.False(t, plainIntent.RequirePatchPorts)
+	require.Empty(t, plainIntent.LogicalRouterName)
+	require.Empty(t, plainIntent.LogicalRouterPortName)
+	require.Empty(t, plainIntent.LogicalSwitchPortName)
+	require.Empty(t, plainIntent.LogicalRouterNetworks)
+}
+
+func TestSubnetRuntimeIPAMMutationWriterIsExplicitAndSingleInstall(t *testing.T) {
+	controller := &Controller{}
+	var calls int
+	writer := func(ctx context.Context, _ *kubeovnv1.Subnet, _ SubnetRuntimeIPAMMutationOperation, apply func(context.Context) error) error {
+		calls++
+		return apply(ctx)
+	}
+	require.NoError(t, controller.SetSubnetRuntimeIPAMMutationWriter(writer))
+	require.Error(t, controller.SetSubnetRuntimeIPAMMutationWriter(writer))
+	require.NoError(t, controller.runSubnetRuntimeIPAMMutation(t.Context(), &kubeovnv1.Subnet{}, SubnetRuntimeIPAMRegisterOperation, func(context.Context) error {
+		return nil
+	}))
+	require.Equal(t, 1, calls)
+}
+
 func TestEnqueueDeleteSubnetRuntimeWriterOwnership(t *testing.T) {
 	t.Parallel()
 
@@ -113,7 +442,9 @@ func TestEnqueueDeleteSubnetRuntimeWriterLeavesNativeDeleteWatchOwnership(t *tes
 		subnetRuntimeEvents: newSubnetRuntimeEventFanout(),
 	}
 	controller.enqueueDeleteSubnet(&kubeovnv1.Subnet{Name: "subnet-a"})
-	require.Empty(t, controller.subnetRuntimeEvents.pending)
+	require.Contains(t, controller.subnetRuntimeEvents.pending, "subnet-a")
+	require.Len(t, controller.subnetRuntimeEvents.deletePending["subnet-a"], 1)
+	require.Equal(t, "subnet-a", controller.subnetRuntimeEvents.deletePending["subnet-a"][0].Name)
 }
 
 func TestEnqueueAddSubnetRuntimeWriterLeavesNativeCreateWatchOwnership(t *testing.T) {
@@ -249,6 +580,112 @@ func TestReleaseU2OIPWithContextOnlyReleasesU2ONIC(t *testing.T) {
 	require.False(t, targetFound)
 	_, _, _, otherFound := controller.ipam.GetPodAddressByNic(podName, otherNIC, subnetName)
 	require.True(t, otherFound)
+}
+
+func TestAcquireSubnetRuntimeIPAddressExcludesNodeAddresses(t *testing.T) {
+	t.Parallel()
+
+	subnet := &kubeovnv1.Subnet{
+		Name: "subnet-a", Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: "10.0.0.0/24"},
+	}
+	node := &corev1.Node{
+		Name: "node-a", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Nodes: []*corev1.Node{node}})
+	require.NoError(t, err)
+	controller := fake.fakeController
+	controller.config.ClusterRouter = subnet.Spec.Vpc
+	controller.subnetRuntimeIPAMAddressWriter = func(_ context.Context, _ *kubeovnv1.Subnet, request SubnetRuntimeIPAMAddressRequest) (SubnetRuntimeIPAMAddressResult, error) {
+		require.Equal(t, []string{"10.0.0.2"}, request.SkippedAddrs)
+		return SubnetRuntimeIPAMAddressResult{V4: "10.0.0.3"}, nil
+	}
+	address, _, _, err := controller.acquireIPAddressWithContext(t.Context(), subnet, subnet.Name, "querier", "querier")
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.3", address)
+}
+
+func TestAcquireMcastQuerierCompensatesReplacementOnIPCRFailure(t *testing.T) {
+	t.Parallel()
+
+	subnet := &kubeovnv1.Subnet{
+		Name: "subnet-a", UID: "subnet-uid", Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, Protocol: kubeovnv1.ProtocolIPv4, CIDRBlock: "10.0.0.0/24"},
+	}
+	node := &corev1.Node{
+		Name: "node-a", Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.2"}}},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, Nodes: []*corev1.Node{node}})
+	require.NoError(t, err)
+	controller := fake.fakeController
+	controller.config.ClusterRouter = subnet.Spec.Vpc
+	querier := fmt.Sprintf(util.McastQuerierName, subnet.Name)
+	require.NoError(t, controller.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, "10.0.0.1", nil))
+	_, _, _, err = controller.ipam.GetStaticAddress(querier, querier, "10.0.0.2", nil, subnet.Name, true)
+	require.NoError(t, err)
+	controller.subnetRuntimeIPAMAddressWriter = func(_ context.Context, _ *kubeovnv1.Subnet, request SubnetRuntimeIPAMAddressRequest) (SubnetRuntimeIPAMAddressResult, error) {
+		if request.Operation == SubnetRuntimeIPAMReleaseAddressOperation {
+			controller.ipam.ReleaseAddressByNic(querier, querier, subnet.Name)
+			return SubnetRuntimeIPAMAddressResult{}, nil
+		}
+		if _, _, _, found := controller.ipam.GetPodAddressByNic(querier, querier, subnet.Name); found {
+			return SubnetRuntimeIPAMAddressResult{}, ovnipam.ErrConflict
+		}
+		ipv4, ipv6, mac, err := controller.ipam.GetStaticAddress(querier, querier, "10.0.0.3", nil, subnet.Name, true)
+		return SubnetRuntimeIPAMAddressResult{V4: ipv4, V6: ipv6, MAC: mac}, err
+	}
+	createErr := k8serrors.NewForbidden(kubeovnv1.Resource("ips"), querier, errors.New("IP creation denied"))
+	api, ok := controller.config.KubeOvnClient.(*kubeovnfake.Clientset)
+	require.True(t, ok)
+	api.PrependReactor("create", "ips", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, createErr
+	})
+	changed, err := controller.acquireMcastQuerierIPWithContext(t.Context(), subnet)
+	require.ErrorIs(t, err, createErr)
+	require.False(t, changed)
+	_, _, _, found := controller.ipam.GetPodAddressByNic(querier, querier, subnet.Name)
+	require.False(t, found, "retain neither the rejected candidate nor the unpublished replacement")
+}
+
+func TestTerminatingSubnetUsageExcludesOwnedU2OIPWithoutStatus(t *testing.T) {
+	t.Parallel()
+
+	subnet := &kubeovnv1.Subnet{
+		Name: "subnet-a", UID: "subnet-uid", DeletionTimestamp: new(metav1.Now()),
+		Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: "10.0.0.0/24", Protocol: kubeovnv1.ProtocolIPv4},
+	}
+	name := fmt.Sprintf(util.U2OInterconnName, subnet.Spec.Vpc, subnet.Name)
+	owned := &kubeovnv1.IP{
+		Name: name, OwnerReferences: []metav1.OwnerReference{{Kind: util.KindSubnet, Name: subnet.Name, UID: subnet.UID}},
+		Spec: kubeovnv1.IPSpec{PodName: name, Subnet: subnet.Name, V4IPAddress: "10.0.0.2"},
+	}
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{subnet}, IPs: []*kubeovnv1.IP{owned}})
+	require.NoError(t, err)
+	controller := fake.fakeController
+	projected, err := controller.projectTerminatingSubnetUsage(subnet)
+	require.NoError(t, err)
+	require.True(t, readyToRemoveFinalizer(projected))
+
+	foreign := owned.DeepCopy()
+	foreign.OwnerReferences[0].UID = "different-subnet"
+	require.NoError(t, controller.ipIndexer.Update(foreign))
+	projected, err = controller.projectTerminatingSubnetUsage(subnet)
+	require.NoError(t, err)
+	require.False(t, readyToRemoveFinalizer(projected))
+}
+
+func TestRecoverTerminatingSubnetSkipsAllocation(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeController(t)
+	controller := fake.fakeController
+	controller.subnetRuntimeIPAMMutationWriter = func(context.Context, *kubeovnv1.Subnet, SubnetRuntimeIPAMMutationOperation, func(context.Context) error) error {
+		t.Fatal("terminating recovery must not register or allocate a subnet")
+		return nil
+	}
+	subnet := &kubeovnv1.Subnet{
+		Name: "terminating-subnet", DeletionTimestamp: new(metav1.Now()),
+		Status: kubeovnv1.SubnetStatus{U2OInterconnectionIP: "10.0.0.2"},
+	}
+	require.NoError(t, controller.RecoverSubnetRuntime(t.Context(), subnet))
 }
 
 func TestValidateSubnetRuntimeDeleteTarget(t *testing.T) {
@@ -402,6 +839,7 @@ func TestSubnetRouteOwnershipForLiveSuccessors(t *testing.T) {
 	deleting := metav1.Now()
 	base := &kubeovnv1.Subnet{
 		Name: "subnet-a",
+		UID:  "old-subnet",
 		Spec: kubeovnv1.SubnetSpec{Vpc: "vpc-a", CIDRBlock: "10.0.0.0/24,fd00::/64", Gateway: "10.0.0.1,fd00::1", RouteTable: "100"},
 	}
 
@@ -413,6 +851,11 @@ func TestSubnetRouteOwnershipForLiveSuccessors(t *testing.T) {
 		{
 			name:      "live successor",
 			candidate: &kubeovnv1.Subnet{Name: "subnet-b", Spec: base.Spec},
+			want:      subnetRouteOwnership{policyV4: true, policyV6: true, staticV4: true, staticV6: true},
+		},
+		{
+			name:      "same name with a replacement UID",
+			candidate: &kubeovnv1.Subnet{Name: base.Name, UID: "replacement-subnet", Spec: base.Spec},
 			want:      subnetRouteOwnership{policyV4: true, policyV6: true, staticV4: true, staticV6: true},
 		},
 		{
@@ -1125,6 +1568,18 @@ func mockReconcileVipsLSP(lsName, lspName, vip string) ovnnb.LogicalSwitchPort {
 	}
 }
 
+func TestReconcileVipsStopsWhenRuntimeFenceIsLost(t *testing.T) {
+	t.Parallel()
+
+	fakeController := newFakeController(t)
+	ctrl := fakeController.fakeController
+	fenceErr := errors.New("subnet writer fence lost")
+	ctrl.subnetRuntimeFence = func(context.Context) error { return fenceErr }
+
+	err := ctrl.reconcileVips(&kubeovnv1.Subnet{Name: "ovn-test"})
+	require.ErrorIs(t, err, fenceErr)
+}
+
 func Test_syncVirtualPort(t *testing.T) {
 	t.Parallel()
 
@@ -1168,6 +1623,69 @@ func Test_syncVirtualPort(t *testing.T) {
 
 	err = ctrl.syncVirtualPort(subnet.Name)
 	require.NoError(t, err)
+}
+
+func TestSyncVirtualPortStopsWhenRuntimeFenceIsLost(t *testing.T) {
+	t.Parallel()
+
+	fakeController := newFakeController(t)
+	ctrl := fakeController.fakeController
+	fakeinformers := fakeController.fakeInformers
+	subnet := &kubeovnv1.Subnet{
+		Name: "ovn-test",
+		Spec: kubeovnv1.SubnetSpec{
+			CIDRBlock: "192.168.123.0/24",
+			Vips:      []string{"192.168.123.10"},
+		},
+	}
+	require.NoError(t, fakeinformers.subnetInformer.Informer().GetStore().Add(subnet))
+
+	fenceErr := errors.New("subnet writer fence lost")
+	ctrl.subnetRuntimeFence = func(context.Context) error { return fenceErr }
+
+	err := ctrl.syncVirtualPort(subnet.Name)
+	require.ErrorIs(t, err, fenceErr)
+}
+
+func TestSyncVirtualPortChecksRuntimeFenceBeforeEachOVNWrite(t *testing.T) {
+	t.Parallel()
+
+	fakeController := newFakeController(t)
+	ctrl := fakeController.fakeController
+	fakeinformers := fakeController.fakeInformers
+	mockOvnClient := fakeController.mockOvnClient
+	subnet := &kubeovnv1.Subnet{
+		Name: "ovn-test",
+		Spec: kubeovnv1.SubnetSpec{
+			CIDRBlock: "192.168.123.0/24",
+			Vips:      []string{"192.168.123.10", "192.168.123.11"},
+		},
+	}
+	require.NoError(t, fakeinformers.subnetInformer.Informer().GetStore().Add(subnet))
+	mockLsp := func(name string) ovnnb.LogicalSwitchPort {
+		return ovnnb.LogicalSwitchPort{
+			Name: name,
+			ExternalIDs: map[string]string{
+				"ls":   "",
+				"vips": "192.168.123.10,192.168.123.11",
+			},
+		}
+	}
+	mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, gomock.Any()).Return([]ovnnb.LogicalSwitchPort{mockLsp("lsp-a")}, nil)
+	mockOvnClient.EXPECT().SetLogicalSwitchPortVirtualParents(subnet.Name, "lsp-a", "192.168.123.10").Return(nil)
+	fenceErr := errors.New("subnet writer fence lost")
+	checks := 0
+	ctrl.subnetRuntimeFence = func(context.Context) error {
+		checks++
+		if checks >= 3 {
+			return fenceErr
+		}
+		return nil
+	}
+
+	err := ctrl.syncVirtualPort(subnet.Name)
+	require.ErrorIs(t, err, fenceErr)
+	require.Equal(t, 3, checks)
 }
 
 func Test_syncVirtualPort_noSubstringMatch(t *testing.T) {
