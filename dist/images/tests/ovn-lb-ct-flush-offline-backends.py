@@ -6,14 +6,19 @@ with options:ct_flush_offline=true in the Southbound Load_Balancer
 options:offline_backends, in the same transaction as the logical flows that
 leave them out.  ovn-controller then flushes the conntrack entries of the
 (VIP, backend) pairs that newly appear in that list, and flushes them again
-2 seconds after the switch acknowledged the new flows, once the datapath
-flow cache has been revalidated; the delay restarts after a reconnect to
-the switch, also when the second flush was sent but not acknowledged.
-Queued flushes are cancelled if the backend comes back online
-(or the load balancer loses the option) before they are sent.  A due delayed
-flush is sent only after ovn-controller has processed the current Southbound
-state, so a recovery that was already received cancels it, even if
-ovn-controller was paused past the deadline.
+on a bounded backoff schedule, because packets can hit stale datapath flows
+until the datapath flow cache has been revalidated: 2, 4, 8, 16, 32, 64 and
+96 seconds after the switch acknowledged the new flows, each delay being
+counted from the acknowledgement of the previous flush.  After a reconnect
+to the switch, the schedule resumes at its current step once the
+reinstalled flows are acknowledged, also when the flush of that step was
+sent but not acknowledged.  Queued flushes are cancelled at any step if the
+backend comes back online (or the load balancer loses the option).  A due
+delayed flush is sent only after ovn-controller has processed the current
+Southbound state, so a recovery that was already received cancels it, even
+if ovn-controller was paused past the deadline.  A 5-tuple is flushed once
+per step, also when two load balancers list it in schedules that are due
+together.
 One simulated chassis runs ovs-vswitchd with the dummy datapath and
 ovn-controller; the flushes are observed through the ofctrl debug log, and
 packets injected into the dummy datapath check the conntrack entries.
@@ -22,6 +27,7 @@ packets injected into the dummy datapath check the conntrack entries.
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import struct
 import subprocess
@@ -45,15 +51,51 @@ def vipKey(ip, port):
 
 
 FLUSH = "Flushing CT for 5-tuple"
-FLUSH_AGAIN = "Flushing CT again for 5-tuple"
-# ovn-controller flushes again 2 seconds after the switch acknowledged the
-# flows sent with the first flush.
-FLUSH_AGAIN_DELAY = 2.0
+FLUSH_AGAIN = "Flushing CT again"
+# ovn-controller flushes again after each of these delays, the first one
+# counted from the acknowledgement of the flows sent with the first flush,
+# the next ones from the acknowledgement of the previous delayed flush.
+FLUSH_AGAIN_DELAYS = (2.0, 2.0, 4.0, 8.0, 16.0, 32.0, 32.0)
+FLUSH_AGAIN_DELAY = FLUSH_AGAIN_DELAYS[0]
+# Margin for the late side of the schedule.
+SCHEDULE_SLACK = 3.0
+
+
+def flushAgainMessage(step):
+    return f"{FLUSH_AGAIN} (step {step}/{len(FLUSH_AGAIN_DELAYS)}) for 5-tuple"
+
+
+# Any delayed flush: step, number of steps and 5-tuple.
+FLUSH_AGAIN_PATTERN = re.compile(rf"{FLUSH_AGAIN} \(step (\d+)/(\d+)\) for 5-tuple: (.*)$")
+
+
+# The first delayed flush, which the Checker tracks.
+FIRST_AGAIN = flushAgainMessage(1)
+
+
+def parseAgain(message):
+    """Return the step and the 5-tuple of the delayed flush log message
+    'message'.  Fails on a message that does not parse, or whose step is
+    not one of the schedule."""
+    steps = len(FLUSH_AGAIN_DELAYS)
+    match = FLUSH_AGAIN_PATTERN.search(message)
+    if not match:
+        raise AssertionError(f"Unexpected delayed CT flush log line: {message}")
+    index, total = int(match.group(1)), int(match.group(2))
+    if total != steps or not 1 <= index <= steps:
+        raise AssertionError(f"Delayed CT flush outside of the {steps} steps of the "
+                             f"schedule: {message}")
+    return index, match.group(3)
 
 
 def flushLine(vip, backend):
     return (f"{FLUSH}: vip={vip}:{VIP_PORT}, "
             f"backend={backend}:{BACKEND_PORT}, protocol={UDP}")
+
+
+def againLine(line, step=1):
+    """Return the log line of the delayed flush 'step' of the flush 'line'."""
+    return line.replace(FLUSH, flushAgainMessage(step))
 
 
 # offline_backends of the "flush" load balancer while only b1 is offline.
@@ -144,10 +186,24 @@ class Env:
                          "-vPATTERN:console:%D{%Y-%m-%dT%H:%M:%S.###Z}|%r|%05N|%c%T|%p|%m")
         self.controllerLogs.append((name, log))
 
+    def checkAgainFlushes(self):
+        """Check the step of every delayed CT flush logged by any
+        ovn-controller, also before a restart, and return their number."""
+        count = 0
+        for _, log in self.controllerLogs:
+            for line in log.read_text().splitlines():
+                if FLUSH_AGAIN in line:
+                    parseAgain(line.split("|")[-1])
+                    count += 1
+        return count
+
     def flushes(self, message=FLUSH, timestamps=False):
         """Return the CT flush log lines of the running ovn-controller,
         optionally as (time, line) pairs.  The time is the monotonic time
-        of ovn-controller, in seconds since it started."""
+        of ovn-controller, in seconds since it started.  Fails if any
+        delayed CT flush that any ovn-controller logged has a step that is
+        not one of the schedule, whatever 'message'."""
+        self.checkAgainFlushes()
         _, log = self.controllerLogs[-1]
         lines = [line.split("|") for line in log.read_text().splitlines() if message in line]
         if timestamps:
@@ -221,8 +277,12 @@ def createTopology(env):
     waitFor("client port up", clientUp)
 
 
-def addLb(env, lb, vips, backends, ctFlushOffline):
+def addLb(env, lb, vips, backends, ctFlushOffline, ports=None):
+    """Add a load balancer whose health checks map the IP addresses of
+    'backends' to their logical ports, or to the ports of 'ports'
+    ({backend: port}) if set."""
     nb = env.nb
+    ports = ports or {}
     for vip in vips:
         family = 1 if ":" in vip else 0
         members = ",".join(vipKey(BACKENDS[b][family], BACKEND_PORT) for b in backends)
@@ -230,12 +290,15 @@ def addLb(env, lb, vips, backends, ctFlushOffline):
         for backend in backends:
             ip = BACKENDS[backend][family]
             key, source = (f'"[{ip}]"', "[fd10::254]") if family else (ip, "10.0.0.254")
-            nb("set", "Load_Balancer", lb, f'ip_port_mappings:{key}="{backend}:{source}"')
+            port = ports.get(backend, backend)
+            nb("set", "Load_Balancer", lb, f'ip_port_mappings:{key}="{port}:{source}"')
         nb("--", "--id=@hc", "create", "Load_Balancer_Health_Check",
            f'vip="{vipKey(vip, VIP_PORT)}"', "--", "add", "Load_Balancer", lb, "health_check", "@hc")
     if ctFlushOffline:
         nb("set", "Load_Balancer", lb, "options:ct_flush_offline=true")
-    nb("ls-lb-add", "sw", lb)
+    # Wait until northd published the load balancer to the Southbound
+    # database, which the checks then query.
+    nb("--wait=sb", "ls-lb-add", "sw", lb)
 
 
 def waitFor(description, condition, timeout=10):
@@ -250,31 +313,45 @@ def waitFor(description, condition, timeout=10):
 
 
 def sbOptions(env, lb):
+    """Return the options of the Southbound load balancer 'lb', or None if
+    northd did not publish it (yet)."""
     output = env.sb("--format=json", "--columns=options", "find", "Load_Balancer", f"name={lb}")
     rows = json.loads(output)["data"]
-    assert len(rows) == 1, output
-    return dict(rows[0][0][1])
+    if len(rows) > 1:
+        raise AssertionError(f"{len(rows)} Southbound load balancers {lb}: {output}")
+    return dict(rows[0][0][1]) if rows else None
+
+
+def offlineMatches(env, offline):
+    """Return True if the Southbound offline_backends option of each load
+    balancer matches 'offline' ({lb: value}), else what differs."""
+    for lb, wanted in offline.items():
+        options = sbOptions(env, lb)
+        if options is None:
+            return f"{lb}: not in the Southbound database"
+        value = options.get("offline_backends")
+        if value != wanted:
+            return f"{lb}: offline_backends={value!r}, expected {wanted!r}"
+    return True
 
 
 def setStatus(env, status):
-    """Set the Service_Monitor status of backends ({name: status}) in one transaction."""
+    """Set the Service_Monitor status of backend ports ({name: status}) in one
+    transaction."""
     args = []
     for backend, value in status.items():
-        for ip in BACKENDS[backend]:
-            uuids = env.sb("--bare", "--columns=_uuid", "find", "Service_Monitor",
-                           f'ip="{ip}"').split()
-            if not uuids:
-                raise AssertionError(f"No Service_Monitor for {ip}")
-            for uuid in uuids:
-                args += ["--", "set", "Service_Monitor", uuid, "status=" + value]
+        uuids = env.sb("--bare", "--columns=_uuid", "find", "Service_Monitor",
+                       f"logical_port={backend}").split()
+        if not uuids:
+            raise AssertionError(f"No Service_Monitor for {backend}")
+        for uuid in uuids:
+            args += ["--", "set", "Service_Monitor", uuid, "status=" + value]
     env.sb(*args[1:])
 
 
 def waitOnline(env):
     """Wait until northd cleared offline_backends of the load balancers that listed b1."""
-    waitFor("b1 back online", lambda: all(
-        sbOptions(env, lb).get("offline_backends") is None for lb in ("flush", "late"))
-        or "northd did not clear offline_backends")
+    waitFor("b1 back online", lambda: offlineMatches(env, {"flush": None, "late": None}))
 
 
 def dbTransactions(path):
@@ -292,17 +369,10 @@ class Checker:
     def expect(self, description, offline, flushes, again=True):
         """Wait until SB offline_backends of each LB match 'offline' and check
         that exactly 'flushes' CT flushes happened since the last check, each
-        flushed again unless 'again' is false."""
+        flushed again at the first step of the schedule unless 'again' is
+        false.  The later steps are checked separately, as they take long."""
         env = self.env
-
-        def options():
-            for lb, wanted in offline.items():
-                value = sbOptions(env, lb).get("offline_backends")
-                if value != wanted:
-                    return f"{lb}: offline_backends={value!r}, expected {wanted!r}"
-            return True
-
-        waitFor(description, options)
+        waitFor(description, lambda: offlineMatches(env, offline))
         env.nb("--wait=hv", "sync")
         # A second sync makes sure that a late flush would have been logged.
         env.nb("--wait=hv", "sync")
@@ -313,16 +383,16 @@ class Checker:
             raise AssertionError(f"{description}: unexpected CT flushes:\n"
                                  + "\n".join(["got:", *new, "expected:", *flushes]))
         self.expectAgain(description, flushes if again else [])
-        suffix = ", each flushed again" if flushes and again else ""
+        suffix = ", each flushed again (first step)" if flushes and again else ""
         print(f"PASS: {description}: {len(flushes)} CT flush(es){suffix}", flush=True)
 
     def expectAgain(self, description, flushes):
-        """Wait for the delayed second flush of exactly 'flushes'."""
+        """Wait for the first delayed flush of exactly 'flushes'."""
         env = self.env
-        wanted = sorted(line.replace(FLUSH, FLUSH_AGAIN) for line in flushes)
+        wanted = sorted(againLine(line) for line in flushes)
 
         def again():
-            new = sorted(env.flushes(FLUSH_AGAIN)[self.seenAgain:])
+            new = sorted(env.flushes(FIRST_AGAIN)[self.seenAgain:])
             return new == wanted or f"got {new}, expected {wanted}"
 
         if wanted:
@@ -339,9 +409,7 @@ class Checker:
         env = self.env
         env.controller("debug/pause")
         setStatus(env, status)
-        waitFor(description, lambda: all(
-            sbOptions(env, lb).get("offline_backends") == value
-            for lb, value in offline.items()) or "northd did not update offline_backends")
+        waitFor(description, lambda: offlineMatches(env, offline))
         env.controller("inc-engine/recompute")
         env.controller("debug/resume")
 
@@ -520,8 +588,8 @@ def waitFirstFlush(env, check):
 
 def checkWarmCache(env, check, base):
     """A packet that hits a stale datapath flow right after the first flush
-    recreates the conntrack entry to the offline backend.  The delayed
-    second flush removes it, and the next packet goes to a healthy backend.
+    recreates the conntrack entry to the offline backend.  The first delayed
+    flush removes it, and the next packet goes to a healthy backend.
 
     The stale datapath flows are kept by pausing the OVS revalidators until
     after the first flush, which makes the race deterministic."""
@@ -542,7 +610,7 @@ def checkWarmCache(env, check, base):
         # The stale datapath flow sends the next packet to b1 again.
         send(env, sport)
         waitBackend(env, sport, b1)
-        if env.flushes(FLUSH_AGAIN)[check.seenAgain:]:
+        if env.flushes(FIRST_AGAIN)[check.seenAgain:]:
             raise AssertionError("The delayed CT flush happened before the revalidators "
                                  "were resumed; the environment is too slow for this check")
     finally:
@@ -554,8 +622,8 @@ def checkWarmCache(env, check, base):
     waitBackend(env, sport, None)
     send(env, sport)
     waitBackend(env, sport, b2)
-    again = [when for when, line in env.flushes(FLUSH_AGAIN, timestamps=True)
-             if flushLine(VIP, b1).replace(FLUSH, FLUSH_AGAIN) in line][-1]
+    again = [when for when, line in env.flushes(FIRST_AGAIN, timestamps=True)
+             if againLine(flushLine(VIP, b1)) in line][-1]
     # The switch acknowledged the flows after the first flush was logged.
     if again - firstFlush < FLUSH_AGAIN_DELAY:
         raise AssertionError(f"CT flushed again after {again - firstFlush:.3f}s, "
@@ -565,12 +633,13 @@ def checkWarmCache(env, check, base):
 
 
 def checkFastRecovery(env, check, base):
-    """A backend that comes back online before the delayed flush keeps the
-    connections established after its recovery.
+    """A backend that comes back online before the first delayed flush keeps
+    the connections established after its recovery: the whole schedule is
+    cancelled.
 
     The client port of the connection is chosen while the backend is still
     online, so that nothing has to be searched between the recovery and the
-    time the delayed flush would have been due; the same 5-tuple is load
+    time the first delayed flush would have been due; the same 5-tuple is load
     balanced to the same backend again after the recovery."""
     b1 = BACKENDS["b1"][0]
     setStatus(env, {"b1": "online"})
@@ -584,14 +653,14 @@ def checkFastRecovery(env, check, base):
     setStatus(env, {"b1": "online"})
     waitOnline(env)
     env.nb("--wait=hv", "sync")
-    # ovn-controller processed the recovery, which cancels the delayed flush
-    # unless it was already sent.
-    if env.flushes(FLUSH_AGAIN)[check.seenAgain:]:
+    # ovn-controller processed the recovery, which cancels the delayed flushes
+    # unless the first one was already sent.
+    if env.flushes(FIRST_AGAIN)[check.seenAgain:]:
         raise AssertionError("b1 recovered after the delayed CT flush was sent; "
                              "the environment is too slow for this check")
     send(env, sport)
     waitBackend(env, sport, b1)
-    # Wait well past the time the delayed flush was due.
+    # Wait well past the time the first delayed flush was due.
     time.sleep(max(0, flushed + FLUSH_AGAIN_DELAY + 1.5 - time.monotonic()))
     check.expect("b1 online -> offline -> online within the CT flush delay", base,
                  B1_FLUSHES, again=False)
@@ -603,9 +672,10 @@ def checkFastRecovery(env, check, base):
 
 def checkPausedRecovery(env, check, base):
     """The backend comes back online while ovn-controller is paused, before
-    the delayed flush is due, and ovn-controller resumes after it was due.
-    The engine processes the recovery before the delayed flush is sent, so
-    the flush is cancelled and the conntrack entry to the backend is kept.
+    the first delayed flush is due, and ovn-controller resumes after it was
+    due.  The engine processes the recovery before the delayed flush is
+    sent, so the schedule is cancelled and the conntrack entry to the
+    backend is kept.
 
     The entry is created through a stale datapath flow, by pausing the OVS
     revalidators, because the installed flows leave the offline backend
@@ -621,12 +691,12 @@ def checkPausedRecovery(env, check, base):
         setStatus(env, {"b1": "offline"})
         waitFirstFlush(env, check)
         # Once the hypervisor caught up, the switch acknowledged the flows
-        # and the delayed flush is due at the latest 'FLUSH_AGAIN_DELAY'
-        # seconds later.
+        # and the first delayed flush is due at the latest
+        # 'FLUSH_AGAIN_DELAY' seconds later.
         env.nb("--wait=hv", "sync")
         acked = time.monotonic()
         env.controller("debug/pause")
-        if env.flushes(FLUSH_AGAIN)[check.seenAgain:]:
+        if env.flushes(FIRST_AGAIN)[check.seenAgain:]:
             raise AssertionError("CT flushed again before ovn-controller was paused; "
                                  "the environment is too slow for this check")
         waitBackend(env, sport, None)
@@ -650,9 +720,9 @@ def checkPausedRecovery(env, check, base):
 
 
 def checkDelayFromAck(env, check, base, reconnect):
-    """The delay of the second flush starts when the switch acknowledges the
-    flows sent with the first flush, or, after a reconnection, when the
-    reinstalled flows are acknowledged."""
+    """The delay of the first delayed flush starts when the switch
+    acknowledges the flows sent with the first flush, or, after a
+    reconnection, when the reinstalled flows are acknowledged."""
     case = "reconnect" if reconnect else "backpressure"
     if reconnect:
         setStatus(env, {"b1": "online"})
@@ -665,7 +735,7 @@ def checkDelayFromAck(env, check, base, reconnect):
         setStatus(env, {"b1": "offline"})
         waitFirstFlush(env, check)
         time.sleep(blocked)
-        if env.flushes(FLUSH_AGAIN)[check.seenAgain:]:
+        if env.flushes(FIRST_AGAIN)[check.seenAgain:]:
             raise AssertionError(f"{case}: CT flushed again before the switch "
                                  "acknowledged the flows")
     finally:
@@ -678,7 +748,7 @@ def checkDelayFromAck(env, check, base, reconnect):
     # The switch came back at least 'blocked' seconds after the first flush
     # was logged, both times being taken from the ovn-controller log.
     first = min(when for when, _ in env.flushes(timestamps=True)[-len(B1_FLUSHES):])
-    again = min(when for when, _ in env.flushes(FLUSH_AGAIN, timestamps=True)[-len(B1_FLUSHES):])
+    again = min(when for when, _ in env.flushes(FIRST_AGAIN, timestamps=True)[-len(B1_FLUSHES):])
     if again - first < blocked + FLUSH_AGAIN_DELAY:
         raise AssertionError(f"{case}: CT flushed again {again - first:.3f}s after the first "
                              f"flush, expected at least {blocked + FLUSH_AGAIN_DELAY}s")
@@ -693,44 +763,272 @@ def restartVswitchd(env):
     env.startVswitchd()
 
 
+def againMark(env):
+    """Return the number of delayed CT flushes logged so far."""
+    return len(env.flushes(FLUSH_AGAIN))
+
+
+def againFlushes(env, mark, flushes, step=None):
+    """Return the (time, step, line) of the delayed flushes of the 5-tuples
+    of 'flushes' logged after the first 'mark' delayed flushes, only of
+    'step' if set.  The step and the 5-tuple are parsed from each logged
+    delayed flush; fails on any delayed flush whose step is not one of the
+    schedule."""
+    tuples = {line.split(": ", 1)[1] for line in flushes}
+    result = []
+    for when, line in env.flushes(FLUSH_AGAIN, timestamps=True)[mark:]:
+        index, flushed = parseAgain(line)
+        if flushed not in tuples:
+            continue
+        if step in (None, index):
+            result.append((when, index, line))
+    return result
+
+
+def waitAgain(env, mark, step, description, timeout):
+    """Wait until the delayed flush 'step' of b1 was logged after 'mark'."""
+    def condition():
+        count = len(againFlushes(env, mark, B1_FLUSHES, step))
+        return count >= len(B1_FLUSHES) or f"{count} of {len(B1_FLUSHES)} CT flushes"
+    waitFor(f"{description}: delayed CT flushes of step {step}", condition, timeout=timeout)
+
+
 def checkDisconnectAfterAck(env, check, base):
     """The connection to the switch drops after the switch acknowledged the
-    flows sent with the first flush, and after the delayed flush was sent,
-    but before the switch acknowledged it.  The delayed flush is sent again
-    once the reconnected switch acknowledged the flows installed again."""
+    first delayed flush, and after the second one was sent, but before the
+    switch acknowledged it.  Once the reconnected switch acknowledged the
+    flows installed again, the schedule resumes at the second step: its
+    flush is sent again after its delay, then the third step follows, the
+    schedule neither restarts nor skips a step."""
     case = "disconnect after ack"
+    count = len(B1_FLUSHES)
     setStatus(env, {"b1": "online"})
     check.expect(f"b1 offline -> online before {case}", base, [])
 
+    mark = againMark(env)
     setStatus(env, {"b1": "offline"})
-    waitFirstFlush(env, check)
-    # Once the hypervisor caught up, the switch acknowledged the flows.
+    check.expect(f"b1 online -> offline with {case}", b1Offline(base), B1_FLUSHES)
+    # Once the hypervisor caught up, the switch acknowledged the first
+    # delayed flush, which was logged before.
     env.nb("--wait=hv", "sync")
     vswitchd = env.processes["ovs-vswitchd"]
     vswitchd.send_signal(signal.SIGSTOP)
     try:
-        if env.flushes(FLUSH_AGAIN)[check.seenAgain:]:
-            raise AssertionError(f"{case}: CT flushed again before the switch was stopped; "
-                                 "the environment is too slow for this check")
-        # The stopped switch never acknowledges the delayed flush.
-        waitFor(f"{case}: delayed CT flushes to the stopped switch",
-                lambda: len(env.flushes(FLUSH_AGAIN)[check.seenAgain:]) >= len(B1_FLUSHES)
-                or "not sent yet", timeout=FLUSH_AGAIN_DELAY + 8)
-        # Before the restart, which makes ovn-controller send them again.
-        lost = env.flushes(FLUSH_AGAIN, timestamps=True)[check.seenAgain:]
+        if againFlushes(env, mark, B1_FLUSHES, 2):
+            raise AssertionError(f"{case}: CT flushed again (step 2) before the switch was "
+                                 "stopped; the environment is too slow for this check")
+        # The stopped switch never acknowledges the second delayed flush.
+        waitAgain(env, mark, 2, f"{case}: stopped switch", FLUSH_AGAIN_DELAYS[1] + 8)
+        lost = againFlushes(env, mark, B1_FLUSHES, 2)
     finally:
         restartVswitchd(env)
-    check.seenAgain += len(lost)
 
-    check.expect(f"b1 online -> offline with {case}", b1Offline(base), B1_FLUSHES)
+    waitAgain(env, mark, 3, case, FLUSH_AGAIN_DELAYS[1] + FLUSH_AGAIN_DELAYS[2] + 20)
+    flushes = againFlushes(env, mark, B1_FLUSHES)
+    steps = [step for _, step, _ in flushes]
+    if steps != [1] * count + [2] * (2 * count) + [3] * count:
+        raise AssertionError(f"{case}: unexpected delayed CT flush steps {steps}, expected "
+                             "step 1, step 2 lost, step 2 again, step 3")
+    lostAt = max(when for when, _, _ in lost)
+    resent = [when for when, _, _ in flushes[2 * count:3 * count]]
+    third = min(when for when, _, _ in flushes[3 * count:])
     # The switch was restarted after the lost flushes were logged.
-    sent = max(when for when, _ in lost)
-    again = min(when for when, _ in env.flushes(FLUSH_AGAIN, timestamps=True)[-len(B1_FLUSHES):])
-    if again - sent < FLUSH_AGAIN_DELAY:
-        raise AssertionError(f"{case}: CT flushed again {again - sent:.3f}s after the lost "
-                             f"flush, expected at least {FLUSH_AGAIN_DELAY}s")
-    print(f"PASS: {case}: CT flushed again {again - sent:.3f}s after the lost flush",
-          flush=True)
+    if min(resent) - lostAt < FLUSH_AGAIN_DELAYS[1]:
+        raise AssertionError(f"{case}: step 2 sent again {min(resent) - lostAt:.3f}s after the "
+                             f"lost flush, expected at least {FLUSH_AGAIN_DELAYS[1]}s")
+    if third - max(resent) < FLUSH_AGAIN_DELAYS[2]:
+        raise AssertionError(f"{case}: step 3 sent {third - max(resent):.3f}s after step 2, "
+                             f"expected at least {FLUSH_AGAIN_DELAYS[2]}s")
+    print(f"PASS: {case}: step 2 sent again {min(resent) - lostAt:.3f}s after the lost "
+          f"flush, step 3 {third - max(resent):.3f}s later", flush=True)
+
+
+def checkCancelMidSchedule(env, check, base):
+    """The backend comes back online after the third delayed flush: the
+    remaining steps of the schedule are cancelled."""
+    case = "cancel after step 3"
+    setStatus(env, {"b1": "online"})
+    check.expect(f"b1 offline -> online before {case}", base, [])
+
+    mark = againMark(env)
+    setStatus(env, {"b1": "offline"})
+    check.expect(f"b1 online -> offline before {case}", b1Offline(base), B1_FLUSHES)
+    waitAgain(env, mark, 3, case, FLUSH_AGAIN_DELAYS[1] + FLUSH_AGAIN_DELAYS[2] + 8)
+    third = time.monotonic()
+    setStatus(env, {"b1": "online"})
+    check.expect(f"b1 offline -> online with {case}", base, [])
+    if againFlushes(env, mark, B1_FLUSHES, 4):
+        raise AssertionError(f"{case}: CT flushed again (step 4) before the recovery was "
+                             "processed; the environment is too slow for this check")
+    # Wait well past the time the fourth delayed flush was due.
+    time.sleep(max(0, third + FLUSH_AGAIN_DELAYS[3] + SCHEDULE_SLACK - time.monotonic()))
+    later = [line for _, step, line in againFlushes(env, mark, B1_FLUSHES) if step > 3]
+    if later:
+        raise AssertionError(f"{case}: CT flushed again after the schedule was cancelled:\n"
+                             + "\n".join(later))
+    print(f"PASS: {case}: no delayed CT flush after the recovery", flush=True)
+
+
+def checkSharedTuple(env, check, base):
+    """Two load balancers list the same 5-tuple (same VIP and port, backend
+    and protocol) offline in separate flow updates, so ovn-controller keeps
+    two schedules for it.  The switch is stopped before the first of these
+    flow updates and restarted after both immediate flushes were logged, so
+    that both schedules wait for the same reinstalled flows, whatever the
+    speed of the environment, after which they are due together: the
+    5-tuple is flushed once per step.
+
+    The health checks of the backend map it to a different logical port in
+    each load balancer, so that each one has its own Service_Monitor."""
+    case = "shared 5-tuple"
+    vip, b1 = "172.16.0.70", BACKENDS["b1"][0]
+    line = flushLine(vip, b1)
+    offline = f"{vip}:{VIP_PORT}={b1}:{BACKEND_PORT}"
+    lbs = {"shareda": "b1a", "sharedb": "b1b"}
+    for port in lbs.values():
+        env.nb("--wait=sb", "lsp-add", "sw", port)
+        env.sb("lsp-bind", port, "hv2", "--", "set", "Port_Binding", port, "up=true")
+    for lb, port in lbs.items():
+        addLb(env, lb, (vip,), ("b1",), True, ports={"b1": port})
+    check.expect(f"{case}: new LBs", dict(base, shareda=offline, sharedb=offline), [])
+    setStatus(env, {"b1a": "online", "b1b": "online"})
+    check.expect(f"{case}: initial offline -> online", dict(base, shareda=None, sharedb=None), [])
+
+    mark = againMark(env)
+    seen = len(env.flushes())
+    # The stopped switch acknowledges neither flow update, so that neither
+    # schedule can start, however slow the environment is.
+    vswitchd = env.processes["ovs-vswitchd"]
+    vswitchd.send_signal(signal.SIGSTOP)
+    try:
+        setStatus(env, {"b1a": "offline"})
+        waitFor(f"{case}: first CT flush", lambda: env.flushes()[seen:] == [line]
+                or f"got {env.flushes()[seen:]}")
+        setStatus(env, {"b1b": "offline"})
+        waitFor(f"{case}: second CT flush", lambda: env.flushes()[seen:] == [line, line]
+                or f"got {env.flushes()[seen:]}")
+        if againFlushes(env, mark, [line]):
+            raise AssertionError(f"{case}: CT flushed again before the switch acknowledged "
+                                 "the flows")
+    finally:
+        # Both schedules wait for the same reinstalled flows.
+        restartVswitchd(env)
+
+    steps = 3
+    timeout = sum(FLUSH_AGAIN_DELAYS[:steps]) + steps * SCHEDULE_SLACK + 8
+    waitFor(f"{case}: delayed CT flushes of step {steps}",
+            lambda: bool(againFlushes(env, mark, [line], steps)), timeout=timeout)
+    # A duplicate flush would have been logged in the same main loop
+    # iteration.
+    env.nb("--wait=hv", "sync")
+    got = [step for _, step, _ in againFlushes(env, mark, [line])]
+    if got != list(range(1, steps + 1)):
+        raise AssertionError(f"{case}: delayed CT flush steps {got}, expected each of "
+                             f"1..{steps} once")
+    check.seen = len(env.flushes())
+    check.seenAgain = len(env.flushes(FIRST_AGAIN))
+
+    setStatus(env, {"b1a": "online", "b1b": "online"})
+    check.expect(f"{case}: offline -> online", dict(base, shareda=None, sharedb=None), [],
+                 again=False)
+    for lb in lbs:
+        env.nb("lb-del", lb)
+    print(f"PASS: {case}: flushed once at each of steps 1..{steps} of two schedules due "
+          "together", flush=True)
+
+
+def checkSchedule(env, check, base):
+    """The revalidators stay paused past the first delayed flush, so the stale
+    datapath flow recreates the conntrack entry to the offline backend after
+    the immediate flush, and again after the first delayed flush removed it.
+    Once the revalidators are resumed and have revalidated the datapath flows,
+    the second delayed flush removes it, and the next packet goes to a healthy
+    backend.  The flushes then follow the whole schedule, and stop after its
+    last step.
+    """
+    case = "schedule"
+    b1, b2 = BACKENDS["b1"][0], BACKENDS["b2"][0]
+    count = len(B1_FLUSHES)
+    sport = findPort(env, range(43000, 43100), b1)
+    for _ in range(3):
+        send(env, sport)
+    waitBackend(env, sport, b1)
+
+    mark = againMark(env)
+    env.vswitchd("revalidator/pause")
+    try:
+        setStatus(env, {"b1": "offline"})
+        waitFirstFlush(env, check)
+        firstFlush = env.flushes(timestamps=True)[-1][0]
+        waitBackend(env, sport, None)
+        # The stale datapath flow sends the next packet to b1 again, before
+        # the first delayed flush was even logged.
+        send(env, sport)
+        waitBackend(env, sport, b1)
+        if againFlushes(env, mark, B1_FLUSHES, 1):
+            raise AssertionError(f"{case}: CT flushed again (step 1) before the conntrack "
+                                 "entry was recreated; the environment is too slow for this "
+                                 "check")
+        # Nothing else recreates the entry: once it is gone, the switch has
+        # processed the first delayed flush.
+        waitAgain(env, mark, 1, case, FLUSH_AGAIN_DELAYS[0] + 8)
+        waitBackend(env, sport, None)
+        # The stale datapath flow sends the packet sent after the first
+        # delayed flush to b1 again.
+        send(env, sport)
+        waitBackend(env, sport, b1)
+        if againFlushes(env, mark, B1_FLUSHES, 2):
+            raise AssertionError(f"{case}: CT flushed again (step 2) before the revalidators "
+                                 "were resumed; the environment is too slow for this check")
+    finally:
+        env.vswitchd("revalidator/resume")
+    print(f"PASS: {case}: stale datapath flow recreated the conntrack entry to {b1} "
+          "after the first delayed CT flush", flush=True)
+
+    # Each wait returns once a whole revalidation round ran after it was
+    # called, the second one once a round that started after the resume
+    # completed: the stale datapath flow no longer sends packets to b1.
+    env.vswitchd("revalidator/wait")
+    env.vswitchd("revalidator/wait")
+    check.expect(f"{case} b1 online -> offline", b1Offline(base), B1_FLUSHES)
+    waitAgain(env, mark, 2, case, FLUSH_AGAIN_DELAYS[1] + 8)
+    waitBackend(env, sport, None)
+    send(env, sport)
+    waitBackend(env, sport, b2)
+    print(f"PASS: {case}: flow moved to {b2} after the second delayed CT flush", flush=True)
+
+    waitAgain(env, mark, len(FLUSH_AGAIN_DELAYS), case,
+              sum(FLUSH_AGAIN_DELAYS[1:]) + len(FLUSH_AGAIN_DELAYS) * SCHEDULE_SLACK)
+    last = time.monotonic()
+    previous = firstFlush
+    for index, delay in enumerate(FLUSH_AGAIN_DELAYS):
+        step = index + 1
+        flushes = againFlushes(env, mark, B1_FLUSHES, step)
+        lines = sorted(line for _, _, line in flushes)
+        wanted = sorted(againLine(line, step) for line in B1_FLUSHES)
+        if lines != wanted:
+            raise AssertionError(f"{case}: unexpected delayed CT flushes of step {step}:\n"
+                                 + "\n".join(["got:", *lines, "expected:", *wanted]))
+        sent = min(when for when, _, _ in flushes)
+        if not delay <= sent - previous <= delay + SCHEDULE_SLACK:
+            raise AssertionError(f"{case}: step {step} sent {sent - previous:.3f}s after the "
+                                 f"previous flush, expected {delay}s")
+        previous = max(when for when, _, _ in flushes)
+    # Wait well past the time an eighth delayed flush would be due.  Any
+    # delayed flush of these 5-tuples after the last step fails, whatever
+    # step it claims.
+    time.sleep(max(0, last + FLUSH_AGAIN_DELAYS[-1] + SCHEDULE_SLACK - time.monotonic()))
+    flushes = againFlushes(env, mark, B1_FLUSHES)
+    after = [line for when, step, line in flushes
+             if when > previous or (when == previous and step != len(FLUSH_AGAIN_DELAYS))]
+    if after:
+        raise AssertionError(f"{case}: CT flushed again after the last step:\n"
+                             + "\n".join(after))
+    if len(flushes) != count * len(FLUSH_AGAIN_DELAYS):
+        raise AssertionError(f"{case}: {len(flushes)} delayed CT flushes, expected "
+                             f"{count * len(FLUSH_AGAIN_DELAYS)}")
+    print(f"PASS: {case}: {len(FLUSH_AGAIN_DELAYS)} delayed CT flushes, the last one "
+          f"{previous - firstFlush:.3f}s after the first flush, then none", flush=True)
 
 
 def main():
@@ -747,6 +1045,12 @@ def main():
             checkDelayFromAck(env, check, base, reconnect=False)
             checkDelayFromAck(env, check, base, reconnect=True)
             checkDisconnectAfterAck(env, check, base)
+            checkCancelMidSchedule(env, check, base)
+            checkSharedTuple(env, check, base)
+            checkSchedule(env, check, base)
+            count = env.checkAgainFlushes()
+            print(f"PASS: all {count} delayed CT flushes of all ovn-controller runs at a step "
+                  f"of the {len(FLUSH_AGAIN_DELAYS)}-step schedule", flush=True)
         except Exception as error:
             if isinstance(error, subprocess.CalledProcessError):
                 print(error.output, flush=True)
