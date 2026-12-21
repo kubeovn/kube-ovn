@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 
+	"github.com/containernetworking/cni/libcni"
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
 	"k8s.io/klog/v2"
@@ -117,42 +119,28 @@ func (conf *multusNetConf) delegateOffset(namespace string) int {
 }
 
 func readMultusConfig(confDir string) (*multusNetConf, bool, error) {
-	entries, err := os.ReadDir(confDir)
+	// Follow the CNI runtime convention: select the first applicable config
+	// in lexical order and ignore later backup or legacy files.
+	files, err := libcni.ConfFiles(confDir, []string{".conf", ".conflist"})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, err
+		return nil, false, fmt.Errorf("list CNI config files in %s: %w", confDir, err)
 	}
-
-	var found *multusNetConf
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".conf") && !strings.HasSuffix(name, ".conflist") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(confDir, name))
+	sort.Strings(files)
+	for _, file := range files {
+		data, err := os.ReadFile(file)
 		if err != nil {
-			if strings.Contains(strings.ToLower(name), "multus") {
-				return nil, false, err
-			}
-			// Other CNI configs (for example Kube-OVN's own 0600 conflist)
-			// may be unreadable to the unprivileged daemon.
-			continue
+			return nil, false, fmt.Errorf("read CNI config %s: %w", file, err)
 		}
 		conf := multusNetConf{SystemNamespaces: []string{"kube-system"}}
-		if err := json.Unmarshal(data, &conf); err != nil || !isMultusNetConf(name, &conf) {
+		if err := json.Unmarshal(data, &conf); err != nil {
+			return nil, false, fmt.Errorf("parse CNI config %s: %w", file, err)
+		}
+		if !isMultusNetConf(filepath.Base(file), &conf) {
 			continue
 		}
-		if found != nil {
-			return nil, false, fmt.Errorf("multiple Multus CNI configurations found in %s", confDir)
-		}
-		found = &conf
+		return &conf, true, nil
 	}
-	return found, found != nil, nil
+	return nil, false, nil
 }
 
 // MultusDelegateOffset returns the number of delegates Multus processes before

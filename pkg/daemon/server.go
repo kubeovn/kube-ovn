@@ -57,6 +57,10 @@ func createHandler(csh *cniServerHandler) http.Handler {
 			Reads(request.CniRequest{}),
 	)
 	ws.Route(
+		ws.GET("/host-cni-conf-dir").
+			To(csh.handleHostCNIConfDir),
+	)
+	ws.Route(
 		ws.POST("/del").
 			To(csh.handleDel).
 			Reads(request.CniRequest{}),

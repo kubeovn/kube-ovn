@@ -1,9 +1,13 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/kubeovn/kube-ovn/pkg/request"
 )
 
 func writeTestFile(t *testing.T, path, content string) {
@@ -92,5 +96,46 @@ func TestResolveHostCNIConfDirErrors(t *testing.T) {
 	}
 	if _, err := resolveHostCNIConfDir(filepath.Join(root, "missing"), mountInfo); err == nil {
 		t.Fatal("resolveHostCNIConfDir() succeeded for a missing directory")
+	}
+}
+
+func TestSetMultusDelegateOffset(t *testing.T) {
+	var req request.CniRequest
+	setMultusDelegateOffset(&req, "ns", "pod", "net1", func(string) (int, error) { return 2, nil })
+	if req.MultusDelegateOffset == nil || *req.MultusDelegateOffset != 2 {
+		t.Fatalf("MultusDelegateOffset = %v, want 2", req.MultusDelegateOffset)
+	}
+	if req.MultusDelegateOffsetError != "" {
+		t.Fatalf("unexpected offset error %q", req.MultusDelegateOffsetError)
+	}
+
+	var badReq request.CniRequest
+	setMultusDelegateOffset(&badReq, "ns", "pod", "net1", func(string) (int, error) {
+		return 0, errors.New("no Multus CNI configuration found in /etc/cni/net.d")
+	})
+	if badReq.MultusDelegateOffset != nil {
+		t.Fatalf("MultusDelegateOffset = %v, want nil", *badReq.MultusDelegateOffset)
+	}
+	if !strings.Contains(badReq.MultusDelegateOffsetError, "no Multus CNI configuration found") {
+		t.Fatalf("MultusDelegateOffsetError = %q", badReq.MultusDelegateOffsetError)
+	}
+}
+
+func TestResolveMultusDelegateOffsetCustomHostDirWithoutDefaultConfig(t *testing.T) {
+	// Multus configuration only exists in the custom directory; /etc/cni/net.d is never consulted.
+	root := t.TempDir()
+	const customHostDir = "/custom/cni/net.d"
+	hostMount := filepath.Join(root, "host", "custom", "cni", "net.d")
+	writeTestFile(t, filepath.Join(hostMount, "10-multus.conf"), `{"type":"multus-shim","defaultNetworks":["extra"]}`)
+	writeTestFile(t, filepath.Join(hostMount, "20-multus-old.conf"), `{`)
+	mountInfo := filepath.Join(root, "mountinfo")
+	writeTestFile(t, mountInfo, "2195 1959 253:0 "+customHostDir+" "+hostMount+" rw,relatime - xfs /dev/x rw\n")
+
+	got, err := resolveMultusDelegateOffsetFromPaths("default", customHostDir, mountInfo)
+	if err != nil {
+		t.Fatalf("resolveMultusDelegateOffsetFromPaths() error: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("resolveMultusDelegateOffsetFromPaths() = %d, want 2", got)
 	}
 }

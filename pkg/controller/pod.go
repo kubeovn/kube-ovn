@@ -2435,10 +2435,9 @@ type kubeovnNet struct {
 	InterfaceName      string
 }
 
-func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
+func parsePodAttachmentNetworks(pod *v1.Pod) ([]*nadv1.NetworkSelectionElement, error) {
 	var multusNets []*nadv1.NetworkSelectionElement
-	defaultAttachNetworks := pod.Annotations[util.DefaultNetworkAnnotation]
-	if defaultAttachNetworks != "" {
+	if defaultAttachNetworks := pod.Annotations[util.DefaultNetworkAnnotation]; defaultAttachNetworks != "" {
 		attachments, err := nadutils.ParseNetworkAnnotation(defaultAttachNetworks, pod.Namespace)
 		if err != nil {
 			klog.Errorf("failed to parse default attach net for pod '%s', %v", pod.Name, err)
@@ -2447,8 +2446,7 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		multusNets = attachments
 	}
 
-	attachNetworks := pod.Annotations[nadv1.NetworkAttachmentAnnot]
-	if attachNetworks != "" {
+	if attachNetworks := pod.Annotations[nadv1.NetworkAttachmentAnnot]; attachNetworks != "" {
 		attachments, err := nadutils.ParseNetworkAnnotation(attachNetworks, pod.Namespace)
 		if err != nil {
 			klog.Errorf("failed to parse attach net for pod '%s', %v", pod.Name, err)
@@ -2456,12 +2454,19 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		}
 		multusNets = append(multusNets, attachments...)
 	}
+	return multusNets, nil
+}
+
+func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
+	multusNets, err := parsePodAttachmentNetworks(pod)
+	if err != nil {
+		return nil, err
+	}
 	// only pods with attachment networks need the full subnet list; skip the
 	// listing for the common case (no attachment network) to avoid allocating
 	// the whole subnet set on every pod reconcile
 	var subnets []*kubeovnv1.Subnet
 	if len(multusNets) != 0 {
-		var err error
 		subnets, err = c.subnetsLister.List(labels.Everything())
 		if err != nil {
 			klog.Errorf("failed to list subnets: %v", err)
@@ -2471,7 +2476,6 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 
 	// ignore to return all existing subnets to clean its ip crd
 	ignoreSubnetNotExist := !pod.DeletionTimestamp.IsZero()
-
 	nadCounts := make(map[util.NADReference]int)
 	for _, attach := range multusNets {
 		nadCounts[util.NADReference{Namespace: attach.Namespace, Name: attach.Name}]++
@@ -2480,200 +2484,15 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 	result := make([]*kubeovnNet, 0, len(multusNets))
 	var ovnAttachments []*nadv1.NetworkSelectionElement
 	for _, attach := range multusNets {
-		nadRef := util.NADReference{Namespace: attach.Namespace, Name: attach.Name}
-		network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
+		net, isOVN, err := c.resolvePodAttachmentNet(pod, attach, nadCounts, subnets, ignoreSubnetNotExist)
 		if err != nil {
-			klog.Errorf("failed to get net-attach-def %s, %v", attach.Name, err)
-			if k8serrors.IsNotFound(err) && ignoreSubnetNotExist {
-				// NAD deleted before pod, find subnet for cleanup
-				providerName := fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
-				// k8s.v1.cni.cncf.io/networks: '[{"name": "vm-overlay", "namespace": "default", "interface": "net1"}, {"name": "vm-overlay", "namespace": "default", "interface": "net2"}]'
-				// will make providerName to be "vm-overlay.default.ovn.net1" and "vm-overlay.default.ovn.net2", but the subnet annotation is "vm-overlay.default.ovn"
-				if nadCounts[nadRef] > 1 && attach.InterfaceRequest != "" {
-					providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
-				}
-
-				// IPAM-only attachments (e.g. ipvlan/macvlan with ipam.type kube-ovn) bind to a
-				// subnet whose provider is "<nad>.<namespace>" without the ".ovn" suffix, and the
-				// add path never appends the interface name to it. Match this form as well so the
-				// IP is released here instead of leaking (the periodic gc does not reclaim it).
-				ipamProviderName := fmt.Sprintf("%s.%s", attach.Name, attach.Namespace)
-
-				// if interface name is provided this means providerName will contain interface name
-				// say vm-overlay.default.ovn.net1 which will not match the `provider` definition in the config object
-				// for each interface then we need annotation
-				// vm-overlay.default.ovn.net1.kubernetes.io/logical_switch = "subnetName" to allow it to identify correct switch to be associated with this interface
-				// interfaceName is included in the name
-				subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
-				if subnetName == "" {
-					for _, subnet := range subnets {
-						if subnet.Spec.Provider == providerName || subnet.Spec.Provider == ipamProviderName {
-							subnetName = subnet.Name
-							// use the subnet's real provider so the released IP CR name
-							// (pod.namespace.provider) matches what was allocated
-							providerName = subnet.Spec.Provider
-							break
-						}
-					}
-				}
-
-				if subnetName == "" {
-					klog.Errorf("deleting pod %s/%s net-attach-def %s not found and cannot determine subnet, gc will clean its ip cr", pod.Namespace, pod.Name, attach.Name)
-					continue
-				}
-
-				subnet, err := c.subnetsLister.Get(subnetName)
-				if err != nil {
-					klog.Errorf("failed to get subnet %s, %v", subnetName, err)
-					if k8serrors.IsNotFound(err) {
-						klog.Errorf("deleting pod %s/%s attach subnet %s already not exist, gc will clean its ip cr", pod.Namespace, pod.Name, subnetName)
-						continue
-					}
-					return nil, err
-				}
-
-				klog.Infof("pod %s/%s net-attach-def %s not found, using subnet %s for cleanup", pod.Namespace, pod.Name, attach.Name, subnetName)
-				result = append(result, &kubeovnNet{
-					Type:          providerTypeIPAM,
-					ProviderName:  providerName,
-					Subnet:        subnet,
-					IsDefault:     util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach),
-					NadName:       attach.Name,
-					NadNamespace:  attach.Namespace,
-					InterfaceName: attach.InterfaceRequest,
-				})
-				continue
-			}
 			return nil, err
 		}
-
-		if network.Spec.Config == "" {
-			continue
-		}
-
-		netCfg, err := loadNetConf([]byte(network.Spec.Config))
-		if err != nil {
-			klog.Errorf("failed to load config of net-attach-def %s, %v", attach.Name, err)
-			return nil, err
-		}
-
-		// allocate kubeovn network
-		var providerName string
-		if util.IsOvnNetwork(netCfg) {
+		if isOVN {
 			ovnAttachments = append(ovnAttachments, attach)
-			allowLiveMigration := false
-			isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
-
-			// same logic as above we adding ifName in providerName
-
-			// vm-overlay.default.ovn
-			providerName = fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
-			if nadCounts[nadRef] > 1 && attach.InterfaceRequest != "" {
-				// due to interface name in request this becomes
-				// vm-overlay.default.ovn.net1
-				providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
-			}
-			if pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] != "" {
-				allowLiveMigration = true
-			}
-
-			// as a result when default subnetName i not provided then it will not match subnet spec.. as a result we find nothing and subnet is set to empty
-			// key is vm-overlay.default.ovn.net1.kubernetes.io/logical_switch: vm-overlay
-			subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
-
-			// helper function to try and identify correct subnet when interface name is provided in request, this is for the case when multiple attach with same NAD but different interface name and the providerName contains interface name but subnet spec does not contain it
-			subnetMatches := func(subnet *kubeovnv1.Subnet, providerName, ifName string) bool {
-				var subnetProviderName string
-				// if providerName contains ifName, then we trim it from the providerName to match with subnet spec
-				subnetProviderName, _ = strings.CutSuffix(providerName, "."+ifName)
-				klog.Infof("subnet %s, subnet provider %s, providername %s, trimmed subnetprovider %s, ifName %s", subnet.Name, subnet.Spec.Provider, providerName, subnetProviderName, ifName)
-
-				if subnet.Spec.Provider == subnetProviderName {
-					klog.Infof("matched to subnet %s", subnet.Name)
-					return true
-				}
-
-				return false
-			}
-			if subnetName == "" {
-				// when ifName is provided in request, the `provider` in subnet spec will not match
-				// since it does not contain substring for interface name and wrong subnet will be selected
-				for _, subnet := range subnets {
-					if subnetMatches(subnet, providerName, attach.InterfaceRequest) {
-						subnetName = subnet.Name
-						break
-					}
-				}
-			}
-			klog.V(5).Infof("found subnet %s for provider %s", subnetName, providerName)
-			var subnet *kubeovnv1.Subnet
-			if subnetName == "" {
-				err = fmt.Errorf("provider %s is not bound to any subnet", providerName)
-				if ignoreSubnetNotExist {
-					klog.Errorf("deleting pod %s/%s attach %s %v, gc will clean its ip cr", pod.Namespace, pod.Name, attach.Name, err)
-					continue
-				}
-				klog.Error(err)
-				return nil, err
-			}
-			subnet, err = c.subnetsLister.Get(subnetName)
-			if err != nil {
-				klog.Errorf("failed to get subnet %s, %v", subnetName, err)
-				if k8serrors.IsNotFound(err) {
-					if ignoreSubnetNotExist {
-						klog.Errorf("deleting pod %s/%s attach subnet %s already not exist, gc will clean its ip cr", pod.Namespace, pod.Name, subnetName)
-						// just continue to next attach subnet
-						// ip name is unique, so it is ok if the other subnet release it
-						continue
-					}
-				}
-				return nil, err
-			}
-
-			// we send no macrequest or ip request so these should be empty in the response here
-			ret := &kubeovnNet{
-				Type:               providerTypeOriginal,
-				ProviderName:       providerName,
-				Subnet:             subnet,
-				IsDefault:          isDefault,
-				AllowLiveMigration: allowLiveMigration,
-				MacRequest:         attach.MacRequest,
-				IPRequest:          strings.Join(attach.IPRequest, ","),
-				NadName:            attach.Name,
-				NadNamespace:       attach.Namespace,
-				InterfaceName:      attach.InterfaceRequest,
-			}
-			result = append(result, ret)
-		} else {
-			if !isKubeOVNIPAMNetwork(netCfg) {
-				continue
-			}
-			providerName = fmt.Sprintf("%s.%s", attach.Name, attach.Namespace)
-			foundSubnet := false
-			for _, subnet := range subnets {
-				if subnet.Spec.Provider == providerName {
-					result = append(result, &kubeovnNet{
-						Type:          providerTypeIPAM,
-						ProviderName:  providerName,
-						Subnet:        subnet,
-						MacRequest:    attach.MacRequest,
-						IPRequest:     strings.Join(attach.IPRequest, ","),
-						NadName:       attach.Name,
-						NadNamespace:  attach.Namespace,
-						InterfaceName: attach.InterfaceRequest,
-					})
-					foundSubnet = true
-					break
-				}
-			}
-			if !foundSubnet {
-				err = fmt.Errorf("provider %s is not bound to any subnet", providerName)
-				if ignoreSubnetNotExist {
-					klog.Errorf("deleting pod %s/%s IPAM network %s %v, gc will clean its ip cr", pod.Namespace, pod.Name, providerName, err)
-					continue
-				}
-				return nil, err
-			}
+		}
+		if net != nil {
+			result = append(result, net)
 		}
 	}
 	if pod.DeletionTimestamp.IsZero() {
@@ -2683,6 +2502,190 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*kubeovnNet, error) {
 		}
 	}
 	return result, nil
+}
+
+func (c *Controller) resolvePodAttachmentNet(pod *v1.Pod, attach *nadv1.NetworkSelectionElement, nadCounts map[util.NADReference]int, subnets []*kubeovnv1.Subnet, ignoreSubnetNotExist bool) (*kubeovnNet, bool, error) {
+	network, err := c.netAttachLister.NetworkAttachmentDefinitions(attach.Namespace).Get(attach.Name)
+	if err != nil {
+		klog.Errorf("failed to get net-attach-def %s, %v", attach.Name, err)
+		if k8serrors.IsNotFound(err) && ignoreSubnetNotExist {
+			net, err := c.attachmentNetForMissingNAD(pod, attach, nadCounts, subnets)
+			return net, false, err
+		}
+		return nil, false, err
+	}
+
+	if network.Spec.Config == "" {
+		return nil, false, nil
+	}
+
+	netCfg, err := loadNetConf([]byte(network.Spec.Config))
+	if err != nil {
+		klog.Errorf("failed to load config of net-attach-def %s, %v", attach.Name, err)
+		return nil, false, err
+	}
+
+	if util.IsOvnNetwork(netCfg) {
+		net, err := c.attachmentNetForOVN(pod, attach, nadCounts, subnets, ignoreSubnetNotExist)
+		return net, true, err
+	}
+	if !isKubeOVNIPAMNetwork(netCfg) {
+		return nil, false, nil
+	}
+	net, err := c.attachmentNetForIPAM(pod, attach, subnets, ignoreSubnetNotExist)
+	return net, false, err
+}
+
+func (c *Controller) attachmentNetForMissingNAD(pod *v1.Pod, attach *nadv1.NetworkSelectionElement, nadCounts map[util.NADReference]int, subnets []*kubeovnv1.Subnet) (*kubeovnNet, error) {
+	nadRef := util.NADReference{Namespace: attach.Namespace, Name: attach.Name}
+	// NAD deleted before pod, find subnet for cleanup
+	providerName := fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
+	// k8s.v1.cni.cncf.io/networks: '[{"name": "vm-overlay", "namespace": "default", "interface": "net1"}, {"name": "vm-overlay", "namespace": "default", "interface": "net2"}]'
+	// will make providerName to be "vm-overlay.default.ovn.net1" and "vm-overlay.default.ovn.net2", but the subnet annotation is "vm-overlay.default.ovn"
+	if nadCounts[nadRef] > 1 && attach.InterfaceRequest != "" {
+		providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
+	}
+
+	// IPAM-only attachments (e.g. ipvlan/macvlan with ipam.type kube-ovn) bind to a
+	// subnet whose provider is "<nad>.<namespace>" without the ".ovn" suffix, and the
+	// add path never appends the interface name to it. Match this form as well so the
+	// IP is released here instead of leaking (the periodic gc does not reclaim it).
+	ipamProviderName := fmt.Sprintf("%s.%s", attach.Name, attach.Namespace)
+
+	// if interface name is provided this means providerName will contain interface name
+	// say vm-overlay.default.ovn.net1 which will not match the `provider` definition in the config object
+	// for each interface then we need annotation
+	// vm-overlay.default.ovn.net1.kubernetes.io/logical_switch = "subnetName" to allow it to identify correct switch to be associated with this interface
+	// interfaceName is included in the name
+	subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
+	if subnetName == "" {
+		for _, subnet := range subnets {
+			if subnet.Spec.Provider == providerName || subnet.Spec.Provider == ipamProviderName {
+				subnetName = subnet.Name
+				// use the subnet's real provider so the released IP CR name
+				// (pod.namespace.provider) matches what was allocated
+				providerName = subnet.Spec.Provider
+				break
+			}
+		}
+	}
+
+	if subnetName == "" {
+		klog.Errorf("deleting pod %s/%s net-attach-def %s not found and cannot determine subnet, gc will clean its ip cr", pod.Namespace, pod.Name, attach.Name)
+		return nil, nil
+	}
+
+	subnet, err := c.subnetsLister.Get(subnetName)
+	if err != nil {
+		klog.Errorf("failed to get subnet %s, %v", subnetName, err)
+		if k8serrors.IsNotFound(err) {
+			klog.Errorf("deleting pod %s/%s attach subnet %s already not exist, gc will clean its ip cr", pod.Namespace, pod.Name, subnetName)
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	klog.Infof("pod %s/%s net-attach-def %s not found, using subnet %s for cleanup", pod.Namespace, pod.Name, attach.Name, subnetName)
+	return &kubeovnNet{
+		Type:          providerTypeIPAM,
+		ProviderName:  providerName,
+		Subnet:        subnet,
+		IsDefault:     util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach),
+		NadName:       attach.Name,
+		NadNamespace:  attach.Namespace,
+		InterfaceName: attach.InterfaceRequest,
+	}, nil
+}
+
+func findSubnetNameForOVNAttachment(subnets []*kubeovnv1.Subnet, providerName, ifName string) string {
+	// if providerName contains ifName, then we trim it from the providerName to match with subnet spec
+	subnetProviderName, _ := strings.CutSuffix(providerName, "."+ifName)
+	for _, subnet := range subnets {
+		klog.Infof("subnet %s, subnet provider %s, providername %s, trimmed subnetprovider %s, ifName %s", subnet.Name, subnet.Spec.Provider, providerName, subnetProviderName, ifName)
+		if subnet.Spec.Provider == subnetProviderName {
+			klog.Infof("matched to subnet %s", subnet.Name)
+			return subnet.Name
+		}
+	}
+	return ""
+}
+
+func (c *Controller) attachmentNetForOVN(pod *v1.Pod, attach *nadv1.NetworkSelectionElement, nadCounts map[util.NADReference]int, subnets []*kubeovnv1.Subnet, ignoreSubnetNotExist bool) (*kubeovnNet, error) {
+	nadRef := util.NADReference{Namespace: attach.Namespace, Name: attach.Name}
+	providerName := fmt.Sprintf("%s.%s.%s", attach.Name, attach.Namespace, util.OvnProvider)
+	if nadCounts[nadRef] > 1 && attach.InterfaceRequest != "" {
+		// due to interface name in request this becomes
+		// vm-overlay.default.ovn.net1
+		providerName = fmt.Sprintf("%s.%s", providerName, attach.InterfaceRequest)
+	}
+	allowLiveMigration := pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] != ""
+	isDefault := util.IsDefaultNet(pod.Annotations[util.DefaultNetworkAnnotation], attach)
+
+	// as a result when default subnetName i not provided then it will not match subnet spec.. as a result we find nothing and subnet is set to empty
+	// key is vm-overlay.default.ovn.net1.kubernetes.io/logical_switch: vm-overlay
+	subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
+	if subnetName == "" {
+		subnetName = findSubnetNameForOVNAttachment(subnets, providerName, attach.InterfaceRequest)
+	}
+	klog.V(5).Infof("found subnet %s for provider %s", subnetName, providerName)
+	if subnetName == "" {
+		err := fmt.Errorf("provider %s is not bound to any subnet", providerName)
+		if ignoreSubnetNotExist {
+			klog.Errorf("deleting pod %s/%s attach %s %v, gc will clean its ip cr", pod.Namespace, pod.Name, attach.Name, err)
+			return nil, nil
+		}
+		klog.Error(err)
+		return nil, err
+	}
+	subnet, err := c.subnetsLister.Get(subnetName)
+	if err != nil {
+		klog.Errorf("failed to get subnet %s, %v", subnetName, err)
+		if k8serrors.IsNotFound(err) && ignoreSubnetNotExist {
+			klog.Errorf("deleting pod %s/%s attach subnet %s already not exist, gc will clean its ip cr", pod.Namespace, pod.Name, subnetName)
+			// just continue to next attach subnet
+			// ip name is unique, so it is ok if the other subnet release it
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	// we send no macrequest or ip request so these should be empty in the response here
+	return &kubeovnNet{
+		Type:               providerTypeOriginal,
+		ProviderName:       providerName,
+		Subnet:             subnet,
+		IsDefault:          isDefault,
+		AllowLiveMigration: allowLiveMigration,
+		MacRequest:         attach.MacRequest,
+		IPRequest:          strings.Join(attach.IPRequest, ","),
+		NadName:            attach.Name,
+		NadNamespace:       attach.Namespace,
+		InterfaceName:      attach.InterfaceRequest,
+	}, nil
+}
+
+func (c *Controller) attachmentNetForIPAM(pod *v1.Pod, attach *nadv1.NetworkSelectionElement, subnets []*kubeovnv1.Subnet, ignoreSubnetNotExist bool) (*kubeovnNet, error) {
+	providerName := fmt.Sprintf("%s.%s", attach.Name, attach.Namespace)
+	for _, subnet := range subnets {
+		if subnet.Spec.Provider == providerName {
+			return &kubeovnNet{
+				Type:          providerTypeIPAM,
+				ProviderName:  providerName,
+				Subnet:        subnet,
+				MacRequest:    attach.MacRequest,
+				IPRequest:     strings.Join(attach.IPRequest, ","),
+				NadName:       attach.Name,
+				NadNamespace:  attach.Namespace,
+				InterfaceName: attach.InterfaceRequest,
+			}, nil
+		}
+	}
+	err := fmt.Errorf("provider %s is not bound to any subnet", providerName)
+	if ignoreSubnetNotExist {
+		klog.Errorf("deleting pod %s/%s IPAM network %s %v, gc will clean its ip cr", pod.Namespace, pod.Name, providerName, err)
+		return nil, nil
+	}
+	return nil, err
 }
 
 func isKubeOVNIPAMNetwork(netCfg *multustypes.DelegateNetConf) bool {

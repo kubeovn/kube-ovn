@@ -68,15 +68,17 @@ func cmdAdd(args *skel.CmdArgs) error {
 		VhostUserSocketConsumption: netConf.VhostUserSocketConsumption,
 		PrepareOnly:                true,
 	}
+	client := request.NewCniServerClient(netConf.ServerSocket)
 	if args.IfName != "eth0" {
-		if offset, offsetErr := resolveMultusDelegateOffset(podNamespace); offsetErr == nil {
-			cniReq.MultusDelegateOffset = &offset
-		} else {
-			fmt.Fprintf(os.Stderr, "kube-ovn: failed to resolve Multus delegate offset for pod %s/%s interface %s: %v\n", podNamespace, podName, args.IfName, offsetErr)
-		}
+		setMultusDelegateOffset(&cniReq, podNamespace, podName, args.IfName, func(namespace string) (int, error) {
+			hostConfDir, err := client.HostCNIConfDir()
+			if err != nil {
+				return 0, fmt.Errorf("get host CNI config directory from daemon: %w", err)
+			}
+			return resolveMultusDelegateOffset(namespace, hostConfDir)
+		})
 	}
 
-	client := request.NewCniServerClient(netConf.ServerSocket)
 	response, err := client.Add(cniReq)
 	if err != nil {
 		return types.NewError(types.ErrTryAgainLater, "RPC failed", err.Error())
@@ -144,6 +146,16 @@ func cmdDel(args *skel.CmdArgs) error {
 		return types.NewError(types.ErrTryAgainLater, "CNI commit failed", err.Error())
 	}
 	return nil
+}
+
+func setMultusDelegateOffset(cniReq *request.CniRequest, podNamespace, podName, ifName string, resolve func(string) (int, error)) {
+	offset, err := resolve(podNamespace)
+	if err == nil {
+		cniReq.MultusDelegateOffset = &offset
+		return
+	}
+	cniReq.MultusDelegateOffsetError = err.Error()
+	fmt.Fprintf(os.Stderr, "kube-ovn: failed to resolve Multus delegate offset for pod %s/%s interface %s: %v\n", podNamespace, podName, ifName, err)
 }
 
 func applyDefaultProvider(netConf *netconf.NetConf, args *skel.CmdArgs) {

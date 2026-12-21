@@ -436,3 +436,36 @@ func TestMultusDelegateOffsetReloadsConfig(t *testing.T) {
 		t.Fatalf("MultusDelegateOffset() = %d after reload, want 3", got)
 	}
 }
+
+func TestMultusDelegateOffsetUsesFirstMultusConfig(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile("00-kube-ovn.conflist", `{"name":"kube-ovn","cniVersion":"0.3.1","plugins":[{"type":"kube-ovn"}]}`)
+	writeTestFile("10-multus.conf", `{"type":"multus-shim","defaultNetworks":["extra"]}`)
+	// Files after the selected Multus config are ignored, including malformed backups.
+	writeTestFile("20-multus-old.conf", `{`)
+	writeTestFile("99-multus-backup.conf", `{"type":"multus-shim","defaultNetworks":["extra1","extra2"]}`)
+
+	got, err := MultusDelegateOffset(dir, "default")
+	if err != nil {
+		t.Fatalf("MultusDelegateOffset() error: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("MultusDelegateOffset() = %d, want 2", got)
+	}
+}
+
+func TestMultusDelegateOffsetReportsParseError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "00-multus.conf"), []byte(`{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MultusDelegateOffset(dir, "default"); err == nil || !strings.Contains(err.Error(), "parse CNI config") {
+		t.Fatalf("MultusDelegateOffset() error = %v, want parse error", err)
+	}
+}

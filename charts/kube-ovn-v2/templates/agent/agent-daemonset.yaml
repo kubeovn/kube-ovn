@@ -228,6 +228,7 @@ spec:
           - --enable-tunnel-notrack=true
           {{- end }}
           - --non-primary-cni-mode={{- .Values.cni.nonPrimaryCNI }}
+          - --host-cni-conf-dir={{ .Values.cni.configDirectory }}
           {{- if .Values.aclSampling.enabled }}
           - --enable-acl-sampling=true
           - --acl-sampling-set-id={{- .Values.aclSampling.setID }}

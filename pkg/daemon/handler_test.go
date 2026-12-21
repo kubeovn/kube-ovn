@@ -354,6 +354,61 @@ func TestPodIfNameSuffixDecisionMissingOffset(t *testing.T) {
 	require.Equal(t, ifNameSuffixUndetermined, decision)
 }
 
+func TestHandleAddReturnsClearErrorOnMultusOffsetFailure(t *testing.T) {
+	const provider = "attachnet.default.ovn"
+	pod := &v1.Pod{
+		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
+		Annotations: map[string]string{
+			nadv1.NetworkAttachmentAnnot: "default/attachnet",
+		},
+	}
+	recorder := &cniEventRecorder{}
+	handler := cniEventTestHandler(t, pod, nil, recorder)
+	response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+		CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+		Provider: provider, IfName: "net1", PrepareOnly: true,
+		MultusDelegateOffsetError: "read mount info /proc/self/mountinfo: permission denied",
+	})
+	require.Equal(t, http.StatusInternalServerError, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "failed to resolve Multus delegate offset")
+	require.Contains(t, response.Body.String(), "permission denied")
+	require.Contains(t, requireSingleCNIEvent(t, recorder).message, "stage=multus-delegate-offset")
+}
+
+func TestHandleAddExplicitInterfaceIgnoresMultusOffsetFailure(t *testing.T) {
+	const (
+		provider   = "attachnet.default.ovn"
+		ifName     = "net1"
+		baseIP     = "10.0.0.2"
+		cidr       = "10.0.0.0/24"
+		subnetName = "shared-subnet"
+	)
+	subnet := &kubeovnv1.Subnet{Name: subnetName, Spec: kubeovnv1.SubnetSpec{Provider: provider, CIDRBlock: cidr}}
+	pod := &v1.Pod{
+		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
+		Annotations: map[string]string{
+			nadv1.NetworkAttachmentAnnot:                                `[{"name":"attachnet","namespace":"default","interface":"net1"}]`,
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
+			fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     baseIP,
+			fmt.Sprintf(util.CidrAnnotationTemplate, provider):          cidr,
+			fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    "00:00:00:00:00:02",
+			fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider): subnetName,
+		},
+	}
+	handler := cniEventTestHandler(t, pod, subnet, &cniEventRecorder{})
+	handler.KubeOvnClient = kubeovnfake.NewSimpleClientset(&kubeovnv1.IP{
+		Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, provider),
+		Spec: kubeovnv1.IPSpec{NodeName: handler.Config.NodeName},
+	})
+	response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+		CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+		Provider: provider, IfName: ifName, PrepareOnly: true,
+		MultusDelegateOffsetError: "no Multus CNI configuration found in /etc/cni/net.d",
+	})
+	plan := requireCNIPlan(t, response)
+	require.Equal(t, baseIP, plan.IP)
+}
+
 type podIfNameSuffixDecisionCase struct {
 	name           string
 	annotations    map[string]string
@@ -1070,4 +1125,16 @@ func requireSingleCNIEvent(t *testing.T, recorder *cniEventRecorder) recordedCNI
 	t.Helper()
 	require.Len(t, recorder.events, 1)
 	return recorder.events[0]
+}
+
+func TestHostCNIConfDirEndpoint(t *testing.T) {
+	handler := cniEventTestHandler(t, nil, nil, &cniEventRecorder{})
+	handler.Config.HostCNIConfDir = "/custom/cni/net.d"
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/host-cni-conf-dir", nil)
+	response := httptest.NewRecorder()
+	createHandler(handler).ServeHTTP(response, req)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var got request.HostCNIConfDirResponse
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+	require.Equal(t, "/custom/cni/net.d", got.HostCNIConfDir)
 }

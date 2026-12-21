@@ -41,6 +41,7 @@ type Configuration struct {
 	CniConfDir          string
 	CniConfFile         string
 	CniConfName         string
+	HostCNIConfDir      string
 
 	// interface being used for tunnel
 	tunnelIface     string
@@ -115,6 +116,7 @@ func ParseFlags() *Configuration {
 		argCniConfDir            = pflag.String("cni-conf-dir", "/etc/cni/net.d", "Path of the CNI config directory.")
 		argCniConfFile           = pflag.String("cni-conf-file", "/kube-ovn/01-kube-ovn.conflist", "Path of the CNI config file.")
 		argsCniConfName          = pflag.String("cni-conf-name", "01-kube-ovn.conflist", "Specify the kube-ovn conflist name in /etc/cni/net.d/")
+		argHostCNIConfDir        = pflag.String("host-cni-conf-dir", "/etc/cni/net.d", "Path of the host CNI config directory used by the CNI plugin to locate Multus configuration.")
 		argIface                 = pflag.String("iface", "", "The interface used for inter-host pod communication; when empty, the interface that owns POD_IP or a node internal IP is used")
 		argHostTunnelSrc         = pflag.Bool("host-tunnel-src", false, "Enable /32 address selection for the tunnel source, excludes localhost addresses unless explicitly allowed.")
 		argDPDKTunnelIface       = pflag.String("dpdk-tunnel-iface", "br-phy", "Specifies the DPDK tunnel interface; the node tunnel interface annotation and DPDK mode take precedence")
@@ -198,6 +200,7 @@ func ParseFlags() *Configuration {
 		CniConfDir:                *argCniConfDir,
 		CniConfFile:               *argCniConfFile,
 		CniConfName:               *argsCniConfName,
+		HostCNIConfDir:            *argHostCNIConfDir,
 		Iface:                     *argIface,
 		HostTunnelSrc:             *argHostTunnelSrc,
 		DPDKTunnelIface:           *argDPDKTunnelIface,

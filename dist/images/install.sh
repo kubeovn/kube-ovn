@@ -10148,6 +10148,7 @@ ${IPSEC_CLEANUP_INIT}
           - --acl-sampling-set-id=$ACL_SAMPLING_SET_ID
           - --acl-sampling-local-group-id=$ACL_SAMPLING_LOCAL_GROUP_ID
           - --enable-tunnel-notrack=$ENABLE_TUNNEL_NOTRACK
+          - --host-cni-conf-dir=$CNI_CONF_DIR
         securityContext:
           runAsGroup: ${CNI_RUN_AS_USER}
           runAsUser: ${CNI_RUN_AS_USER}

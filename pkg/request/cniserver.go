@@ -27,6 +27,11 @@ type IPConfig struct {
 	Gateway  string `json:"gateway,omitempty"`
 }
 
+// HostCNIConfDirResponse is returned by the cniserver config endpoint.
+type HostCNIConfDirResponse struct {
+	HostCNIConfDir string `json:"host_cni_conf_dir"`
+}
+
 // CniRequest is the cniserver request format
 type CniRequest struct {
 	CniType      string `json:"cni_type"`
@@ -39,10 +44,13 @@ type CniRequest struct {
 	// MultusDelegateOffset is resolved by the host CNI plugin from the current
 	// Multus configuration and lets the unprivileged daemon match interface-less
 	// secondary interface names without reading host CNI config files.
-	MultusDelegateOffset *int      `json:"multus_delegate_offset,omitempty"`
-	Routes               []Route   `json:"routes"`
-	DNS                  types.DNS `json:"dns"`
-	VfDriver             string    `json:"vf_driver"`
+	MultusDelegateOffset *int `json:"multus_delegate_offset,omitempty"`
+	// MultusDelegateOffsetError carries a host-side offset resolution failure
+	// so the daemon can return it when the request cannot proceed without it.
+	MultusDelegateOffsetError string    `json:"multus_delegate_offset_error,omitempty"`
+	Routes                    []Route   `json:"routes"`
+	DNS                       types.DNS `json:"dns"`
+	VfDriver                  string    `json:"vf_driver"`
 	// PciAddrs in case of using sriov
 	DeviceID string `json:"deviceID"`
 	// dpdk
@@ -123,6 +131,23 @@ type CniResponse struct {
 	DNS        types.DNS  `json:"dns"`
 	Err        string     `json:"error"`
 	Plan       *CNIPlan   `json:"plan,omitempty"`
+}
+
+// HostCNIConfDir returns the host CNI configuration directory configured on
+// the daemon.
+func (csc CniServerClient) HostCNIConfDir() (string, error) {
+	response := HostCNIConfDirResponse{}
+	res, body, errs := csc.Get("http://dummy/api/v1/host-cni-conf-dir").EndStruct(&response)
+	if len(errs) != 0 {
+		return "", errs[0]
+	}
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("get host cni conf dir return %d %s", res.StatusCode, body)
+	}
+	if response.HostCNIConfDir == "" {
+		return "", fmt.Errorf("daemon returned an empty host cni conf dir")
+	}
+	return response.HostCNIConfDir, nil
 }
 
 // Add pod request

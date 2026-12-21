@@ -9,10 +9,7 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-const (
-	defaultHostCNIConfDir = "/etc/cni/net.d"
-	procMountInfo         = "/proc/self/mountinfo"
-)
+const procMountInfo = "/proc/self/mountinfo"
 
 type mountInfoEntry struct {
 	root       string
@@ -81,6 +78,6 @@ func resolveMultusDelegateOffsetFromPaths(podNamespace, hostDir, mountInfoPath s
 	return util.MultusDelegateOffset(confDir, podNamespace)
 }
 
-func resolveMultusDelegateOffset(podNamespace string) (int, error) {
-	return resolveMultusDelegateOffsetFromPaths(podNamespace, defaultHostCNIConfDir, procMountInfo)
+func resolveMultusDelegateOffset(podNamespace, hostDir string) (int, error) {
+	return resolveMultusDelegateOffsetFromPaths(podNamespace, hostDir, procMountInfo)
 }

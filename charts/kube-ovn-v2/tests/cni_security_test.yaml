@@ -54,3 +54,13 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --mac-learning-fallback=false
+
+  - it: passes the host CNI config directory to the daemon
+    template: agent/agent-daemonset.yaml
+    set:
+      cni.configDirectory: /custom/cni/net.d
+      cni.mountConfigDirectory: /mnt/cni-conf
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --host-cni-conf-dir=/custom/cni/net.d
