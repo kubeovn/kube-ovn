@@ -126,6 +126,24 @@ func (c *OVNNbClient) LogicalRouterExists(name string) (bool, error) {
 	return existsByGet(c.GetLogicalRouter, name)
 }
 
+// LogicalRouterGoneFromDatabase checks the NB database for the named router.
+// An unmonitored or disconnected cache cannot prove absence.
+func (c *OVNNbClient) LogicalRouterGoneFromDatabase(name string) (bool, error) {
+	if err := requireName(name, "the logical router name is required"); err != nil {
+		return false, err
+	}
+	results, err := c.TransactResults(context.Background(), ovsdb.Operation{
+		Op:      ovsdb.OperationSelect,
+		Table:   ovnnb.LogicalRouterTable,
+		Where:   []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: name}},
+		Columns: []string{"_uuid"},
+	})
+	if err != nil {
+		return false, logErr(fmt.Errorf("select logical router %s from the northbound database: %w", name, err))
+	}
+	return len(results[0].Rows) == 0, nil
+}
+
 // ListLogicalRouter list logical router
 func (c *OVNNbClient) ListLogicalRouter(needVendorFilter bool, filter func(lr *ovnnb.LogicalRouter) bool) ([]ovnnb.LogicalRouter, error) {
 	return logRet(c.logicalRouterTable().list(needVendorFilter, filter))

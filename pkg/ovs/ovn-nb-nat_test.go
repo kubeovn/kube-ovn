@@ -2,12 +2,14 @@ package ovs
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
 )
 
 func newNat(natType, externalIP, logicalIP string, options ...func(nat *ovnnb.NAT)) *ovnnb.NAT {
@@ -1221,4 +1223,34 @@ func (suite *OvnClientTestSuite) testGetNatValidations() {
 		require.ErrorContains(t, err, "nat type must be one of [ snat, dnat_and_snat ]")
 		require.Nil(t, nat)
 	})
+}
+
+func TestDeleteNatWithIncompleteNATMonitor(t *testing.T) {
+	dbModel, err := ovnnb.FullDatabaseModel()
+	require.NoError(t, err)
+	_, socket := newOVSDBServer(t, "nat-postcondition", dbModel, ovnnb.Schema())
+	addr := "unix:" + socket
+	writer, err := newOvnNbClient(t, addr, 5)
+	require.NoError(t, err)
+	t.Cleanup(writer.Close)
+	for _, name := range []string{"first", "second"} {
+		require.NoError(t, writer.CreateLogicalRouter(name))
+		require.NoError(t, writer.AddNat(name, ovnnb.NATTypeSNAT, "192.0.2.1", "10.0.0.0/24", "", "", nil))
+	}
+	// An unrelated NAT keeps first's nat column non-empty: the in-memory test server omits
+	// empty set columns, which ovsdb-server always returns.
+	require.NoError(t, writer.AddNat("first", ovnnb.NATTypeSNAT, "192.0.2.2", "10.1.0.0/24", "", "", nil))
+	backend, err := ovsclient.NewOvsDbClient(ovnnb.DatabaseName, addr, dbModel, []table.MonitorOption{table.WithTable(&ovnnb.LogicalRouter{})}, 5, 0)
+	require.NoError(t, err)
+	partial := &OVNNbClient{Database: table.NewDatabase(backend, 5*time.Second, table.RetryPolicy{}, table.WithDatabaseName("ovn-nb"))}
+	t.Cleanup(partial.Close)
+	exists, err := partial.NatExists("first", ovnnb.NATTypeSNAT, "192.0.2.1", "10.0.0.0/24")
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.ErrorContains(t, partial.DeleteNatForFinalization("first", ovnnb.NATTypeSNAT, "192.0.2.1", "10.0.0.0/24"), "still references")
+	require.NoError(t, writer.DeleteNatForFinalization("first", ovnnb.NATTypeSNAT, "192.0.2.1", "10.0.0.0/24"))
+	require.NoError(t, partial.DeleteNatForFinalization("first", ovnnb.NATTypeSNAT, "192.0.2.1", "10.0.0.0/24"))
+	exists, err = writer.NatExists("second", ovnnb.NATTypeSNAT, "192.0.2.1", "10.0.0.0/24")
+	require.NoError(t, err)
+	require.True(t, exists)
 }

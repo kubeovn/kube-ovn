@@ -489,6 +489,21 @@ func (mr *MockLogicalRouterMockRecorder) LogicalRouterExists(name any) *gomock.C
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalRouterExists", reflect.TypeOf((*MockLogicalRouter)(nil).LogicalRouterExists), name)
 }
 
+// LogicalRouterGoneFromDatabase mocks base method.
+func (m *MockLogicalRouter) LogicalRouterGoneFromDatabase(name string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LogicalRouterGoneFromDatabase", name)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LogicalRouterGoneFromDatabase indicates an expected call of LogicalRouterGoneFromDatabase.
+func (mr *MockLogicalRouterMockRecorder) LogicalRouterGoneFromDatabase(name any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalRouterGoneFromDatabase", reflect.TypeOf((*MockLogicalRouter)(nil).LogicalRouterGoneFromDatabase), name)
+}
+
 // LogicalRouterUpdateLoadBalancers mocks base method.
 func (m *MockLogicalRouter) LogicalRouterUpdateLoadBalancers(lrName string, op ovsdb.Mutator, lbNames ...string) error {
 	m.ctrl.T.Helper()
@@ -3497,6 +3512,20 @@ func (mr *MockNATMockRecorder) DeleteNat(lrName, natType, externalIP, logicalIP 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNat", reflect.TypeOf((*MockNAT)(nil).DeleteNat), lrName, natType, externalIP, logicalIP)
 }
 
+// DeleteNatForFinalization mocks base method.
+func (m *MockNAT) DeleteNatForFinalization(lrName, natType, externalIP, logicalIP string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteNatForFinalization", lrName, natType, externalIP, logicalIP)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteNatForFinalization indicates an expected call of DeleteNatForFinalization.
+func (mr *MockNATMockRecorder) DeleteNatForFinalization(lrName, natType, externalIP, logicalIP any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNatForFinalization", reflect.TypeOf((*MockNAT)(nil).DeleteNatForFinalization), lrName, natType, externalIP, logicalIP)
+}
+
 // DeleteNats mocks base method.
 func (m *MockNAT) DeleteNats(lrName, natType, logicalIP string) error {
 	m.ctrl.T.Helper()
@@ -4963,6 +4992,20 @@ func (mr *MockNbClientMockRecorder) DeleteNat(lrName, natType, externalIP, logic
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNat", reflect.TypeOf((*MockNbClient)(nil).DeleteNat), lrName, natType, externalIP, logicalIP)
 }
 
+// DeleteNatForFinalization mocks base method.
+func (m *MockNbClient) DeleteNatForFinalization(lrName, natType, externalIP, logicalIP string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteNatForFinalization", lrName, natType, externalIP, logicalIP)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteNatForFinalization indicates an expected call of DeleteNatForFinalization.
+func (mr *MockNbClientMockRecorder) DeleteNatForFinalization(lrName, natType, externalIP, logicalIP any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNatForFinalization", reflect.TypeOf((*MockNbClient)(nil).DeleteNatForFinalization), lrName, natType, externalIP, logicalIP)
+}
+
 // DeleteNats mocks base method.
 func (m *MockNbClient) DeleteNats(lrName, natType, logicalIP string) error {
 	m.ctrl.T.Helper()
@@ -5800,6 +5843,21 @@ func (m *MockNbClient) LogicalRouterExists(name string) (bool, error) {
 func (mr *MockNbClientMockRecorder) LogicalRouterExists(name any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalRouterExists", reflect.TypeOf((*MockNbClient)(nil).LogicalRouterExists), name)
+}
+
+// LogicalRouterGoneFromDatabase mocks base method.
+func (m *MockNbClient) LogicalRouterGoneFromDatabase(name string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LogicalRouterGoneFromDatabase", name)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LogicalRouterGoneFromDatabase indicates an expected call of LogicalRouterGoneFromDatabase.
+func (mr *MockNbClientMockRecorder) LogicalRouterGoneFromDatabase(name any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LogicalRouterGoneFromDatabase", reflect.TypeOf((*MockNbClient)(nil).LogicalRouterGoneFromDatabase), name)
 }
 
 // LogicalRouterPortExists mocks base method.

@@ -1,6 +1,7 @@
 package ovs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -206,6 +207,66 @@ func (c *OVNNbClient) DeleteNat(lrName, natType, externalIP, logicalIP string) e
 		return nil
 	}
 	return c.detachRouterUUIDs(lrName, []string{nat.UUID}, "lr-nat-del", "nat", c.LogicalRouterUpdateNatOp)
+}
+
+// DeleteNatForFinalization deletes the NAT and confirms in the NB database
+// that the router no longer references it, so the EIP is not released while
+// the NAT is still installed.
+func (c *OVNNbClient) DeleteNatForFinalization(lrName, natType, externalIP, logicalIP string) error {
+	if err := c.DeleteNat(lrName, natType, externalIP, logicalIP); err != nil {
+		return logErr(fmt.Errorf("delete %s NAT %s -> %s on logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
+	}
+	match := func(column, value string) ovsdb.Condition {
+		return ovsdb.NewCondition(column, ovsdb.ConditionEqual, value)
+	}
+	where := []ovsdb.Condition{match("type", natType), match("external_ip", externalIP)}
+	if logicalIP != "" {
+		where = append(where, match("logical_ip", logicalIP))
+	}
+	ops := []ovsdb.Operation{
+		{Op: ovsdb.OperationSelect, Table: ovnnb.LogicalRouterTable, Where: []ovsdb.Condition{match("name", lrName)}, Columns: []string{"nat"}},
+		{Op: ovsdb.OperationSelect, Table: ovnnb.NATTable, Where: where, Columns: []string{"_uuid"}},
+	}
+	results, err := c.TransactResults(context.Background(), ops...)
+	if err != nil {
+		return logErr(fmt.Errorf("verify %s NAT %s -> %s removal from logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
+	}
+	if len(results[0].Rows) > 1 {
+		return logErr(fmt.Errorf("unexpected NAT verification result for router %s", lrName))
+	}
+	if len(results[0].Rows) == 0 || len(results[1].Rows) == 0 {
+		return nil
+	}
+	candidates := make(map[string]bool, len(results[1].Rows))
+	for _, row := range results[1].Rows {
+		id, ok := row["_uuid"].(ovsdb.UUID)
+		if !ok {
+			return logErr(fmt.Errorf("unexpected NAT UUID in router %s verification", lrName))
+		}
+		candidates[id.GoUUID] = true
+	}
+
+	// OVSDB permits a singleton set of UUIDs to be encoded as a bare atom.
+	value := results[0].Rows[0]["nat"]
+	var refs []any
+	switch v := value.(type) {
+	case ovsdb.UUID:
+		refs = []any{v}
+	case ovsdb.OvsSet:
+		refs = v.GoSet
+	default:
+		return logErr(fmt.Errorf("unexpected NAT reference set on router %s", lrName))
+	}
+	for _, ref := range refs {
+		id, ok := ref.(ovsdb.UUID)
+		if !ok {
+			return logErr(fmt.Errorf("unexpected NAT reference on router %s", lrName))
+		}
+		if candidates[id.GoUUID] {
+			return logErr(fmt.Errorf("router %s still references the requested NAT", lrName))
+		}
+	}
+	return nil
 }
 
 func (c *OVNNbClient) GetNATByUUID(uuid string) (*ovnnb.NAT, error) {
