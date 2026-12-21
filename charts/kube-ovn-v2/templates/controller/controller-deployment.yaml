@@ -181,7 +181,7 @@ spec:
           - --node-local-dns-ip={{- .Values.networking.nodeLocalDnsIp }}
           - --skip-conntrack-dst-cidrs={{- .Values.networking.skipConntrackDstCidrs }}
           - --secure-serving={{- .Values.features.enableSecureServing }}
-          {{- if or .Values.networking.tlsMinVersion .Values.networking.tlsMaxVersion .Values.networking.tlsCipherSuites }}
+          {{- if or .Values.networking.tlsMinVersion .Values.networking.tlsMaxVersion .Values.networking.tlsCipherSuites .Values.networking.tlsCurvePreferences }}
           {{- include "kubeovn.componentTLSArgs" . | nindent 10 }}
           {{- end }}
           - --enable-ovn-ipsec={{- .Values.features.enableOvnIpsec }}
@@ -205,6 +205,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," .Values.networking.tlsCurvePreferences }}"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
               value: "{{ .Values.networking.kubeOvnTlsRotationInterval }}"
             - name: POD_NAME

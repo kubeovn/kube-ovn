@@ -1,0 +1,11 @@
+suite: Kube-OVN pinger TLS configuration (v2)
+templates:
+  - pinger/pinger-daemonset.yaml
+tests:
+  - it: renders OVN DB client TLS groups
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TLS_CURVE_PREFERENCES
+            value: X25519MLKEM768

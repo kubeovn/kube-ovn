@@ -5,6 +5,7 @@ set -euo pipefail
 
 HW_OFFLOAD=${HW_OFFLOAD:-false}
 ENABLE_SSL=${ENABLE_SSL:-false}
+. /kube-ovn/ovn-db-ssl-options.sh
 ENABLE_OVN_IPSEC=${ENABLE_OVN_IPSEC:-false}
 OVN_DB_IPS=${OVN_DB_IPS:-}
 OVN_SB_ADDR=${OVN_SB_ADDR:-}
@@ -241,7 +242,12 @@ ovs-vsctl set open . external-ids:hostname="${NODE_NAME}"
 if [[ "$ENABLE_SSL" == "false" ]]; then
   /usr/share/ovn/scripts/ovn-ctl --ovn-controller-wrapper="$DEBUG_WRAPPER" restart_controller
 else
-  /usr/share/ovn/scripts/ovn-ctl --ovn-controller-ssl-key=/var/run/tls/key --ovn-controller-ssl-cert=/var/run/tls/cert --ovn-controller-ssl-ca-cert=/var/run/tls/cacert --ovn-controller-wrapper="$DEBUG_WRAPPER" restart_controller
+  ovn_controller_ssl_groups=()
+  ssl_groups=$(ovn_db_ssl_groups) || exit 1
+  if [[ -n "$ssl_groups" ]]; then
+    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$ssl_groups")
+  fi
+  /usr/share/ovn/scripts/ovn-ctl --ovn-controller-ssl-key=/var/run/tls/key --ovn-controller-ssl-cert=/var/run/tls/cert --ovn-controller-ssl-ca-cert=/var/run/tls/cacert "${ovn_controller_ssl_groups[@]}" --ovn-controller-wrapper="$DEBUG_WRAPPER" restart_controller
   bash /kube-ovn/kube-ovn-tls-reload.sh ovs &
 fi
 

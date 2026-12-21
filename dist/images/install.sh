@@ -18,9 +18,10 @@ DEL_NON_HOST_NET_POD=${DEL_NON_HOST_NET_POD:-true}
 IPV6=${IPV6:-false}
 DUAL_STACK=${DUAL_STACK:-false}
 ENABLE_SSL=${ENABLE_SSL:-false}
-TLS_MIN_VERSION=${TLS_MIN_VERSION:-}
-TLS_MAX_VERSION=${TLS_MAX_VERSION:-}
+TLS_MIN_VERSION=${TLS_MIN_VERSION:-TLS13}
+TLS_MAX_VERSION=${TLS_MAX_VERSION:-TLS13}
 TLS_CIPHER_SUITES=${TLS_CIPHER_SUITES:-}
+TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-X25519MLKEM768}
 KUBE_OVN_TLS_ROTATION_INTERVAL=${KUBE_OVN_TLS_ROTATION_INTERVAL:-8760h}
 ENABLE_VLAN=${ENABLE_VLAN:-false}
 CHECK_GATEWAY=${CHECK_GATEWAY:-true}
@@ -109,7 +110,24 @@ function ovn_central_tls_env {
               value: "$TLS_MAX_VERSION"
             - name: TLS_CIPHER_SUITES
               value: "$TLS_CIPHER_SUITES"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
 EOF
+}
+
+function component_tls_args {
+  if [[ -n "$TLS_MIN_VERSION" ]]; then
+    printf '          - --tls-min-version=%s\n' "$TLS_MIN_VERSION"
+  fi
+  if [[ -n "$TLS_MAX_VERSION" ]]; then
+    printf '          - --tls-max-version=%s\n' "$TLS_MAX_VERSION"
+  fi
+  if [[ -n "$TLS_CIPHER_SUITES" ]]; then
+    printf '          - --tls-cipher-suites=%s\n' "$TLS_CIPHER_SUITES"
+  fi
+  if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
+    printf '          - --tls-curve-preferences=%s\n' "$TLS_CURVE_PREFERENCES"
+  fi
 }
 
 # Single-replica ovn-central mode: deploy a single Deployment-managed pod with
@@ -8441,18 +8459,17 @@ rules:
     resources:
       - endpoints
     verbs:
-      - create
-      - update
-      - get
-      - list
-      - watch
+      - delete
   - apiGroups:
       - discovery.k8s.io
     resources:
       - endpointslices
     verbs:
+      - create
+      - delete
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - metallb.io
@@ -9278,6 +9295,8 @@ spec:
               value: "$ENABLE_OVN_IPSEC"
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -9443,6 +9462,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -9999,6 +10020,7 @@ spec:
           - --cert-manager-ipsec-cert=$CERT_MANAGER_IPSEC_CERT
           - --cert-manager-issuer-name=$CERT_MANAGER_ISSUER_NAME
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --enable-anp=$ENABLE_ANP
           - --enable-dns-name-resolver=$ENABLE_DNS_NAME_RESOLVER
           - --ovsdb-con-timeout=$OVSDB_CON_TIMEOUT
@@ -10015,6 +10037,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
               value: "$KUBE_OVN_TLS_ROTATION_INTERVAL"
             - name: POD_SERVICE_ACCOUNT
@@ -10224,6 +10248,7 @@ ${IPSEC_CLEANUP_INIT}
           - --enable-nm-helper=$ENABLE_NM_HELPER
           - --enable-recompute=$ENABLE_RECOMPUTE
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --mac-learning-fallback=$MAC_LEARNING_FALLBACK
           - --set-geneve-tx-off=$SET_GENEVE_TX_OFF
           - --set-vxlan-tx-off=$SET_VXLAN_TX_OFF
@@ -10245,6 +10270,8 @@ ${CNI_SERVER_CAPABILITIES}
         env:
           - name: ENABLE_SSL
             value: "$ENABLE_SSL"
+          - name: TLS_CURVE_PREFERENCES
+            value: "$TLS_CURVE_PREFERENCES"
           - name: POD_IP
             valueFrom:
               fieldRef:
@@ -10466,6 +10493,7 @@ spec:
           command: ["/kube-ovn/start-ovn-monitor.sh"]
           args:
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --log_file=/var/log/kube-ovn/kube-ovn-monitor.log
           - --logtostderr=false
           - --alsologtostderr=true
@@ -10480,6 +10508,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -10691,6 +10721,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -10863,6 +10895,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:

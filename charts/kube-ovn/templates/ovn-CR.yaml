@@ -178,18 +178,17 @@ rules:
     resources:
       - endpoints
     verbs:
-      - create
-      - update
-      - get
-      - list
-      - watch
+      - delete
   - apiGroups:
       - discovery.k8s.io
     resources:
       - endpointslices
     verbs:
+      - create
+      - delete
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - metallb.io

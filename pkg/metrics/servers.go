@@ -88,7 +88,7 @@ func StartPprofServerIfNeeded(ctx context.Context, enablePprof, servePprofInMetr
 	}()
 }
 
-func StartMetricsOrHealthServer(ctx context.Context, enableMetrics bool, addrs []string, port int, config *rest.Config, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites []string) {
+func StartMetricsOrHealthServer(ctx context.Context, enableMetrics bool, addrs []string, port int, config *rest.Config, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) {
 	if enableMetrics {
 		InitKlogMetrics()
 		InitClientGoMetrics()
@@ -111,7 +111,7 @@ func StartMetricsOrHealthServer(ctx context.Context, enableMetrics bool, addrs [
 				util.LogFatalAndExit(err, "failed to listen on %s for metrics server", listenAddr)
 			}
 			go func() {
-				if err := ServeWithListener(ctx, config, listener, secureServing, withPprof, tlsMinVersion, tlsMaxVersion, tlsCipherSuites); err != nil {
+				if err := ServeWithListener(ctx, config, listener, secureServing, withPprof, tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences); err != nil {
 					util.LogFatalAndExit(err, "failed to run metrics server")
 				}
 			}()

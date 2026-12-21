@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	cel.dev/cel-go v0.33.5
-	github.com/brianvoe/gofakeit/v7 v7.19.0
+	github.com/brianvoe/gofakeit/v7 v7.19.1
 	github.com/cenkalti/backoff/v7 v7.0.3
 	github.com/cert-manager/cert-manager v1.22.0
 	github.com/cnf/structhash v0.0.0-20250313080605-df4c6cc74a9a
@@ -31,8 +31,8 @@ require (
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
 	github.com/moby/sys/mountinfo v0.8.0
-	github.com/onsi/ginkgo/v2 v2.38.0
-	github.com/onsi/gomega v1.46.0
+	github.com/onsi/ginkgo/v2 v2.39.1
+	github.com/onsi/gomega v1.47.1
 	github.com/osrg/gobgp/v4 v4.12.0
 	github.com/ovn-kubernetes/libovsdb v0.9.1
 	github.com/parnurzeal/gorequest v0.3.0
