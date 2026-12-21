@@ -3,112 +3,70 @@ From: Bogdan Christescu <bogdan.christescu@swisscom.com>
 Date: Thu, 17 Dec 2026 00:00:00 +0000
 Subject: [PATCH] ovn-controller: flush ct of offline lb backends
 
-When the health check of a load balancer backend reports it offline, new
-connections are no longer sent to it, but existing conntrack entries
-still DNAT to the dead backend.  UDP flows with a fixed source port keep
-being black-holed and established TCP connections hang until the client
-gives up.
+When a health check marks a load balancer backend offline, new
+connections avoid it, but existing conntrack entries still DNAT to it.
+UDP flows with a fixed source port stay black-holed, and established TCP
+connections hang until the client gives up.
 
 Add the "ct_flush_offline" load balancer option (default false).  For
-such load balancers northd publishes the offline health checked backends
-in the Southbound Load_Balancer "offline_backends" option, in the same
-transaction as the logical flows that leave them out.  When an update of
-the load balancer adds a backend to that list, flush the conntrack
-entries of the (VIP, backend, protocol) 5-tuples with the existing
-per-tuple flush, sent in the same ofctrl_put() as the new flows.  The
-next packet of the flow is then load balanced to a healthy backend and
-TCP peers get a reset.
+such load balancers, northd publishes the offline health-checked
+backends in the Southbound Load_Balancer "offline_backends" option, in
+the same transaction as the logical flows that leave them out.  When an
+update adds a backend to that list, ovn-controller flushes the conntrack
+entries of its (VIP, backend, protocol) 5-tuples in the same
+ofctrl_put() as the new flows.  Once the new flows are in effect, the
+next packet is load balanced to a healthy backend, if there is one, and
+a TCP peer typically gets a reset.
 
-Committing the new flows does not update the datapath flow cache at
-once.  Until the revalidators have processed the change, a packet of a
-busy flow can hit a stale datapath flow that still load balances to the
-offline backend and recreate the conntrack entry right after the flush.
-A revalidation round reads the revalidation sequence number when it
-starts, so a flow table change that lands during a round only reaches
-the datapath flows that this round already dumped in the next round: a
-stale datapath flow can survive for almost two rounds, and the first
-round after a flow table change is the expensive one that translates
-every datapath flow again.  OVS shrinks the datapath flow limit to keep
-a round below about 1.3 seconds, but that is a target, not a bound, and
-rounds get longer when ovs-vswitchd lacks CPU.  Neither OpenFlow nor the
-OVSDB tell when the datapath flows were revalidated, so no single delay
-can tell that the window is over.  A fixed tuple flow that hits a stale
-datapath flow after the last flush stays on the offline backend, e.g. a
-UDP client with session affinity, whose own new connections keep its
-datapath flow in use.
+Until the OVS revalidators process the new flows, a stale datapath flow
+can recreate an entry right after the flush.  That window can last
+almost two revalidation rounds, longer when ovs-vswitchd lacks CPU, and
+nothing signals its end.  The 5-tuples are therefore flushed again about
+2, 4, 8, 16, 32, 64 and 96 seconds after the switch acknowledged the
+flow update, each delay counted from the previous flush's barrier reply.
+The schedule is bounded because each flush makes ovs-vswitchd dump the
+whole conntrack table.
 
-Flush the same 5-tuples again on a bounded backoff schedule, about 2, 4,
-8, 16, 32, 64 and 96 seconds after the switch acknowledged the barrier
-of that flow update.  Each delay is counted from the barrier reply that
-acknowledges the previous flush, and each delayed flush is followed by a
-barrier too.  The second 2 second step covers the common two round
-window, and doubling the delays keeps the time a flow can stay on the
-offline backend below about twice the window, nominally, i.e. without
-the barrier round trips and scheduling delays.  The schedule is bounded
-because a flush matches no source, so ovs-vswitchd dumps the whole
-conntrack table, of all zones, in its main thread for each 5-tuple, on
-every chassis with the load balancer; once the window is over, the
-installed flows cannot recreate the entries anymore and further flushes
-are pure cost.  Very long windows are also unlikely: after a slow
-revalidation round, OVS shrinks the datapath flow limit.  Above that
-limit, it expires the datapath flows idle for 100 ms, and above twice
-the limit, it starts deleting datapath flows unconditionally, stale ones
-included, until the count drops again, as it checks the limit for each
-batch of dumped flows.  A packet that hits a stale datapath flow after
-the actual last flush, nominally 96 seconds after the flow update, keeps
-its flow on the offline backend until its conntrack entry expires.
+Details:
 
-If the OpenFlow connection drops before the switch acknowledged the
-flow update or a delayed flush, the schedule waits for the reinstalled
-flows to be acknowledged and resumes at the current step, with its
-delay.  A 5-tuple is flushed once per step, even when the backend is
-listed more than once.  The delayed flushes of all the schedules that
-are due together, e.g. after a reconnection, are sent with a single
-barrier, and a 5-tuple that is in more than one of these schedules,
-e.g. listed offline by two load balancers in different flow updates, is
-flushed once.  The schedules keep their own steps and delays otherwise.
-
-Before ofctrl_put() can install flows that use a backend again, cancel
-the queued flushes, immediate or at any step of the schedule, of the
-5-tuples that no local load balancer lists as offline anymore: the
-backend came back online, or the load balancer lost the option or was
-removed.  Otherwise, the flush would break the new connections to the
-recovered backend.  This check only runs after a load balancer with
-offline backends was updated or removed.  The delayed flushes that are
-due are only sent after this check and ofctrl_put(), in a main loop
-iteration where the engine processed the current input and was not
-canceled, so that a recovery that is already received cancels them.  If
-the engine was canceled, even by a node that runs after the flows were
-computed, they stay queued until the engine run that the cancellation
-forces right away.
-
-There is no flush when a backend leaves the list (back online), when the
-load balancer is first seen by the chassis (startup), or when either the
-old or the new version of the load balancer lacks the option.  A full
-engine recompute compares against the previous load balancers as well.
-Combining the option with "ct_flush" on the same load balancer is not
-supported: the backend removal handling of "ct_flush" can cancel a
-queued offline flush.  Kube-OVN never sets both options on a load
-balancer.
+- Reconnection: the schedule waits for the reinstalled flows to be
+  acknowledged and resumes at its current step, restarting its delay; a
+  step that was sent but not acknowledged is sent again.
+- Deduplication: a 5-tuple is flushed once per send, also when it is
+  listed twice or queued by schedules that are due together.
+- Cancellation: queued flushes of a 5-tuple are cancelled before flows
+  that use it are installed again, if no local load balancer lists it as
+  offline and one uses it online (recovery, option removed, or another
+  load balancer uses it).  A load balancer without the option counts all
+  its backends as online.
+- Removal: a 5-tuple that no local load balancer uses anymore (backend
+  removed from the VIP, load balancer deleted or no longer local) keeps
+  its schedule.  Without "ct_flush", removal does not flush it.
+- Engine: due flushes are only sent after an engine run that processed
+  the current input and was not canceled, once the cancellation rule
+  above was applied.
+- No flush when a backend goes back online, when the chassis first sees
+  the load balancer, or when either version lacks the option.
+- "ct_flush": offline flushes are queued apart from the removal flushes
+  of "ct_flush" load balancers, so these cannot cancel them.  A 5-tuple
+  queued for both is flushed once.  Both options on one load balancer is
+  not supported; Kube-OVN never sets both.
 
 Known limitation: like "ct_flush", the flush matches the protocol, the
-VIP and port, and the backend and port in all conntrack zones.  It can
-therefore also reset connections of another network on the same chassis
-that use an identical tuple, e.g. Kube-OVN custom VPCs with overlapping
-address ranges and the same VIP, port and backend, at each step of the
-schedule.  Zone-scoped flushes are not implemented.
+VIP and port, and the backend and port in all conntrack zones, so it can
+also reset connections of another network on the same chassis with an
+identical tuple, e.g. Kube-OVN VPCs with overlapping addresses.
 
 Signed-off-by: Bogdan Christescu <bogdan.christescu@swisscom.com>
 ---
  controller/lb.c             |  11 +-
  controller/lb.h             |   8 +
- controller/ofctrl.c         | 299 +++++++++++++++++++++++++++++++++++-
- controller/ofctrl.h         |   3 +
- controller/ovn-controller.c | 151 +++++++++++++++++-
- lib/lb.c                    |  26 +++-
- lib/lb.h                    |  12 +-
- 7 files changed, 494 insertions(+), 16 deletions(-)
-
+ controller/ofctrl.c         | 287 +++++++++++++++++++++++++++++++++++-
+ controller/ofctrl.h         |   6 +
+ controller/ovn-controller.c | 186 ++++++++++++++++++++++-
+ lib/lb.c                    |  22 ++-
+ lib/lb.h                    |   2 +
+ 7 files changed, 510 insertions(+), 12 deletions(-)
 
 diff --git a/controller/lb.c b/controller/lb.c
 index 3efc83e..cc0b73b 100644
@@ -173,7 +131,7 @@ index 1c2e976..319334a 100644
      struct lport_addresses hairpin_snat_ips; /* IP (v4 and/or v6) to be used
                                                * as source for hairpinned
 diff --git a/controller/ofctrl.c b/controller/ofctrl.c
-index c90b200..c96a25a 100644
+index c90b200..a6248ef 100644
 --- a/controller/ofctrl.c
 +++ b/controller/ofctrl.c
 @@ -14,6 +14,8 @@
@@ -185,63 +143,38 @@ index c90b200..c96a25a 100644
  #include "bitmap.h"
  #include "byte-order.h"
  #include "coverage.h"
-@@ -397,6 +399,83 @@ struct meter_band_entry {
+@@ -397,6 +399,58 @@ struct meter_band_entry {
  
  static struct shash meter_bands;
  
-+/* Delays of the delayed flushes of the conntrack entries of offline load
-+ * balancer backends, which are flushed again about 2, 4, 8, 16, 32, 64 and
-+ * 96 seconds after the flow update that carried the first flush.  Each
-+ * delay is counted from the barrier reply that acknowledges the previous
-+ * flush: the flow update for the first delay, the previous delayed flush
-+ * otherwise.
++/* Delays of the repeated flushes of an offline backend's conntrack entries:
++ * about 2, 4, 8, 16, 32, 64 and 96 seconds after the flow update that
++ * carried the first flush, each delay counted from the barrier reply that
++ * acknowledges the previous flush.
 + *
-+ * Committing the new flows does not update the datapath flow cache
-+ * synchronously: until the OVS revalidators have revalidated the cached
-+ * datapath flows against the new OpenFlow rules, packets of a busy flow can
-+ * still hit a stale datapath flow that load balances to the offline backend
-+ * and recreate the conntrack entry right after a flush.  A revalidation
-+ * round reads the revalidation sequence number when it starts, so a flow
-+ * table change that lands during a round only reaches the datapath flows
-+ * that this round already dumped in the next round: a stale datapath flow
-+ * can survive for almost two rounds, and the first round after a flow table
-+ * change is the expensive one that translates every datapath flow again.
-+ * OVS shrinks the datapath flow limit to keep a round below about 1.3
-+ * seconds, but that is a target, not a bound: even then the window can
-+ * exceed 2.6 seconds, and it is longer when ovs-vswitchd lacks CPU.  Neither
-+ * OpenFlow nor the OVSDB tell when the datapath flows were revalidated, so
-+ * no single delay can tell that the window is over, and a packet that hits
-+ * a stale datapath flow after the last flush keeps a fixed tuple flow, e.g.
-+ * a UDP client with session affinity, on the offline backend.
-+ *
-+ * The flushes therefore follow a backoff: the second 2 second step covers
-+ * the common two round window, and doubling the delays keeps the time a
-+ * flow can stay on the offline backend below about twice the window,
-+ * nominally, i.e. without the barrier round trips and scheduling delays.
-+ * The schedule is bounded because a flush matches no source, so
-+ * ovs-vswitchd dumps the whole conntrack table, of all zones, in its main
-+ * thread for each 5-tuple, on every chassis with the load balancer; once the
-+ * window is over, the installed flows cannot recreate the entries anymore
-+ * and further flushes are pure cost.  Very long windows are also unlikely:
-+ * after a slow revalidation round, OVS shrinks the datapath flow limit.
-+ * Above that limit, it expires the datapath flows idle for 100 ms, and above
-+ * twice the limit, it starts deleting datapath flows unconditionally, stale
-+ * ones included, until the count drops again, as it checks the limit for
-+ * each batch of dumped flows.  A packet that hits a stale datapath flow
-+ * after the actual last flush, nominally 96 seconds after the flow update,
-+ * keeps its flow on the offline backend until its conntrack entry expires. */
++ * Until the revalidators process the new flows, a stale datapath flow can
++ * recreate an entry right after a flush.  A round reads the revalidation
++ * sequence number when it starts, so a change that lands mid-round only
++ * reaches the datapath flows already dumped in the next round: the window
++ * can last almost two rounds, which OVS aims to keep below about 1.3 s each
++ * but does not bound.  Nothing signals its end, so no single delay works.
++ * After a slow round, OVS shrinks the datapath flow limit, which makes
++ * eviction more aggressive and keeps long windows rare.  The schedule is
++ * bounded because each flush matches no client source or zone, so
++ * ovs-vswitchd dumps the whole conntrack table in its main thread, and it
++ * can also reset identical tuples of other networks.  A packet that hits a
++ * stale datapath flow after the last flush keeps its flow on the offline
++ * backend until its conntrack entry expires.
++ */
 +static const long long int ct_flush_again_delays_msec[] = {
 +    2000, 2000, 4000, 8000, 16000, 32000, 32000,
 +};
 +#define CT_FLUSH_AGAIN_N_STEPS ARRAY_SIZE(ct_flush_again_delays_msec)
 +
-+/* A batch of 'struct ovn_lb_5tuple's to flush again.  The batch is armed
-+ * when the switch acknowledges the barrier 'xid' of the flow update that
-+ * installed the flows without the offline backends.  Once the delayed flush
-+ * of a step is sent, the batch is kept until the switch acknowledges its
-+ * barrier 'xid', so that the step is armed again if the connection drops
-+ * before.  The acknowledgement arms the next step, or removes the batch
-+ * after the last step. */
++/* 5-tuples flushed again on the 'ct_flush_again_delays_msec' schedule.  A
++ * step is armed when the switch acknowledges barrier 'xid' and kept until
++ * the barrier after its flush is acknowledged, so that it is sent again if
++ * the connection drops first. */
 +struct ct_flush_again {
 +    struct ovs_list list_node;  /* In 'ct_flush_again_batches'. */
 +    ovs_be32 xid;               /* Barrier to wait for, 0 if not sent yet. */
@@ -269,7 +202,7 @@ index c90b200..c96a25a 100644
  static void ofctrl_meter_bands_destroy(void);
  static void ofctrl_meter_bands_clear(void);
  
-@@ -767,6 +846,7 @@ recv_S_UPDATE_FLOWS(const struct ofp_header *oh, enum ofptype type,
+@@ -767,6 +821,7 @@ recv_S_UPDATE_FLOWS(const struct ofp_header *oh, enum ofptype type,
      if (type == OFPTYPE_BARRIER_REPLY) {
          flow_updates_handle_barrier_reply(oh, pending_ct_zones);
          acl_ids_handle_barrier_reply(tracked_acl_ids, oh->xid);
@@ -277,7 +210,7 @@ index c90b200..c96a25a 100644
      } else if (!acl_ids_handle_non_barrier_reply(oh, type, tracked_acl_ids)) {
          ofctrl_recv(oh, type);
      }
-@@ -798,6 +878,8 @@ ofctrl_run(const char *conn_target, int probe_interval,
+@@ -798,6 +853,8 @@ ofctrl_run(const char *conn_target, int probe_interval,
  {
      bool reconnected = false;
  
@@ -286,28 +219,27 @@ index c90b200..c96a25a 100644
      ovn_update_swconn_at(swconn, conn_target, probe_interval, "ofctrl");
      rconn_run(swconn);
  
-@@ -818,6 +900,9 @@ ofctrl_run(const char *conn_target, int probe_interval,
+@@ -818,6 +875,8 @@ ofctrl_run(const char *conn_target, int probe_interval,
                  ctzpe->state = CT_ZONE_OF_QUEUED;
              }
          }
 +
-+        /* Wait for the flows to be installed again. */
 +        ct_flush_again_disarm();
      }
  
      bool progress = true;
-@@ -869,6 +954,10 @@ ofctrl_run(const char *conn_target, int probe_interval,
+@@ -869,6 +928,10 @@ ofctrl_run(const char *conn_target, int probe_interval,
          poll_immediate_wake();
      }
  
-+    /* Receiving can find out that the connection dropped. */
++    /* After receiving, which can detect that the connection dropped. */
 +    ct_flush_again_ready = state == S_UPDATE_FLOWS
 +                           && rconn_is_connected(swconn);
 +
      return reconnected;
  }
  
-@@ -877,6 +966,21 @@ ofctrl_wait(void)
+@@ -877,6 +940,21 @@ ofctrl_wait(void)
  {
      rconn_run_wait(swconn);
      rconn_recv_wait(swconn);
@@ -329,7 +261,7 @@ index c90b200..c96a25a 100644
  }
  
  void
-@@ -889,6 +993,7 @@ ofctrl_destroy(void)
+@@ -889,6 +967,7 @@ ofctrl_destroy(void)
      shash_destroy(&symtab);
      ofctrl_meter_bands_destroy();
      ecmp_nexthop_destroy();
@@ -337,7 +269,7 @@ index c90b200..c96a25a 100644
  }
  
  uint64_t
-@@ -2688,13 +2793,18 @@ update_installed_flows_by_track(struct ovn_desired_flow_table *flow_table,
+@@ -2688,13 +2767,18 @@ update_installed_flows_by_track(struct ovn_desired_flow_table *flow_table,
  }
  
  static void
@@ -358,7 +290,7 @@ index c90b200..c96a25a 100644
          ipv6_format_mapped(&tuple->vip_ip, &ds);
          ds_put_format(&ds, ":%"PRIu16", backend=", tuple->vip_port);
          ipv6_format_mapped(&tuple->backend_ip, &ds);
-@@ -2717,6 +2827,159 @@ add_ct_flush_tuple(const struct ovn_lb_5tuple *tuple,
+@@ -2717,6 +2801,167 @@ add_ct_flush_tuple(const struct ovn_lb_5tuple *tuple,
      ovs_list_push_back(msgs, &msg->list_node);
  }
  
@@ -370,11 +302,8 @@ index c90b200..c96a25a 100644
 +    free(batch);
 +}
 +
-+/* Makes the batches wait for the flows to be installed after a reconnection,
-+ * i.e. for the next flow update, including the batches whose delayed flush
-+ * was sent but not acknowledged.  The batches keep their step: once the
-+ * reinstalled flows are acknowledged, the delay of the current step starts
-+ * again and its flush is sent (again). */
++/* After a reconnection, makes all batches wait for the reinstalled flows.
++ * They keep their step; a sent but unacknowledged step is sent again. */
 +static void
 +ct_flush_again_disarm(void)
 +{
@@ -402,6 +331,10 @@ index c90b200..c96a25a 100644
 +            continue;
 +        }
 +        if (batch->sent) {
++            VLOG_DBG("Flushed CT again (step %"PRIuSIZE"/%"PRIuSIZE") for "
++                     "%"PRIuSIZE" 5-tuple(s): barrier reply xid=%#"PRIx32,
++                     batch->step + 1, CT_FLUSH_AGAIN_N_STEPS,
++                     hmap_count(&batch->tuples), ntohl(barrier_xid));
 +            batch->sent = false;
 +            if (++batch->step >= CT_FLUSH_AGAIN_N_STEPS) {
 +                ct_flush_again_remove(batch);
@@ -414,17 +347,11 @@ index c90b200..c96a25a 100644
 +    }
 +}
 +
-+/* Sends the conntrack flushes of the 'ct_flush_again_batches' that are due,
-+ * followed by a single barrier, if the OpenFlow connection is ready.  A
-+ * 5-tuple that is in more than one of these batches, e.g. listed by two load
-+ * balancers that reported it offline in different flow updates, is flushed
-+ * once.  All these batches wait for the same barrier, and keep their own
-+ * step and deadline otherwise.  Must only be called once the engine has
-+ * processed the current input without being canceled and the cancellation
-+ * of obsolete flushes has run, so that a flush that is due is not sent for a
-+ * backend that already recovered.  Unlike ofctrl_put(), this does not wait
-+ * for a backlog of flow updates to drain, because the flushes do not depend
-+ * on them. */
++/* Sends the due delayed flushes, each 5-tuple once, followed by a single
++ * barrier that all these batches wait for.  Call only after an engine run
++ * that was not canceled and after the cancellation of obsolete flushes, so
++ * that the cancellation rule is applied first.  Unlike
++ * ofctrl_put(), does not wait for a flow update backlog to drain. */
 +void
 +ofctrl_ct_flush_again_run(void)
 +{
@@ -496,15 +423,28 @@ index c90b200..c96a25a 100644
 +    return !ovs_list_is_empty(&ct_flush_again_batches);
 +}
 +
-+/* Cancels the delayed flushes of the 5-tuples that are not in 'tuples'. */
++/* Returns true if a delayed flush of 'tuple' is queued. */
++bool
++ofctrl_ct_flush_again_contains(const struct ovn_lb_5tuple *tuple)
++{
++    const struct ct_flush_again *batch;
++    LIST_FOR_EACH (batch, list_node, &ct_flush_again_batches) {
++        if (ovn_lb_5tuple_find(&batch->tuples, tuple)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* Cancels the delayed flushes of the 5-tuples in 'tuples'. */
 +void
-+ofctrl_ct_flush_again_filter(const struct hmap *tuples)
++ofctrl_ct_flush_again_cancel(const struct hmap *tuples)
 +{
 +    struct ct_flush_again *batch;
 +    LIST_FOR_EACH_SAFE (batch, list_node, &ct_flush_again_batches) {
 +        struct ovn_lb_5tuple *tuple;
 +        HMAP_FOR_EACH_SAFE (tuple, hmap_node, &batch->tuples) {
-+            if (!ovn_lb_5tuple_find(tuples, tuple)) {
++            if (ovn_lb_5tuple_find(tuples, tuple)) {
 +                hmap_remove(&batch->tuples, &tuple->hmap_node);
 +                free(tuple);
 +            }
@@ -518,24 +458,36 @@ index c90b200..c96a25a 100644
  bool
  ofctrl_has_backlog(void)
  {
-@@ -3016,10 +3279,30 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -2751,6 +2996,11 @@ ofctrl_can_put(void)
+  * is in the CT_ZONE_OF_QUEUED state and then moves the zone into the
+  * CT_ZONE_OF_SENT state.
+  *
++ * Sends conntrack flush messages for the 5-tuples in 'pending_lb_tuples'
++ * and 'offline_lb_tuples', once for a 5-tuple in both, and empties them.
++ * The 5-tuples in 'offline_lb_tuples' are flushed again on a schedule, see
++ * 'ct_flush_again_delays_msec'.
++ *
+  * This should be called after ofctrl_run() within the main loop. */
+ void
+ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -2758,6 +3008,7 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+            struct shash *pending_ct_zones,
+            struct shash *current_ct_zones,
+            struct hmap *pending_lb_tuples,
++           struct hmap *offline_lb_tuples,
+            const struct hmap *local_datapaths,
+            struct ovsdb_idl_index *sbrec_meter_by_name,
+            const struct sbrec_ecmp_nexthop_table *enh_table,
+@@ -3016,9 +3267,31 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
      ovn_extend_table_sync(meters);
  
      if (ovs_feature_is_supported(OVS_CT_TUPLE_FLUSH_SUPPORT)) {
 +        struct ct_flush_again *batch = NULL;
          struct ovn_lb_5tuple *tuple;
-         HMAP_FOR_EACH_POP (tuple, hmap_node, pending_lb_tuples) {
--            add_ct_flush_tuple(tuple, &msgs);
--            free(tuple);
++        HMAP_FOR_EACH_POP (tuple, hmap_node, offline_lb_tuples) {
 +            add_ct_flush_tuple(tuple, 0, &msgs);
-+            if (!tuple->flush_again) {
-+                free(tuple);
-+                continue;
-+            }
 +
-+            /* Flush again on a schedule that starts when the switch
-+             * acknowledges the flows sent in the same message batch, see
-+             * 'ct_flush_again_delays_msec'. */
++            /* Flush again later, see 'ct_flush_again_delays_msec'. */
 +            if (!batch) {
 +                batch = xmalloc(sizeof *batch);
 +                batch->xid = 0;
@@ -548,14 +500,22 @@ index c90b200..c96a25a 100644
 +            }
 +            hmap_insert(&batch->tuples, &tuple->hmap_node,
 +                        tuple->hmap_node.hash);
++        }
++
++        /* A 5-tuple that is in both maps is flushed once. */
+         HMAP_FOR_EACH_POP (tuple, hmap_node, pending_lb_tuples) {
+-            add_ct_flush_tuple(tuple, &msgs);
++            if (!batch || !ovn_lb_5tuple_find(&batch->tuples, tuple)) {
++                add_ct_flush_tuple(tuple, 0, &msgs);
++            }
+             free(tuple);
          }
      }
- 
-@@ -3048,6 +3331,14 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -3048,6 +3321,14 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
              }
          }
  
-+        /* Also with the delayed flushes of the new and reinstalled flows. */
++        /* Batches without a barrier yet wait for this one. */
 +        struct ct_flush_again *batch;
 +        LIST_FOR_EACH (batch, list_node, &ct_flush_again_batches) {
 +            if (!batch->xid) {
@@ -567,38 +527,61 @@ index c90b200..c96a25a 100644
          struct ofctrl_flow_update *fup;
          LIST_FOR_EACH_REVERSE_SAFE (fup, list_node, &flow_updates) {
 diff --git a/controller/ofctrl.h b/controller/ofctrl.h
-index 0f61843..d145e85 100644
+index 0f61843..34ce09d 100644
 --- a/controller/ofctrl.h
 +++ b/controller/ofctrl.h
-@@ -71,6 +71,9 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -25,6 +25,7 @@
+ #include "lib/uuidset.h"
+ 
+ struct ovn_extend_table;
++struct ovn_lb_5tuple;
+ struct hmap;
+ struct match;
+ struct ofpbuf;
+@@ -62,6 +63,7 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+                 struct shash *pending_ct_zones,
+                 struct shash *current_ct_zones,
+                 struct hmap *pending_lb_tuples,
++                struct hmap *offline_lb_tuples,
+                 const struct hmap *local_datapaths,
+                 struct ovsdb_idl_index *sbrec_meter_by_name,
+                 const struct sbrec_ecmp_nexthop_table *enh_table,
+@@ -71,6 +73,10 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
                  struct tracked_acl_ids *tracked_acl_ids,
                  bool monitor_cond_complete);
  bool ofctrl_has_backlog(void);
 +bool ofctrl_has_ct_flush_again(void);
-+void ofctrl_ct_flush_again_filter(const struct hmap *tuples);
++bool ofctrl_ct_flush_again_contains(const struct ovn_lb_5tuple *tuple);
++void ofctrl_ct_flush_again_cancel(const struct hmap *tuples);
 +void ofctrl_ct_flush_again_run(void);
  void ofctrl_wait(void);
  void ofctrl_destroy(void);
  uint64_t ofctrl_get_cur_cfg(void);
 diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
-index 2e109b2..1d698ed 100644
+index 2e109b2..2e2cfa0 100644
 --- a/controller/ovn-controller.c
 +++ b/controller/ovn-controller.c
-@@ -2817,6 +2817,9 @@ struct ed_type_lb_data {
+@@ -2817,6 +2817,14 @@ struct ed_type_lb_data {
      struct hmap local_lbs;
      /* 'struct ovn_lb_five_tuple' removed during last run. */
      struct hmap removed_tuples;
-+    /* True if a load balancer with offline backends was removed or updated
-+     * since the last lb_data_offline_five_tuples_filter(). */
-+    bool offline_changed;
++    /* 'struct ovn_lb_5tuple' of the backends of load balancers with the
++     * "ct_flush_offline" option that became offline, to flush now and again
++     * on a schedule.  Kept apart from 'removed_tuples', so that the
++     * "ct_flush" handling of another load balancer does not cancel them. */
++    struct hmap offline_tuples;
++    /* True if a local load balancer was added, updated or removed since the
++     * last lb_data_offline_five_tuples_filter(). */
++    bool lbs_changed;
      /* Load balancer <-> resource cross reference */
      struct objdep_mgr deps_mgr;
      /* Objects processed in the current engine execution.
-@@ -2882,6 +2885,128 @@ lb_data_removed_five_tuples_remove(struct ed_type_lb_data *lb_data,
+@@ -2882,6 +2890,154 @@ lb_data_removed_five_tuples_remove(struct ed_type_lb_data *lb_data,
      }
  }
  
-+/* Formats the "offline_backends" key of 'backend' of 'vip' into 'key'. */
++/* Formats the "offline_backends" key of 'backend' of 'vip', as northd writes
++ * it, into 'key'. */
 +static const char *
 +lb_offline_backend_key(const struct ovn_lb_vip *vip,
 +                       const struct ovn_lb_backend *backend, struct ds *key)
@@ -614,19 +597,11 @@ index 2e109b2..1d698ed 100644
 +    return ds_cstr(key);
 +}
 +
-+/* Adds to the removed tuples the (VIP, backend) 5-tuples of 'lb'
-+ * whose backend northd newly reports as offline ("offline_backends" option)
-+ * compared to 'old_lb', the previous version of the same load balancer, if
-+ * both have the "ct_flush_offline" option set.  northd writes the option in
-+ * the same transaction as the logical flows that leave the backend out of
-+ * the load balancer, so the conntrack entries are flushed in the same
-+ * ofctrl_put() as the new flows are installed.  The tuples are marked to be
-+ * flushed again on a bounded backoff schedule, because packets can hit stale
-+ * datapath flows until the datapath flow cache has been revalidated against
-+ * the new flows (see 'ct_flush_again_delays_msec' in ofctrl.c).  A tuple
-+ * that is already queued, e.g. for a backend listed twice in a VIP, is
-+ * queued only once.  There is no flush when a backend leaves the list (back
-+ * online) or for a load balancer that is new to this chassis. */
++/* Queues the 5-tuples of the backends that 'lb' newly lists as offline
++ * compared to 'old_lb', if both have the "ct_flush_offline" option.  northd
++ * updates the list in the same transaction as the flows that leave these
++ * backends out, so the first flush goes out with these flows.  No flush for
++ * a backend back online or a load balancer new to this chassis. */
 +static void
 +lb_data_offline_five_tuples_add(struct ed_type_lb_data *lb_data,
 +                                const struct ovn_controller_lb *old_lb,
@@ -652,78 +627,118 @@ index 2e109b2..1d698ed 100644
 +
 +            struct ovn_lb_5tuple tuple;
 +            ovn_lb_5tuple_init(&tuple, vip, backend, lb->proto);
-+            struct ovn_lb_5tuple *queued =
-+                ovn_lb_5tuple_find(&lb_data->removed_tuples, &tuple);
-+            if (!queued) {
-+                queued = ovn_lb_5tuple_add(&lb_data->removed_tuples, vip,
-+                                           backend, lb->proto);
++            if (!ovn_lb_5tuple_find(&lb_data->offline_tuples, &tuple)) {
++                ovn_lb_5tuple_add(&lb_data->offline_tuples, vip, backend,
++                                  lb->proto);
 +            }
-+            queued->flush_again = true;
 +        }
 +    }
 +    ds_destroy(&key);
 +}
 +
-+/* Cancels the queued offline flushes, immediate or delayed, of the 5-tuples
-+ * that no local load balancer lists in "offline_backends" anymore: the
-+ * backend came back online, or the load balancer lost the
-+ * "ct_flush_offline" option or was removed.  The flush would otherwise
-+ * break the new connections to the backend.  This runs before ofctrl_put()
-+ * installs the flows that use the backend again. */
-+static void
-+lb_data_offline_five_tuples_filter(struct ed_type_lb_data *lb_data)
++/* Returns true if an offline flush of 'tuple', immediate or delayed, is
++ * queued. */
++static bool
++lb_data_offline_five_tuple_is_queued(const struct ed_type_lb_data *lb_data,
++                                     const struct ovn_lb_5tuple *tuple)
 +{
-+    /* Only the update or removal of a load balancer with offline backends
-+     * can make a queued flush obsolete. */
-+    if (!lb_data->offline_changed) {
-+        return;
-+    }
-+    lb_data->offline_changed = false;
++    return ovn_lb_5tuple_find(&lb_data->offline_tuples, tuple)
++           || ofctrl_ct_flush_again_contains(tuple);
++}
 +
-+    bool queued = ofctrl_has_ct_flush_again();
-+    struct ovn_lb_5tuple *tuple;
-+    HMAP_FOR_EACH (tuple, hmap_node, &lb_data->removed_tuples) {
-+        queued |= tuple->flush_again;
-+    }
-+    if (!queued) {
-+        return;
-+    }
-+
-+    struct hmap offline = HMAP_INITIALIZER(&offline);
++/* Adds the queued 5-tuples of the backends of the local load balancers to
++ * 'offline' if the load balancer lists the backend in "offline_backends",
++ * to 'online' otherwise, e.g. if it lacks the "ct_flush_offline" option. */
++static void
++lb_data_offline_five_tuples_classify(const struct ed_type_lb_data *lb_data,
++                                     struct hmap *offline, struct hmap *online)
++{
 +    struct ds key = DS_EMPTY_INITIALIZER;
 +    const struct ovn_controller_lb *lb;
 +    HMAP_FOR_EACH (lb, hmap_node, &lb_data->local_lbs) {
-+        if (sset_is_empty(&lb->offline_backends)) {
-+            continue;
-+        }
 +        for (size_t i = 0; i < lb->n_vips; i++) {
 +            struct ovn_lb_vip *vip = &lb->vips[i];
 +
 +            const struct ovn_lb_backend *backend;
 +            VECTOR_FOR_EACH_PTR (&vip->backends, backend) {
-+                const char *name = lb_offline_backend_key(vip, backend, &key);
-+                if (sset_contains(&lb->offline_backends, name)) {
-+                    ovn_lb_5tuple_add(&offline, vip, backend, lb->proto);
++                struct ovn_lb_5tuple tuple;
++                ovn_lb_5tuple_init(&tuple, vip, backend, lb->proto);
++                if (!lb_data_offline_five_tuple_is_queued(lb_data, &tuple)) {
++                    continue;
++                }
++
++                struct hmap *tuples = online;
++                if (!sset_is_empty(&lb->offline_backends) &&
++                    sset_contains(&lb->offline_backends,
++                                  lb_offline_backend_key(vip, backend,
++                                                         &key))) {
++                    tuples = offline;
++                }
++                if (!ovn_lb_5tuple_find(tuples, &tuple)) {
++                    ovn_lb_5tuple_add(tuples, vip, backend, lb->proto);
 +                }
 +            }
 +        }
 +    }
 +    ds_destroy(&key);
++}
 +
-+    HMAP_FOR_EACH_SAFE (tuple, hmap_node, &lb_data->removed_tuples) {
-+        if (tuple->flush_again && !ovn_lb_5tuple_find(&offline, tuple)) {
-+            hmap_remove(&lb_data->removed_tuples, &tuple->hmap_node);
++/* Cancels the queued offline flushes, immediate or delayed, of a 5-tuple
++ * that no local load balancer lists as offline but one uses online
++ * (recovery, option removed, or another load balancer uses it), so that
++ * they do not break its new connections.  A 5-tuple that no local load
++ * balancer uses anymore keeps its flushes: without "ct_flush", removing a
++ * backend does not flush it.  Must run before ofctrl_put(). */
++static void
++lb_data_offline_five_tuples_filter(struct ed_type_lb_data *lb_data)
++{
++    /* Only a change of the local load balancers can make a queued flush
++     * obsolete. */
++    if (!lb_data->lbs_changed) {
++        return;
++    }
++    lb_data->lbs_changed = false;
++
++    if (hmap_is_empty(&lb_data->offline_tuples)
++        && !ofctrl_has_ct_flush_again()) {
++        return;
++    }
++
++    struct hmap offline = HMAP_INITIALIZER(&offline);
++    struct hmap online = HMAP_INITIALIZER(&online);
++    lb_data_offline_five_tuples_classify(lb_data, &offline, &online);
++
++    /* Cancel only the 5-tuples that no load balancer lists as offline. */
++    struct ovn_lb_5tuple *tuple;
++    HMAP_FOR_EACH_SAFE (tuple, hmap_node, &online) {
++        if (ovn_lb_5tuple_find(&offline, tuple)) {
++            hmap_remove(&online, &tuple->hmap_node);
 +            free(tuple);
 +        }
 +    }
-+    ofctrl_ct_flush_again_filter(&offline);
 +    ovn_lb_5tuples_destroy(&offline);
++
++    HMAP_FOR_EACH_SAFE (tuple, hmap_node, &lb_data->offline_tuples) {
++        if (ovn_lb_5tuple_find(&online, tuple)) {
++            hmap_remove(&lb_data->offline_tuples, &tuple->hmap_node);
++            free(tuple);
++        }
++    }
++    ofctrl_ct_flush_again_cancel(&online);
++    ovn_lb_5tuples_destroy(&online);
 +}
 +
  static void
  lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
                       const struct sbrec_load_balancer *sbrec_lb,
-@@ -2908,7 +3033,10 @@ lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
+@@ -2902,13 +3058,17 @@ lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
+ 
+     sset_destroy(&template_vars_ref);
+ 
++    lb_data->lbs_changed = true;
+     lb_data_removed_five_tuples_remove(lb_data, lb);
+ 
+     if (!tracked) {
          return;
      }
  
@@ -735,25 +750,28 @@ index 2e109b2..1d698ed 100644
          uuidset_insert(&lb_data->updated, uuid);
          uuidset_find_and_delete(&lb_data->deleted, uuid);
      } else {
-@@ -2924,6 +3052,7 @@ lb_data_local_lb_remove(struct ed_type_lb_data *lb_data,
+@@ -2924,6 +3084,7 @@ lb_data_local_lb_remove(struct ed_type_lb_data *lb_data,
  
      objdep_mgr_remove_obj(&lb_data->deps_mgr, uuid);
      hmap_remove(&lb_data->local_lbs, &lb->hmap_node);
-+    lb_data->offline_changed |= !sset_is_empty(&lb->offline_backends);
++    lb_data->lbs_changed = true;
  
      lb_data_removed_five_tuples_add(lb_data, lb);
  
-@@ -2975,6 +3104,7 @@ en_lb_data_init(struct engine_node *node OVS_UNUSED,
+@@ -2975,6 +3136,8 @@ en_lb_data_init(struct engine_node *node OVS_UNUSED,
  
      hmap_init(&lb_data->local_lbs);
      hmap_init(&lb_data->removed_tuples);
-+    lb_data->offline_changed = false;
++    hmap_init(&lb_data->offline_tuples);
++    lb_data->lbs_changed = false;
      objdep_mgr_init(&lb_data->deps_mgr);
      uuidset_init(&lb_data->objs_processed);
      lb_data->change_tracked = false;
-@@ -2999,11 +3129,15 @@ en_lb_data_run(struct engine_node *node, void *data)
+@@ -2998,12 +3161,16 @@ en_lb_data_run(struct engine_node *node, void *data)
+         EN_OVSDB_GET(engine_get_input("SB_load_balancer", node));
  
      objdep_mgr_clear(&lb_data->deps_mgr);
++    lb_data->lbs_changed = true;
  
 +    /* Keep the previous load balancers until the new ones are built, so
 +     * that backends that became offline meanwhile are still flushed. */
@@ -761,14 +779,13 @@ index 2e109b2..1d698ed 100644
      struct ovn_controller_lb *lb;
      HMAP_FOR_EACH_SAFE (lb, hmap_node, &lb_data->local_lbs) {
          hmap_remove(&lb_data->local_lbs, &lb->hmap_node);
-+        lb_data->offline_changed |= !sset_is_empty(&lb->offline_backends);
          lb_data_removed_five_tuples_add(lb_data, lb);
 -        ovn_controller_lb_destroy(lb);
 +        hmap_insert(&old_lbs, &lb->hmap_node, uuid_hash(&lb->uuid));
      }
  
      const struct sbrec_load_balancer *sbrec_lb;
-@@ -3016,6 +3150,12 @@ en_lb_data_run(struct engine_node *node, void *data)
+@@ -3016,6 +3183,12 @@ en_lb_data_run(struct engine_node *node, void *data)
                               &tv_data->local_templates, false);
      }
  
@@ -781,7 +798,15 @@ index 2e109b2..1d698ed 100644
      return EN_UPDATED;
  }
  
-@@ -8612,6 +8752,7 @@ main(int argc, char *argv[])
+@@ -3219,6 +3392,7 @@ en_lb_data_cleanup(void *data)
+ 
+     ovn_controller_lbs_destroy(&lb_data->local_lbs);
+     ovn_lb_5tuples_destroy(&lb_data->removed_tuples);
++    ovn_lb_5tuples_destroy(&lb_data->offline_tuples);
+     objdep_mgr_destroy(&lb_data->deps_mgr);
+     uuidset_destroy(&lb_data->objs_processed);
+     ovn_controller_lbs_destroy(&lb_data->old_lbs);
+@@ -8612,6 +8786,7 @@ main(int argc, char *argv[])
                      lb_data = engine_get_data(&en_lb_data);
                      if (lflow_output_data && pflow_output_data &&
                          ct_zones_data && lb_data) {
@@ -789,13 +814,21 @@ index 2e109b2..1d698ed 100644
                          stopwatch_start(OFCTRL_PUT_STOPWATCH_NAME,
                                          time_msec());
                          ofctrl_put(&lflow_output_data->flow_table,
-@@ -8630,6 +8771,12 @@ main(int argc, char *argv[])
+@@ -8619,6 +8794,7 @@ main(int argc, char *argv[])
+                                    &ct_zones_data->ctx.pending,
+                                    &ct_zones_data->ctx.current,
+                                    &lb_data->removed_tuples,
++                                   &lb_data->offline_tuples,
+                                    runtime_data ?
+                                         &runtime_data->local_datapaths : NULL,
+                                    sbrec_meter_by_name,
+@@ -8630,6 +8806,12 @@ main(int argc, char *argv[])
                                     tracked_acl_ids,
                                     !daemon_started_recently());
                          stopwatch_stop(OFCTRL_PUT_STOPWATCH_NAME, time_msec());
-+                        /* After the filter above has seen the current load
-+                         * balancers.  If the engine was canceled, wait for
-+                         * the run that it forces. */
++                        /* Only after the filter above and an engine run
++                         * that was not canceled; a canceled run forces a
++                         * rerun that checks again. */
 +                        if (!engine_canceled()) {
 +                            ofctrl_ct_flush_again_run();
 +                        }
@@ -803,25 +836,11 @@ index 2e109b2..1d698ed 100644
                      stopwatch_start(OFCTRL_SEQNO_RUN_STOPWATCH_NAME,
                                      time_msec());
 diff --git a/lib/lb.c b/lib/lb.c
-index cd234ad..7b57d8c 100644
+index cd234ad..a221b51 100644
 --- a/lib/lb.c
 +++ b/lib/lb.c
-@@ -384,20 +384,22 @@ ovn_lb_5tuple_init(struct ovn_lb_5tuple *tuple, const struct ovn_lb_vip *vip,
-     tuple->backend_ip = backend->ip;
-     tuple->backend_port = backend->port;
-     tuple->proto = vip->vip_port ? proto : 0;
-+    tuple->flush_again = false;
- }
- 
--void
-+struct ovn_lb_5tuple *
- ovn_lb_5tuple_add(struct hmap *tuples, const struct ovn_lb_vip *vip,
-                   const struct ovn_lb_backend *backend, uint8_t proto)
- {
-     struct ovn_lb_5tuple *tuple = xmalloc(sizeof *tuple);
-     ovn_lb_5tuple_init(tuple, vip, backend, proto);
+@@ -395,9 +395,9 @@ ovn_lb_5tuple_add(struct hmap *tuples, const struct ovn_lb_vip *vip,
      hmap_insert(tuples, &tuple->hmap_node, ovn_lb_5tuple_hash(tuple));
-+    return tuple;
  }
  
 -void
@@ -833,7 +852,7 @@ index cd234ad..7b57d8c 100644
  {
      uint32_t hash = ovn_lb_5tuple_hash(tuple);
  
-@@ -408,11 +410,21 @@ ovn_lb_5tuple_find_and_delete(struct hmap *tuples,
+@@ -408,11 +408,21 @@ ovn_lb_5tuple_find_and_delete(struct hmap *tuples,
              tuple->vip_port == node->vip_port &&
              tuple->backend_port == node->backend_port &&
              tuple->proto == node->proto) {
@@ -859,28 +878,13 @@ index cd234ad..7b57d8c 100644
  
  void
 diff --git a/lib/lb.h b/lib/lb.h
-index ce5ad35..2ae5738 100644
+index ce5ad35..71ce915 100644
 --- a/lib/lb.h
 +++ b/lib/lb.h
-@@ -77,13 +77,21 @@ struct ovn_lb_5tuple {
-     uint16_t backend_port;
- 
-     uint8_t proto;
-+
-+    /* Flush the conntrack entries again on a bounded backoff schedule, see
-+     * 'ct_flush_again_delays_msec' in controller/ofctrl.c. */
-+    bool flush_again;
- };
- 
- void ovn_lb_5tuple_init(struct ovn_lb_5tuple *tuple,
-                         const struct ovn_lb_vip *vip,
+@@ -84,6 +84,8 @@ void ovn_lb_5tuple_init(struct ovn_lb_5tuple *tuple,
                          const struct ovn_lb_backend *backend, uint8_t proto);
--void ovn_lb_5tuple_add(struct hmap *tuples, const struct ovn_lb_vip *vip,
--                       const struct ovn_lb_backend *backend, uint8_t proto);
-+struct ovn_lb_5tuple *ovn_lb_5tuple_add(struct hmap *tuples,
-+                                        const struct ovn_lb_vip *vip,
-+                                        const struct ovn_lb_backend *backend,
-+                                        uint8_t proto);
+ void ovn_lb_5tuple_add(struct hmap *tuples, const struct ovn_lb_vip *vip,
+                        const struct ovn_lb_backend *backend, uint8_t proto);
 +struct ovn_lb_5tuple *ovn_lb_5tuple_find(const struct hmap *tuples,
 +                                         const struct ovn_lb_5tuple *tuple);
  void ovn_lb_5tuple_find_and_delete(struct hmap *tuples,
