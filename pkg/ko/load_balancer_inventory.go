@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/exp/collection/set"
@@ -15,7 +16,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 )
 
 const (
@@ -50,6 +54,8 @@ type loadBalancerInventory struct {
 	Ambiguous      bool                    `json:"ambiguous"`
 	Orphan         bool                    `json:"orphan"`
 	LegacyShared   bool                    `json:"legacyShared"`
+	MixedOwnership bool                    `json:"mixedOwnership"`
+	UnresolvedDNAT *loadBalancerOwner      `json:"unresolvedDNAT,omitempty"`
 }
 
 type loadBalancerOwner struct {
@@ -63,9 +69,10 @@ type vipOwnership struct {
 	Candidates []loadBalancerOwner `json:"candidates,omitempty"`
 	Ambiguous  bool                `json:"ambiguous"`
 	Orphan     bool                `json:"orphan"`
+	Unknown    bool                `json:"unknown,omitempty"`
 }
 
-type serviceVIP struct {
+type loadBalancerVIPKey struct {
 	address  netip.Addr
 	port     int32
 	protocol string
@@ -73,14 +80,23 @@ type serviceVIP struct {
 
 type loadBalancerObjects struct {
 	owners     set.Set[loadBalancerOwner]
-	serviceVIP map[serviceVIP][]serviceVIPOwner
+	serviceVIP map[loadBalancerVIPKey][]serviceVIPOwner
 	legacyVPC  map[string]set.Set[string]
 	defaultVPC string
+	dnatByName map[string]dnatVIPs
 }
 
 type serviceVIPOwner struct {
 	owner loadBalancerOwner
 	vpc   string
+}
+
+// An unowned DNAT row can be identified by its name and recorded VIPs. Partial
+// status cannot establish the ownership of all VIPs in a colliding row.
+type dnatVIPs struct {
+	owner loadBalancerOwner
+	vips  set.Set[loadBalancerVIPKey]
+	known bool
 }
 
 func (a *Application) inventoryLoadBalancers(ctx context.Context, client *Client, _ []string) error {
@@ -187,8 +203,8 @@ func ovsUUIDs(value any) []string {
 
 func (c *Client) loadBalancerObjects(ctx context.Context) (*loadBalancerObjects, error) {
 	objects := &loadBalancerObjects{
-		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[serviceVIP][]serviceVIPOwner),
-		legacyVPC: make(map[string]set.Set[string]), defaultVPC: "ovn-cluster",
+		owners: set.Of[loadBalancerOwner](), serviceVIP: make(map[loadBalancerVIPKey][]serviceVIPOwner),
+		legacyVPC: make(map[string]set.Set[string]), defaultVPC: "ovn-cluster", dnatByName: make(map[string]dnatVIPs),
 	}
 	vpcs, err := c.listLoadBalancerCRs(ctx, "vpcs")
 	if err != nil {
@@ -212,7 +228,15 @@ func (c *Client) loadBalancerObjects(ctx context.Context) (*loadBalancerObjects,
 			return nil, err
 		}
 		for _, rule := range rules {
-			objects.owners.Insert(loadBalancerOwner{Kind: resource.kind, Name: rule.GetName(), UID: string(rule.GetUID())})
+			owner := loadBalancerOwner{Kind: resource.kind, Name: rule.GetName(), UID: string(rule.GetUID())}
+			objects.owners.Insert(owner)
+			if resource.kind == lbOwnerDnat {
+				var dnat kubeovnv1.OvnDnatRule
+				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rule.Object, &dnat); err != nil {
+					return nil, fmt.Errorf("read DNAT rule %s for load balancer inventory: %w", rule.GetName(), err)
+				}
+				objects.indexDnat(&dnat, owner)
+			}
 		}
 	}
 	return objects, nil
@@ -287,10 +311,30 @@ func (objects *loadBalancerObjects) indexService(svc *corev1.Service) {
 			continue
 		}
 		for _, port := range svc.Spec.Ports {
-			key := serviceVIP{ip.Unmap(), port.Port, strings.ToLower(string(cmp.Or(port.Protocol, corev1.ProtocolTCP)))}
+			key := loadBalancerVIPKey{ip.Unmap(), port.Port, strings.ToLower(string(cmp.Or(port.Protocol, corev1.ProtocolTCP)))}
 			objects.serviceVIP[key] = append(objects.serviceVIP[key], serviceVIPOwner{owner, vpc})
 		}
 	}
+}
+
+func (objects *loadBalancerObjects) indexDnat(dnat *kubeovnv1.OvnDnatRule, owner loadBalancerOwner) {
+	candidate := dnatVIPs{owner: owner, vips: set.Of[loadBalancerVIPKey]()}
+	port, err := strconv.ParseUint(cmp.Or(dnat.Status.ExternalPort, dnat.Spec.ExternalPort), 10, 16)
+	protocol := strings.ToLower(cmp.Or(dnat.Status.Protocol, dnat.Spec.Protocol, "tcp"))
+	if err == nil && port != 0 && (protocol == "tcp" || protocol == "udp") {
+		for _, address := range []string{dnat.Status.V4Eip, dnat.Status.V6Eip} {
+			if ip, err := netip.ParseAddr(address); err == nil {
+				candidate.vips.Insert(loadBalancerVIPKey{ip.Unmap(), int32(port), protocol})
+			}
+		}
+	}
+	// An incomplete status can be left behind by an interrupted first reconcile.
+	// A rule with no confirmed status must not cause a VIP to be reported orphaned.
+	candidate.known = owner.UID != "" && dnat.Status.Ready && len(candidate.vips) != 0 &&
+		dnat.Status.ExternalPort != "" && dnat.Status.Protocol != "" &&
+		(dnat.Spec.ExternalPort == "" || dnat.Status.ExternalPort == dnat.Spec.ExternalPort) &&
+		(dnat.Spec.Protocol == "" || strings.EqualFold(dnat.Status.Protocol, dnat.Spec.Protocol))
+	objects.dnatByName[dnat.Name] = candidate
 }
 
 func (objects *loadBalancerObjects) correlate(lb *loadBalancerInventory) {
@@ -314,8 +358,9 @@ func (objects *loadBalancerObjects) correlate(lb *loadBalancerInventory) {
 		}
 	}
 	lb.LegacyShared = len(vpcs) != 0
-	if lb.LegacyShared {
-		objects.correlateLegacyVIPs(lb, vpcs)
+	dnat, hasDnat := objects.dnatByName[lb.Name]
+	if lb.LegacyShared || hasDnat {
+		objects.correlateLegacyVIPs(lb, vpcs, dnat, hasDnat)
 	} else {
 		lb.Orphan = ids["vendor"] == "kube-ovn"
 	}
@@ -343,25 +388,37 @@ func (objects *loadBalancerObjects) correlateOwner(lb *loadBalancerInventory, ow
 	}
 }
 
-func (objects *loadBalancerObjects) correlateLegacyVIPs(lb *loadBalancerInventory, vpcs set.Set[string]) {
-	lb.Orphan = true
+func (objects *loadBalancerObjects) correlateLegacyVIPs(lb *loadBalancerInventory, vpcs set.Set[string], dnat dnatVIPs, hasDnat bool) {
+	lb.Orphan = !hasDnat
 	lb.VIPOwnership = make(map[string]vipOwnership, len(lb.VIPs))
+	if hasDnat && !dnat.known {
+		lb.UnresolvedDNAT = &dnat.owner
+	}
+	var dnatMatched, serviceMatched bool
 	for vip := range lb.VIPs {
 		candidates := set.Of[loadBalancerOwner]()
 		if endpoint, err := netip.ParseAddrPort(vip); err == nil {
-			key := serviceVIP{endpoint.Addr().Unmap(), int32(endpoint.Port()), lb.Protocol}
+			key := loadBalancerVIPKey{endpoint.Addr().Unmap(), int32(endpoint.Port()), lb.Protocol}
 			for _, candidate := range objects.serviceVIP[key] {
 				if vpcs.Contains(candidate.vpc) {
 					candidates.Insert(candidate.owner)
+					serviceMatched = true
 				}
 			}
+			if hasDnat && dnat.vips.Contains(key) && dnat.owner.UID != "" {
+				candidates.Insert(dnat.owner)
+				dnatMatched = true
+			}
 		}
+		unknown := hasDnat && !dnat.known
 		lb.VIPOwnership[vip] = vipOwnership{
-			Candidates: sortedLoadBalancerOwners(candidates), Ambiguous: len(candidates) > 1, Orphan: len(candidates) == 0,
+			Candidates: sortedLoadBalancerOwners(candidates), Ambiguous: len(candidates) > 1,
+			Orphan: len(candidates) == 0 && !unknown, Unknown: unknown,
 		}
 		lb.Ambiguous = lb.Ambiguous || len(candidates) > 1
 		lb.Orphan = lb.Orphan && len(candidates) == 0
 	}
+	lb.MixedOwnership = dnatMatched && serviceMatched
 }
 
 func sortedLoadBalancerOwners(owners set.Set[loadBalancerOwner]) []loadBalancerOwner {
