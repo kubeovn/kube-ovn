@@ -4,8 +4,8 @@ go 1.27.5
 
 require (
 	cel.dev/cel-go v0.33.5
-	github.com/brianvoe/gofakeit/v7 v7.19.1
-	github.com/cenkalti/backoff/v7 v7.0.3
+	github.com/brianvoe/gofakeit/v7 v7.19.2
+	github.com/cenkalti/backoff/v7 v7.1.0
 	github.com/cert-manager/cert-manager v1.22.0
 	github.com/cnf/structhash v0.0.0-20250313080605-df4c6cc74a9a
 	github.com/containerd/nerdctl/v2 v2.4.4
@@ -25,14 +25,14 @@ require (
 	github.com/kubeovn/gonetworkmanager/v3 v3.0.0-20260127125406-1297b522ba92
 	github.com/kubeovn/ovsdb v0.0.0-20240410091831-5dd26006c475
 	github.com/mdlayher/arp v0.0.0-20260528070854-93566ba168e9
-	github.com/mdlayher/ndp v1.1.0
+	github.com/mdlayher/ndp v1.2.0
 	github.com/mdlayher/netx v0.0.0-20230430222610-7e21880baee8
 	github.com/mdlayher/packet v1.2.0
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
 	github.com/moby/sys/mountinfo v0.8.0
 	github.com/onsi/ginkgo/v2 v2.39.1
-	github.com/onsi/gomega v1.47.1
+	github.com/onsi/gomega v1.47.2
 	github.com/osrg/gobgp/v4 v4.12.0
 	github.com/ovn-kubernetes/libovsdb v0.9.1
 	github.com/parnurzeal/gorequest v0.3.0
