@@ -152,7 +152,7 @@ func TestIPsecAPIServerSigningContract(t *testing.T) {
 		return current
 	}
 	csr = process(process(csr))
-	_, err = ipsec.ValidateCertificate(csr.Status.Certificate, trust, &key.PublicKey, chassis, time.Now())
+	_, err = ipsec.ValidateCertificate(csr.Status.Certificate, trust, key.Public(), chassis, time.Now())
 	require.NoError(t, err, "built-in issuance must work with real authentication and CSR status endpoints")
 
 	// Apply the actual rendered policies and wait for API Server type-checking.
@@ -244,7 +244,7 @@ func TestIPsecAPIServerSigningContract(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, external.Status.Certificate, "the real cert-manager backend must finish issuance")
-	_, err = ipsec.ValidateCertificate(external.Status.Certificate, trust, &key.PublicKey, chassis, time.Now())
+	_, err = ipsec.ValidateCertificate(external.Status.Certificate, trust, key.Public(), chassis, time.Now())
 	require.NoError(t, err, "authorized forwarding must obtain a real cert-manager certificate")
 	requests, err := cmAdmin.CertmanagerV1().CertificateRequests(namespace).List(ctx, metav1.ListOptions{LabelSelector: ipsecRequestLabel + "=true"})
 	require.NoError(t, err)

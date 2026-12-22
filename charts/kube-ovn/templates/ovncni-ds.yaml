@@ -395,6 +395,9 @@ spec:
           - /kube-ovn/kube-ovn-ipsec
         args:
           - --ovn-ipsec-cert-duration={{ .Values.ipsec.certificateDuration | int64 }}
+          - --ovn-ipsec-cert-key-algorithm={{ .Values.ipsec.certificateKeyAlgorithm }}
+          - --ovn-ipsec-cert-rsa-key-size={{ .Values.ipsec.certificateRSAKeySize | int64 }}
+          - --ovn-ipsec-cert-ecdsa-curve={{ .Values.ipsec.certificateECDSACurve }}
           - --request-timeout={{ .Values.ipsec.requestTimeout }}
           - --priority={{ .Values.ipsec.priority }}
         securityContext:

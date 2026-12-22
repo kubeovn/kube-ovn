@@ -82,6 +82,9 @@ SECURE_SERVING=${SECURE_SERVING:-false}
 ENABLE_OVN_IPSEC=${ENABLE_OVN_IPSEC:-false}
 CERT_MANAGER_IPSEC_CERT=${CERT_MANAGER_IPSEC_CERT:-false}
 IPSEC_CERT_DURATION=${IPSEC_CERT_DURATION:-63072000} # 2 years in seconds
+IPSEC_CERT_KEY_ALGORITHM=${IPSEC_CERT_KEY_ALGORITHM:-RSA}
+IPSEC_CERT_RSA_KEY_SIZE=${IPSEC_CERT_RSA_KEY_SIZE:-2048}
+IPSEC_CERT_ECDSA_CURVE=${IPSEC_CERT_ECDSA_CURVE:-P-256}
 CERT_MANAGER_ISSUER_NAME=${CERT_MANAGER_ISSUER_NAME:-kube-ovn}
 ENABLE_ANP=${ENABLE_ANP:-false}
 ENABLE_DNS_NAME_RESOLVER=${ENABLE_DNS_NAME_RESOLVER:-false}
@@ -9656,6 +9659,9 @@ if [[ "$ENABLE_OVN_IPSEC" == "true" ]]; then
           - /kube-ovn/kube-ovn-ipsec
         args:
           - --ovn-ipsec-cert-duration=$IPSEC_CERT_DURATION
+          - --ovn-ipsec-cert-key-algorithm=$IPSEC_CERT_KEY_ALGORITHM
+          - --ovn-ipsec-cert-rsa-key-size=$IPSEC_CERT_RSA_KEY_SIZE
+          - --ovn-ipsec-cert-ecdsa-curve=$IPSEC_CERT_ECDSA_CURVE
           - --request-timeout=300s
           - --priority=-5
         securityContext:

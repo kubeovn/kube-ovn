@@ -237,16 +237,25 @@ func (s store) prepareGeneration(source *generation, trust []byte) (*generation,
 
 // pending persists the private key before submitting a request. Retries and
 // container restarts therefore cannot consume a certificate for a different key.
-func (s store) pending(nodeUID, chassis string) (*generation, []byte, error) {
+func (s store) pending(nodeUID, chassis string, profile certificateKeyProfile) (*generation, []byte, error) {
 	g, err := s.load("pending")
 	if err != nil {
 		return nil, nil, err
 	}
 	if g != nil && g.NodeUID == nodeUID && g.Chassis == chassis {
 		key, err := s.read(g, "private-key")
-		return g, key, err
+		if err != nil {
+			return nil, nil, err
+		}
+		signer, err := privateKey(key)
+		if err != nil {
+			return nil, nil, err
+		}
+		if actual, ok := certificateKeyProfileFor(signer.Public()); ok && actual == profile {
+			return g, key, nil
+		}
 	}
-	key, err := newPrivateKey()
+	key, err := newPrivateKeyWithProfile(profile)
 	if err != nil {
 		return nil, nil, err
 	}

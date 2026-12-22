@@ -87,14 +87,14 @@ func TestPrepareReceiptCannotEnableUnarmedNodes(t *testing.T) {
 	}
 	data, err := signReceipt(claim, key)
 	require.NoError(t, err)
-	_, err = VerifyReceipt(data, &key.PublicKey, state, "node", "uid", now)
+	_, err = VerifyReceipt(data, key.Public(), state, "node", "uid", now)
 	require.NoError(t, err, "certificate preparation must work without closing the signing network")
 	state.Phase, state.Epoch = ArmPhase, "arm"
-	_, err = VerifyReceipt(data, &key.PublicKey, state, "node", "uid", now)
+	_, err = VerifyReceipt(data, key.Public(), state, "node", "uid", now)
 	require.Error(t, err, "a Prepare receipt cannot be replayed at Arm")
 	claim.Phase, claim.Epoch = state.Phase, state.Epoch
 	data, err = signReceipt(claim, key)
 	require.NoError(t, err)
-	_, err = VerifyReceipt(data, &key.PublicKey, state, "node", "uid", now)
+	_, err = VerifyReceipt(data, key.Public(), state, "node", "uid", now)
 	require.Error(t, err, "Arm requires applied runtime and live protection")
 }

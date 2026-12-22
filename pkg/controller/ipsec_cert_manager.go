@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rsa"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -117,7 +116,7 @@ func (c *Controller) signIPsecWithCertManager(csr *certv1.CertificateSigningRequ
 	if err != nil {
 		return err
 	}
-	leaf, err := ipsec.ValidateCertificate(created.Status.Certificate, trust.Data["cacert"], request.PublicKey.(*rsa.PublicKey), request.Subject.CommonName, time.Now())
+	leaf, err := ipsec.ValidateCertificate(created.Status.Certificate, trust.Data["cacert"], request.PublicKey, request.Subject.CommonName, time.Now())
 	if err != nil {
 		return err
 	}

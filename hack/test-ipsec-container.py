@@ -33,7 +33,7 @@ def validate(text, enabled, debug=False):
     assert security["runAsUser"] == (0 if debug else 65534)
     assert "SYS_NICE" not in security["capabilities"]["add"]
     assert "SYS_NICE" in security["capabilities"]["drop"]
-    assert all(not arg.startswith(("--enable-ovn-ipsec", "--cert-manager-ipsec-cert", "--ovn-ipsec-cert-duration", "--cert-manager-issuer-name")) for arg in daemon["args"])
+    assert all(not arg.startswith(("--enable-ovn-ipsec", "--cert-manager-ipsec-cert", "--ovn-ipsec-cert-key-algorithm", "--ovn-ipsec-cert-rsa-key-size", "--ovn-ipsec-cert-ecdsa-curve", "--ovn-ipsec-cert-duration", "--cert-manager-issuer-name")) for arg in daemon["args"])
     assert all(mount["name"] != "ovs-ipsec-keys" for mount in daemon["volumeMounts"])
     assert all(mount["name"] != "ipsec-protection" for mount in daemon["volumeMounts"])
     for spec in (ovs_pod, pod):
@@ -75,6 +75,9 @@ def validate(text, enabled, debug=False):
         assert security["runAsUser"] == 0
         assert security["runAsGroup"] == (0 if debug else 65534)
         assert "--ovn-ipsec-cert-duration=63072000" in ipsec["args"]
+        assert "--ovn-ipsec-cert-key-algorithm=RSA" in ipsec["args"]
+        assert "--ovn-ipsec-cert-rsa-key-size=2048" in ipsec["args"]
+        assert "--ovn-ipsec-cert-ecdsa-curve=P-256" in ipsec["args"]
         assert security["privileged"] is False
         assert security["allowPrivilegeEscalation"] is False
         assert security["capabilities"] == {"drop": ["ALL"], "add": ["NET_ADMIN", "NET_BIND_SERVICE", "SYS_NICE"]}
@@ -167,6 +170,7 @@ def installer(enabled, debug=False):
                REGISTRY="registry.test/kubeovn", VERSION="test", IMAGE_PULL_POLICY="IfNotPresent",
                DEBUG_WRAPPER="valgrind" if debug else "", KUBELET_DIR="/var/lib/kubelet",
                CERT_MANAGER_IPSEC_CERT="false", CERT_MANAGER_ISSUER_NAME="kube-ovn", IPSEC_CERT_DURATION="63072000",
+               IPSEC_CERT_KEY_ALGORITHM="RSA", IPSEC_CERT_RSA_KEY_SIZE="2048", IPSEC_CERT_ECDSA_CURVE="P-256",
                CNI_SERVER_CAPABILITIES="                - NET_ADMIN\n                - NET_BIND_SERVICE\n                - NET_RAW")
     return subprocess.check_output(["bash", "-c", script], env=env, text=True)
 

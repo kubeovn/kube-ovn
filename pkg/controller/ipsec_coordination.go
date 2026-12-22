@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
@@ -394,10 +393,7 @@ func verifyIPsecReceipt(node *corev1.Node, ds *appsv1.DaemonSet, state *ipsec.Co
 	if err := validateIPsecBoundObjects(ds.Namespace, csr, req, pod, node, ds); err != nil {
 		return err
 	}
-	key, ok := req.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		return errors.New("IPsec receipt key is not RSA")
-	}
+	key := req.PublicKey
 	if _, err := ipsec.ValidateCertificate(csr.Status.Certificate, trust, key, node.Annotations[util.ChassisAnnotation], time.Now()); err != nil {
 		return err
 	}

@@ -73,7 +73,7 @@ func (a *Agent) publishReceipt(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := ValidateCertificate(cert, trust, &key.PublicKey, g.Chassis, time.Now()); err != nil {
+	if _, err := ValidateCertificate(cert, trust, key.Public(), g.Chassis, time.Now()); err != nil {
 		return err
 	}
 	req, err := a.config.Kube.CertificatesV1().CertificateSigningRequests().Get(ctx, i.name(csr), metav1.GetOptions{})

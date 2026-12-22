@@ -1,0 +1,42 @@
+suite: IPsec certificate key configuration (v2)
+templates:
+  - agent/agent-daemonset.yaml
+tests:
+  - it: uses RSA 2048 by default when IPsec is enabled
+    template: agent/agent-daemonset.yaml
+    set:
+      features.enableOvnIpsec: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --ovn-ipsec-cert-key-algorithm=RSA
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --ovn-ipsec-cert-rsa-key-size=2048
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --ovn-ipsec-cert-ecdsa-curve=P-256
+
+  - it: renders an optional ECDSA certificate key profile
+    template: agent/agent-daemonset.yaml
+    set:
+      features.enableOvnIpsec: true
+      ipsec.certificateKeyAlgorithm: ECDSA
+      ipsec.certificateECDSACurve: P-384
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --ovn-ipsec-cert-key-algorithm=ECDSA
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --ovn-ipsec-cert-ecdsa-curve=P-384
+
+  - it: renders an optional RSA key size
+    template: agent/agent-daemonset.yaml
+    set:
+      features.enableOvnIpsec: true
+      ipsec.certificateRSAKeySize: 4096
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].args
+          content: --ovn-ipsec-cert-rsa-key-size=4096

@@ -2,6 +2,7 @@ package ipsec
 
 import (
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -91,13 +92,38 @@ func receiptHash(payload []byte) [32]byte {
 	return sha256.Sum256(append([]byte("kube-ovn IPsec coordination receipt v1\x00"), payload...))
 }
 
-func signReceipt(receipt Receipt, key *rsa.PrivateKey) ([]byte, error) {
+func signSignature(key crypto.Signer, hash []byte) ([]byte, error) {
+	switch key := key.(type) {
+	case *rsa.PrivateKey:
+		return rsa.SignPSS(rand.Reader, key, crypto.SHA256, hash, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+	case *ecdsa.PrivateKey:
+		return ecdsa.SignASN1(rand.Reader, key, hash)
+	default:
+		return nil, errors.New("IPsec signing key must be RSA or ECDSA")
+	}
+}
+
+func verifySignature(key crypto.PublicKey, hash, signature []byte) error {
+	switch key := key.(type) {
+	case *rsa.PublicKey:
+		return rsa.VerifyPSS(key, crypto.SHA256, hash, signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+	case *ecdsa.PublicKey:
+		if !ecdsa.VerifyASN1(key, hash, signature) {
+			return errors.New("ECDSA signature verification failed")
+		}
+		return nil
+	default:
+		return errors.New("IPsec verification key must be RSA or ECDSA")
+	}
+}
+
+func signReceipt(receipt Receipt, key crypto.Signer) ([]byte, error) {
 	payload, err := json.Marshal(receipt)
 	if err != nil {
 		return nil, err
 	}
 	hash := receiptHash(payload)
-	signature, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, hash[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+	signature, err := signSignature(key, hash[:])
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +132,7 @@ func signReceipt(receipt Receipt, key *rsa.PrivateKey) ([]byte, error) {
 
 // VerifyReceipt authenticates the entire claim and rejects replay across
 // barriers, replaced identities, trust changes and the two-minute lease.
-func VerifyReceipt(data []byte, key *rsa.PublicKey, state *Coordination, nodeName, nodeUID string, now time.Time) (*Receipt, error) {
+func VerifyReceipt(data []byte, key crypto.PublicKey, state *Coordination, nodeName, nodeUID string, now time.Time) (*Receipt, error) {
 	if len(data) > 16<<10 || key == nil || state == nil {
 		return nil, errors.New("invalid IPsec receipt envelope")
 	}
@@ -115,7 +141,7 @@ func VerifyReceipt(data []byte, key *rsa.PublicKey, state *Coordination, nodeNam
 		return nil, err
 	}
 	hash := receiptHash(signed.Payload)
-	if err := rsa.VerifyPSS(key, crypto.SHA256, hash[:], signed.Signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
+	if err := verifySignature(key, hash[:], signed.Signature); err != nil {
 		return nil, err
 	}
 	var receipt Receipt

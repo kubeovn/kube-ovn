@@ -2,8 +2,6 @@ package ipsec
 
 import (
 	"context"
-	"crypto"
-	"crypto/rsa"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -324,7 +322,7 @@ func (a *Agent) publishReleaseReceipt(ctx context.Context, state *Coordination, 
 		return err
 	}
 	hash := cleanupReceiptHash(signed.Payload)
-	if err := rsa.VerifyPSS(&key.PublicKey, crypto.SHA256, hash[:], signed.Signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
+	if err := verifySignature(key.Public(), hash[:], signed.Signature); err != nil {
 		return fmt.Errorf("verify cleanup receipt before release: %w", err)
 	}
 	request, err := a.cleanupBinding(ctx, claim, keyPEM)

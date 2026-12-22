@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/rsa"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -114,10 +113,7 @@ func verifyIPsecCleanupReceipt(node *corev1.Node, ds *appsv1.DaemonSet, state *i
 	if err := validateIPsecBoundObjects(ds.Namespace, csr, request, pod, node, ds); err != nil {
 		return err
 	}
-	key, ok := request.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		return errors.New("IPsec cleanup receipt key is not RSA")
-	}
+	key := request.PublicKey
 	verificationTime := time.Now()
 	// Release is a completed local transition, not a renewable health lease.
 	// Earlier init containers can finish long before a large zero-surge cohort.

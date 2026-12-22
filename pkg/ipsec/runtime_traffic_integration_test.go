@@ -58,7 +58,7 @@ func TestCandidateTrafficFixtures(t *testing.T) {
 		require.NoError(t, err)
 		chassis := fmt.Sprintf("traffic-chassis-%d", i)
 		leaf := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: chassis}, DNSNames: []string{chassis}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, BasicConstraintsValid: true}
-		der, err := x509.CreateCertificate(rand.Reader, leaf, ca, &parsed.PublicKey, caKey)
+		der, err := x509.CreateCertificate(rand.Reader, leaf, ca, parsed.Public(), caKey)
 		require.NoError(t, err)
 		for name, data := range map[string][]byte{"certificate": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), "private-key": key, "trust": trust} {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))

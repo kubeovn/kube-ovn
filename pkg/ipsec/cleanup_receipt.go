@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
@@ -62,13 +60,13 @@ func cleanupReceiptHash(payload []byte) [32]byte {
 	return sha256.Sum256(append([]byte("kube-ovn IPsec guarded cleanup receipt v1\x00"), payload...))
 }
 
-func signCleanupReceipt(receipt CleanupReceipt, key *rsa.PrivateKey) ([]byte, error) {
+func signCleanupReceipt(receipt CleanupReceipt, key crypto.Signer) ([]byte, error) {
 	payload, err := json.Marshal(receipt)
 	if err != nil {
 		return nil, err
 	}
 	hash := cleanupReceiptHash(payload)
-	signature, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, hash[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+	signature, err := signSignature(key, hash[:])
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +76,7 @@ func signCleanupReceipt(receipt CleanupReceipt, key *rsa.PrivateKey) ([]byte, er
 // VerifyCleanupReceipt additionally requires the caller to authenticate the
 // referenced CSR and compare its live bound Pod with the frozen cleanup init
 // template. Possession of this key or a mutable annotation alone is insufficient.
-func VerifyCleanupReceipt(data []byte, key *rsa.PublicKey, state *Coordination, nodeName, nodeUID string, now time.Time) (*CleanupReceipt, error) {
+func VerifyCleanupReceipt(data []byte, key crypto.PublicKey, state *Coordination, nodeName, nodeUID string, now time.Time) (*CleanupReceipt, error) {
 	if len(data) > 16<<10 || key == nil || state == nil || state.Phase != CleanupPhase && state.Phase != ReleasePhase {
 		return nil, errors.New("invalid IPsec guarded cleanup envelope or phase")
 	}
@@ -87,7 +85,7 @@ func VerifyCleanupReceipt(data []byte, key *rsa.PublicKey, state *Coordination, 
 		return nil, err
 	}
 	hash := cleanupReceiptHash(signed.Payload)
-	if err := rsa.VerifyPSS(key, crypto.SHA256, hash[:], signed.Signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
+	if err := verifySignature(key, hash[:], signed.Signature); err != nil {
 		return nil, err
 	}
 	var receipt CleanupReceipt
