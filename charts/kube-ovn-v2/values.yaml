@@ -977,6 +977,9 @@ monitor:
     # -- Enable the deployment of the ServiceMonitor for the kube-ovn-monitor.
     # @section -- OVN monitoring daemon configuration
     enabled: false
+    # -- Monitoring-owned TLS client configuration used for the generated ServiceMonitor.
+    # @section -- OVN monitoring daemon configuration
+    tlsConfig: {}
 
 # -- Configuration for kube-ovn-controller, the controller responsible for syncing K8s with OVN.
 # @section -- Kube-OVN controller configuration
@@ -1088,6 +1091,9 @@ controller:
     # -- Enable the deployment of the ServiceMonitor for the Kube-OVN controller.
     # @section -- Kube-OVN controller configuration
     enabled: false
+    # -- Monitoring-owned TLS client configuration used for the generated ServiceMonitor.
+    # @section -- Kube-OVN controller configuration
+    tlsConfig: {}
 
 # -- Configuration for ovn-central, the daemon containing the northbound/southbound DBs and northd.
 # @section -- OVN-central daemon configuration
@@ -1363,6 +1369,9 @@ agent:
     # -- Enable the deployment of the ServiceMonitor for the agent.
     # @section -- CNI agent configuration
     enabled: false
+    # -- Monitoring-owned TLS client configuration used for the generated ServiceMonitor.
+    # @section -- CNI agent configuration
+    tlsConfig: {}
 
   # -- Mirroring of the traffic for debug or analysis.
   # https://kubeovn.github.io/docs/stable/en/guide/mirror/

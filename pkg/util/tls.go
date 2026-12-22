@@ -89,3 +89,58 @@ func NormalizeCurvePreferences(value string) (string, error) {
 	}
 	return strings.Join(names, ":"), nil
 }
+
+func TLSVersionValue(version string) (uint16, error) {
+	switch strings.TrimSpace(version) {
+	case "", "auto", "default":
+		return 0, nil
+	case "1.0", "TLS 1.0", "TLS10":
+		return tls.VersionTLS10, nil
+	case "1.1", "TLS 1.1", "TLS11":
+		return tls.VersionTLS11, nil
+	case "1.2", "TLS 1.2", "TLS12":
+		return tls.VersionTLS12, nil
+	case "1.3", "TLS 1.3", "TLS13":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("unsupported TLS version: %s", version)
+	}
+}
+
+// ValidateTLSPolicy checks the common policy that is rendered to both Go and
+// OpenSSL implementations before any listener or client is replaced.
+func ValidateTLSPolicy(minVersion, maxVersion string, cipherSuites, curvePreferences []string) error {
+	minimum, err := TLSVersionValue(minVersion)
+	if err != nil {
+		return fmt.Errorf("invalid TLS minimum version: %w", err)
+	}
+	maximum, err := TLSVersionValue(maxVersion)
+	if err != nil {
+		return fmt.Errorf("invalid TLS maximum version: %w", err)
+	}
+	if maximum != 0 && minimum > maximum {
+		return fmt.Errorf("TLS minimum version %s is greater than maximum version %s", minVersion, maxVersion)
+	}
+
+	secureSuites := make(map[string]uint16, len(tls.CipherSuites()))
+	for _, suite := range tls.CipherSuites() {
+		secureSuites[suite.Name] = suite.ID
+	}
+	insecureSuites := make(map[string]struct{}, len(tls.InsecureCipherSuites()))
+	for _, suite := range tls.InsecureCipherSuites() {
+		insecureSuites[suite.Name] = struct{}{}
+	}
+	for _, name := range cipherSuites {
+		if _, ok := secureSuites[name]; ok {
+			continue
+		}
+		if _, ok := insecureSuites[name]; ok {
+			return fmt.Errorf("TLS cipher suite %s is insecure", name)
+		}
+		return fmt.Errorf("unsupported TLS cipher suite: %s", name)
+	}
+	if _, err := CurvePreferencesFromNames(curvePreferences); err != nil {
+		return err
+	}
+	return nil
+}

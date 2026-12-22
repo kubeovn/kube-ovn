@@ -1,4 +1,7 @@
 {{- if .Values.controller.serviceMonitor.enabled }}
+{{- if and .Values.networking.enableSecureServing (empty .Values.controller.serviceMonitor.tlsConfig) }}
+{{- fail "controller.serviceMonitor.tlsConfig is required when secure serving is enabled" }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -19,6 +22,13 @@ spec:
     - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       interval: 15s
       port: metrics
+      {{- if .Values.networking.enableSecureServing }}
+      scheme: HTTPS
+      {{- end }}
+      {{- with .Values.controller.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
   namespaceSelector:
     matchNames:
       - {{ .Values.namespace }}

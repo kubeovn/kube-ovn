@@ -1,0 +1,66 @@
+suite: TLS transport contract (v2)
+templates:
+  - controller/controller-servicemonitor.yaml
+  - monitor/monitor-servicemonitor.yaml
+  - agent/agent-servicemonitor.yaml
+tests:
+  - it: renders monitoring-owned TLS settings for secure metrics endpoints
+    set:
+      networking.enableSecureServing: true
+      controller.serviceMonitor.enabled: true
+      controller.serviceMonitor.tlsConfig:
+        ca:
+          secret:
+            name: prometheus-kube-ovn-ca
+            key: cacert
+        serverName: kube-ovn-controller.kube-system.svc
+      monitor.serviceMonitor.enabled: true
+      monitor.serviceMonitor.tlsConfig:
+        ca:
+          secret:
+            name: prometheus-kube-ovn-ca
+            key: cacert
+        serverName: kube-ovn-monitor.kube-system.svc
+      agent.serviceMonitor.enabled: true
+      agent.serviceMonitor.tlsConfig:
+        insecureSkipVerify: false
+        serverName: kube-ovn-cni.kube-system.svc
+    asserts:
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: HTTPS
+        template: controller/controller-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].tlsConfig.serverName
+          value: kube-ovn-controller.kube-system.svc
+        template: controller/controller-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: HTTPS
+        template: monitor/monitor-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].tlsConfig
+          value:
+            ca:
+              secret:
+                name: prometheus-kube-ovn-ca
+                key: cacert
+            serverName: kube-ovn-monitor.kube-system.svc
+        template: monitor/monitor-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: HTTPS
+        template: agent/agent-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].tlsConfig.serverName
+          value: kube-ovn-cni.kube-system.svc
+        template: agent/agent-servicemonitor.yaml
+
+  - it: requires monitoring-owned trust for a secure controller ServiceMonitor
+    set:
+      networking.enableSecureServing: true
+      controller.serviceMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: controller.serviceMonitor.tlsConfig is required when secure serving is enabled
+        template: controller/controller-servicemonitor.yaml

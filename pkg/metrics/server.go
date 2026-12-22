@@ -80,6 +80,11 @@ func CurvePreferencesFromNames(names []string) ([]tls.CurveID, error) {
 // serving, so callers can rely on the bind completing before Run returns
 // an error or starts serving.
 func Run(ctx context.Context, config *rest.Config, addr string, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) error {
+	if secureServing {
+		if err := util.ValidateTLSPolicy(tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences); err != nil {
+			return fmt.Errorf("invalid TLS policy: %w", err)
+		}
+	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
