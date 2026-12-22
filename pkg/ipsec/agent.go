@@ -397,6 +397,18 @@ func (a *Agent) restoreCurrent(ctx context.Context) error {
 	if digest(append(append(append([]byte{}, key...), cert...), trust...)) != g.ID {
 		return errors.New("current IPsec generation content is inconsistent")
 	}
+	signer, err := privateKey(key)
+	if err != nil {
+		return err
+	}
+	profile, ok := certificateKeyProfileFor(signer.Public())
+	expectedProfile := a.keyProfile
+	if expectedProfile == "" {
+		expectedProfile = defaultCertificateKeyProfile
+	}
+	if !ok || profile != expectedProfile {
+		return fmt.Errorf("current IPsec identity key profile %q does not match configured profile %q", profile, expectedProfile)
+	}
 	if _, err := validateIdentity(cert, key, trust, g.Chassis, time.Now()); err != nil {
 		return err
 	}
