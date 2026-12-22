@@ -296,6 +296,18 @@ func TestPendingReplacesKeyWhenProfileChanges(t *testing.T) {
 	require.Equal(t, secondKey, reusedKey)
 }
 
+func TestKeyMatchesCertificateKeyProfile(t *testing.T) {
+	rsaKey, err := newPrivateKeyWithProfile(certificateKeyProfileRSA2048)
+	require.NoError(t, err)
+	ecdsaKey, err := newPrivateKeyWithProfile(certificateKeyProfileECDSAP256)
+	require.NoError(t, err)
+
+	require.True(t, keyMatchesCertificateKeyProfile(rsaKey, certificateKeyProfileRSA2048))
+	require.False(t, keyMatchesCertificateKeyProfile(rsaKey, certificateKeyProfileECDSAP256))
+	require.True(t, keyMatchesCertificateKeyProfile(ecdsaKey, certificateKeyProfileECDSAP256))
+	require.False(t, keyMatchesCertificateKeyProfile(ecdsaKey, certificateKeyProfileRSA2048))
+}
+
 func TestCSRUsesThePersistedPrivateKeyAndSingleIdentity(t *testing.T) {
 	key, err := newPrivateKey()
 	require.NoError(t, err)

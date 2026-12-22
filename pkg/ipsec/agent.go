@@ -397,17 +397,12 @@ func (a *Agent) restoreCurrent(ctx context.Context) error {
 	if digest(append(append(append([]byte{}, key...), cert...), trust...)) != g.ID {
 		return errors.New("current IPsec generation content is inconsistent")
 	}
-	signer, err := privateKey(key)
-	if err != nil {
-		return err
-	}
-	profile, ok := certificateKeyProfileFor(signer.Public())
 	expectedProfile := a.keyProfile
 	if expectedProfile == "" {
 		expectedProfile = defaultCertificateKeyProfile
 	}
-	if !ok || profile != expectedProfile {
-		return fmt.Errorf("current IPsec identity key profile %q does not match configured profile %q", profile, expectedProfile)
+	if !keyMatchesCertificateKeyProfile(key, expectedProfile) {
+		return fmt.Errorf("current IPsec identity key profile does not match configured profile %q", expectedProfile)
 	}
 	if _, err := validateIdentity(cert, key, trust, g.Chassis, time.Now()); err != nil {
 		return err
@@ -449,8 +444,12 @@ func (a *Agent) identity(ctx context.Context, nodeUID, chassis string, trust []b
 			}
 		}
 	}
+	expectedProfile := a.keyProfile
+	if expectedProfile == "" {
+		expectedProfile = defaultCertificateKeyProfile
+	}
 	previous := g
-	g, key, err := a.store.pending(nodeUID, chassis, a.keyProfile)
+	g, key, err := a.store.pending(nodeUID, chassis, expectedProfile)
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +481,7 @@ func (a *Agent) identity(ctx context.Context, nodeUID, chassis string, trust []b
 	if previous != nil && previous.NodeUID == nodeUID && previous.Chassis == chassis {
 		oldCert, certErr := a.store.read(previous, "certificate")
 		oldKey, keyErr := a.store.read(previous, "private-key")
-		if certErr == nil && keyErr == nil {
+		if certErr == nil && keyErr == nil && keyMatchesCertificateKeyProfile(oldKey, expectedProfile) {
 			if _, validErr := validateIdentity(oldCert, oldKey, trust, chassis, time.Now()); validErr == nil {
 				klog.ErrorS(err, "IPsec renewal failed; keeping the valid current identity")
 				return previous, nil

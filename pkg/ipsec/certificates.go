@@ -225,6 +225,15 @@ func certificateKeyProfileFor(publicKey crypto.PublicKey) (certificateKeyProfile
 	}
 }
 
+func keyMatchesCertificateKeyProfile(keyPEM []byte, expected certificateKeyProfile) bool {
+	key, err := privateKey(keyPEM)
+	if err != nil {
+		return false
+	}
+	profile, ok := certificateKeyProfileFor(key.Public())
+	return ok && profile == expected
+}
+
 func newCSR(keyPEM []byte, chassis string) ([]byte, error) {
 	key, err := privateKey(keyPEM)
 	if err != nil {
