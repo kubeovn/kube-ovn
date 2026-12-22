@@ -25,7 +25,7 @@ require (
 	github.com/kubeovn/gonetworkmanager/v3 v3.0.0-20260127125406-1297b522ba92
 	github.com/kubeovn/ovsdb v0.0.0-20240410091831-5dd26006c475
 	github.com/mdlayher/arp v0.0.0-20260528070854-93566ba168e9
-	github.com/mdlayher/ndp v1.1.0
+	github.com/mdlayher/ndp v1.2.0
 	github.com/mdlayher/netx v0.0.0-20230430222610-7e21880baee8
 	github.com/mdlayher/packet v1.2.0
 	github.com/moby/moby/api v1.57.1
