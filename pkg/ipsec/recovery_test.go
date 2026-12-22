@@ -9,9 +9,12 @@ import (
 func TestRestoreCurrentRejectsUnboundOrChangedIdentity(t *testing.T) {
 	cert, key, trust := testIdentity(t, "chassis-a")
 	_, _, otherTrust := testIdentity(t, "chassis-a")
-	for _, scenario := range []string{"missing-current", "missing-node-name", "different-node-name", "different-namespace", "missing-node-uid", "wrong-chassis", "untrusted-root", "changed-file"} {
+	for _, scenario := range []string{"missing-current", "missing-node-name", "different-node-name", "different-namespace", "missing-node-uid", "wrong-chassis", "untrusted-root", "changed-file", "different-key-profile"} {
 		t.Run(scenario, func(t *testing.T) {
 			a := &Agent{config: Configuration{NodeName: "node-a", Namespace: "kube-system"}, store: store{dir: t.TempDir()}, runtime: &runtimeManager{}}
+			if scenario == "different-key-profile" {
+				a.keyProfile = certificateKeyProfileECDSAP256
+			}
 			source := &generation{ID: digest(key), NodeName: "node-a", Namespace: "kube-system", NodeUID: "node-uid", Chassis: "chassis-a"}
 			require.NoError(t, a.store.write(source, "private-key", key))
 			require.NoError(t, a.store.write(source, "certificate", cert))

@@ -2,6 +2,9 @@ package ipsec
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -11,8 +14,60 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
+
+type certificateKeyProfile string
+
+const (
+	certificateKeyProfileRSA2048   certificateKeyProfile = "RSA-2048"
+	certificateKeyProfileRSA3072   certificateKeyProfile = "RSA-3072"
+	certificateKeyProfileRSA4096   certificateKeyProfile = "RSA-4096"
+	certificateKeyProfileECDSAP256 certificateKeyProfile = "ECDSA-P-256"
+	certificateKeyProfileECDSAP384 certificateKeyProfile = "ECDSA-P-384"
+	certificateKeyProfileECDSAP521 certificateKeyProfile = "ECDSA-P-521"
+	defaultCertificateKeyProfile                         = certificateKeyProfileRSA2048
+)
+
+func parseCertificateKeyProfile(algorithm string, rsaKeySize int, ecdsaCurve string) (certificateKeyProfile, error) {
+	if algorithm == "" {
+		algorithm = "RSA"
+	}
+	if rsaKeySize == 0 {
+		rsaKeySize = 2048
+	}
+	if ecdsaCurve == "" {
+		ecdsaCurve = "P-256"
+	}
+
+	switch strings.ToUpper(strings.TrimSpace(algorithm)) {
+	case "RSA":
+		switch rsaKeySize {
+		case 2048:
+			return certificateKeyProfileRSA2048, nil
+		case 3072:
+			return certificateKeyProfileRSA3072, nil
+		case 4096:
+			return certificateKeyProfileRSA4096, nil
+		default:
+			return "", fmt.Errorf("unsupported IPsec certificate RSA key size %d; supported sizes are 2048, 3072 and 4096", rsaKeySize)
+		}
+	case "ECDSA":
+		switch strings.ToUpper(strings.TrimSpace(ecdsaCurve)) {
+		case "P-256", "P256":
+			return certificateKeyProfileECDSAP256, nil
+		case "P-384", "P384":
+			return certificateKeyProfileECDSAP384, nil
+		case "P-521", "P521":
+			return certificateKeyProfileECDSAP521, nil
+		default:
+			return "", fmt.Errorf("unsupported IPsec certificate ECDSA curve %q; supported curves are P-256, P-384 and P-521", ecdsaCurve)
+		}
+	default:
+		return "", fmt.Errorf("unsupported IPsec certificate key algorithm %q; supported algorithms are RSA and ECDSA", algorithm)
+	}
+}
 
 // Certificates parses the entire bundle. Invalid blocks must not silently
 // replace an already working trust configuration with a partial bundle.
@@ -40,7 +95,7 @@ func Certificates(data []byte) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
-func privateKey(data []byte) (*rsa.PrivateKey, error) {
+func privateKey(data []byte) (crypto.Signer, error) {
 	data = bytes.TrimSpace(data)
 	if !bytes.HasPrefix(data, []byte("-----BEGIN RSA PRIVATE KEY-----")) && !bytes.HasPrefix(data, []byte("-----BEGIN PRIVATE KEY-----")) {
 		return nil, errors.New("unexpected data in private key PEM")
@@ -49,34 +104,64 @@ func privateKey(data []byte) (*rsa.PrivateKey, error) {
 	if block == nil || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, errors.New("invalid private key PEM")
 	}
-	var key *rsa.PrivateKey
+	var key crypto.Signer
 	switch block.Type {
 	case "RSA PRIVATE KEY":
-		var err error
-		key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+		parsed, err := x509.ParsePKCS1PrivateKey(block.Bytes)
 		if err != nil {
 			return nil, err
 		}
+		key = parsed
 	case "PRIVATE KEY":
 		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 		if err != nil {
 			return nil, err
 		}
-		var ok bool
-		if key, ok = parsed.(*rsa.PrivateKey); !ok {
-			return nil, errors.New("IPsec requires an RSA private key")
+		switch parsedKey := parsed.(type) {
+		case *rsa.PrivateKey:
+			key = parsedKey
+		case *ecdsa.PrivateKey:
+			key = parsedKey
+		default:
+			return nil, errors.New("IPsec requires an RSA or ECDSA private key")
 		}
 	default:
 		return nil, errors.New("unsupported private key format")
 	}
-	if key.N.BitLen() < 2048 {
-		return nil, errors.New("IPsec RSA key must be at least 2048 bits")
+	if rsaKey, ok := key.(*rsa.PrivateKey); ok {
+		if err := rsaKey.Validate(); err != nil {
+			return nil, err
+		}
 	}
-	return key, key.Validate()
+	if err := validatePublicKey(key.Public()); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 func newPrivateKey() ([]byte, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	return newPrivateKeyWithProfile(defaultCertificateKeyProfile)
+}
+
+func newPrivateKeyWithProfile(profile certificateKeyProfile) ([]byte, error) {
+	var key crypto.Signer
+	var err error
+	switch profile {
+	case certificateKeyProfileRSA2048:
+		key, err = rsa.GenerateKey(rand.Reader, 2048)
+	case certificateKeyProfileRSA3072:
+		key, err = rsa.GenerateKey(rand.Reader, 3072)
+	case certificateKeyProfileRSA4096:
+		key, err = rsa.GenerateKey(rand.Reader, 4096)
+	case certificateKeyProfileECDSAP256:
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	case certificateKeyProfileECDSAP384:
+		key, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	case certificateKeyProfileECDSAP521:
+		key, err = ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	default:
+		return nil, fmt.Errorf("unsupported IPsec certificate key profile %q", profile)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +170,68 @@ func newPrivateKey() ([]byte, error) {
 		return nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+func validatePublicKey(publicKey crypto.PublicKey) error {
+	switch key := publicKey.(type) {
+	case *rsa.PublicKey:
+		if key.N.BitLen() < 2048 {
+			return errors.New("IPsec RSA key must be at least 2048 bits")
+		}
+	case *ecdsa.PublicKey:
+		if _, ok := ecdsaCurveName(key); !ok {
+			return errors.New("IPsec ECDSA key must use P-256, P-384 or P-521")
+		}
+	default:
+		return errors.New("IPsec requires an RSA or ECDSA public key")
+	}
+	return nil
+}
+
+func ecdsaCurveName(key *ecdsa.PublicKey) (string, bool) {
+	switch key.Curve.Params().Name {
+	case elliptic.P256().Params().Name:
+		return "P-256", true
+	case elliptic.P384().Params().Name:
+		return "P-384", true
+	case elliptic.P521().Params().Name:
+		return "P-521", true
+	default:
+		return "", false
+	}
+}
+
+func certificateKeyProfileFor(publicKey crypto.PublicKey) (certificateKeyProfile, bool) {
+	switch key := publicKey.(type) {
+	case *rsa.PublicKey:
+		switch key.N.BitLen() {
+		case 2048:
+			return certificateKeyProfileRSA2048, true
+		case 3072:
+			return certificateKeyProfileRSA3072, true
+		case 4096:
+			return certificateKeyProfileRSA4096, true
+		default:
+			return "", false
+		}
+	case *ecdsa.PublicKey:
+		curve, ok := ecdsaCurveName(key)
+		if !ok {
+			return "", false
+		}
+		return certificateKeyProfile("ECDSA-" + curve), true
+	default:
+		return "", false
+	}
+}
+
+func keyMatchesCertificateKeyProfile(keyPEM []byte, expected certificateKeyProfile) bool {
+	key, err := privateKey(keyPEM)
+	if err != nil {
+		return false
+	}
+	profile, ok := certificateKeyProfileFor(key.Public())
+	return ok && profile == expected
 }
 
 func newCSR(keyPEM []byte, chassis string) ([]byte, error) {
@@ -108,19 +255,18 @@ func validateIdentity(certPEM, keyPEM, trustPEM []byte, chassis string, now time
 	if err != nil {
 		return nil, err
 	}
-	return ValidateCertificate(certPEM, trustPEM, &key.PublicKey, chassis, now)
+	return ValidateCertificate(certPEM, trustPEM, key.Public(), chassis, now)
 }
 
 // ValidateCertificate checks an issuer result before the controller publishes
 // it or the node activates it. The controller never needs a node private key.
-func ValidateCertificate(certPEM, trustPEM []byte, publicKey *rsa.PublicKey, chassis string, now time.Time) (*x509.Certificate, error) {
+func ValidateCertificate(certPEM, trustPEM []byte, publicKey crypto.PublicKey, chassis string, now time.Time) (*x509.Certificate, error) {
 	certs, err := Certificates(certPEM)
 	if err != nil {
 		return nil, err
 	}
 	leaf := certs[0]
-	pub, ok := leaf.PublicKey.(*rsa.PublicKey)
-	if !ok || publicKey == nil || !pub.Equal(publicKey) {
+	if publicKey == nil || !equalPublicKeys(leaf.PublicKey, publicKey) {
 		return nil, errors.New("certificate does not match the private key")
 	}
 	if leaf.IsCA || leaf.Subject.CommonName != chassis || !slices.Equal(leaf.DNSNames, []string{chassis}) || len(leaf.IPAddresses)+len(leaf.URIs)+len(leaf.EmailAddresses) != 0 {
@@ -165,6 +311,12 @@ func ValidateCertificate(certPEM, trustPEM []byte, publicKey *rsa.PublicKey, cha
 	return leaf, nil
 }
 
+func equalPublicKeys(left, right crypto.PublicKey) bool {
+	leftDER, leftErr := x509.MarshalPKIXPublicKey(left)
+	rightDER, rightErr := x509.MarshalPKIXPublicKey(right)
+	return leftErr == nil && rightErr == nil && bytes.Equal(leftDER, rightDER)
+}
+
 // ValidateRequestProfile is shared by both signing backends. Go's parsed SAN
 // fields alone cannot reject unsupported GeneralName types in the raw CSR.
 func ValidateRequestProfile(req *x509.CertificateRequest, chassis string) error {
@@ -174,9 +326,8 @@ func ValidateRequestProfile(req *x509.CertificateRequest, chassis string) error 
 	if chassis == "" || req.Subject.CommonName != chassis || !slices.Equal(req.DNSNames, []string{chassis}) || len(req.IPAddresses)+len(req.URIs)+len(req.EmailAddresses) != 0 {
 		return errors.New("IPsec CSR must request only its bound node chassis")
 	}
-	key, ok := req.PublicKey.(*rsa.PublicKey)
-	if !ok || key.N.BitLen() < 2048 {
-		return errors.New("IPsec CSR requires an RSA key of at least 2048 bits")
+	if err := validatePublicKey(req.PublicKey); err != nil {
+		return fmt.Errorf("invalid IPsec CSR public key: %w", err)
 	}
 	for _, ext := range req.Extensions {
 		if ext.Id.String() != "2.5.29.17" {

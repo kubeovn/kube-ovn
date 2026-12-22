@@ -127,8 +127,14 @@ cert-manager and checks the returned certificate before publishing it. CNI's
 ServiceAccount cannot create CertificateRequests; that permission belongs only
 to the controller and is restricted to its namespace.
 
-The IPsec entrypoint owns `--ovn-ipsec-cert-duration`, `--request-timeout`, and
-`--priority`, rather than `kube-ovn-daemon`.
+The IPsec entrypoint owns `--ovn-ipsec-cert-duration`,
+`--ovn-ipsec-cert-key-algorithm`, `--ovn-ipsec-cert-rsa-key-size`,
+`--ovn-ipsec-cert-ecdsa-curve`, `--request-timeout`, and `--priority`, rather
+than `kube-ovn-daemon`. New identities use RSA 2048 by default; RSA 3072/4096
+and ECDSA P-256/P-384/P-521 can be selected without relaxing the existing
+chassis-only Subject, SAN, EKU, and certificate usage checks. A key-profile
+change issues a replacement into a new generation before OVSDB switches it in;
+a failed renewal keeps the valid current identity.
 
 The external ClusterIssuer and public `ovn-ipsec-ca` trust bundle must be
 provisioned consistently. The issuer must be dedicated to Kube-OVN IPsec.

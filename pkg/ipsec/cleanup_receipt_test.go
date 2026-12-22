@@ -34,7 +34,7 @@ func TestCleanupReceiptRejectsForgeryPurposeAndReplay(t *testing.T) {
 	}
 	data, err := signCleanupReceipt(base, key)
 	require.NoError(t, err)
-	_, err = VerifyCleanupReceipt(data, &key.PublicKey, state, "node", "node-uid", now)
+	_, err = VerifyCleanupReceipt(data, key.Public(), state, "node", "node-uid", now)
 	require.NoError(t, err)
 	var envelope SignedReceipt
 	require.NoError(t, json.Unmarshal(data, &envelope))
@@ -44,7 +44,7 @@ func TestCleanupReceiptRejectsForgeryPurposeAndReplay(t *testing.T) {
 	require.NoError(t, err)
 	forged, err := json.Marshal(envelope)
 	require.NoError(t, err)
-	_, err = VerifyCleanupReceipt(forged, &key.PublicKey, state, "node", "node-uid", now)
+	_, err = VerifyCleanupReceipt(forged, key.Public(), state, "node", "node-uid", now)
 	require.Error(t, err)
 	for _, tc := range []struct {
 		name   string
@@ -63,7 +63,7 @@ func TestCleanupReceiptRejectsForgeryPurposeAndReplay(t *testing.T) {
 			s := *state
 			s.Targets = maps.Clone(state.Targets)
 			tc.change(&s)
-			_, err := VerifyCleanupReceipt(data, &key.PublicKey, &s, "node", "node-uid", now)
+			_, err := VerifyCleanupReceipt(data, key.Public(), &s, "node", "node-uid", now)
 			require.Error(t, err)
 		})
 	}
@@ -81,14 +81,14 @@ func TestCleanupReceiptRejectsForgeryPurposeAndReplay(t *testing.T) {
 		change(&r)
 		data, err := signCleanupReceipt(r, key)
 		require.NoError(t, err)
-		_, err = VerifyCleanupReceipt(data, &key.PublicKey, state, "node", "node-uid", now)
+		_, err = VerifyCleanupReceipt(data, key.Public(), state, "node", "node-uid", now)
 		require.Error(t, err)
 	}
-	_, err = VerifyReceipt(data, &key.PublicKey, state, "node", "node-uid", now)
+	_, err = VerifyReceipt(data, key.Public(), state, "node", "node-uid", now)
 	require.Error(t, err, "a cleanup signature must not cross into enable acknowledgement")
 	enable, err := signReceipt(Receipt{}, key)
 	require.NoError(t, err)
-	_, err = VerifyCleanupReceipt(enable, &key.PublicKey, state, "node", "node-uid", now)
+	_, err = VerifyCleanupReceipt(enable, key.Public(), state, "node", "node-uid", now)
 	require.Error(t, err, "an enable signature must not cross into cleanup")
 	releaseState := *state
 	releaseState.Phase = ReleasePhase
@@ -96,12 +96,12 @@ func TestCleanupReceiptRejectsForgeryPurposeAndReplay(t *testing.T) {
 	release.Phase, release.Released = ReleasePhase, true
 	releaseData, err := signCleanupReceipt(release, key)
 	require.NoError(t, err)
-	_, err = VerifyCleanupReceipt(releaseData, &key.PublicKey, &releaseState, "node", "node-uid", now)
+	_, err = VerifyCleanupReceipt(releaseData, key.Public(), &releaseState, "node", "node-uid", now)
 	require.NoError(t, err, "a released receipt must bind the separate Release phase")
 	release.Released = false
 	releaseData, err = signCleanupReceipt(release, key)
 	require.NoError(t, err)
-	_, err = VerifyCleanupReceipt(releaseData, &key.PublicKey, &releaseState, "node", "node-uid", now)
+	_, err = VerifyCleanupReceipt(releaseData, key.Public(), &releaseState, "node", "node-uid", now)
 	require.Error(t, err)
 }
 
@@ -182,7 +182,7 @@ func TestPublishReleaseReceiptBindsNewChallenge(t *testing.T) {
 	require.NoError(t, agent.publishReleaseReceipt(t.Context(), state, owner))
 	node, err = client.CoreV1().Nodes().Get(t.Context(), "node", metav1.GetOptions{})
 	require.NoError(t, err)
-	_, err = VerifyCleanupReceipt([]byte(node.Annotations[ReleaseReceiptAnnotation]), &key.PublicKey, state, "node", "node-uid", time.Now())
+	_, err = VerifyCleanupReceipt([]byte(node.Annotations[ReleaseReceiptAnnotation]), key.Public(), state, "node", "node-uid", time.Now())
 	require.NoError(t, err, "the actual publisher must replace the Cleanup epoch with the Release challenge")
 	for _, tc := range []struct {
 		name   string

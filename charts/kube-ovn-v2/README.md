@@ -3768,6 +3768,33 @@ false
 		<td></td>
 	</tr>
 	<tr>
+		<td>ipsec.certificateECDSACurve</td>
+		<td>string</td>
+		<td><pre lang="json">
+"P-256"
+</pre>
+</td>
+		<td>ECDSA curve for newly generated IPsec certificate private keys when certificateKeyAlgorithm is ECDSA.</td>
+	</tr>
+	<tr>
+		<td>ipsec.certificateKeyAlgorithm</td>
+		<td>string</td>
+		<td><pre lang="json">
+"RSA"
+</pre>
+</td>
+		<td>Algorithm for newly generated IPsec certificate private keys: RSA or ECDSA.</td>
+	</tr>
+	<tr>
+		<td>ipsec.certificateRSAKeySize</td>
+		<td>int</td>
+		<td><pre lang="json">
+2048
+</pre>
+</td>
+		<td>RSA key size for newly generated IPsec certificate private keys when certificateKeyAlgorithm is RSA.</td>
+	</tr>
+	<tr>
 		<td>ipsec.priority</td>
 		<td>int</td>
 		<td><pre lang="json">

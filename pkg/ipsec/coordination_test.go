@@ -18,7 +18,7 @@ func TestCoordinationReceiptRejectsForgeryAndReplay(t *testing.T) {
 	base := Receipt{Generation: state.Generation, Epoch: state.Epoch, Phase: state.Phase, NodeName: "node", PodUID: "pod-uid", CSRName: "request", CSRUID: "request-uid", Observed: now, Status: Status{NodeUID: "node-uid", Chassis: "chassis", Generation: "identity", CertificateHash: "certificate", TrustHash: state.TrustHash, ConfigurationApplied: true, RuntimeHealthy: true, ProtectionArmed: true, Expires: now.Add(time.Hour)}}
 	data, err := signReceipt(base, key)
 	require.NoError(t, err)
-	receipt, err := VerifyReceipt(data, &key.PublicKey, state, "node", "node-uid", now)
+	receipt, err := VerifyReceipt(data, key.Public(), state, "node", "node-uid", now)
 	require.NoError(t, err)
 	require.Equal(t, base.PodUID, receipt.PodUID)
 	var envelope SignedReceipt
@@ -29,7 +29,7 @@ func TestCoordinationReceiptRejectsForgeryAndReplay(t *testing.T) {
 	require.NoError(t, err)
 	forged, err := json.Marshal(envelope)
 	require.NoError(t, err)
-	_, err = VerifyReceipt(forged, &key.PublicKey, state, "node", "node-uid", now)
+	_, err = VerifyReceipt(forged, key.Public(), state, "node", "node-uid", now)
 	require.Error(t, err, "a mutable Node annotation cannot forge the root owner's proof")
 	for _, tc := range []struct {
 		name   string
@@ -45,7 +45,7 @@ func TestCoordinationReceiptRejectsForgeryAndReplay(t *testing.T) {
 			s := *state
 			s.Targets = maps.Clone(state.Targets)
 			tc.change(&s)
-			_, err := VerifyReceipt(data, &key.PublicKey, &s, "node", "node-uid", now)
+			_, err := VerifyReceipt(data, key.Public(), &s, "node", "node-uid", now)
 			require.Error(t, err)
 		})
 	}
@@ -65,10 +65,24 @@ func TestCoordinationReceiptRejectsForgeryAndReplay(t *testing.T) {
 			tc.change(&r)
 			data, err := signReceipt(r, key)
 			require.NoError(t, err)
-			_, err = VerifyReceipt(data, &key.PublicKey, state, "node", "node-uid", now)
+			_, err = VerifyReceipt(data, key.Public(), state, "node", "node-uid", now)
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestCoordinationReceiptSupportsECDSA(t *testing.T) {
+	keyPEM, err := newPrivateKeyWithProfile(certificateKeyProfileECDSAP384)
+	require.NoError(t, err)
+	key, err := privateKey(keyPEM)
+	require.NoError(t, err)
+	now := time.Now()
+	state := &Coordination{Version: 1, Generation: "generation", Epoch: "arm-epoch", Phase: ArmPhase, DaemonSetUID: "ds-uid", TemplateHash: digest([]byte("template")), TrustHash: digest([]byte("trust")), Targets: map[string]string{"node": "node-uid"}}
+	receipt := Receipt{Generation: state.Generation, Epoch: state.Epoch, Phase: state.Phase, NodeName: "node", PodUID: "pod-uid", CSRName: "request", CSRUID: "request-uid", Observed: now, Status: Status{NodeUID: "node-uid", Chassis: "chassis", Generation: "identity", CertificateHash: "certificate", TrustHash: state.TrustHash, ConfigurationApplied: true, RuntimeHealthy: true, ProtectionArmed: true, Expires: now.Add(time.Hour)}}
+	data, err := signReceipt(receipt, key)
+	require.NoError(t, err)
+	_, err = VerifyReceipt(data, key.Public(), state, "node", "node-uid", now)
+	require.NoError(t, err)
 }
 
 func TestCoordinationCleanupRequiresDatabaseEvidence(t *testing.T) {

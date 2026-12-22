@@ -38,19 +38,23 @@ type Configuration struct {
 	Duration, RequestTimeout                           time.Duration
 	Priority                                           int
 	CleanupOnly                                        bool
+	CertificateKeyAlgorithm                            string
+	CertificateRSAKeySize                              int
+	CertificateECDSACurve                              string
 	Kube                                               kubernetes.Interface
 }
 
 // Agent owns certificate reconciliation and the IKE/OVS monitor process pair.
 type Agent struct {
-	config  Configuration
-	store   store
-	runtime *runtimeManager
-	mu      sync.RWMutex
-	status  Status
-	caHash  string
-	beat    atomic.Int64
-	ovs     *ovs.VswitchClient
+	config     Configuration
+	store      store
+	runtime    *runtimeManager
+	mu         sync.RWMutex
+	status     Status
+	caHash     string
+	beat       atomic.Int64
+	ovs        *ovs.VswitchClient
+	keyProfile certificateKeyProfile
 
 	protectionMu sync.Mutex
 	protection   *agentProtection
@@ -84,7 +88,11 @@ func New(config Configuration) (*Agent, error) {
 	if config.Priority < -20 || config.Priority > 19 {
 		return nil, errors.New("IPsec process priority must be between -20 and 19")
 	}
-	return &Agent{config: config, store: store{dir: config.KeyDir}, runtime: &runtimeManager{dir: config.RuntimeDir, store: store{dir: config.KeyDir}, ovsSocket: config.OVSSocket, priority: config.Priority}, status: Status{Phase: "WaitingTrust"}}, nil
+	keyProfile, err := parseCertificateKeyProfile(config.CertificateKeyAlgorithm, config.CertificateRSAKeySize, config.CertificateECDSACurve)
+	if err != nil {
+		return nil, err
+	}
+	return &Agent{config: config, store: store{dir: config.KeyDir}, runtime: &runtimeManager{dir: config.RuntimeDir, store: store{dir: config.KeyDir}, ovsSocket: config.OVSSocket, priority: config.Priority}, status: Status{Phase: "WaitingTrust"}, keyProfile: keyProfile}, nil
 }
 
 func (a *Agent) Status() Status {
@@ -389,6 +397,13 @@ func (a *Agent) restoreCurrent(ctx context.Context) error {
 	if digest(append(append(append([]byte{}, key...), cert...), trust...)) != g.ID {
 		return errors.New("current IPsec generation content is inconsistent")
 	}
+	expectedProfile := a.keyProfile
+	if expectedProfile == "" {
+		expectedProfile = defaultCertificateKeyProfile
+	}
+	if !keyMatchesCertificateKeyProfile(key, expectedProfile) {
+		return fmt.Errorf("current IPsec identity key profile does not match configured profile %q", expectedProfile)
+	}
 	if _, err := validateIdentity(cert, key, trust, g.Chassis, time.Now()); err != nil {
 		return err
 	}
@@ -418,13 +433,23 @@ func (a *Agent) identity(ctx context.Context, nodeUID, chassis string, trust []b
 		key, keyErr := a.store.read(g, "private-key")
 		if certErr == nil && keyErr == nil {
 			leaf, err := validateIdentity(cert, key, trust, chassis, time.Now())
-			if err == nil && time.Now().Before(renewalTime(leaf, nodeUID)) {
+			signer, parseErr := privateKey(key)
+			var profile certificateKeyProfile
+			profileOK := false
+			if parseErr == nil {
+				profile, profileOK = certificateKeyProfileFor(signer.Public())
+			}
+			if err == nil && parseErr == nil && profileOK && profile == a.keyProfile && time.Now().Before(renewalTime(leaf, nodeUID)) {
 				return g, nil
 			}
 		}
 	}
+	expectedProfile := a.keyProfile
+	if expectedProfile == "" {
+		expectedProfile = defaultCertificateKeyProfile
+	}
 	previous := g
-	g, key, err := a.store.pending(nodeUID, chassis)
+	g, key, err := a.store.pending(nodeUID, chassis, expectedProfile)
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +481,7 @@ func (a *Agent) identity(ctx context.Context, nodeUID, chassis string, trust []b
 	if previous != nil && previous.NodeUID == nodeUID && previous.Chassis == chassis {
 		oldCert, certErr := a.store.read(previous, "certificate")
 		oldKey, keyErr := a.store.read(previous, "private-key")
-		if certErr == nil && keyErr == nil {
+		if certErr == nil && keyErr == nil && keyMatchesCertificateKeyProfile(oldKey, expectedProfile) {
 			if _, validErr := validateIdentity(oldCert, oldKey, trust, chassis, time.Now()); validErr == nil {
 				klog.ErrorS(err, "IPsec renewal failed; keeping the valid current identity")
 				return previous, nil

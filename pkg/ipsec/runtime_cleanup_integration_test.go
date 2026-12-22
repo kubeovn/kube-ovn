@@ -154,7 +154,7 @@ func TestCandidateCleanup(t *testing.T) {
 	require.NoError(t, err)
 	key, err := privateKey(keyPEM)
 	require.NoError(t, err)
-	receipt, err := VerifyCleanupReceipt([]byte(node.Annotations[CleanupReceiptAnnotation]), &key.PublicKey, &state, config.NodeName, reservation.NodeUID, time.Now())
+	receipt, err := VerifyCleanupReceipt([]byte(node.Annotations[CleanupReceiptAnnotation]), key.Public(), &state, config.NodeName, reservation.NodeUID, time.Now())
 	require.NoError(t, err, "the real guarded preflight must produce a signed current-Pod observation")
 	require.Equal(t, config.PodUID, receipt.PodUID)
 	// A changed frozen target revokes the preflight without withdrawing guards.
@@ -189,7 +189,7 @@ func TestCandidateCleanup(t *testing.T) {
 		if err != nil {
 			return false
 		}
-		_, err = VerifyCleanupReceipt([]byte(current.Annotations[ReleaseReceiptAnnotation]), &key.PublicKey, &state, config.NodeName, reservation.NodeUID, time.Now())
+		_, err = VerifyCleanupReceipt([]byte(current.Annotations[ReleaseReceiptAnnotation]), key.Public(), &state, config.NodeName, reservation.NodeUID, time.Now())
 		return err == nil
 	}, 5*time.Second, 100*time.Millisecond)
 	require.Eventually(t, func() bool {

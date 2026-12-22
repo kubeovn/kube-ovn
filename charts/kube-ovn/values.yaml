@@ -381,6 +381,9 @@ ipsec:
     enabled: false
     issuerName: kube-ovn
   certificateDuration: 63072000
+  certificateKeyAlgorithm: RSA
+  certificateRSAKeySize: 2048
+  certificateECDSACurve: P-256
   requestTimeout: 300s
   priority: -5
   resources:
