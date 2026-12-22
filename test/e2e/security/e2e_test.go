@@ -193,7 +193,7 @@ expected() {
   ovn_db_ssl_args /var/run/tls | sed -n "s/^--ovn-$1-db-ssl-$2=//p" | head -n1
 }
 actual() {
-  tr '\000' '\n' < /proc/"$(cat /var/run/ovn/ovn"$1"_db.pid)"/cmdline | sed -n "s/^--ssl-$2=//p" | head -n1
+  tr '\000' '\n' < /proc/"$(cat /var/run/ovn/ovn"$1"_db.pid)"/cmdline | sed -n "s/^--ssl-$2=//p" | head -n1 | sed 's/^db:.*$//'
 }
 openssl_probe() {
   port="$1"
@@ -275,9 +275,11 @@ check_handshake() {
 check nb protocols
 check nb ciphers
 check nb ciphersuites
+check nb groups
 check sb protocols
 check sb ciphers
 check sb ciphersuites
+check sb groups
 check_handshake nb "${NB_PORT:-6641}"
 check_handshake sb "${SB_PORT:-6642}"
 check_handshake nb "${NB_CLUSTER_PORT:-6643}" false
@@ -318,7 +320,7 @@ var _ = framework.Describe("[group:security]", func() {
 		if envs["ENABLE_SSL"] != "true" {
 			ginkgo.Skip("kube-ovn TLS is disabled")
 		}
-		if envs["TLS_MIN_VERSION"] == "" && envs["TLS_MAX_VERSION"] == "" && envs["TLS_CIPHER_SUITES"] == "" {
+		if envs["TLS_MIN_VERSION"] == "" && envs["TLS_MAX_VERSION"] == "" && envs["TLS_CIPHER_SUITES"] == "" && envs["TLS_CURVE_PREFERENCES"] == "" {
 			ginkgo.Skip("OVN DB server TLS options are not configured")
 		}
 

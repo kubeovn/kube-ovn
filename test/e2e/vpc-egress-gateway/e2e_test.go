@@ -189,6 +189,237 @@ var _ = framework.SerialDescribe("[group:veg]", func() {
 		return provider, vpc, internalSubnetName
 	}
 
+	framework.ConformanceIt("should route Pod traffic through ActiveActive BGP gateways across replica replacement", func() {
+		f.SkipVersionPriorTo(1, 18, "VpcEgressGateway conntrack synchronization requires v1.18+")
+		if len(schedulableNodes) < 2 {
+			ginkgo.Skip("test requires two schedulable nodes")
+		}
+
+		_, vpc, internalSubnet := createMacvlanVpc()
+		external := subnetClient.Get(externalSubnetName)
+		vipAddresses := framework.RandomIPPool(external.Spec.CIDRBlock, 1)
+		external.Spec.ExcludeIps = append(external.Spec.ExcludeIps, vipAddresses...)
+		external = subnetClient.UpdateSync(external, metav1.UpdateOptions{}, 30*time.Second)
+		peer := framework.MakePrivilegedPod(namespaceName, "bgp-peer-"+framework.RandomSuffix(), nil,
+			map[string]string{nadv1.NetworkAttachmentAnnot: namespaceName + "/" + nadName},
+			frrImage, []string{"sleep", "infinity"}, nil)
+		addHTTPServerToPod(peer, vegHTTPServerPort)
+		peer = f.PodClient().CreateSync(peer)
+		ginkgo.DeferCleanup(f.PodClient().DeleteSync, peer.Name)
+
+		peerIPs, err := util.PodAttachmentIPs(peer, namespaceName+"/"+nadName)
+		framework.ExpectNoError(err)
+		peerIPv4, _ := util.SplitStringIP(strings.Join(peerIPs, ","))
+		routerID := peerIPv4
+		if routerID == "" {
+			routerID = "192.0.2.254"
+		}
+		startConntrackBGPPeer(f, peer.Name, external.Spec.CIDRBlock, routerID)
+
+		bgpClient := f.BgpConfClient()
+		bgp := framework.MakeBgpConf("bgp-"+framework.RandomSuffix(), evpnLocalASN, evpnPeerASN, peerIPs,
+			9*time.Second, 3*time.Second, 2*time.Second, false)
+		bgpClient.Create(bgp)
+		ginkgo.DeferCleanup(bgpClient.DeleteSync, bgp.Name)
+
+		gwClient := f.VpcEgressGatewayClient()
+		gw := framework.MakeVpcEgressGateway(namespaceName, "veg-"+framework.RandomSuffix(), vpc.Name, 2, internalSubnet, externalSubnetName)
+		gw.Spec.BgpConf = bgp.Name
+		gw.Spec.PodAntiAffinity = apiv1.PodAntiAffinityRequired
+		gw.Spec.ExternalVIPs = vipAddresses
+		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{SNAT: true, Subnets: []string{internalSubnet}}}
+		gw.Spec.ConntrackSync = &apiv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true}
+		gw = gwClient.CreateSync(gw)
+		ginkgo.DeferCleanup(gwClient.DeleteSync, gw.Name)
+
+		client := framework.MakePod(namespaceName, "client-"+framework.RandomSuffix(), nil,
+			map[string]string{util.LogicalSwitchAnnotation: internalSubnet}, framework.AgnhostImage, nil, []string{"pause"})
+		client = f.PodClient().CreateSync(client)
+		ginkgo.DeferCleanup(f.PodClient().DeleteSync, client.Name)
+
+		ginkgo.By("Waiting for multicast traffic and BGP routes from both gateways")
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			current := gwClient.Get(gw.Name)
+			return current.Status.Conditions.IsConditionTrue(apiv1.ConntrackSyncReady, current.Generation), nil
+		}, "conntrack synchronization ready")
+		current := gwClient.Get(gw.Name)
+		verifyBGPReturnPaths(f, peer.Name, vipAddresses, strings.Split(strings.Join(current.Status.ExternalIPs, ","), ","))
+
+		deployClient := f.DeploymentClient()
+		deploy := deployClient.Get(gw.Status.Workload.Name)
+		pods, err := deployClient.GetPods(deploy)
+		framework.ExpectNoError(err)
+		framework.ExpectHaveLen(pods.Items, 2)
+		verifySharedSNATAccess(f, client.Name, vipAddresses, peerIPs, pods.Items)
+
+		ginkgo.By("Seeding UDP conntrack entries in one replica without sending any traffic")
+		var flows []conntrackTestFlow
+		seedIPs := framework.RandomIPPool(subnetClient.Get(internalSubnet).Spec.CIDRBlock, 1)
+		seedIPv4, seedIPv6 := util.SplitStringIP(strings.Join(seedIPs, ","))
+		if f.HasIPv4() {
+			flows = append(flows, conntrackTestFlow{"ipv4", seedIPv4, "198.51.100.2"})
+		}
+		if f.HasIPv6() {
+			flows = append(flows, conntrackTestFlow{"ipv6", seedIPv6, "2001:db8::2"})
+		}
+		for _, flow := range flows {
+			flow.insert(f, pods.Items[0].Name)
+			framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+				return flow.present(f, pods.Items[1].Name)
+			}, "the surviving replica receives the "+flow.family+" entry")
+		}
+
+		ginkgo.By("Replacing the original replica and checking that it recovers the entry")
+		f.PodClient().DeleteSync(pods.Items[0].Name)
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			currentPods, err := deployClient.GetPods(deploy)
+			if err != nil {
+				return false, err
+			}
+			for _, pod := range currentPods.Items {
+				if pod.UID != pods.Items[0].UID && pod.UID != pods.Items[1].UID {
+					if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+						return status.Name == "conntrackd" && status.Ready
+					}) {
+						return false, nil
+					}
+					for _, flow := range flows {
+						present, err := flow.present(f, pod.Name)
+						if err != nil || !present {
+							return present, err
+						}
+					}
+					return true, nil
+				}
+			}
+			return false, nil
+		}, "a replacement Pod recovers the synchronized state")
+
+		pods, err = deployClient.GetPods(deploy)
+		framework.ExpectNoError(err)
+		framework.ExpectHaveLen(pods.Items, 2)
+		verifySharedSNATAccess(f, client.Name, vipAddresses, peerIPs, pods.Items)
+	})
+
+	framework.ConformanceIt("should route Pod traffic through ActiveActive EVPN gateways across replica replacement", func() {
+		f.SkipVersionPriorTo(1, 18, "shared-VIP VpcEgressGateway requires v1.18+")
+		if len(schedulableNodes) < 2 {
+			ginkgo.Skip("test requires two schedulable nodes")
+		}
+		if !f.HasIPv4() {
+			ginkgo.Skip("test requires IPv4 support")
+		}
+
+		kindNodes, err := kind.ListNodes(clusterName, "")
+		framework.ExpectNoError(err)
+		framework.ExpectNotEmpty(kindNodes)
+		_, _, err = kindNodes[0].Exec("ip", "link", "add", "vrf-veg-test", "type", "vrf", "table", "9999")
+		if err != nil {
+			ginkgo.Skip("VRF kernel module not available")
+		}
+		_, _, _ = kindNodes[0].Exec("ip", "link", "del", "vrf-veg-test")
+
+		_, vpc, internalSubnet := createMacvlanVpc()
+		external := subnetClient.Get(externalSubnetName)
+		externalIPv4, _ := util.SplitStringIP(external.Spec.CIDRBlock)
+		internalCIDR := subnetClient.Get(internalSubnet).Spec.CIDRBlock
+		internalIPv4, _ := util.SplitStringIP(internalCIDR)
+		vipAddresses := framework.RandomIPPool(externalIPv4, 1)
+		external.Spec.ExcludeIps = append(external.Spec.ExcludeIps, vipAddresses...)
+		subnetClient.UpdateSync(external, metav1.UpdateOptions{}, 30*time.Second)
+
+		peer := framework.MakePrivilegedPod(namespaceName, "evpn-peer-"+framework.RandomSuffix(), nil,
+			map[string]string{nadv1.NetworkAttachmentAnnot: namespaceName + "/" + nadName},
+			frrImage, []string{"sleep", "infinity"}, nil)
+		addHTTPServerToPod(peer, vegHTTPServerPort)
+		peer = f.PodClient().CreateSync(peer)
+		ginkgo.DeferCleanup(f.PodClient().DeleteSync, peer.Name)
+
+		peerIPs, err := util.PodAttachmentIPs(peer, namespaceName+"/"+nadName)
+		framework.ExpectNoError(err)
+		peerIPv4, _ := util.SplitStringIP(strings.Join(peerIPs, ","))
+		setupFRRPeerNetworkingViaPod(f, namespaceName, peer.Name, peerIPv4)
+		configureFRRPeerViaPod(f, namespaceName, peer.Name, peerIPv4, externalIPv4)
+
+		bgpClient := f.BgpConfClient()
+		bgp := framework.MakeBgpConf("bgp-"+framework.RandomSuffix(), evpnLocalASN, evpnPeerASN, []string{peerIPv4},
+			30*time.Second, 10*time.Second, 5*time.Second, true)
+		bgpClient.Create(bgp)
+		ginkgo.DeferCleanup(bgpClient.DeleteSync, bgp.Name)
+
+		evpnClient := f.EvpnConfClient()
+		evpn := framework.MakeEvpnConf("evpn-"+framework.RandomSuffix(), evpnVNI, []string{evpnRT})
+		evpnClient.Create(evpn)
+		ginkgo.DeferCleanup(evpnClient.DeleteSync, evpn.Name)
+
+		client := framework.MakePod(namespaceName, "client-"+framework.RandomSuffix(), nil,
+			map[string]string{util.LogicalSwitchAnnotation: internalSubnet}, framework.AgnhostImage, nil, []string{"pause"})
+		client = f.PodClient().CreateSync(client)
+		ginkgo.DeferCleanup(f.PodClient().DeleteSync, client.Name)
+
+		gwClient := f.VpcEgressGatewayClient()
+		gw := framework.MakeVpcEgressGateway(namespaceName, "veg-"+framework.RandomSuffix(), vpc.Name, 2, internalSubnet, externalSubnetName)
+		gw.Spec.BgpConf = bgp.Name
+		gw.Spec.EvpnConf = evpn.Name
+		gw.Spec.PodAntiAffinity = apiv1.PodAntiAffinityRequired
+		gw.Spec.ExternalVIPs = vipAddresses
+		// This case configures only IPv4 EVPN transport, so keep the SNAT policy on that family as well.
+		gw.Spec.Policies = []apiv1.VpcEgressGatewayPolicy{{SNAT: true, IPBlocks: []string{internalIPv4}}}
+		gw.Spec.ConntrackSync = &apiv1.VpcEgressGatewayConntrackSyncConfig{Enabled: true}
+		gw = gwClient.CreateSync(gw)
+		ginkgo.DeferCleanup(gwClient.DeleteSync, gw.Name)
+
+		ginkgo.By("Waiting for EVPN and conntrack synchronization to become ready")
+		lastReason := ""
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			current := gwClient.Get(gw.Name)
+			condition := current.Status.Conditions.GetCondition(apiv1.ConntrackSyncReady)
+			if condition != nil && condition.Reason != lastReason {
+				framework.Logf("EVPN conntrack synchronization condition: %s: %s", condition.Reason, condition.Message)
+				lastReason = condition.Reason
+			}
+			return current.Status.Conditions.IsConditionTrue(apiv1.ConntrackSyncReady, current.Generation), nil
+		}, "conntrack synchronization ready")
+
+		deployClient := f.DeploymentClient()
+		deploy := deployClient.Get(gw.Status.Workload.Name)
+		pods, err := deployClient.GetPods(deploy)
+		framework.ExpectNoError(err)
+		framework.ExpectHaveLen(pods.Items, 2)
+		waitSharedVIPEVPNRoutes(f, peer.Name, peerIPv4, pods.Items, vipAddresses[0], backendPingIP)
+		verifySharedSNATAccess(f, client.Name, vipAddresses, []string{backendPingIP}, pods.Items)
+
+		ginkgo.By("Replacing one EVPN gateway and checking Pod-to-server traffic through the new replicas")
+		replacedUID := pods.Items[0].UID
+		f.PodClient().DeleteSync(pods.Items[0].Name)
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			currentPods, err := deployClient.GetPods(deploy)
+			if err != nil || len(currentPods.Items) != 2 {
+				return false, err
+			}
+			hasReplacement := false
+			for _, pod := range currentPods.Items {
+				if pod.UID == replacedUID {
+					return false, nil
+				}
+				if pod.UID != pods.Items[1].UID {
+					hasReplacement = true
+				}
+				if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+					return status.Name == "frr" && status.Ready
+				}) {
+					return false, nil
+				}
+			}
+			return hasReplacement, nil
+		}, "a replacement EVPN gateway is ready")
+
+		pods, err = deployClient.GetPods(deploy)
+		framework.ExpectNoError(err)
+		framework.ExpectHaveLen(pods.Items, 2)
+		verifySharedSNATAccess(f, client.Name, vipAddresses, []string{backendPingIP}, pods.Items)
+	})
+
 	framework.ConformanceIt("should be able to specify tolerations", func() {
 		provider := fmt.Sprintf("%s.%s", nadName, namespaceName)
 

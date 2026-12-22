@@ -2,6 +2,26 @@ suite: Kube-OVN controller data plane deployment
 templates:
   - controller-deploy.yaml
 tests:
+  - it: renders the fixed default TLS settings
+    set:
+      installMode: full
+      MASTER_NODES: "10.0.0.1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-max-version=TLS13
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519MLKEM768
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TLS_CURVE_PREFERENCES
+            value: X25519MLKEM768
+
   - it: preserves controller replica override outside dataPlaneOnly
     set:
       installMode: full
@@ -29,6 +49,21 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+
+  - it: renders TLS key exchange groups in preference order
+    set:
+      installMode: full
+      MASTER_NODES: "10.0.0.1"
+      networking.TLS_CURVE_PREFERENCES:
+        - X25519
+        - X25519MLKEM768
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519,X25519MLKEM768
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-curve-preferences=X25519
 
   - it: uses one dataPlaneOnly controller replica for one node
     set:

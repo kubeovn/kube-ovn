@@ -109,8 +109,8 @@ func TestGenerateKubeOVNTLSDataAddsServingAndClientIdentity(t *testing.T) {
 	if !containsExtKeyUsage(cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
 		t.Fatalf("leaf certificate ExtKeyUsage = %v, want ClientAuth", cert.ExtKeyUsage)
 	}
-	if !containsString(cert.DNSNames, kubeOVNTLSCommonName) {
-		t.Fatalf("leaf certificate DNSNames = %v, want %q", cert.DNSNames, kubeOVNTLSCommonName)
+	if !containsString(cert.DNSNames, util.KubeOVNTLSCommonName) {
+		t.Fatalf("leaf certificate DNSNames = %v, want %q", cert.DNSNames, util.KubeOVNTLSCommonName)
 	}
 }
 

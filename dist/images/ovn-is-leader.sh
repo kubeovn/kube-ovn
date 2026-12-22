@@ -4,6 +4,17 @@ shopt -s expand_aliases
 
 alias ovn-ctl='/usr/share/ovn/scripts/ovn-ctl'
 
+. /kube-ovn/ovn-db-ssl-options.sh
+
+SSL_OPTIONS=()
+if [[ "${ENABLE_SSL:-false}" != "false" ]]; then
+    ssl_groups=$(ovn_db_ssl_groups) || exit 1
+    SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
+    if [[ -n "$ssl_groups" ]]; then
+        SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
+    fi
+fi
+
 ovn-ctl status_northd
 ovn-ctl status_ovnnb
 ovn-ctl status_ovnsb
@@ -42,7 +53,7 @@ fi
 if [[ "$ENABLE_SSL" == "false" ]]; then
   nb_leader=$(ovsdb-client query tcp:$BIND_LOCAL_ADDR:6641 "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_Northbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
 else
-  nb_leader=$(ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert query ssl:$BIND_LOCAL_ADDR:6641 "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_Northbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
+  nb_leader=$(ovsdb-client "${SSL_OPTIONS[@]}" query ssl:$BIND_LOCAL_ADDR:6641 "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_Northbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
 fi
 
 if [[ $nb_leader =~ "true" ]]
@@ -65,7 +76,7 @@ fi
 if [[ "$ENABLE_SSL" == "false" ]]; then
   sb_leader=$(ovsdb-client query tcp:$BIND_LOCAL_ADDR:6642 "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_Southbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
 else
-  sb_leader=$(ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert query ssl:$BIND_LOCAL_ADDR:6642 "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_Southbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
+  sb_leader=$(ovsdb-client "${SSL_OPTIONS[@]}" query ssl:$BIND_LOCAL_ADDR:6642 "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_Southbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
 fi
 
 if [[ $sb_leader =~ "true" ]]
@@ -82,7 +93,7 @@ then
        if [[ "$ENABLE_SSL" == "false" ]]; then
          ovsdb-client -v -t 1 steal tcp:$BIND_LOCAL_ADDR:6642  ovn_northd
        else
-         ovsdb-client -v -t 1 -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert steal ssl:$BIND_LOCAL_ADDR:6642  ovn_northd
+         ovsdb-client "${SSL_OPTIONS[@]}" -v -t 1 steal ssl:$BIND_LOCAL_ADDR:6642  ovn_northd
        fi
      fi
    fi

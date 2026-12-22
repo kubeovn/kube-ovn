@@ -3897,9 +3897,10 @@ jobs:
           NET_STACK: "${{ matrix.ip-family }}"
           ENABLE_SSL: "${{ matrix.ssl }}"
           ENABLE_BIND_LOCAL_IP: "${{ matrix.bind-local }}"
-          TLS_MIN_VERSION: "${{ matrix.ssl == 'true' && 'TLS12' || '' }}"
+          TLS_MIN_VERSION: "${{ matrix.ssl == 'true' && 'TLS13' || '' }}"
           TLS_MAX_VERSION: "${{ matrix.ssl == 'true' && 'TLS13' || '' }}"
-          TLS_CIPHER_SUITES: "${{ matrix.ssl == 'true' && 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_AES_256_GCM_SHA384' || '' }}"
+          TLS_CIPHER_SUITES: "${{ matrix.ssl == 'true' && 'TLS_AES_256_GCM_SHA384' || '' }}"
+          TLS_CURVE_PREFERENCES: "${{ matrix.ssl == 'true' && 'X25519MLKEM768' || '' }}"
         run: make kind-install-chart
 
       - name: Run E2E
@@ -3950,7 +3951,7 @@ jobs:
       - build-kube-ovn
       - build-e2e-binaries
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -4528,12 +4529,16 @@ jobs:
           done
 
       - name: Create kind cluster
+        env:
+          KIND_WORKER_COUNT: 2
         run: |
           pipx install jinjanator
           make kind-init
 
       - name: Install Kube-OVN
         id: install
+        env:
+          KIND_WORKER_COUNT: 2
         run: make kind-install-ovn-ipsec
 
       - name: Run Ovn IPSEC E2E

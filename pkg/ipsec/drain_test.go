@@ -25,6 +25,18 @@ func drainFixture(t *testing.T) (protectionReservation, []netlink.XfrmPolicy, sa
 	return *reservation, policies, saLedger{connectionSession: intent.connectionSession, Bindings: bindings}
 }
 
+func TestDrainInventoryBlocksEveryReqidOfTheRange(t *testing.T) {
+	reservation, policies, ledger := drainFixture(t)
+	ledgers := []saLedger{ledger}
+	inside := int(reservation.Reqid) + 5
+	outside := int(reservation.Reqid) + protectionReqidSpan
+	require.Error(t, drainedInventory(reservation, ledger.BootID, ledgers, []netlink.XfrmState{{Reqid: inside}}, policies), "a state inside the range blocks drain")
+	require.NoError(t, drainedInventory(reservation, ledger.BootID, ledgers, []netlink.XfrmState{{Reqid: outside}}, policies), "the first reqid past the range is foreign")
+	templated := append([]netlink.XfrmPolicy{}, policies...)
+	require.Error(t, drainedInventory(reservation, ledger.BootID, ledgers, nil, append(templated, netlink.XfrmPolicy{Tmpls: []netlink.XfrmPolicyTmpl{{Reqid: inside}}})), "a template inside the range blocks drain")
+	require.NoError(t, drainedInventory(reservation, ledger.BootID, ledgers, nil, append(templated, netlink.XfrmPolicy{Tmpls: []netlink.XfrmPolicyTmpl{{Reqid: outside}}})))
+}
+
 func TestDrainInventoryRequiresAbsenceNotJustPreviouslyObservedOwnership(t *testing.T) {
 	reservation, policies, ledger := drainFixture(t)
 	require.NoError(t, drainedInventory(reservation, ledger.BootID, []saLedger{ledger}, nil, policies))

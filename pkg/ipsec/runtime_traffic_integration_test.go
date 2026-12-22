@@ -226,7 +226,7 @@ func TestCandidateEncryptedTraffic(t *testing.T) {
 		count := 0
 		for _, state := range states {
 			// Never log or serialize the netlink state: it includes SA keys.
-			if state.Reqid == int(lease.Reqid) {
+			if lease.ownsReqid(state.Reqid) {
 				require.Equal(t, netlink.XFRM_PROTO_ESP, state.Proto)
 				require.Equal(t, netlink.XFRM_MODE_TRANSPORT, state.Mode)
 				require.True(t, state.Src.Equal(net.ParseIP(local)) && state.Dst.Equal(net.ParseIP(peer)) || state.Src.Equal(net.ParseIP(peer)) && state.Dst.Equal(net.ParseIP(local)))
@@ -251,7 +251,7 @@ func TestCandidateEncryptedTraffic(t *testing.T) {
 			require.Equal(collect, lease.Reqid, ledger.Reqid)
 			require.NotEmpty(collect, ledger.BootID)
 			for _, binding := range ledger.Bindings {
-				require.Equal(collect, lease.Reqid, binding.Instance.Reqid)
+				require.True(collect, lease.ownsReqid(int(binding.Instance.Reqid)), "each SA carries the reqid of its own connection in the lease range")
 				require.NotZero(collect, binding.Instance.SPI)
 				require.NotZero(collect, binding.Instance.Added)
 				observed++

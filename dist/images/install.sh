@@ -18,9 +18,10 @@ DEL_NON_HOST_NET_POD=${DEL_NON_HOST_NET_POD:-true}
 IPV6=${IPV6:-false}
 DUAL_STACK=${DUAL_STACK:-false}
 ENABLE_SSL=${ENABLE_SSL:-false}
-TLS_MIN_VERSION=${TLS_MIN_VERSION:-}
-TLS_MAX_VERSION=${TLS_MAX_VERSION:-}
+TLS_MIN_VERSION=${TLS_MIN_VERSION:-TLS13}
+TLS_MAX_VERSION=${TLS_MAX_VERSION:-TLS13}
 TLS_CIPHER_SUITES=${TLS_CIPHER_SUITES:-}
+TLS_CURVE_PREFERENCES=${TLS_CURVE_PREFERENCES:-X25519MLKEM768}
 KUBE_OVN_TLS_ROTATION_INTERVAL=${KUBE_OVN_TLS_ROTATION_INTERVAL:-8760h}
 ENABLE_VLAN=${ENABLE_VLAN:-false}
 CHECK_GATEWAY=${CHECK_GATEWAY:-true}
@@ -109,7 +110,24 @@ function ovn_central_tls_env {
               value: "$TLS_MAX_VERSION"
             - name: TLS_CIPHER_SUITES
               value: "$TLS_CIPHER_SUITES"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
 EOF
+}
+
+function component_tls_args {
+  if [[ -n "$TLS_MIN_VERSION" ]]; then
+    printf '          - --tls-min-version=%s\n' "$TLS_MIN_VERSION"
+  fi
+  if [[ -n "$TLS_MAX_VERSION" ]]; then
+    printf '          - --tls-max-version=%s\n' "$TLS_MAX_VERSION"
+  fi
+  if [[ -n "$TLS_CIPHER_SUITES" ]]; then
+    printf '          - --tls-cipher-suites=%s\n' "$TLS_CIPHER_SUITES"
+  fi
+  if [[ -n "$TLS_CURVE_PREFERENCES" ]]; then
+    printf '          - --tls-curve-preferences=%s\n' "$TLS_CURVE_PREFERENCES"
+  fi
 }
 
 # Single-replica ovn-central mode: deploy a single Deployment-managed pod with
@@ -4341,6 +4359,21 @@ spec:
           metadata:
             type: object
           spec:
+            anyOf:
+            - properties:
+                conntrackSync:
+                  properties:
+                    enabled:
+                      enum:
+                      - false
+            - properties:
+                policies:
+                  items:
+                    properties:
+                      ipBlocks:
+                        items:
+                          not:
+                            pattern: /0+$
             properties:
               bandwidth:
                 description: |-
@@ -4405,6 +4438,37 @@ spec:
                   optional BGP configuration name
                   it references a cluster-scoped BgpConf resource
                 type: string
+              conntrackSync:
+                description: Optional shared-VIP ActiveActive SNAT synchronization
+                  for L3 BGP gateways.
+                properties:
+                  enabled:
+                    default: false
+                    description: Enable shared-VIP SNAT with BGP advertisement and
+                      conntrack synchronization for L3 BGP policies.
+                    type: boolean
+                  multicastGroup:
+                    anyOf:
+                    - enum:
+                      - ""
+                    - format: ipv4
+                      not:
+                        pattern: ^224\.0\.0\.
+                      pattern: ^(22[4-9]|23[0-9])(\.(0|[1-9][0-9]{0,2})){3}$
+                    - format: ipv6
+                      pattern: ^[fF]{2}1[3458eE]:[0-9a-fA-F:.]+$
+                    description: |-
+                      IPv4 or non-link-local transient IPv6 multicast group on the internal subnet.
+                      When omitted, a group is derived from the gateway UID, using IPv4 if available.
+                    type: string
+                  port:
+                    default: 3780
+                    description: UDP port used for conntrack synchronization.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                type: object
               evpnConf:
                 description: |-
                   optional EVPN configuration name
@@ -4417,9 +4481,8 @@ spec:
                   mutually exclusive with externalIPs
                 type: string
               externalIPs:
-                description: |-
-                  External IP addresses for the egress gateway
-                  mutually exclusive with externalIPPool
+                description: External IP addresses for the egress gateway workloads.
+                  Mutually exclusive with externalIPPool.
                 items:
                   anyOf:
                   - format: ipv4
@@ -4446,6 +4509,16 @@ spec:
                 description: External subnet used to create the workload in Attachment
                   mode.
                 type: string
+              externalVIPs:
+                description: |-
+                  External VIP addresses shared by all replicas for explicit SNAT. At most one VIP is
+                  supported per address family. Setting externalVIPs enables shared-VIP ActiveActive SNAT
+                  and requires conntrackSync, L3 BGP, and explicit SNAT-only policies.
+                items:
+                  type: string
+                maxItems: 2
+                type: array
+                x-kubernetes-list-type: set
               image:
                 description: |-
                   optional image used by the workload
@@ -5395,6 +5468,35 @@ spec:
                 0) && (!has(self.bgpConf) || size(self.bgpConf) == 0) && (!has(self.evpnConf)
                 || size(self.evpnConf) == 0) && (!has(self.selectors) || size(self.selectors)
                 == 0) && !has(self.bandwidth) && !has(self.observability))'
+            - fieldPath: .replicas
+              message: conntrackSync requires at least two replicas
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || self.replicas > 1'
+            - fieldPath: .conntrackSync
+              message: conntrackSync requires BGP
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.bgpConf) && size(self.bgpConf)
+                > 0)'
+            - fieldPath: .selectors
+              message: conntrackSync does not support selectors
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || !has(self.selectors) || size(self.selectors)
+                == 0'
+            - fieldPath: .policies
+              message: conntrackSync requires SNAT policies
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.policies) && size(self.policies)
+                > 0 && self.policies.all(policy, policy.snat))'
+            - fieldPath: .externalVIPs
+              message: conntrackSync requires one explicit external VIP per address
+                family
+              rule: '!has(self.conntrackSync) || !has(self.conntrackSync.enabled)
+                || !self.conntrackSync.enabled || (has(self.externalVIPs) && size(self.externalVIPs)
+                > 0 && size(self.externalVIPs) <= 2)'
+            - fieldPath: .externalVIPs
+              message: externalVIPs requires conntrackSync
+              rule: '!has(self.externalVIPs) || size(self.externalVIPs) == 0 || (has(self.conntrackSync)
+                && has(self.conntrackSync.enabled) && self.conntrackSync.enabled)'
           status:
             properties:
               conditions:
@@ -8423,18 +8525,17 @@ rules:
     resources:
       - endpoints
     verbs:
-      - create
-      - update
-      - get
-      - list
-      - watch
+      - delete
   - apiGroups:
       - discovery.k8s.io
     resources:
       - endpointslices
     verbs:
+      - create
+      - delete
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - metallb.io
@@ -9260,6 +9361,8 @@ spec:
               value: "$ENABLE_OVN_IPSEC"
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -9425,6 +9528,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -9981,6 +10086,7 @@ spec:
           - --cert-manager-ipsec-cert=$CERT_MANAGER_IPSEC_CERT
           - --cert-manager-issuer-name=$CERT_MANAGER_ISSUER_NAME
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --enable-anp=$ENABLE_ANP
           - --enable-dns-name-resolver=$ENABLE_DNS_NAME_RESOLVER
           - --ovsdb-con-timeout=$OVSDB_CON_TIMEOUT
@@ -9997,6 +10103,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
               value: "$KUBE_OVN_TLS_ROTATION_INTERVAL"
             - name: POD_SERVICE_ACCOUNT
@@ -10206,6 +10314,7 @@ ${IPSEC_CLEANUP_INIT}
           - --enable-nm-helper=$ENABLE_NM_HELPER
           - --enable-recompute=$ENABLE_RECOMPUTE
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --mac-learning-fallback=$MAC_LEARNING_FALLBACK
           - --set-geneve-tx-off=$SET_GENEVE_TX_OFF
           - --set-vxlan-tx-off=$SET_VXLAN_TX_OFF
@@ -10227,6 +10336,8 @@ ${CNI_SERVER_CAPABILITIES}
         env:
           - name: ENABLE_SSL
             value: "$ENABLE_SSL"
+          - name: TLS_CURVE_PREFERENCES
+            value: "$TLS_CURVE_PREFERENCES"
           - name: POD_IP
             valueFrom:
               fieldRef:
@@ -10448,6 +10559,7 @@ spec:
           command: ["/kube-ovn/start-ovn-monitor.sh"]
           args:
           - --secure-serving=${SECURE_SERVING}
+$(component_tls_args)
           - --log_file=/var/log/kube-ovn/kube-ovn-monitor.log
           - --logtostderr=false
           - --alsologtostderr=true
@@ -10462,6 +10574,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -10673,6 +10787,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -10845,6 +10961,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
             - name: POD_IP
               valueFrom:
                 fieldRef:

@@ -48,7 +48,7 @@ var (
 
 func (csh cniServerHandler) configureDpdkNic(podName, podNamespace, provider, netns, containerID, ifName, _ string, _ int, ip, _, ingress, egress, ingressBurst, egressBurst, shortSharedDir, socketName, socketConsumption string) error {
 	sharedDir := filepath.Join("/var", shortSharedDir)
-	hostNicName, _ := generateNicName(containerID, ifName)
+	hostNicName, _ := util.GenerateNicName(containerID, ifName)
 
 	ipStr := util.GetIPWithoutMask(ip)
 	ifaceID := ovs.PodNameToPortName(podName, podNamespace, provider)
@@ -404,7 +404,7 @@ func (csh cniServerHandler) deleteNic(podName, podNamespace, containerID, netns,
 
 		nicName = yusur.GetYusurNicVfRepresentor(pfIndex, vfIndex)
 	} else {
-		hostNicName, _ := generateNicName(containerID, ifName)
+		hostNicName, _ := util.GenerateNicName(containerID, ifName)
 		nicName = hostNicName
 	}
 	// For SR-IOV interfaces, bring the representor down before removing from OVS
@@ -470,18 +470,6 @@ func (csh cniServerHandler) rollbackOvsPort(hostNicName string) (err error) {
 	}
 	klog.Infof("rollback OVS port success %s", hostNicName)
 	return err
-}
-
-func generateNicName(containerID, ifname string) (string, string) {
-	if ifname == "eth0" {
-		return containerID[0:12] + "_h", containerID[0:12] + "_c"
-	}
-	// The nic name is 14 length and have prefix pod in the Kubevirt v1.0.0
-	if strings.HasPrefix(ifname, "pod") && len(ifname) == 14 {
-		ifname = ifname[3 : len(ifname)-4]
-		return fmt.Sprintf("%s_%s_h", containerID[0:12-len(ifname)], ifname), fmt.Sprintf("%s_%s_c", containerID[0:12-len(ifname)], ifname)
-	}
-	return fmt.Sprintf("%s_%s_h", containerID[0:12-len(ifname)], ifname), fmt.Sprintf("%s_%s_c", containerID[0:12-len(ifname)], ifname)
 }
 
 func configureHostNic(nicName string) error {
@@ -706,6 +694,7 @@ func (csh cniServerHandler) checkGatewayReady(podName, podNamespace string, gwCh
 			if err != nil {
 				if !k8serrors.IsNotFound(err) {
 					klog.Errorf("failed to get pod %s/%s: %v", podNamespace, podName, err)
+					timer.Reset(interval)
 					continue
 				}
 				pod = nil
@@ -722,6 +711,13 @@ func (csh cniServerHandler) checkGatewayReady(podName, podNamespace string, gwCh
 		}
 	}()
 
+	defer func() {
+		select {
+		case <-done:
+		default:
+			done <- struct{}{}
+		}
+	}()
 	return waitNetworkReady(intr, ipAddr, gateway, true, verbose, gatewayCheckMaxRetry, done)
 }
 
@@ -1533,7 +1529,7 @@ func (c *Controller) removeProviderNic(nicName, brName string) error {
 
 func setupVethPair(containerID, ifName string, mtu int) (string, string, error) {
 	var err error
-	hostNicName, containerNicName := generateNicName(containerID, ifName)
+	hostNicName, containerNicName := util.GenerateNicName(containerID, ifName)
 	// Create a veth pair, put one end to container ,the other to ovs port
 	// NOTE: DO NOT use ovs internal type interface for container.
 	// Kubernetes will detect 'eth0' nic in pod, so the nic name in pod must be 'eth0'.
@@ -1648,7 +1644,7 @@ func setupSriovInterface(containerID, deviceID, vfDriver, ifName, mac string) (s
 	oldHostRepName := rep
 
 	// 5. rename the host VF representor
-	hostNicName, _ := generateNicName(containerID, ifName)
+	hostNicName, _ := util.GenerateNicName(containerID, ifName)
 	if err = renameLink(oldHostRepName, hostNicName); err != nil {
 		return "", "", "", -1, fmt.Errorf("failed to rename %s to %s: %w", oldHostRepName, hostNicName, err)
 	}

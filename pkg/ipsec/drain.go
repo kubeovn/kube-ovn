@@ -54,7 +54,8 @@ func (s store) drainLedgers(reservation protectionReservation) ([]saLedger, erro
 		if err := json.Unmarshal(data, &session); err != nil {
 			return nil, err
 		}
-		if session.Version != 1 || session.Prefix != entry.Name() || session.NodeUID != reservation.NodeUID || session.Lease != reservation.Lease || session.Mark != reservation.Mark || session.Reqid != reservation.Reqid || session.BootID == "" {
+		// A session from before reqid ranges (ReqidSpan 0) stays valid after the lease was extended.
+		if session.Version != 1 || session.Prefix != entry.Name() || session.NodeUID != reservation.NodeUID || session.Lease != reservation.Lease || session.Mark != reservation.Mark || session.Reqid != reservation.Reqid || session.BootID == "" || (session.ReqidSpan != 0 && session.ReqidSpan != reservation.ReqidSpan) {
 			return nil, errors.New("connection evidence does not bind the protection owner")
 		}
 		boot, err := uuid.Parse(session.BootID)
@@ -86,7 +87,7 @@ func matchesLeaseMark(mark *netlink.XfrmMark, value uint32, output bool) bool {
 // AddTime has second precision, so even a different AddTime cannot make tuple
 // reuse safely deletable. Unknown/unobserved installations remain blockers.
 func drainedInventory(reservation protectionReservation, bootID string, ledgers []saLedger, states []netlink.XfrmState, policies []netlink.XfrmPolicy) error {
-	if reservation.Version != 1 || reservation.NodeUID == "" || reservation.Lease == "" || !reservation.Required || reservation.Mark == 0 || reservation.Reqid == 0 || reservation.Reqid > 1<<31-1 || bootID == "" {
+	if reservation.Version != 1 || reservation.NodeUID == "" || reservation.Lease == "" || !reservation.Required || reservation.Mark == 0 || reservation.Reqid == 0 || !reservation.validRange() || bootID == "" {
 		return errors.New("drain inventory requires an armed protection owner")
 	}
 	known := make(set.Set[saLookup])
@@ -104,7 +105,7 @@ func drainedInventory(reservation protectionReservation, bootID string, ledgers 
 	}
 	for _, state := range states {
 		_, collision := known[saLookup{Source: state.Src.String(), Destination: state.Dst.String(), SPI: stateSPI(state)}]
-		if state.Reqid == int(reservation.Reqid) || matchesLeaseMark(state.Mark, reservation.Mark, false) || matchesLeaseMark(state.OutputMark, reservation.Mark, true) || state.Proto == netlink.XFRM_PROTO_ESP && collision {
+		if reservation.ownsReqid(state.Reqid) || matchesLeaseMark(state.Mark, reservation.Mark, false) || matchesLeaseMark(state.OutputMark, reservation.Mark, true) || state.Proto == netlink.XFRM_PROTO_ESP && collision {
 			return errors.New("IPsec drain is blocked by a remaining or ambiguous kernel SA")
 		}
 	}
@@ -129,7 +130,7 @@ func drainedInventory(reservation protectionReservation, bootID string, ledgers 
 			return errors.New("IPsec drain is blocked by a remaining or ambiguous marked policy")
 		}
 		for _, template := range policy.Tmpls {
-			if template.Reqid == int(reservation.Reqid) {
+			if reservation.ownsReqid(template.Reqid) {
 				return errors.New("IPsec drain is blocked by a remaining transport policy")
 			}
 		}

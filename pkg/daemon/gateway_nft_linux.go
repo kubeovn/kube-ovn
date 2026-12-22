@@ -219,9 +219,14 @@ func (b *nftGatewayBackend) ReadSubnetCounters(ctx context.Context) error {
 }
 
 func (c *Controller) buildNFTSnapshot() (gatewayNFTSnapshot, error) {
-	services, err := c.servicesLister.List(labels.Everything())
-	if err != nil {
-		return gatewayNFTSnapshot{}, fmt.Errorf("list Services: %w", err)
+	capabilities := c.gatewayNetfilterCapabilities()
+	var services []*corev1.Service
+	if capabilities.services {
+		var err error
+		services, err = c.servicesLister.List(labels.Everything())
+		if err != nil {
+			return gatewayNFTSnapshot{}, fmt.Errorf("list Services: %w", err)
+		}
 	}
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
@@ -264,6 +269,8 @@ func (c *Controller) buildNFTSnapshot() (gatewayNFTSnapshot, error) {
 		TunnelRemoteIPs:    tunnelRemoteIPs,
 		TunnelRemoteIPsErr: tunnelRemoteIPsErr,
 		LocalEncapIPs:      c.getLocalEncapIPs(),
+		DisableServices:    !capabilities.services,
+		DisableHostPolicy:  !capabilities.hostPolicy,
 	})
 }
 
@@ -460,7 +467,7 @@ func (*nftGatewayBackend) renderNFTNATRules(tx *knftables.Transaction, snapshot 
 	originalDestination := "ct original " + ipToken + " daddr"
 	originalSource := "ct original " + ipToken + " saddr"
 
-	if snapshot.NodeInternalIP != "" {
+	if !snapshot.DisableServices && snapshot.NodeInternalIP != "" {
 		addNFTRule(tx, family, table, "nat-host-service", knftables.Concat(
 			"ct status dnat",
 			"fib saddr type local",
@@ -470,36 +477,39 @@ func (*nftGatewayBackend) renderNFTNATRules(tx *knftables.Transaction, snapshot 
 		), "host-service-snat")
 	}
 
-	addNFTRule(tx, family, table, "nodeport-local", knftables.Concat(
-		originalDestination+" . ct original protocol . ct original proto-dst @service-vip-ports",
-		"return",
-	), "nodeport-vip-guard")
-	addNFTRule(tx, family, table, "nodeport-local", "ct original protocol . ct original proto-dst @local-nodeports jump nodeport-local-action", "nodeport-local-match")
-	addNFTRule(tx, family, table, "nodeport-local", "return", "nodeport-local-return")
+	if !snapshot.DisableServices {
+		addNFTRule(tx, family, table, "nodeport-local", knftables.Concat(
+			originalDestination+" . ct original protocol . ct original proto-dst @service-vip-ports",
+			"return",
+		), "nodeport-vip-guard")
+		addNFTRule(tx, family, table, "nodeport-local", "ct original protocol . ct original proto-dst @local-nodeports jump nodeport-local-action", "nodeport-local-match")
+		addNFTRule(tx, family, table, "nodeport-local", "return", "nodeport-local-return")
 
-	addNFTRule(tx, family, table, "nodeport-local-action", originalSource+" @other-node-ips masquerade fully-random", "nodeport-other-node")
-	addNFTRule(tx, family, table, "nodeport-local-action", ipToken+" daddr @distributed-gw-subnets accept", "nodeport-distributed")
-	addNFTRule(tx, family, table, "nodeport-local-action", "masquerade fully-random", "nodeport-centralized")
+		addNFTRule(tx, family, table, "nodeport-local-action", originalSource+" @other-node-ips masquerade fully-random", "nodeport-other-node")
+		addNFTRule(tx, family, table, "nodeport-local-action", ipToken+" daddr @distributed-gw-subnets accept", "nodeport-distributed")
+		addNFTRule(tx, family, table, "nodeport-local-action", "masquerade fully-random", "nodeport-centralized")
 
-	addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
-		"ct status dnat",
-		`iifname "ovn0"`,
-		ipToken+" saddr @subnets",
-		ipToken+" daddr @subnets",
-		originalDestination+" . ct original protocol . ct original proto-dst @cluster-ip-ports",
-		"masquerade fully-random",
-	), "nat-service")
+		addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
+			"ct status dnat",
+			`iifname "ovn0"`,
+			ipToken+" saddr @subnets",
+			ipToken+" daddr @subnets",
+			originalDestination+" . ct original protocol . ct original proto-dst @cluster-ip-ports",
+			"masquerade fully-random",
+		), "nat-service")
+	}
 	addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
 		ipToken+" saddr @subnets",
 		ipToken+" daddr @subnets",
 		"masquerade fully-random",
 	), "nat-subnet-between")
-	addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
-		"ct status dnat",
-		ipToken+" daddr @subnets",
-		originalDestination+" @node-ips",
-		"jump nodeport-local",
-	), "nat-nodeport")
+	if !snapshot.DisableServices {
+		addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
+			"ct status dnat",
+			originalDestination+" @node-ips",
+			"jump nodeport-local",
+		), "nat-nodeport")
+	}
 	addNFTRule(tx, family, table, "nat-postrouting", "tcp flags & syn == 0 ct state new accept", "nat-direct-routing")
 	addNFTRule(tx, family, table, "nat-postrouting", knftables.Concat(
 		ipToken+" saddr != @subnets",
@@ -603,10 +613,12 @@ func (*nftGatewayBackend) renderNFTFilterAndMangleRules(tx *knftables.Transactio
 		), "counter:"+ingress)
 	}
 
-	addNFTRule(tx, family, table, "filter-input", ipToken+" saddr @subnets accept", "filter-input-source")
-	addNFTRule(tx, family, table, "filter-input", ipToken+" daddr @subnets accept", "filter-input-destination")
-	addNFTRule(tx, family, table, "filter-forward", ipToken+" saddr @subnets accept", "filter-forward-source")
-	addNFTRule(tx, family, table, "filter-forward", ipToken+" daddr @subnets accept", "filter-forward-destination")
+	if !snapshot.DisableHostPolicy {
+		addNFTRule(tx, family, table, "filter-input", ipToken+" saddr @subnets accept", "filter-input-source")
+		addNFTRule(tx, family, table, "filter-input", ipToken+" daddr @subnets accept", "filter-input-destination")
+		addNFTRule(tx, family, table, "filter-forward", ipToken+" saddr @subnets accept", "filter-forward-source")
+		addNFTRule(tx, family, table, "filter-forward", ipToken+" daddr @subnets accept", "filter-forward-destination")
+	}
 	addNFTRule(tx, family, table, "filter-output", "udp dport { 6081, 4789 } meta mark set 0", "filter-output-tunnel-unmark")
 
 	addNFTRule(tx, family, table, "mangle-postrouting", knftables.Concat(
@@ -696,12 +708,14 @@ func (b *nftGatewayBackend) renderDiff(oldSnapshot, newSnapshot gatewayNFTSnapsh
 		renderNFTElementDiff(tx, oldFamily, newFamily)
 
 		natChanged := oldFamily.NodeInternalIP != newFamily.NodeInternalIP ||
+			oldFamily.DisableServices != newFamily.DisableServices ||
 			!reflect.DeepEqual(oldFamily.CentralizedSNATs, newFamily.CentralizedSNATs)
 		policyChanged := !reflect.DeepEqual(nftNATPolicyShapes(oldFamily.NATPolicies), nftNATPolicyShapes(newFamily.NATPolicies))
 		tproxyChanged := oldFamily.NodeInternalIP != newFamily.NodeInternalIP ||
 			!reflect.DeepEqual(oldFamily.TProxyTargets, newFamily.TProxyTargets)
 		filterChanged := !reflect.DeepEqual(oldFamily.SubnetCounters, newFamily.SubnetCounters) ||
-			!reflect.DeepEqual(oldFamily.CentralizedSNATs, newFamily.CentralizedSNATs)
+			!reflect.DeepEqual(oldFamily.CentralizedSNATs, newFamily.CentralizedSNATs) ||
+			oldFamily.DisableHostPolicy != newFamily.DisableHostPolicy
 
 		if oldFamily.TunnelPort != newFamily.TunnelPort {
 			flushNFTChains(tx, newFamily, "raw-prerouting", "raw-output")
@@ -760,17 +774,19 @@ func nftSetDefinitions(snapshot nftFamilySnapshot) map[string]knftables.Set {
 	}
 	interval := []knftables.SetFlag{knftables.IntervalFlag}
 	definitions := map[string]knftables.Set{
-		"cluster-ip-ports":       {Family: family, Table: table, Name: "cluster-ip-ports", Type: addressType + " . inet_proto . inet_service"},
-		"host-service-vip-ports": {Family: family, Table: table, Name: "host-service-vip-ports", Type: addressType + " . inet_proto . inet_service"},
-		"service-vip-ports":      {Family: family, Table: table, Name: "service-vip-ports", Type: addressType + " . inet_proto . inet_service"},
 		"subnets":                {Family: family, Table: table, Name: "subnets", Type: addressType, Flags: interval},
 		"nat-subnets":            {Family: family, Table: table, Name: "nat-subnets", Type: addressType, Flags: interval},
 		"distributed-gw-subnets": {Family: family, Table: table, Name: "distributed-gw-subnets", Type: addressType, Flags: interval},
 		"local-encap-ips":        {Family: family, Table: table, Name: "local-encap-ips", Type: addressType},
 		"other-node-ips":         {Family: family, Table: table, Name: "other-node-ips", Type: addressType},
 		"tunnel-remote-ips":      {Family: family, Table: table, Name: "tunnel-remote-ips", Type: addressType},
-		"node-ips":               {Family: family, Table: table, Name: "node-ips", Type: addressType},
-		"local-nodeports":        {Family: family, Table: table, Name: "local-nodeports", Type: "inet_proto . inet_service"},
+	}
+	if !snapshot.DisableServices {
+		definitions["cluster-ip-ports"] = knftables.Set{Family: family, Table: table, Name: "cluster-ip-ports", Type: addressType + " . inet_proto . inet_service"}
+		definitions["host-service-vip-ports"] = knftables.Set{Family: family, Table: table, Name: "host-service-vip-ports", Type: addressType + " . inet_proto . inet_service"}
+		definitions["service-vip-ports"] = knftables.Set{Family: family, Table: table, Name: "service-vip-ports", Type: addressType + " . inet_proto . inet_service"}
+		definitions["node-ips"] = knftables.Set{Family: family, Table: table, Name: "node-ips", Type: addressType}
+		definitions["local-nodeports"] = knftables.Set{Family: family, Table: table, Name: "local-nodeports", Type: "inet_proto . inet_service"}
 	}
 	if snapshot.TunnelOnly {
 		return map[string]knftables.Set{"local-encap-ips": definitions["local-encap-ips"], "tunnel-remote-ips": definitions["tunnel-remote-ips"]}
@@ -805,26 +821,34 @@ func renderNFTSetElements(tx *knftables.Transaction, snapshot nftFamilySnapshot)
 
 func nftSetElements(snapshot nftFamilySnapshot) map[string][][]string {
 	elements := map[string][][]string{
-		"cluster-ip-ports":       {},
-		"host-service-vip-ports": {},
-		"service-vip-ports":      {},
 		"subnets":                {},
 		"nat-subnets":            {},
 		"distributed-gw-subnets": {},
 		"other-node-ips":         {},
 		"tunnel-remote-ips":      {},
 		"local-encap-ips":        {},
-		"node-ips":               {},
-		"local-nodeports":        {},
 	}
-	for _, item := range snapshot.ClusterIPPorts {
-		elements["cluster-ip-ports"] = append(elements["cluster-ip-ports"], []string{item.Address, item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
-	}
-	for _, item := range snapshot.HostServiceVIPPorts {
-		elements["host-service-vip-ports"] = append(elements["host-service-vip-ports"], []string{item.Address, item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
-	}
-	for _, item := range snapshot.ServiceVIPPorts {
-		elements["service-vip-ports"] = append(elements["service-vip-ports"], []string{item.Address, item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
+	if !snapshot.DisableServices {
+		elements["cluster-ip-ports"] = [][]string{}
+		elements["host-service-vip-ports"] = [][]string{}
+		elements["service-vip-ports"] = [][]string{}
+		elements["node-ips"] = [][]string{}
+		elements["local-nodeports"] = [][]string{}
+		for _, item := range snapshot.ClusterIPPorts {
+			elements["cluster-ip-ports"] = append(elements["cluster-ip-ports"], []string{item.Address, item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
+		}
+		for _, item := range snapshot.HostServiceVIPPorts {
+			elements["host-service-vip-ports"] = append(elements["host-service-vip-ports"], []string{item.Address, item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
+		}
+		for _, item := range snapshot.ServiceVIPPorts {
+			elements["service-vip-ports"] = append(elements["service-vip-ports"], []string{item.Address, item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
+		}
+		for _, item := range snapshot.NodeIPs {
+			elements["node-ips"] = append(elements["node-ips"], []string{item})
+		}
+		for _, item := range snapshot.LocalNodePorts {
+			elements["local-nodeports"] = append(elements["local-nodeports"], []string{item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
+		}
 	}
 	for _, item := range snapshot.Subnets {
 		elements["subnets"] = append(elements["subnets"], []string{item})
@@ -843,12 +867,6 @@ func nftSetElements(snapshot nftFamilySnapshot) map[string][][]string {
 	}
 	for _, item := range snapshot.TunnelRemoteIPs {
 		elements["tunnel-remote-ips"] = append(elements["tunnel-remote-ips"], []string{item})
-	}
-	for _, item := range snapshot.NodeIPs {
-		elements["node-ips"] = append(elements["node-ips"], []string{item})
-	}
-	for _, item := range snapshot.LocalNodePorts {
-		elements["local-nodeports"] = append(elements["local-nodeports"], []string{item.Protocol, strconv.FormatInt(int64(item.Port), 10)})
 	}
 	for _, policy := range snapshot.NATPolicies {
 		id := nftNATPolicyID(policy)

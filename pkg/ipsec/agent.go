@@ -280,7 +280,7 @@ func (a *Agent) reconcile(ctx context.Context, secrets listers.SecretLister) err
 			return err
 		}
 	} else {
-		if err := a.ensureProtection(string(node.UID), chassis); err != nil {
+		if err := a.ensureEnabledProtection(string(node.UID), chassis); err != nil {
 			return err
 		}
 	}
@@ -345,7 +345,7 @@ func (a *Agent) activate(ctx context.Context, ovsUUID string, g *generation, tru
 	// failed/interrupted activation must not advertise the old configuration
 	// as acknowledgement of the next generation.
 	a.runtime.expectConfiguration(status)
-	if err := a.ensureProtection(g.NodeUID, g.Chassis); err != nil {
+	if err := a.ensureEnabledProtection(g.NodeUID, g.Chassis); err != nil {
 		return err
 	}
 	if err := a.store.retainPrevious(g); err != nil {

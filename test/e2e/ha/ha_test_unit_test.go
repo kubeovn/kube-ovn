@@ -1,7 +1,9 @@
 package ha
 
 import (
+	"crypto/sha1"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,6 +112,56 @@ func TestSaveDbFailureDiagnosticsWithoutFailedCheck(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join(dir, "failure.txt"))
 	if err != nil || !strings.Contains(string(content), "recovery failed") {
 		t.Fatalf("failure content = %q, error = %v", content, err)
+	}
+}
+
+func TestCompleteRaftRecordOffset(t *testing.T) {
+	raftRecord := func(payload string) []byte {
+		data := []byte(payload + "\n")
+		checksum := sha1.Sum(data)
+		return []byte(fmt.Sprintf("OVSDB CLUSTER %d %x\n%s", len(data), checksum, data))
+	}
+
+	first := raftRecord("first record")
+	second := raftRecord("second record")
+	firstAndSecond := append(append([]byte{}, first...), second...)
+	tornPayload := append(append([]byte{}, first...), second[:len(second)-3]...)
+	tornHeader := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 12 abc")...)
+	malformedTail := append(append([]byte{}, first...), []byte("garbage\n")...)
+	badChecksum := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 3 0000000000000000000000000000000000000000\nabc")...)
+	maxLengthHeader := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 18446744073709551615 0000000000000000000000000000000000000000\nabc")...)
+	overlongLengthPrefix := append(append([]byte{}, first...), []byte("OVSDB CLUSTER 184467440737095516150")...)
+
+	for _, tt := range []struct {
+		name    string
+		data    []byte
+		want    int
+		wantErr bool
+	}{
+		{name: "complete records", data: firstAndSecond, want: len(firstAndSecond)},
+		{name: "zero tail after complete record", data: append(append([]byte{}, second...), 0, 0), want: len(second)},
+		{name: "torn payload", data: tornPayload, want: len(first)},
+		{name: "torn header", data: tornHeader, want: len(first)},
+		{name: "malformed tail", data: malformedTail, wantErr: true},
+		{name: "checksum mismatch", data: badChecksum, wantErr: true},
+		{name: "maximum uint64 length", data: maxLengthHeader, wantErr: true},
+		{name: "overlong length prefix", data: overlongLengthPrefix, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := completeRaftRecordOffset(tt.data)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("completeRaftRecordOffset() error = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("completeRaftRecordOffset() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("completeRaftRecordOffset() = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }
 

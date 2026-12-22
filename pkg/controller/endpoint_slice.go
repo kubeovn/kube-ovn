@@ -598,7 +598,7 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 			state.lb = serviceScopedLBNameForTrafficClassAndFamily(svc, port.Protocol, serviceLBInternalTraffic, family)
 		}
 	}
-	candidates := serviceEndpointCandidates(reconcileCtx.endpointSlices, port, lbVip, state.distributed)
+	candidates := serviceEndpointCandidates(reconcileCtx.endpointSlices, port, lbVip)
 	state.backends = endpointBackends(candidates)
 	if len(state.backends) == 0 && !serviceRejectsEmptyBackends(svc, state.trafficClass) {
 		return c.deleteServiceEndpointVIP(reconcileCtx, state)
@@ -1221,18 +1221,36 @@ func endpointSlicePort(endpointSlice *discoveryv1.EndpointSlice, servicePort v1.
 
 func topologyBackends(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) []topologyBackend {
 	var backends []topologyBackend
-	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP, false) {
+	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP) {
+		hints := candidate.endpoint.Hints
+		if !endpointReady(candidate.endpoint) {
+			// Kubernetes does not apply topology hints to terminating fallback.
+			hints = nil
+		}
 		for _, address := range candidate.addresses {
 			backends = append(backends, topologyBackend{
 				backend: util.JoinHostPort(address, candidate.targetPort),
-				hints:   candidate.endpoint.Hints,
+				hints:   hints,
 			})
 		}
 	}
 	return backends
 }
 
-func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string, allowTerminatingFallback bool) []serviceEndpointCandidate {
+func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) []serviceEndpointCandidate {
+	return filterServiceEndpointCandidates(endpointSlices, servicePort, serviceIP, func(discoveryv1.Endpoint) bool { return true })
+}
+
+func serviceEndpointCandidatesOnNode(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP, nodeName string) []serviceEndpointCandidate {
+	if nodeName == "" {
+		return nil
+	}
+	return filterServiceEndpointCandidates(endpointSlices, servicePort, serviceIP, func(endpoint discoveryv1.Endpoint) bool {
+		return endpointNodeName(endpoint) == nodeName
+	})
+}
+
+func filterServiceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string, include func(discoveryv1.Endpoint) bool) []serviceEndpointCandidate {
 	protocol := util.CheckProtocol(serviceIP)
 	var ready, terminating []serviceEndpointCandidate
 	for _, endpointSlice := range endpointSlices {
@@ -1241,6 +1259,9 @@ func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, serv
 			continue
 		}
 		for _, endpoint := range endpointSlice.Endpoints {
+			if !include(endpoint) {
+				continue
+			}
 			addresses := make([]string, 0, len(endpoint.Addresses))
 			for _, address := range endpoint.Addresses {
 				if util.CheckProtocol(address) == protocol {
@@ -1258,7 +1279,7 @@ func serviceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice, serv
 			}
 		}
 	}
-	if len(ready) != 0 || !allowTerminatingFallback {
+	if len(ready) != 0 {
 		return ready
 	}
 	return terminating
@@ -1331,19 +1352,7 @@ func endpointNodeName(endpoint discoveryv1.Endpoint) string {
 }
 
 func serviceEndpointBackendsOnNode(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP, nodeName string) []string {
-	if nodeName == "" {
-		return nil
-	}
-	var backends []string
-	for _, candidate := range serviceEndpointCandidates(endpointSlices, servicePort, serviceIP, true) {
-		if endpointNodeName(candidate.endpoint) != nodeName {
-			continue
-		}
-		for _, address := range candidate.addresses {
-			backends = append(backends, util.JoinHostPort(address, candidate.targetPort))
-		}
-	}
-	return backends
+	return endpointBackends(serviceEndpointCandidatesOnNode(endpointSlices, servicePort, serviceIP, nodeName))
 }
 
 func chassisServesNode(chassis ovnsb.Chassis, nodeName string) bool {

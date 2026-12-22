@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -15,12 +16,14 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	clientset "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned"
+	cniexec "github.com/kubeovn/kube-ovn/pkg/cni"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/request"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -63,23 +66,10 @@ func cniEventInterfaceNames(containerID, ifName string) []string {
 		ifNames = append(ifNames, "eth0")
 	}
 
-	var names []string
+	names := make([]string, 0, len(ifNames)*2)
 	for _, name := range ifNames {
-		if name == "eth0" {
-			if len(containerID) >= 12 {
-				names = append(names, containerID[:12]+"_h", containerID[:12]+"_c")
-			}
-			continue
-		}
-		if strings.HasPrefix(name, "pod") && len(name) == 14 {
-			name = name[3 : len(name)-4]
-		}
-		prefixLen := 12 - len(name)
-		if prefixLen < 0 || len(containerID) < prefixLen {
-			continue
-		}
-		prefix := containerID[:prefixLen] + "_" + name
-		names = append(names, prefix+"_h", prefix+"_c")
+		hostName, containerName := util.GenerateNicName(containerID, name)
+		names = append(names, hostName, containerName)
 	}
 	return names
 }
@@ -254,6 +244,13 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			if err := resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: errMsg.Error()}); err != nil {
 				klog.Errorf("failed to write response, %v", err)
 			}
+			return
+		}
+		if podRequest.PodUID != "" && string(pod.UID) != podRequest.PodUID {
+			errMsg := fmt.Errorf("pod %s/%s was replaced before CNI prepare", podRequest.PodNamespace, podRequest.PodName)
+			klog.Error(errMsg)
+			recordFailure("get-pod", errMsg)
+			_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: errMsg.Error()})
 			return
 		}
 		eventPod = pod
@@ -553,6 +550,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			}
 			if podRequest.PrepareOnly {
 				plan := newCNIPlan(podRequest, nicType, getShortSharedDir(pod.UID, podRequest.VhostUserSocketVolumeName), macAddr, ip, ipAddr, cidr, gw, mtu, isDefaultRoute, vmMigration, routedSubnet, false, gatewayCheckMode, u2oInterconnectionIP, oldPodName, encapIP, localnetSubnet, appendIfName, routes, ingress, egress, ingressBurst, egressBurst, latency, limit, loss, jitter)
+				plan.PodUID = string(pod.UID)
 				plan.IfName = ifName
 				plan.Subnet = subnet
 				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, pod.UID, podRequest.VhostUserSocketVolumeName)
@@ -569,6 +567,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		default:
 			if podRequest.PrepareOnly {
 				plan := newCNIPlan(podRequest, nicType, "", macAddr, ip, ipAddr, cidr, gw, mtu, isDefaultRoute, vmMigration, routedSubnet, false, gatewayCheckMode, u2oInterconnectionIP, oldPodName, encapIP, localnetSubnet, appendIfName, routes, ingress, egress, ingressBurst, egressBurst, latency, limit, loss, jitter)
+				plan.PodUID = string(pod.UID)
 				plan.IfName = ifName
 				plan.Subnet = subnet
 				plan.MirrorEnabled = csh.Config.EnableMirror
@@ -609,7 +608,8 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		}
 	} else if len(routes) != 0 {
 		if podRequest.PrepareOnly {
-			plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", podRequest.PodName, "", "", false, routes, "", "", "", "", "", "", "", "")
+			plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", oldPodName, "", "", false, routes, "", "", "", "", "", "", "", "")
+			plan.PodUID = string(pod.UID)
 			plan.IfName = ifName
 			plan.Subnet = subnet
 			if err = resp.WriteHeaderAndEntity(http.StatusOK, cniResponseForPlan(plan)); err != nil {
@@ -642,7 +642,8 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 			}
 		}
 	} else if podRequest.PrepareOnly {
-		plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", podRequest.PodName, "", "", false, nil, "", "", "", "", "", "", "", "")
+		plan := newCNIPlan(podRequest, nicType, "", "", ip, ipAddr, cidr, gw, 0, false, false, routedSubnet, true, gatewayCheckModeDisabled, "", oldPodName, "", "", false, nil, "", "", "", "", "", "", "", "")
+		plan.PodUID = string(pod.UID)
 		plan.IfName = ifName
 		if err = resp.WriteHeaderAndEntity(http.StatusOK, cniResponseForPlan(plan)); err != nil {
 			klog.Errorf("failed to write prepared response: %v", err)
@@ -769,6 +770,9 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 		}
 		return
 	}
+	if pod != nil && podRequest.PodUID != "" && string(pod.UID) != podRequest.PodUID {
+		pod = nil
+	}
 	if pod != nil {
 		eventPod = pod
 	}
@@ -862,6 +866,16 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			nicType = util.VethType
 		}
 	}
+	if nicType == "" {
+		switch {
+		case podRequest.DeviceID != "":
+			nicType = util.OffloadType
+		case podRequest.VhostUserSocketVolumeName != "":
+			nicType = util.DpdkType
+		default:
+			nicType = util.VethType
+		}
+	}
 
 	// Proceed to delete the NIC regardless of whether the Pod was found or not.
 	if podRequest.PrepareOnly {
@@ -871,15 +885,41 @@ func (csh cniServerHandler) handleDel(req *restful.Request, resp *restful.Respon
 			plan.IfName = "eth0"
 		}
 		plan.Delete = true
+		plan.PodUID = podRequest.PodUID
 		if pod != nil {
+			if plan.PodUID == "" {
+				plan.PodUID = string(pod.UID)
+			}
 			plan.MacAddress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.MacAddressAnnotationTemplate, appendIfName)
 			plan.Subnet = subnetName
 			plan.IP = ipAddress
 			plan.NicType = nicType
 			if nicType == util.DpdkType {
-				plan.ShortSharedDir = getShortSharedDir(pod.UID, podRequest.VhostUserSocketVolumeName)
-				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, pod.UID, podRequest.VhostUserSocketVolumeName)
+				shortSharedDirUID := pod.UID
+				if podRequest.PodUID != "" {
+					shortSharedDirUID = k8stypes.UID(podRequest.PodUID)
+				}
+				plan.ShortSharedDir = getShortSharedDir(shortSharedDirUID, podRequest.VhostUserSocketVolumeName)
+				plan.OriginSharedDir = fmt.Sprintf("%s/pods/%s/volumes/kubernetes.io~empty-dir/%s", csh.Config.KubeletDir, shortSharedDirUID, podRequest.VhostUserSocketVolumeName)
 			}
+		}
+		if nicType == util.DpdkType && podRequest.VhostUserSocketConsumption == util.ConsumptionKubevirt {
+			owner := cniexec.ShortSharedDirOwner(podRequest.ContainerID, plan.IfName, podRequest.Provider)
+			sharedDir, findErr := cniexec.FindShortSharedDirForUser(util.DefaultHostVhostuserBaseDir, podRequest.VhostUserSocketVolumeName, owner)
+			err = findErr
+			if err != nil {
+				errMsg := fmt.Errorf("find DPDK shared directory: %w", err)
+				klog.Error(errMsg)
+				recordFailure("find-dpdk-shared-dir", errMsg)
+				_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: errMsg.Error()})
+				return
+			}
+			if sharedDir != "" {
+				plan.ShortSharedDir = sharedDir
+			}
+		}
+		if nicType == util.DpdkType && plan.ShortSharedDir == "" && podRequest.PodUID != "" {
+			plan.ShortSharedDir = getShortSharedDir(k8stypes.UID(podRequest.PodUID), podRequest.VhostUserSocketVolumeName)
 		}
 		if err := resp.WriteHeaderAndEntity(http.StatusOK, request.CniResponse{Plan: plan}); err != nil {
 			klog.Errorf("failed to write prepared delete response: %v", err)
@@ -911,13 +951,60 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		return
 	}
 	plan := podRequest.Plan
-	pod, err := csh.Controller.podsLister.Pods(plan.PodNamespace).Get(plan.PodName)
-	if k8serrors.IsNotFound(err) && plan.OldPodName != "" && plan.OldPodName != plan.PodName {
-		pod, err = csh.Controller.podsLister.Pods(plan.PodNamespace).Get(plan.OldPodName)
+	lookupName := plan.PodName
+	if plan.OldPodName != "" && plan.OldPodName != plan.PodName {
+		lookupName = plan.OldPodName
+	}
+	pod, err := csh.Controller.podsLister.Pods(plan.PodNamespace).Get(lookupName)
+	if k8serrors.IsNotFound(err) && lookupName != plan.PodName {
+		pod, err = csh.Controller.podsLister.Pods(plan.PodNamespace).Get(plan.PodName)
 	}
 	if err != nil && !k8serrors.IsNotFound(err) {
 		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 		return
+	}
+	if plan.Delete && pod != nil && plan.PodUID != "" && string(pod.UID) != plan.PodUID {
+		pod = nil
+	}
+	if !plan.Delete && pod != nil && !pod.DeletionTimestamp.IsZero() {
+		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})
+		return
+	}
+	if !plan.Delete && pod == nil && plan.PodUID != "" {
+		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was deleted before CNI commit", plan.PodNamespace, plan.PodName)})
+		return
+	}
+	if !plan.Delete && pod != nil && plan.PodUID != "" && string(pod.UID) != plan.PodUID {
+		_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
+		return
+	}
+	waitForInstall := plan.NicType == util.VethType || plan.NicType == util.OffloadType && plan.VfDriver != "vfio-pci"
+	if !plan.Delete && waitForInstall && podRequest.Execution != nil && podRequest.Execution.HostNicName != "" {
+		installed, err := csh.Controller.waitCNIInterfaceInstalledAtCommit(req.Request.Context(), podRequest.Execution.HostNicName, plan.ContainerID, podRequest.Execution.InterfaceUUID)
+		if err != nil {
+			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
+			return
+		}
+		if !installed {
+			_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("OVS interface %s was removed before CNI commit", podRequest.Execution.HostNicName)})
+			return
+		}
+	}
+	if !plan.Delete && pod != nil {
+		currentPod, podErr := csh.Controller.podsLister.Pods(plan.PodNamespace).Get(pod.Name)
+		if podErr != nil {
+			status := http.StatusInternalServerError
+			if k8serrors.IsNotFound(podErr) {
+				status = http.StatusConflict
+			}
+			_ = resp.WriteHeaderAndEntity(status, request.CniResponse{Err: podErr.Error()})
+			return
+		}
+		if !currentPod.DeletionTimestamp.IsZero() || plan.PodUID != "" && string(currentPod.UID) != plan.PodUID {
+			_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s changed before CNI commit", plan.PodNamespace, plan.PodName)})
+			return
+		}
+		pod = currentPod
 	}
 
 	shouldUpdateEgress := plan.Subnet != "" && strings.HasSuffix(plan.Provider, util.OvnProvider)
@@ -947,7 +1034,17 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 			fmt.Sprintf(util.VfNameTemplate, plan.Provider):            podRequest.Execution.ContainerNicName,
 			fmt.Sprintf(util.PodNicAnnotationTemplate, plan.Provider):  util.SriovNicType,
 		}
-		if err = util.PatchAnnotations(csh.Config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
+		if plan.PodUID != "" {
+			matched, patchErr := patchPodAnnotationsByUID(req.Request.Context(), csh.Config.KubeClient, pod.Namespace, pod.Name, plan.PodUID, patch)
+			if patchErr != nil {
+				_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: patchErr.Error()})
+				return
+			}
+			if !matched {
+				_ = resp.WriteHeaderAndEntity(http.StatusConflict, request.CniResponse{Err: fmt.Sprintf("pod %s/%s was replaced before CNI commit", plan.PodNamespace, plan.PodName)})
+				return
+			}
+		} else if err = util.PatchAnnotations(csh.Config.KubeClient.CoreV1().Pods(pod.Namespace), pod.Name, patch); err != nil {
 			_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
 			return
 		}
@@ -967,5 +1064,119 @@ func (csh cniServerHandler) handleCommit(req *restful.Request, resp *restful.Res
 		requestCopy := request.CniRequest{PodName: pod.Name, PodNamespace: pod.Namespace, Provider: plan.Provider, IfName: plan.IfName, ContainerID: plan.ContainerID, NetNs: plan.NetNs, DeviceID: plan.DeviceID}
 		csh.recordCNIPodEvent(pod, &requestCopy, v1.EventTypeNormal, reason, message)
 	}
+	resp.WriteHeader(http.StatusNoContent)
+}
+
+func patchPodAnnotationsByUID(ctx context.Context, client kubernetes.Interface, namespace, name, uid string, patch util.KVPatch) (bool, error) {
+	pod, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if string(pod.UID) != uid {
+		return false, nil
+	}
+	annotations := make(map[string]string, len(pod.Annotations)+len(patch))
+	maps.Copy(annotations, pod.Annotations)
+	for key, value := range patch {
+		annotations[key] = fmt.Sprint(value)
+	}
+	patchData, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"uid":             pod.UID,
+			"resourceVersion": pod.ResourceVersion,
+			"annotations":     annotations,
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	_, err = client.CoreV1().Pods(namespace).Patch(ctx, name, k8stypes.MergePatchType, patchData, metav1.PatchOptions{})
+	if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (csh cniServerHandler) handleWatch(req *restful.Request, resp *restful.Response) {
+	var watchRequest request.PodWatchRequest
+	if err := req.ReadEntity(&watchRequest); err != nil || watchRequest.PodName == "" || watchRequest.PodNamespace == "" {
+		errMsg := "watch requires pod_name and pod_namespace"
+		if err != nil {
+			errMsg = fmt.Sprintf("parse watch request failed: %v", err)
+		}
+		_ = resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg})
+		return
+	}
+
+	deleted, stop := csh.Controller.watchPod(watchRequest.PodNamespace, watchRequest.PodName, watchRequest.PodUID)
+	defer stop()
+	select {
+	case <-deleted:
+		_ = resp.WriteHeaderAndEntity(http.StatusGone, request.CniResponse{Err: request.ErrPodDeleted.Error()})
+	case <-req.Request.Context().Done():
+		// The CNI process normally reaches this branch after it has completed
+		// execution and cancels its watch request.
+		resp.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (csh cniServerHandler) handleWatchInterface(req *restful.Request, resp *restful.Response) {
+	var watchRequest request.InterfaceWatchRequest
+	if err := req.ReadEntity(&watchRequest); err != nil || watchRequest.InterfaceName == "" {
+		errMsg := "watch interface requires interface_name"
+		if err != nil {
+			errMsg = fmt.Sprintf("parse interface watch request failed: %v", err)
+		}
+		_ = resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg})
+		return
+	}
+
+	removed, stop, err := csh.Controller.watchCNIInterfaceRemoved(req.Request.Context(), watchRequest.InterfaceName, watchRequest.ContainerID, watchRequest.InterfaceUUID)
+	if err != nil {
+		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
+		return
+	}
+	defer stop()
+	select {
+	case <-removed:
+		_ = resp.WriteHeaderAndEntity(http.StatusGone, request.CniResponse{Err: request.ErrCNIInterfaceRemoved.Error()})
+	case <-req.Request.Context().Done():
+		resp.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (csh cniServerHandler) handleWaitInterfaceInstalled(req *restful.Request, resp *restful.Response) {
+	var watchRequest request.InterfaceWatchRequest
+	if err := req.ReadEntity(&watchRequest); err != nil || watchRequest.InterfaceName == "" {
+		errMsg := "interface wait requires interface_name"
+		if err != nil {
+			errMsg = fmt.Sprintf("parse interface wait request failed: %v", err)
+		}
+		_ = resp.WriteHeaderAndEntity(http.StatusBadRequest, request.CniResponse{Err: errMsg})
+		return
+	}
+
+	installed, stop, err := csh.Controller.watchCNIInterfaceState(req.Request.Context(), watchRequest.InterfaceName, watchRequest.ContainerID, watchRequest.InterfaceUUID)
+	if err != nil {
+		_ = resp.WriteHeaderAndEntity(http.StatusInternalServerError, request.CniResponse{Err: err.Error()})
+		return
+	}
+	defer stop()
+	select {
+	case installed := <-installed:
+		if !installed {
+			_ = resp.WriteHeaderAndEntity(http.StatusGone, request.CniResponse{Err: request.ErrCNIInterfaceRemoved.Error()})
+			return
+		}
+		resp.WriteHeader(http.StatusNoContent)
+	case <-req.Request.Context().Done():
+		resp.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (csh cniServerHandler) handleHealth(_ *restful.Request, resp *restful.Response) {
 	resp.WriteHeader(http.StatusNoContent)
 }

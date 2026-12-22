@@ -198,9 +198,10 @@ type Configuration struct {
 	LogPerm string
 
 	// TLS configuration for secure serving
-	TLSMinVersion   string
-	TLSMaxVersion   string
-	TLSCipherSuites []string
+	TLSMinVersion       string
+	TLSMaxVersion       string
+	TLSCipherSuites     []string
+	TLSCurvePreferences []string
 
 	// Non Primary CNI flag
 	EnableNonPrimaryCNI bool
@@ -314,9 +315,10 @@ func ParseFlags() (*Configuration, error) {
 
 		argLogPerm = pflag.String("log-perm", "640", "The permission for the log file")
 
-		argTLSMinVersion   = pflag.String("tls-min-version", "", "The minimum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
-		argTLSMaxVersion   = pflag.String("tls-max-version", "", "The maximum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
-		argTLSCipherSuites = pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suite names to use for secure serving (e.g., 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384'). Names must match Go's crypto/tls package. See Go documentation for available suites. If not set, defaults are used. Users are responsible for selecting secure cipher suites.")
+		argTLSMinVersion       = pflag.String("tls-min-version", "", "The minimum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
+		argTLSMaxVersion       = pflag.String("tls-max-version", "", "The maximum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
+		argTLSCipherSuites     = pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suite names to use for secure serving (e.g., 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384'). Names must match Go's crypto/tls package. See Go documentation for available suites. If not set, defaults are used. Users are responsible for selecting secure cipher suites.")
+		argTLSCurvePreferences = pflag.StringSlice("tls-curve-preferences", nil, "Comma-separated list of TLS key exchange group names to use for secure serving (e.g., 'X25519MLKEM768'). If not set, defaults are used.")
 
 		argNonPrimaryCNI = pflag.Bool("non-primary-cni-mode", false, "Use Kube-OVN in non primary cni mode. When true, Kube-OVN will only manage the network for network attachment definitions")
 
@@ -430,6 +432,7 @@ func ParseFlags() (*Configuration, error) {
 		TLSMinVersion:               *argTLSMinVersion,
 		TLSMaxVersion:               *argTLSMaxVersion,
 		TLSCipherSuites:             *argTLSCipherSuites,
+		TLSCurvePreferences:         *argTLSCurvePreferences,
 		EnableNonPrimaryCNI:         *argNonPrimaryCNI,
 		NetworkPolicyEnforcement:    *argNPEnforcement,
 		SkipConntrackDstCidrs:       *argSkipConntrackDstCidrs,

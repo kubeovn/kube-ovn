@@ -8,6 +8,10 @@ EXTERNAL_GATEWAY_IPV4=${EXTERNAL_GATEWAY_IPV4:-}
 EXTERNAL_GATEWAY_IPV6=${EXTERNAL_GATEWAY_IPV6:-}
 NO_SNAT_SOURCES_IPV4=($(echo "${NO_SNAT_SOURCES_IPV4:-}" | tr ',' ' '))
 NO_SNAT_SOURCES_IPV6=($(echo "${NO_SNAT_SOURCES_IPV6:-}" | tr ',' ' '))
+SHARED_SNAT_VIP_IPV4=${SHARED_SNAT_VIP_IPV4:-}
+SHARED_SNAT_VIP_IPV6=${SHARED_SNAT_VIP_IPV6:-}
+SHARED_SNAT_SOURCES_IPV4=($(echo "${SHARED_SNAT_SOURCES_IPV4:-}" | tr ',' ' '))
+SHARED_SNAT_SOURCES_IPV6=($(echo "${SHARED_SNAT_SOURCES_IPV6:-}" | tr ',' ' '))
 ENABLE_BGP=${ENABLE_BGP:-}
 ENABLE_EVPN=${ENABLE_EVPN:-}
 VNI=${VNI:-}
@@ -65,8 +69,8 @@ internal_iface="eth0"
 external_iface="net1"
 masquerade_chain="VEG-MASQUERADE"
 
-if [ "${ENABLE_BGP}" != "true" ]; then
-  if [ -n "${INTERNAL_GATEWAY_IPV4}" ] && [ -n "${EXTERNAL_GATEWAY_IPV4}" ]; then
+if [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ] || [ -n "${SHARED_SNAT_VIP_IPV6}" ]; then
+  if [ -n "${INTERNAL_GATEWAY_IPV4}" ] && [ -n "${EXTERNAL_GATEWAY_IPV4}" ] && { [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV4}" ]; }; then
     internal_ipv4=`ip -o route get "${INTERNAL_GATEWAY_IPV4}" | grep -o 'src [^ ]*' | awk '{print $2}'`
     external_ipv4=`ip -o route get "${EXTERNAL_GATEWAY_IPV4}" | grep -o 'src [^ ]*' | awk '{print $2}'`
     internal_iface=`ip -o route get "${INTERNAL_GATEWAY_IPV4}" | grep -o 'dev [^ ]*' | awk '{print $2}'`
@@ -82,24 +86,62 @@ if [ "${ENABLE_BGP}" != "true" ]; then
     ip -4 rule add priority 1003 iif lo from "${internal_ipv4}" lookup 1000
     ip -4 rule add priority 1004 iif lo from "${external_ipv4}" lookup default
 
-    if ! iptables -t nat -S ${masquerade_chain} 1 &>/dev/null; then
-      iptables -t nat -N ${masquerade_chain}
+    nat_chain=${masquerade_chain}
+    [ -z "${SHARED_SNAT_VIP_IPV4}" ] || nat_chain="VEG-SHARED-SNAT-4"
+    if ! iptables -t nat -S ${nat_chain} 1 &>/dev/null; then
+      iptables -t nat -N ${nat_chain}
     fi
     iptables -t raw -F PREROUTING
     iptables -t nat -F PREROUTING
     iptables -t nat -F POSTROUTING
-    iptables -t nat -F ${masquerade_chain}
+    iptables -t nat -F ${nat_chain}
     iptables -t nat -A PREROUTING -i ${internal_iface} -j MARK --set-xmark 0x4000/0x4000
-    iptables -t nat -A POSTROUTING -j ${masquerade_chain}
-    iptables -t nat -A ${masquerade_chain} -j MARK --set-xmark 0x0/0xffffffff
-    iptables -t nat -A ${masquerade_chain} -j MASQUERADE --random-fully
-    for src in ${NO_SNAT_SOURCES_IPV4[*]}; do
-      iptables -t nat -I POSTROUTING -s "${src}" -j RETURN
-      iptables -t nat -I POSTROUTING -d "${src}" -j RETURN
-    done
+    iptables -t nat -A POSTROUTING -j ${nat_chain}
+    if [ -n "${SHARED_SNAT_VIP_IPV4}" ]; then
+      [ ${#SHARED_SNAT_SOURCES_IPV4[@]} -gt 0 ] || { echo "shared IPv4 SNAT requires source prefixes" >&2; exit 1; }
+      shared_snat_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(br-vpn vxlan-vpn)
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
+          iptables -t nat -A ${nat_chain} -s "${src}" -o ${outbound_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV4}" --random-fully
+        done
+      done
+      if ! iptables -t filter -S VEG-SHARED-OUTBOUND-4 &>/dev/null; then
+        iptables -t filter -N VEG-SHARED-OUTBOUND-4
+      fi
+      iptables -t filter -F VEG-SHARED-OUTBOUND-4
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV4[*]}; do
+          iptables -t filter -A VEG-SHARED-OUTBOUND-4 -s "${src}" -o ${outbound_iface} -j RETURN
+        done
+        iptables -t filter -A VEG-SHARED-OUTBOUND-4 -m mark --mark 0x4000/0x4000 -o ${outbound_iface} -j DROP
+      done
+      if ! iptables -t filter -C FORWARD -j VEG-SHARED-OUTBOUND-4 &>/dev/null; then
+        iptables -t filter -I FORWARD -j VEG-SHARED-OUTBOUND-4
+      fi
+      if ! iptables -t filter -S VEG-SHARED-INBOUND-4 1 &>/dev/null; then
+        iptables -t filter -N VEG-SHARED-INBOUND-4
+      fi
+      iptables -t filter -F VEG-SHARED-INBOUND-4
+      shared_ingress_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_ingress_ifaces+=(vxlan-vpn)
+      for ingress_iface in ${shared_ingress_ifaces[*]}; do
+        iptables -t filter -A VEG-SHARED-INBOUND-4 -i ${ingress_iface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      done
+      if ! iptables -t filter -C FORWARD -j VEG-SHARED-INBOUND-4 &>/dev/null; then
+        iptables -t filter -I FORWARD -j VEG-SHARED-INBOUND-4
+      fi
+    else
+      iptables -t nat -A ${nat_chain} -j MARK --set-xmark 0x0/0xffffffff
+      iptables -t nat -A ${nat_chain} -j MASQUERADE --random-fully
+      for src in ${NO_SNAT_SOURCES_IPV4[*]}; do
+        iptables -t nat -I POSTROUTING -s "${src}" -j RETURN
+        iptables -t nat -I POSTROUTING -d "${src}" -j RETURN
+      done
+    fi
   fi
 
-  if [ -n "${INTERNAL_GATEWAY_IPV6}" ] && [ -n "${EXTERNAL_GATEWAY_IPV6}" ]; then
+  if [ -n "${INTERNAL_GATEWAY_IPV6}" ] && [ -n "${EXTERNAL_GATEWAY_IPV6}" ] && { [ "${ENABLE_BGP}" != "true" ] || [ -n "${SHARED_SNAT_VIP_IPV6}" ]; }; then
     internal_ipv6=`ip -o route get "${INTERNAL_GATEWAY_IPV6}" | grep -o 'src [^ ]*' | awk '{print $2}'`
     external_ipv6=`ip -o route get "${EXTERNAL_GATEWAY_IPV6}" | grep -o 'src [^ ]*' | awk '{print $2}'`
     internal_iface=`ip -o route get "${INTERNAL_GATEWAY_IPV6}" | grep -o 'dev [^ ]*' | awk '{print $2}'`
@@ -115,21 +157,59 @@ if [ "${ENABLE_BGP}" != "true" ]; then
     ip -6 rule add priority 1003 iif lo from "${internal_ipv6}" lookup 1000
     ip -6 rule add priority 1004 iif lo from "${external_ipv6}" lookup default
 
-    if ! ip6tables -t nat -S ${masquerade_chain} 1 &>/dev/null; then
-      ip6tables -t nat -N ${masquerade_chain}
+    nat_chain=${masquerade_chain}
+    [ -z "${SHARED_SNAT_VIP_IPV6}" ] || nat_chain="VEG-SHARED-SNAT-6"
+    if ! ip6tables -t nat -S ${nat_chain} 1 &>/dev/null; then
+      ip6tables -t nat -N ${nat_chain}
     fi
     ip6tables -t raw -F PREROUTING
     ip6tables -t nat -F PREROUTING
     ip6tables -t nat -F POSTROUTING
-    ip6tables -t nat -F ${masquerade_chain}
+    ip6tables -t nat -F ${nat_chain}
     ip6tables -t nat -A PREROUTING -i ${internal_iface} -j MARK --set-xmark 0x4000/0x4000
-    ip6tables -t nat -A POSTROUTING -j ${masquerade_chain}
-    ip6tables -t nat -A ${masquerade_chain} -j MARK --set-xmark 0x0/0xffffffff
-    ip6tables -t nat -A ${masquerade_chain} -j MASQUERADE --random-fully
-    for src in ${NO_SNAT_SOURCES_IPV6[*]}; do
-      ip6tables -t nat -I POSTROUTING -s "${src}" -j RETURN
-      ip6tables -t nat -I POSTROUTING -d "${src}" -j RETURN
-    done
+    ip6tables -t nat -A POSTROUTING -j ${nat_chain}
+    if [ -n "${SHARED_SNAT_VIP_IPV6}" ]; then
+      [ ${#SHARED_SNAT_SOURCES_IPV6[@]} -gt 0 ] || { echo "shared IPv6 SNAT requires source prefixes" >&2; exit 1; }
+      shared_snat_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_snat_ifaces+=(br-vpn vxlan-vpn)
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
+          ip6tables -t nat -A ${nat_chain} -s "${src}" -o ${outbound_iface} -j SNAT --to-source "${SHARED_SNAT_VIP_IPV6}" --random-fully
+        done
+      done
+      if ! ip6tables -t filter -S VEG-SHARED-OUTBOUND-6 &>/dev/null; then
+        ip6tables -t filter -N VEG-SHARED-OUTBOUND-6
+      fi
+      ip6tables -t filter -F VEG-SHARED-OUTBOUND-6
+      for outbound_iface in ${shared_snat_ifaces[*]}; do
+        for src in ${SHARED_SNAT_SOURCES_IPV6[*]}; do
+          ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -s "${src}" -o ${outbound_iface} -j RETURN
+        done
+        ip6tables -t filter -A VEG-SHARED-OUTBOUND-6 -m mark --mark 0x4000/0x4000 -o ${outbound_iface} -j DROP
+      done
+      if ! ip6tables -t filter -C FORWARD -j VEG-SHARED-OUTBOUND-6 &>/dev/null; then
+        ip6tables -t filter -I FORWARD -j VEG-SHARED-OUTBOUND-6
+      fi
+      if ! ip6tables -t filter -S VEG-SHARED-INBOUND-6 1 &>/dev/null; then
+        ip6tables -t filter -N VEG-SHARED-INBOUND-6
+      fi
+      ip6tables -t filter -F VEG-SHARED-INBOUND-6
+      shared_ingress_ifaces=(${external_iface})
+      [ "${ENABLE_EVPN}" != "true" ] || shared_ingress_ifaces+=(vxlan-vpn)
+      for ingress_iface in ${shared_ingress_ifaces[*]}; do
+        ip6tables -t filter -A VEG-SHARED-INBOUND-6 -i ${ingress_iface} -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+      done
+      if ! ip6tables -t filter -C FORWARD -j VEG-SHARED-INBOUND-6 &>/dev/null; then
+        ip6tables -t filter -I FORWARD -j VEG-SHARED-INBOUND-6
+      fi
+    else
+      ip6tables -t nat -A ${nat_chain} -j MARK --set-xmark 0x0/0xffffffff
+      ip6tables -t nat -A ${nat_chain} -j MASQUERADE --random-fully
+      for src in ${NO_SNAT_SOURCES_IPV6[*]}; do
+        ip6tables -t nat -I POSTROUTING -s "${src}" -j RETURN
+        ip6tables -t nat -I POSTROUTING -d "${src}" -j RETURN
+      done
+    fi
   fi
 fi
 
@@ -179,12 +259,12 @@ if [ "${ENABLE_EVPN}" = "true" ] && [ -n "${VNI}" ]; then
     ip link set eth0 master "${vrf_name}"
   fi
 
-  for src in ${NO_SNAT_SOURCES_IPV4[*]}; do
+  for src in ${NO_SNAT_SOURCES_IPV4[*]} ${SHARED_SNAT_SOURCES_IPV4[*]}; do
     if [ -z "$(ip route show "${src}" table "${vrf_table}" 2>/dev/null)" ]; then
       ip route add "${src}" via "${INTERNAL_GATEWAY_IPV4}" dev eth0 table "${vrf_table}"
     fi
   done
-  for src in ${NO_SNAT_SOURCES_IPV6[*]}; do
+  for src in ${NO_SNAT_SOURCES_IPV6[*]} ${SHARED_SNAT_SOURCES_IPV6[*]}; do
     if [ -z "$(ip -6 route show "${src}" table "${vrf_table}" 2>/dev/null)" ]; then
       ip -6 route add "${src}" via "${INTERNAL_GATEWAY_IPV6}" dev eth0 table "${vrf_table}"
     fi
