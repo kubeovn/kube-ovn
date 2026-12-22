@@ -482,6 +482,10 @@ func findInterface(ifaceStr string) (*net.Interface, error) {
 	if err == nil && iface != nil {
 		return iface, nil
 	}
+	// An exact alternative name is more specific than any pattern match below.
+	if iface := findInterfaceByAltName(func(name string) bool { return name == ifaceStr }); iface != nil {
+		return iface, nil
+	}
 	ifaceRegex, err := regexp.Compile("(" + strings.Join(strings.Split(ifaceStr, ","), ")|(") + ")")
 	if err != nil {
 		klog.Errorf("Invalid interface regex %s", ifaceStr)
@@ -496,6 +500,9 @@ func findInterface(ifaceStr string) (*net.Interface, error) {
 		if ifaceRegex.MatchString(iface.Name) {
 			return &iface, nil
 		}
+	}
+	if iface := findInterfaceByAltName(ifaceRegex.MatchString); iface != nil {
+		return iface, nil
 	}
 	klog.Errorf("network interface %s not exist", ifaceStr)
 	return nil, fmt.Errorf("network interface %s not exist", ifaceStr)

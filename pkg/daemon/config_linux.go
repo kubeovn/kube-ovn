@@ -3,9 +3,11 @@ package daemon
 import (
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 )
 
 const defaultBindSocket = "/run/openvswitch/kube-ovn-daemon.sock"
@@ -27,6 +29,35 @@ func getSrcIPsByRoutes(iface *net.Interface) ([]string, error) {
 		}
 	}
 	return srcIPs, nil
+}
+
+// findInterfaceByAltName returns the first interface having an alternative name
+// accepted by match, or nil. The result carries the primary interface name.
+// net.Interface does not expose alternative names, so netlink is needed.
+func findInterfaceByAltName(match func(string) bool) *net.Interface {
+	links, err := netlink.LinkList()
+	if err != nil {
+		klog.Warningf("failed to list links for alternative name lookup: %v", err)
+	}
+	index, ok := linkIndexByAltName(links, match)
+	if !ok {
+		return nil
+	}
+	iface, err := net.InterfaceByIndex(index)
+	if err != nil {
+		klog.Errorf("failed to get interface by index %d: %v", index, err)
+		return nil
+	}
+	return iface
+}
+
+func linkIndexByAltName(links []netlink.Link, match func(string) bool) (int, bool) {
+	for _, link := range links {
+		if slices.ContainsFunc(link.Attrs().AltNames, match) {
+			return link.Attrs().Index, true
+		}
+	}
+	return 0, false
 }
 
 func getIfaceByIP(ip string) (string, int, error) {
