@@ -57,4 +57,20 @@ func TestFindInterfaceByAltName(t *testing.T) {
 
 	_, err := findInterface("missing0")
 	require.Error(t, err)
+
+	const bridge = "br-kovntest0"
+	br := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: bridge}}
+	require.NoError(t, netlink.LinkAdd(br))
+	t.Cleanup(func() { require.NoError(t, netlink.LinkDel(br)) })
+
+	// A bridged NIC resolves to its bridge however it is referred to.
+	mappings := map[string]string{primary: bridge}
+	for _, name := range []string{primary, short, long, "kovn-al.*", bridge} {
+		iface, err := findTunnelInterface(name, mappings)
+		require.NoError(t, err, name)
+		require.Equal(t, bridge, iface.Name, name)
+	}
+	iface, err := findTunnelInterface(short, nil)
+	require.NoError(t, err)
+	require.Equal(t, primary, iface.Name)
 }

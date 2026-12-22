@@ -347,12 +347,7 @@ func (config *Configuration) initNicConfig(nicBridgeMappings map[string]string) 
 		}
 	} else {
 		tunnelNic := config.Iface
-		if brName := nicBridgeMappings[tunnelNic]; brName != "" {
-			klog.Infof("nic %s has been bridged to %s, use %s as the tunnel interface instead", tunnelNic, brName, brName)
-			tunnelNic = brName
-		}
-
-		iface, err := findInterface(tunnelNic)
+		iface, err := findTunnelInterface(tunnelNic, nicBridgeMappings)
 		if err != nil {
 			klog.Errorf("failed to find iface %s, %v", tunnelNic, err)
 			return err
@@ -475,6 +470,25 @@ func selectEncapIP(addrs []net.Addr, srcIPs []string, hostTunnelSrc bool, nodeIP
 		return ipStr
 	}
 	return ""
+}
+
+// findTunnelInterface resolves ifaceStr like findInterface, but returns the
+// provider bridge instead of a NIC that has been added to one.
+func findTunnelInterface(ifaceStr string, bridgeMappings map[string]string) (*net.Interface, error) {
+	if brName := bridgeMappings[ifaceStr]; brName != "" {
+		klog.Infof("nic %s has been bridged to %s, use %s as the tunnel interface instead", ifaceStr, brName, brName)
+		return findInterface(brName)
+	}
+	iface, err := findInterface(ifaceStr)
+	if err != nil {
+		return nil, err
+	}
+	// The mappings use primary names, while ifaceStr may be an altname or a pattern.
+	if brName := bridgeMappings[iface.Name]; brName != "" {
+		klog.Infof("nic %s has been bridged to %s, use %s as the tunnel interface instead", iface.Name, brName, brName)
+		return findInterface(brName)
+	}
+	return iface, nil
 }
 
 func findInterface(ifaceStr string) (*net.Interface, error) {
