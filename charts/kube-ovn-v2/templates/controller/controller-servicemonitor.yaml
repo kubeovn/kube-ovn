@@ -1,5 +1,6 @@
 {{- if .Values.controller.serviceMonitor.enabled }}
-{{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing }}
+{{- $secureMetrics := and .Values.networking.enableMetrics .Values.features.enableSecureServing }}
+{{- if $secureMetrics }}
 {{- include "kubeovn.validateServiceMonitorTLS" (dict "component" "controller" "tlsConfig" .Values.controller.serviceMonitor.tlsConfig) }}
 {{- end }}
 apiVersion: monitoring.coreos.com/v1
@@ -21,8 +22,8 @@ spec:
   endpoints:
     - interval: 15s
       port: metrics
-      {{- include "kubeovn.serviceMonitorAuthorization" .Values.controller.serviceMonitor | nindent 6 }}
-      {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing }}
+      {{- include "kubeovn.serviceMonitorAuthorization" (dict "config" .Values.controller.serviceMonitor "secureMetrics" $secureMetrics "component" "controller") | nindent 6 }}
+      {{- if $secureMetrics }}
       scheme: https
       {{- with .Values.controller.serviceMonitor.tlsConfig }}
       tlsConfig:

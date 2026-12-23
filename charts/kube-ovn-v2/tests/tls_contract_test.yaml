@@ -112,6 +112,19 @@ tests:
           count: 0
         template: metrics-tls-secret.yaml
 
+  - it: rejects Secret credentials for an HTTP scrape
+    template: agent/agent-servicemonitor.yaml
+    set:
+      agent.serviceMonitor.enabled: true
+      agent.serviceMonitor.authorization:
+        type: Bearer
+        credentials:
+          name: prometheus-kube-ovn-token
+          key: token
+    asserts:
+      - failedTemplate:
+          errorPattern: agent.serviceMonitor.authorization requires secure metrics serving
+
   - it: mounts a precreated serving secret without generating a replacement
     set:
       features.enableSecureServing: true

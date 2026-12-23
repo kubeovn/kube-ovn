@@ -47,11 +47,12 @@ controller:
       serverName: kube-ovn-controller.kube-system.svc
 ```
 
-Use the release namespace instead of `kube-system` when it differs. Use
-`kube-ovn-cni` for the agent and `kube-ovn-monitor` for the OVN monitor.
+Use the chart's `namespace` value instead of `kube-system` when it differs.
+Use `kube-ovn-cni` for the agent and `kube-ovn-monitor` for the OVN monitor.
 When Prometheus Operator disallows token-file references from ServiceMonitors,
 set `serviceMonitor.authorization.credentials` with the name and key of a
-Secret containing the bearer token for scraping metrics.
+Secret containing the bearer token for scraping metrics. The token's principal
+needs the `get` verb on the non-resource URL `/metrics`.
 The chart stores the serving certificate in a separate Secret from the OVN
 database certificate. The metrics servers reload the serving certificate
 after the mounted Secret changes.

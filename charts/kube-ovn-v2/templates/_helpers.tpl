@@ -111,7 +111,10 @@ a dry-run/template call and return nothing.
 {{- end -}}
 
 {{- define "kubeovn.serviceMonitorAuthorization" -}}
-{{- with .authorization -}}
+{{- with .config.authorization -}}
+{{- if not $.secureMetrics -}}
+{{- fail (printf "%s.serviceMonitor.authorization requires secure metrics serving" $.component) -}}
+{{- end -}}
 authorization:
   {{- toYaml . | nindent 2 }}
 {{- else -}}
