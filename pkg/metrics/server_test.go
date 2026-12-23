@@ -57,6 +57,10 @@ func TestValidateMetricsTLSPolicy(t *testing.T) {
 	require.NoError(t, ValidateTLSPolicy(" TLS13 ", "TLS13", nil, []string{"X25519MLKEM768"}))
 	require.ErrorContains(t, ValidateTLSPolicy("TLS13", "TLS13", []string{"TLS_AES_128_GCM_SHA256"}, nil), "cannot configure TLS 1.3 cipher")
 	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS12", []string{"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"}, nil), "RSA certificate")
+	require.ErrorContains(t, ValidateTLSPolicy("TLS11", "TLS11", []string{
+		"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+		"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+	}, nil), "RSA certificate")
 }
 
 func TestTLSVersionFromString(t *testing.T) {

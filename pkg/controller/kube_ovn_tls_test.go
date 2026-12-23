@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -12,8 +13,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -289,6 +292,35 @@ func TestKubeOVNTLSManagerKeepsIdleCadence(t *testing.T) {
 		time.Sleep(kubeOVNTLSStageReconcileInterval)
 		synctest.Wait()
 		assertKubeOVNTLSRotationPhase(t, getKubeOVNTLSSecret(t, client, namespace), kubeOVNTLSPhaseLeafLoaded)
+	})
+}
+
+func TestKubeOVNTLSManagerRetriesAfterSecretReadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const namespace = "kube-system"
+		now := time.Now()
+		data, hash, err := generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := fake.NewSimpleClientset(testKubeOVNTLSSecret(namespace, data, map[string]string{kubeOVNTLSCertHashAnnotation: hash}))
+		failRead := true
+		client.PrependReactor("get", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+			if failRead {
+				failRead = false
+				return true, nil, errors.New("transient API error")
+			}
+			return false, nil, nil
+		})
+		c := &Controller{config: &Configuration{KubeClient: client, PodNamespace: namespace}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go c.runKubeOVNTLSManager(ctx, time.Hour, kubeOVNTLSStageReconcileInterval)
+		synctest.Wait()
+
+		time.Sleep(kubeOVNTLSStageReconcileInterval)
+		synctest.Wait()
+		assertKubeOVNTLSRotationPhase(t, getKubeOVNTLSSecret(t, client, namespace), kubeOVNTLSPhaseTrustLoaded)
 	})
 }
 

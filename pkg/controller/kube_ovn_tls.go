@@ -61,7 +61,6 @@ func (c *Controller) startKubeOVNTLSManager(ctx context.Context) {
 func (c *Controller) runKubeOVNTLSManager(ctx context.Context, interval, stageInterval time.Duration) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-	rotating := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -70,12 +69,9 @@ func (c *Controller) runKubeOVNTLSManager(ctx context.Context, interval, stageIn
 			active, err := c.reconcileKubeOVNTLSAt(ctx, time.Now())
 			if err != nil {
 				klog.Errorf("failed to reconcile kube-ovn TLS secret: %v", err)
-				rotating = rotating || active
-			} else {
-				rotating = active
 			}
 			delay := interval
-			if rotating {
+			if err != nil || active {
 				delay = stageInterval
 			}
 			timer.Reset(delay)
@@ -136,7 +132,7 @@ func (c *Controller) reconcileKubeOVNTLSAt(ctx context.Context, now time.Time) (
 			return false, c.updateKubeOVNTLSSecret(ctx, secret)
 		}
 		err = c.advanceKubeOVNTLSRotation(ctx, now, secret, phase, hash)
-		return err != nil || secret.Annotations[kubeOVNTLSRotationPhaseAnnotation] != "", err
+		return secret.Annotations[kubeOVNTLSRotationPhaseAnnotation] != "", err
 	}
 
 	renew, err := kubeOVNTLSNeedsRenewal(now, secret.Data, c.config.PodNamespace)

@@ -64,15 +64,21 @@ func ValidateTLSPolicy(minVersion, maxVersion string, cipherSuites, curvePrefere
 	if err := util.ValidateTLSPolicy(minVersion, maxVersion, cipherSuites, curvePreferences); err != nil {
 		return err
 	}
+	minimum, _ := TLSVersionFromString(minVersion)
 	maximum, _ := TLSVersionFromString(maxVersion)
+	hasCompatibleRSA := false
 	for _, name := range cipherSuites {
 		suite, _ := util.SecureTLSCipherSuite(name)
 		if slices.Contains(suite.SupportedVersions, tls.VersionTLS13) {
 			return fmt.Errorf("secure metrics serving cannot configure TLS 1.3 cipher suite %s in Go", name)
 		}
+		if strings.HasPrefix(name, "TLS_ECDHE_RSA_") && slices.ContainsFunc(suite.SupportedVersions, func(version uint16) bool {
+			return version >= minimum && version <= maximum
+		}) {
+			hasCompatibleRSA = true
+		}
 	}
-	if maximum != 0 && maximum < tls.VersionTLS13 && len(cipherSuites) != 0 &&
-		!slices.ContainsFunc(cipherSuites, func(name string) bool { return strings.HasPrefix(name, "TLS_ECDHE_RSA_") }) {
+	if maximum != 0 && maximum < tls.VersionTLS13 && len(cipherSuites) != 0 && !hasCompatibleRSA {
 		return errors.New("secure metrics serving requires a cipher suite compatible with its RSA certificate")
 	}
 	return nil
