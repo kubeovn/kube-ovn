@@ -355,8 +355,18 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- end -}}
 
 {{- define "kubeovn.validateTLSPolicy" -}}
-{{- $ovnTLS := .Values.networking.ENABLE_SSL -}}
+{{- $ovnSSL := .Values.networking.ENABLE_SSL -}}
+{{- $ovnTLS := and $ovnSSL (include "kubeovn.renderControlPlane" .) -}}
 {{- $metricsTLS := and (include "kubeovn.renderDataPlane" .) .Values.networking.ENABLE_METRICS .Values.func.SECURE_SERVING -}}
+{{- $groups := list -}}
+{{- if or $ovnSSL $metricsTLS -}}
+  {{- $supportedGroups := list "CurveP256" "P-256" "prime256v1" "secp256r1" "CurveP384" "P-384" "secp384r1" "CurveP521" "P-521" "secp521r1" "X25519" "X25519MLKEM768" "SecP256r1MLKEM768" "SecP384r1MLKEM1024" "MLKEM1024" -}}
+  {{- range $group := .Values.networking.TLS_CURVE_PREFERENCES -}}
+    {{- $name := trim $group -}}
+    {{- if not (has $name $supportedGroups) }}{{ fail (printf "unsupported TLS key exchange group %q" $group) }}{{ end -}}
+    {{- $groups = append $groups $name -}}
+  {{- end -}}
+{{- end -}}
 {{- if or $ovnTLS $metricsTLS -}}
 {{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
 {{- $min := .Values.networking.TLS_MIN_VERSION | default "TLS12" | toString -}}
@@ -368,13 +378,6 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- if not (hasKey $order $min) }}{{ fail (printf "unsupported TLS minimum version %q" $min) }}{{ end -}}
 {{- if not (hasKey $order $max) }}{{ fail (printf "unsupported TLS maximum version %q" $max) }}{{ end -}}
 {{- if gt (index $order $min) (index $order $max) }}{{ fail (printf "TLS minimum version %s is greater than maximum version %s" $min $max) }}{{ end -}}
-{{- $supportedGroups := list "CurveP256" "P-256" "prime256v1" "secp256r1" "CurveP384" "P-384" "secp384r1" "CurveP521" "P-521" "secp521r1" "X25519" "X25519MLKEM768" "SecP256r1MLKEM768" "SecP384r1MLKEM1024" "MLKEM1024" -}}
-{{- $groups := list -}}
-{{- range $group := .Values.networking.TLS_CURVE_PREFERENCES -}}
-  {{- $name := trim $group -}}
-  {{- if not (has $name $supportedGroups) }}{{ fail (printf "unsupported TLS key exchange group %q" $group) }}{{ end -}}
-  {{- $groups = append $groups $name -}}
-{{- end -}}
 {{- $supportedCiphers := list "TLS_AES_128_GCM_SHA256" "TLS_AES_256_GCM_SHA384" "TLS_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" -}}
 {{- range $cipher := .Values.networking.TLS_CIPHER_SUITES }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
 {{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)

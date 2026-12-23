@@ -113,6 +113,32 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 
+  - it: keeps inactive OVN server versions in a tenant-only SSL install
+    set:
+      installMode: dataPlaneOnly
+      externalOvnCentral.nbEndpoint: 10.0.0.10
+      externalOvnCentral.sbEndpoint: 10.0.0.10
+      networking.ENABLE_SSL: true
+      networking.TLS_MIN_VERSION: TLS11
+      func.SECURE_SERVING: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=TLS11
+
+  - it: validates SSL client groups in a tenant-only install
+    set:
+      installMode: dataPlaneOnly
+      externalOvnCentral.nbEndpoint: 10.0.0.10
+      externalOvnCentral.sbEndpoint: 10.0.0.10
+      networking.ENABLE_SSL: true
+      networking.TLS_CURVE_PREFERENCES:
+        - invalid-group
+      func.SECURE_SERVING: false
+    asserts:
+      - failedTemplate:
+          errorPattern: unsupported TLS key exchange group
+
   - it: uses one dataPlaneOnly controller replica for one node
     set:
       installMode: dataPlaneOnly
