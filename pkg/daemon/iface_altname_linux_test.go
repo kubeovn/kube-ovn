@@ -12,8 +12,8 @@ import (
 
 func TestLinkIndexByAltName(t *testing.T) {
 	links := []netlink.Link{
-		&netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: 2, Name: "eth0"}},
-		&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 7, Name: "vlan100", AltNames: []string{"tunnel-net", "backup-net"}}},
+		&netlink.Device{Index: 2, Name: "eth0"},
+		&netlink.Vlan{Index: 7, Name: "vlan100", AltNames: []string{"tunnel-net", "backup-net"}},
 	}
 	exact := func(want string) func(string) bool {
 		return func(name string) bool { return name == want }
@@ -39,7 +39,7 @@ func TestLinkIndexByAltName(t *testing.T) {
 // Requires CAP_NET_ADMIN, e.g. `unshare -Urn go test ./pkg/daemon/`.
 func TestFindInterfaceByAltName(t *testing.T) {
 	const primary, short, long = "kovntest0", "kovn-alt", "kovn-alternative-name"
-	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: primary}}
+	link := &netlink.Dummy{Name: primary}
 	if err := netlink.LinkAdd(link); errors.Is(err, unix.EPERM) {
 		t.Skip("requires CAP_NET_ADMIN")
 	} else {
@@ -59,7 +59,7 @@ func TestFindInterfaceByAltName(t *testing.T) {
 	require.Error(t, err)
 
 	const bridge = "br-kovntest0"
-	br := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: bridge}}
+	br := &netlink.Dummy{Name: bridge}
 	require.NoError(t, netlink.LinkAdd(br))
 	t.Cleanup(func() { require.NoError(t, netlink.LinkDel(br)) })
 
