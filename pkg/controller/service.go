@@ -170,6 +170,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 		oldSvc.Annotations[util.LogicalSwitchAnnotation] == newSvc.Annotations[util.LogicalSwitchAnnotation] &&
 		oldSvc.Annotations[util.SwitchLBRuleVipsAnnotation] == newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] &&
 		oldSvc.Annotations[util.RouterLBRuleVipsAnnotation] == newSvc.Annotations[util.RouterLBRuleVipsAnnotation] &&
+		oldSvc.Annotations[util.ServiceHealthCheck] == newSvc.Annotations[util.ServiceHealthCheck] &&
 		oldSvc.Annotations[util.VpcNatGatewayAnnotation] == newSvc.Annotations[util.VpcNatGatewayAnnotation] &&
 		oldSvc.Annotations[util.EipAnnotation] == newSvc.Annotations[util.EipAnnotation] &&
 		oldSvc.Annotations[v1.AnnotationTopologyMode] == newSvc.Annotations[v1.AnnotationTopologyMode] &&
@@ -216,6 +217,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 		oldSvc.Annotations[util.LogicalSwitchAnnotation] != newSvc.Annotations[util.LogicalSwitchAnnotation] ||
 		oldSvc.Annotations[util.SwitchLBRuleVipsAnnotation] != newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] ||
 		oldSvc.Annotations[util.RouterLBRuleVipsAnnotation] != newSvc.Annotations[util.RouterLBRuleVipsAnnotation] ||
+		oldSvc.Annotations[util.ServiceHealthCheck] != newSvc.Annotations[util.ServiceHealthCheck] ||
 		oldSvc.Annotations[util.VpcNatGatewayAnnotation] != newSvc.Annotations[util.VpcNatGatewayAnnotation] ||
 		oldSvc.Annotations[util.EipAnnotation] != newSvc.Annotations[util.EipAnnotation] ||
 		oldSvc.Annotations[v1.AnnotationTopologyMode] != newSvc.Annotations[v1.AnnotationTopologyMode] ||
