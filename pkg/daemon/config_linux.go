@@ -12,6 +12,9 @@ import (
 
 const defaultBindSocket = "/run/openvswitch/kube-ovn-daemon.sock"
 
+// listLinks is replaced in tests, which cannot add alternative names unprivileged.
+var listLinks = netlink.LinkList
+
 func getSrcIPsByRoutes(iface *net.Interface) ([]string, error) {
 	link, err := netlink.LinkByName(iface.Name)
 	if err != nil {
@@ -35,7 +38,7 @@ func getSrcIPsByRoutes(iface *net.Interface) ([]string, error) {
 // accepted by match, or nil. The result carries the primary interface name.
 // net.Interface does not expose alternative names, so netlink is needed.
 func findInterfaceByAltName(match func(string) bool) *net.Interface {
-	links, err := netlink.LinkList()
+	links, err := listLinks()
 	if err != nil {
 		klog.Warningf("failed to list links for alternative name lookup: %v", err)
 	}

@@ -2,12 +2,18 @@ package daemon
 
 import (
 	"errors"
+	"net"
 	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func TestLinkIndexByAltName(t *testing.T) {
@@ -33,6 +39,80 @@ func TestLinkIndexByAltName(t *testing.T) {
 	for _, name := range []string{"vlan100", "eth0", "tunnel"} {
 		_, ok := linkIndexByAltName(links, exact(name))
 		require.False(t, ok, name)
+	}
+}
+
+// fakeAltNames gives the loopback interface the alternative names, so the lookup
+// can be tested without CAP_NET_ADMIN.
+func fakeAltNames(t *testing.T, names ...string) {
+	t.Helper()
+	lo, err := net.InterfaceByName("lo")
+	require.NoError(t, err)
+	fakeListLinks(t, []netlink.Link{&netlink.Device{Index: lo.Index, Name: lo.Name, AltNames: names}}, nil)
+}
+
+func fakeListLinks(t *testing.T, links []netlink.Link, err error) {
+	t.Helper()
+	original := listLinks
+	listLinks = func() ([]netlink.Link, error) { return links, err }
+	t.Cleanup(func() { listLinks = original })
+}
+
+func TestFindInterfaceFallsBackToAltName(t *testing.T) {
+	fakeAltNames(t, "tunnel-net")
+	for _, name := range []string{"tunnel-net", "missing0,tunnel-net", "tunnel.*"} {
+		iface, err := findInterface(name)
+		require.NoError(t, err, name)
+		require.Equal(t, "lo", iface.Name, name)
+	}
+	_, err := findInterface("missing0")
+	require.Error(t, err)
+}
+
+func TestFindInterfaceByAltNameErrors(t *testing.T) {
+	anyName := func(string) bool { return true }
+
+	fakeListLinks(t, nil, errors.New("list failed"))
+	require.Nil(t, findInterfaceByAltName(anyName))
+
+	// The link disappeared between the listing and the lookup.
+	fakeListLinks(t, []netlink.Link{&netlink.Device{Index: 1 << 30, AltNames: []string{"tunnel-net"}}}, nil)
+	require.Nil(t, findInterfaceByAltName(anyName))
+}
+
+func TestFindTunnelInterface(t *testing.T) {
+	fakeAltNames(t, "tunnel-net")
+
+	iface, err := findTunnelInterface("tunnel-net", nil)
+	require.NoError(t, err)
+	require.Equal(t, "lo", iface.Name)
+
+	iface, err = findTunnelInterface("nic0", map[string]string{"nic0": "lo"})
+	require.NoError(t, err)
+	require.Equal(t, "lo", iface.Name)
+
+	// The mapping applies to the primary name behind an altname.
+	_, err = findTunnelInterface("tunnel-net", map[string]string{"lo": "br-missing0"})
+	require.ErrorContains(t, err, "br-missing0")
+
+	_, err = findTunnelInterface("missing0", nil)
+	require.Error(t, err)
+}
+
+func TestInitNicConfigResolvesTunnelAltName(t *testing.T) {
+	fakeAltNames(t, "tunnel-net")
+
+	for name, wantErr := range map[string]string{
+		// Loopback addresses are never used, which shows the altname was resolved.
+		"tunnel-net": "has no valid IP address",
+		"missing0":   "network interface missing0 not exist",
+	} {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node1",
+			Annotations: map[string]string{util.TunnelInterfaceAnnotation: name},
+		}}
+		config := &Configuration{NodeName: node.Name, KubeClient: fake.NewClientset(node)}
+		require.ErrorContains(t, config.initNicConfig(nil), wantErr, name)
 	}
 }
 
