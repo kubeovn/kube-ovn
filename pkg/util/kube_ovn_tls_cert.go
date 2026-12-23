@@ -24,40 +24,25 @@ const (
 // KubeOVNTLSServiceDNSNames returns the stable service identities for Kube-OVN
 // metrics, OVN database services, and their in-cluster DNS names. The short
 // names retain compatibility with clients that run in the same namespace.
-func KubeOVNTLSServiceDNSNames(namespace, clusterDomain string) []string {
+func KubeOVNTLSServiceDNSNames(namespace, centralNamespace, clusterDomain string) []string {
+	if centralNamespace == "" {
+		centralNamespace = namespace
+	}
 	if clusterDomain == "" {
 		clusterDomain = "cluster.local"
 	}
-	services := []string{
-		"ovn-central",
-		"ovn-nb",
-		"ovn-sb",
-		"ovn-northd",
-		"kube-ovn-controller",
-		"kube-ovn-monitor",
-		"kube-ovn-cni",
-		"kube-ovn-pinger",
-	}
-	names := make([]string, 0, 1+len(services)*4)
-	seen := map[string]struct{}{KubeOVNTLSCommonName: {}}
-	names = append(names, KubeOVNTLSCommonName)
-	addName := func(name string) {
-		if _, ok := seen[name]; ok {
-			return
+	names := []string{KubeOVNTLSCommonName}
+	addServices := func(namespace string, services ...string) {
+		for _, service := range services {
+			names = append(names, service)
+			if namespace != "" {
+				qualified := service + "." + namespace
+				names = append(names, qualified, qualified+".svc", qualified+".svc."+clusterDomain)
+			}
 		}
-		seen[name] = struct{}{}
-		names = append(names, name)
 	}
-	for _, service := range services {
-		addName(service)
-		if namespace == "" {
-			continue
-		}
-		qualified := service + "." + namespace
-		addName(qualified)
-		addName(qualified + ".svc")
-		addName(qualified + ".svc." + clusterDomain)
-	}
+	addServices(centralNamespace, "ovn-central", "ovn-nb", "ovn-sb", "ovn-northd")
+	addServices(namespace, "kube-ovn-controller", "kube-ovn-monitor", "kube-ovn-cni", "kube-ovn-pinger")
 	return names
 }
 

@@ -332,7 +332,7 @@ spec:
           httpGet:
             port: 10665
             path: /readyz
-            scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+            scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
           timeoutSeconds: 5
         livenessProbe:
           failureThreshold: 3
@@ -342,7 +342,7 @@ spec:
           httpGet:
             port: 10665
             path: /readyz
-            scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+            scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
           timeoutSeconds: 5
         {{- with .Values.agent.resources }}
         resources:

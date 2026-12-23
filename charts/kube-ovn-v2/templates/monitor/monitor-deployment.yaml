@@ -159,7 +159,7 @@ spec:
             httpGet:
               port: 10661
               path: /livez
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
             timeoutSeconds: 5
           readinessProbe:
             failureThreshold: 3
@@ -169,7 +169,7 @@ spec:
             httpGet:
               port: 10661
               path: /livez
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
             timeoutSeconds: 5
       nodeSelector:
         kubernetes.io/os: "linux"

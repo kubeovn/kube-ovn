@@ -202,6 +202,8 @@ spec:
               {{- else }}
               value: "{{ include "kubeovn.kubeOVNTLSRotationInterval" . }}"
               {{- end }}
+            - name: KUBE_OVN_TLS_CENTRAL_NAMESPACE
+              value: {{ include "kubeovn.centralNamespace" . | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -261,14 +263,14 @@ spec:
             httpGet:
               port: 10660
               path: /readyz
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.func.SECURE_SERVING }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.ENABLE_METRICS .Values.func.SECURE_SERVING) }}'
             periodSeconds: 3
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
               port: 10660
               path: /livez
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.func.SECURE_SERVING }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.ENABLE_METRICS .Values.func.SECURE_SERVING) }}'
             initialDelaySeconds: 300
             periodSeconds: 7
             failureThreshold: 5

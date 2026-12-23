@@ -297,7 +297,7 @@ func generateUpdatedKubeOVNTLSSecretData() (map[string][]byte, error) {
 }
 
 func generateKubeOVNTLSSecretDataAt(now time.Time, caDuration, certDuration time.Duration) (map[string][]byte, error) {
-	names := util.KubeOVNTLSServiceDNSNames(framework.KubeOvnNamespace, "")
+	names := util.KubeOVNTLSServiceDNSNames(framework.KubeOvnNamespace, "", "")
 	return util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName, names...)
 }
 

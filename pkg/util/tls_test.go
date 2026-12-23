@@ -74,11 +74,13 @@ func TestValidateTLSPolicy(t *testing.T) {
 }
 
 func TestKubeOVNTLSServiceDNSNames(t *testing.T) {
-	names := KubeOVNTLSServiceDNSNames("kube-system", "")
+	names := KubeOVNTLSServiceDNSNames("kube-system", "", "")
 	require.Contains(t, names, KubeOVNTLSCommonName)
 	require.Contains(t, names, "ovn-nb")
 	require.Contains(t, names, "ovn-nb.kube-system.svc")
 	require.Contains(t, names, "kube-ovn-controller.kube-system.svc.cluster.local")
-	require.NotContains(t, KubeOVNTLSServiceDNSNames("", ""), ".svc")
-	require.Contains(t, KubeOVNTLSServiceDNSNames("networking", "cluster.example"), "ovn-sb.networking.svc.cluster.example")
+	require.NotContains(t, KubeOVNTLSServiceDNSNames("", "", ""), ".svc")
+	hostedNames := KubeOVNTLSServiceDNSNames("networking", "hcp", "cluster.example")
+	require.Contains(t, hostedNames, "ovn-sb.hcp.svc.cluster.example")
+	require.Contains(t, hostedNames, "kube-ovn-controller.networking.svc.cluster.example")
 }

@@ -66,6 +66,31 @@ esac
 
 
 class DatabaseModeTest(unittest.TestCase):
+    def test_installer_validates_tls_before_contacting_cluster(self):
+        installer = ROOT / "dist/images/install.sh"
+        cases = (
+            ("true", "TLS13", "TLS_AES_128_GCM_SHA256", "cannot configure TLS 1.3 cipher suite"),
+            ("false", "TLS13", "TLS_AES_128_GCM_SHA256", "kubectl reached"),
+            ("true", "TLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "kubectl reached"),
+            ("false", "TLS11", "", "OVN database TLS requires"),
+        )
+        for metrics, version, suite, expected in cases:
+            with self.subTest(metrics=metrics, version=version, suite=suite):
+                result = subprocess.run(
+                    ["bash", "-c",
+                     'kubectl() { echo "kubectl reached" >&2; return 70; }; export -f kubectl; bash "$1"',
+                     "_", str(installer)],
+                    env={**os.environ, "ENABLE_IC": "false", "ENABLE_SSL": "true",
+                         "ENABLE_METRICS": metrics, "SECURE_SERVING": "true",
+                         "TLS_MIN_VERSION": version, "TLS_MAX_VERSION": "TLS13",
+                         "TLS_CURVE_PREFERENCES": " X25519 ", "TLS_CIPHER_SUITES": suite},
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                if expected != "kubectl reached":
+                    self.assertNotIn("kubectl reached", result.stderr)
+
     def test_tls_versions_default_to_the_ovs_supported_range(self):
         script = ROOT / "dist/images/ovn-db-ssl-options.sh"
         for minimum, maximum, expected in (("", "TLS12", "TLSv1.2"),

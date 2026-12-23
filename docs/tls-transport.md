@@ -18,6 +18,15 @@ with the new phase and hash. The controller removes the previous CA after
 this second confirmation. Complete both checks before the current material
 expires.
 
+For a v1 split install, the operator owns rotation across the management and
+tenant clusters. When upgrading an existing installation, issue a new leaf
+with the required service names, including `ovn` and the database Service DNS
+names in the management namespace. Use the existing CA if available. Otherwise
+publish the old and new CA bundle to every cluster and confirm that consumers
+have loaded it before publishing the new certificate and key. After every
+consumer has loaded the new leaf and can connect, remove the old CA from every
+copy of the Secret.
+
 ## Secure ServiceMonitors
 
 The v2 chart serves HTTPS for the controller, agent and OVN monitor when

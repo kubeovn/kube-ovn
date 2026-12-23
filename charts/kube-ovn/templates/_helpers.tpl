@@ -367,7 +367,7 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- range $cipher := .Values.networking.TLS_CIPHER_SUITES }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
 {{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)
     "groups" .Values.networking.TLS_CURVE_PREFERENCES "ciphers" .Values.networking.TLS_CIPHER_SUITES
-    "metricsTLS" (and (include "kubeovn.renderDataPlane" .) .Values.func.SECURE_SERVING) "ovnTLS" .Values.networking.ENABLE_SSL) -}}
+    "metricsTLS" (and (include "kubeovn.renderDataPlane" .) .Values.networking.ENABLE_METRICS .Values.func.SECURE_SERVING) "ovnTLS" .Values.networking.ENABLE_SSL) -}}
 {{- end -}}
 
 {{- define "kubeovn.validateTLSCompatibility" -}}

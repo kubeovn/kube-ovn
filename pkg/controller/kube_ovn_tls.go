@@ -229,7 +229,7 @@ func kubeOVNTLSNeedsRenewal(now time.Time, data map[string][]byte, namespace str
 	if !now.Before(refreshTime) {
 		return true, nil
 	}
-	for _, name := range util.KubeOVNTLSServiceDNSNames(namespace, os.Getenv(util.EnvKubeOVNTLSClusterDomain)) {
+	for _, name := range kubeOVNTLSServiceDNSNames(namespace) {
 		if !slices.Contains(cert.DNSNames, name) {
 			return true, nil
 		}
@@ -248,7 +248,7 @@ func parseKubeOVNTLSCert(data map[string][]byte) (*x509.Certificate, error) {
 func generateKubeOVNTLSData(now time.Time, caDuration, certDuration time.Duration, namespaces ...string) (map[string][]byte, string, error) {
 	var dnsNames []string
 	for _, namespace := range namespaces {
-		dnsNames = append(dnsNames, util.KubeOVNTLSServiceDNSNames(namespace, os.Getenv(util.EnvKubeOVNTLSClusterDomain))...)
+		dnsNames = append(dnsNames, kubeOVNTLSServiceDNSNames(namespace)...)
 	}
 	data, err := util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName, dnsNames...)
 	if err != nil {
@@ -259,6 +259,10 @@ func generateKubeOVNTLSData(now time.Time, caDuration, certDuration time.Duratio
 		return nil, "", err
 	}
 	return data, hash, nil
+}
+
+func kubeOVNTLSServiceDNSNames(namespace string) []string {
+	return util.KubeOVNTLSServiceDNSNames(namespace, os.Getenv(util.EnvKubeOVNTLSCentralNamespace), os.Getenv(util.EnvKubeOVNTLSClusterDomain))
 }
 
 func kubeOVNTLSHash(data map[string][]byte) (string, error) {

@@ -130,6 +130,92 @@ function component_tls_args {
   fi
 }
 
+function tls_version_number {
+  case "$1" in
+    1.0 | "TLS 1.0" | TLS10) echo 10 ;;
+    1.1 | "TLS 1.1" | TLS11) echo 11 ;;
+    1.2 | "TLS 1.2" | TLS12) echo 12 ;;
+    1.3 | "TLS 1.3" | TLS13) echo 13 ;;
+    *) echo "unsupported TLS version: $1" >&2; return 1 ;;
+  esac
+}
+
+function validate_tls_policy {
+  local minimum maximum
+  minimum=$(tls_version_number "$TLS_MIN_VERSION") || return 1
+  maximum=$(tls_version_number "$TLS_MAX_VERSION") || return 1
+  if ((minimum > maximum)); then
+    echo "TLS_MIN_VERSION must be less than or equal to TLS_MAX_VERSION" >&2
+    return 1
+  fi
+  if [[ "$ENABLE_SSL" == true ]] && ((minimum < 12)); then
+    echo "OVN database TLS requires a minimum version of TLS 1.2 or newer" >&2
+    return 1
+  fi
+
+  local group has_classical=false
+  local -a groups
+  IFS=, read -r -a groups <<< "$TLS_CURVE_PREFERENCES"
+  for group in "${groups[@]}"; do
+    group="${group#"${group%%[![:space:]]*}"}"
+    group="${group%"${group##*[![:space:]]}"}"
+    case "$group" in
+      CurveP256 | P-256 | prime256v1 | secp256r1 | CurveP384 | P-384 | secp384r1 | CurveP521 | P-521 | secp521r1 | X25519)
+        has_classical=true ;;
+      X25519MLKEM768 | SecP256r1MLKEM768 | SecP384r1MLKEM1024 | MLKEM1024) ;;
+      *) echo "unsupported TLS key exchange group: $group" >&2; return 1 ;;
+    esac
+  done
+  if ((maximum < 13)) && [[ "$has_classical" == false ]]; then
+    echo "the configured TLS key exchange groups require TLS 1.3" >&2
+    return 1
+  fi
+
+  local metrics_tls=false suite suite_minimum compatible=false compatible_rsa=false
+  local -a suites
+  if [[ "$SECURE_SERVING" == true && "$ENABLE_METRICS" == true ]]; then
+    metrics_tls=true
+  fi
+  if [[ -z "$TLS_CIPHER_SUITES" ]]; then
+    return 0
+  fi
+  IFS=, read -r -a suites <<< "$TLS_CIPHER_SUITES"
+  for suite in "${suites[@]}"; do
+    case "$suite" in
+      TLS_AES_128_GCM_SHA256 | TLS_AES_256_GCM_SHA384 | TLS_CHACHA20_POLY1305_SHA256)
+        if [[ "$metrics_tls" == true ]]; then
+          echo "secure metrics serving cannot configure TLS 1.3 cipher suite $suite in Go" >&2
+          return 1
+        fi
+        if ((maximum == 13)); then
+          compatible=true
+        fi
+        continue ;;
+      TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA | TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA | \
+      TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA | TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA) suite_minimum=10 ;;
+      TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 | TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 | \
+      TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 | \
+      TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 | TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+        suite_minimum=12 ;;
+      *) echo "unsupported TLS cipher suite: $suite" >&2; return 1 ;;
+    esac
+    if ((minimum <= 12 && maximum >= suite_minimum)); then
+      compatible=true
+      if [[ "$suite" == TLS_ECDHE_RSA_* ]]; then
+        compatible_rsa=true
+      fi
+    fi
+  done
+  if [[ "$compatible" == false ]]; then
+    echo "no configured TLS cipher suite supports the enabled versions" >&2
+    return 1
+  fi
+  if ((maximum < 13)) && [[ "$compatible_rsa" == false && ( "$metrics_tls" == true || "$ENABLE_SSL" == true ) ]]; then
+    echo "TLS requires a cipher suite compatible with the RSA serving certificate" >&2
+    return 1
+  fi
+}
+
 # Single-replica ovn-central mode: deploy a single Deployment-managed pod with
 # OVN DB stored on a PVC, so the pod can drift to another node on host failure.
 # When enabled, NODE_IPS/OVN_DB_IPS are passed empty so clients fall back to the
@@ -149,7 +235,7 @@ OVN_CENTRAL_LB_IP=${OVN_CENTRAL_LB_IP:-}
 OVN_CENTRAL_EXTERNAL_TRAFFIC_POLICY=${OVN_CENTRAL_EXTERNAL_TRAFFIC_POLICY:-}
 
 PROBE_HTTP_SCHEME="HTTP"
-if [ "$SECURE_SERVING" = "true" ]; then
+if [[ "$SECURE_SERVING" == true && "$ENABLE_METRICS" == true ]]; then
   PROBE_HTTP_SCHEME="HTTPS"
 fi
 
@@ -287,6 +373,8 @@ then
   done
   set -u
 fi
+
+validate_tls_policy
 
 echo "-------------------------------"
 echo "Kube-OVN Version:     $VERSION"
