@@ -77,6 +77,17 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --tls-curve-preferences=X25519
 
+  - it: accepts a supported group with surrounding whitespace
+    set:
+      networking.ENABLE_SSL: true
+      networking.TLS_MIN_VERSION: TLS12
+      networking.TLS_MAX_VERSION: TLS12
+      networking.TLS_CURVE_PREFERENCES:
+        - " X25519 "
+    asserts:
+      - isKind:
+          of: Deployment
+
   - it: uses one dataPlaneOnly controller replica for one node
     set:
       installMode: dataPlaneOnly

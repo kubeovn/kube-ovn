@@ -4,6 +4,8 @@ templates:
   - monitor/monitor-servicemonitor.yaml
   - agent/agent-servicemonitor.yaml
   - controller/controller-deployment.yaml
+  - monitor/monitor-deployment.yaml
+  - agent/agent-daemonset.yaml
   - metrics-tls-secret.yaml
 tests:
   - it: renders monitoring-owned TLS settings for secure metrics endpoints
@@ -114,18 +116,19 @@ tests:
     set:
       features.enableSecureServing: true
       networking.metricsTLSSecretName: external-serving-tls
-      controller.serviceMonitor.enabled: true
-      controller.serviceMonitor.tlsConfig:
-        ca:
-          secret:
-            name: monitoring-owned-ca
-            key: ca.crt
-        serverName: kube-ovn-controller.kube-system.svc
     asserts:
       - equal:
           path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
           value: external-serving-tls
         template: controller/controller-deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
+          value: external-serving-tls
+        template: monitor/monitor-deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
+          value: external-serving-tls
+        template: agent/agent-daemonset.yaml
       - hasDocuments:
           count: 0
         template: metrics-tls-secret.yaml
@@ -154,6 +157,18 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: the configured TLS key exchange groups require TLS 1.3
+
+  - it: accepts a supported group with surrounding whitespace
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS12
+      networking.tlsMaxVersion: TLS12
+      networking.tlsCurvePreferences:
+        - " X25519 "
+    asserts:
+      - isKind:
+          of: Deployment
 
   - it: rejects a TLS 1.3 cipher for a TLS 1.2 listener
     template: controller/controller-deployment.yaml
