@@ -77,6 +77,8 @@ class DatabaseModeTest(unittest.TestCase):
             ({"ENABLE_METRICS": "false", "TLS_MIN_VERSION": "TLS12", "TLS_MAX_VERSION": "TLS12",
               "TLS_CIPHER_SUITES": " TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 "}, "kubectl reached"),
             ({"ENABLE_SSL": "false", "TLS_MIN_VERSION": "auto", "TLS_MAX_VERSION": "default"}, "kubectl reached"),
+            ({"ENABLE_SSL": "false", "SECURE_SERVING": "false",
+              "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}, "kubectl reached"),
         )
         for settings, expected in cases:
             with self.subTest(settings=settings):

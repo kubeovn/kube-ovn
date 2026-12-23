@@ -148,6 +148,14 @@ function tls_version_number {
 }
 
 function validate_tls_policy {
+  local metrics_tls=false
+  if [[ "$SECURE_SERVING" == true && "$ENABLE_METRICS" == true ]]; then
+    metrics_tls=true
+  fi
+  if [[ "$ENABLE_SSL" != true && "$metrics_tls" == false ]]; then
+    return 0
+  fi
+
   local minimum maximum
   minimum=$(tls_version_number "$TLS_MIN_VERSION" 12) || return 1
   maximum=$(tls_version_number "$TLS_MAX_VERSION" 13) || return 1
@@ -182,11 +190,8 @@ function validate_tls_policy {
     return 1
   fi
 
-  local metrics_tls=false suite suite_minimum compatible=false compatible_rsa=false
+  local suite suite_minimum compatible=false compatible_rsa=false
   local -a suites normalized_suites=()
-  if [[ "$SECURE_SERVING" == true && "$ENABLE_METRICS" == true ]]; then
-    metrics_tls=true
-  fi
   if [[ -z "$TLS_CIPHER_SUITES" ]]; then
     return 0
   fi

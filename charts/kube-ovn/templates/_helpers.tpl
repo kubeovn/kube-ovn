@@ -355,10 +355,13 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- end -}}
 
 {{- define "kubeovn.validateTLSPolicy" -}}
+{{- $ovnTLS := .Values.networking.ENABLE_SSL -}}
+{{- $metricsTLS := and (include "kubeovn.renderDataPlane" .) .Values.networking.ENABLE_METRICS .Values.func.SECURE_SERVING -}}
+{{- if or $ovnTLS $metricsTLS -}}
 {{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
 {{- $min := .Values.networking.TLS_MIN_VERSION | default "TLS12" | toString -}}
 {{- $max := .Values.networking.TLS_MAX_VERSION | default "TLS13" | toString -}}
-{{- if not .Values.networking.ENABLE_SSL -}}
+{{- if not $ovnTLS -}}
   {{- if has $min (list "auto" "default") }}{{ $min = "TLS12" }}{{ end -}}
   {{- if has $max (list "auto" "default") }}{{ $max = "TLS13" }}{{ end -}}
 {{- end -}}
@@ -376,7 +379,8 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- range $cipher := .Values.networking.TLS_CIPHER_SUITES }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
 {{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)
     "groups" $groups "ciphers" .Values.networking.TLS_CIPHER_SUITES
-    "metricsTLS" (and (include "kubeovn.renderDataPlane" .) .Values.networking.ENABLE_METRICS .Values.func.SECURE_SERVING) "ovnTLS" .Values.networking.ENABLE_SSL) -}}
+    "metricsTLS" $metricsTLS "ovnTLS" $ovnTLS) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "kubeovn.validateTLSCompatibility" -}}

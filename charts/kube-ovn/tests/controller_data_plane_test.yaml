@@ -98,6 +98,21 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --tls-min-version=1.2
 
+  - it: keeps inactive TLS settings when OVN and metrics use plain transport
+    set:
+      networking.ENABLE_SSL: false
+      networking.ENABLE_METRICS: true
+      func.SECURE_SERVING: false
+      networking.TLS_CIPHER_SUITES:
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --secure-serving=false
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+
   - it: uses one dataPlaneOnly controller replica for one node
     set:
       installMode: dataPlaneOnly

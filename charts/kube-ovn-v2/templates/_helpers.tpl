@@ -123,10 +123,13 @@ bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
 {{- end -}}
 
 {{- define "kubeovn.validateTLSPolicy" -}}
+{{- $ovnTLS := .Values.networking.enableSsl -}}
+{{- $metricsTLS := and .Values.networking.enableMetrics .Values.features.enableSecureServing -}}
+{{- if or $ovnTLS $metricsTLS -}}
 {{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
 {{- $min := .Values.networking.tlsMinVersion | default "TLS12" | toString -}}
 {{- $max := .Values.networking.tlsMaxVersion | default "TLS13" | toString -}}
-{{- if not .Values.networking.enableSsl -}}
+{{- if not $ovnTLS -}}
   {{- if has $min (list "auto" "default") }}{{ $min = "TLS12" }}{{ end -}}
   {{- if has $max (list "auto" "default") }}{{ $max = "TLS13" }}{{ end -}}
 {{- end -}}
@@ -144,7 +147,8 @@ bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
 {{- range $cipher := .Values.networking.tlsCipherSuites }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
 {{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)
     "groups" $groups "ciphers" .Values.networking.tlsCipherSuites
-    "metricsTLS" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) "ovnTLS" .Values.networking.enableSsl) -}}
+    "metricsTLS" $metricsTLS "ovnTLS" $ovnTLS) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "kubeovn.validateTLSCompatibility" -}}
