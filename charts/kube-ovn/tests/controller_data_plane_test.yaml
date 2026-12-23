@@ -36,6 +36,7 @@ tests:
     set:
       installMode: full
       MASTER_NODES: "10.0.0.1"
+      networking.TLS_MIN_VERSION: TLS12
       networking.TLS_CIPHER_SUITES:
         - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
         - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384

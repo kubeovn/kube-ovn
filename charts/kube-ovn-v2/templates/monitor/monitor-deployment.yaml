@@ -97,6 +97,9 @@ spec:
               add:
                 - NET_BIND_SERVICE
           env:
+            {{- if and .Values.features.enableSecureServing .Values.monitor.serviceMonitor.enabled }}
+            {{- include "kubeovn.metricsTLSEnv" . | nindent 12 }}
+            {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
             - name: TLS_CURVE_PREFERENCES
@@ -131,6 +134,9 @@ spec:
             {{- toYaml . | trim | nindent 12 }}
           {{- end }}
           volumeMounts:
+            {{- if and .Values.features.enableSecureServing .Values.monitor.serviceMonitor.enabled }}
+            {{- include "kubeovn.metricsTLSMount" . | nindent 12 }}
+            {{- end }}
             - mountPath: /var/run/ovn
               name: host-run-ovn
             - mountPath: /etc/ovn
@@ -168,6 +174,9 @@ spec:
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
+        {{- if and .Values.features.enableSecureServing .Values.monitor.serviceMonitor.enabled }}
+        {{- include "kubeovn.metricsTLSVolume" . | nindent 8 }}
+        {{- end }}
         - name: host-run-ovn
           hostPath:
             path: /run/ovn

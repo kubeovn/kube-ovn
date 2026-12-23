@@ -431,6 +431,8 @@ const (
 	EnvSSLEnabled                  = "ENABLE_SSL"
 	EnvKubeOVNBGPSpeakerConfigFile = "KUBE_OVN_BGP_SPEAKER_CONFIG_FILE"
 	EnvKubeOVNTLSRotationInterval  = "KUBE_OVN_TLS_ROTATION_INTERVAL"
+	EnvKubeOVNTLSClusterDomain     = "KUBE_OVN_TLS_CLUSTER_DOMAIN"
+	EnvMetricsTLSCertDir           = "KUBE_OVN_METRICS_TLS_CERT_DIR"
 	EnvGatewayName                 = "GATEWAY_NAME"
 )
 

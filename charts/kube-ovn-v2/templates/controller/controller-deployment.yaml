@@ -204,12 +204,17 @@ spec:
                 - NET_BIND_SERVICE
                 - NET_RAW
           env:
+            {{- if and .Values.features.enableSecureServing .Values.controller.serviceMonitor.enabled }}
+            {{- include "kubeovn.metricsTLSEnv" . | nindent 12 }}
+            {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
             - name: TLS_CURVE_PREFERENCES
               value: "{{ join "," .Values.networking.tlsCurvePreferences }}"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
               value: "{{ .Values.networking.kubeOvnTlsRotationInterval }}"
+            - name: KUBE_OVN_TLS_CLUSTER_DOMAIN
+              value: {{ .Values.clusterDomain | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -249,6 +254,9 @@ spec:
               {{- toYaml . | nindent 12 }}
             {{- end }}
           volumeMounts:
+            {{- if and .Values.features.enableSecureServing .Values.controller.serviceMonitor.enabled }}
+            {{- include "kubeovn.metricsTLSMount" . | nindent 12 }}
+            {{- end }}
             - mountPath: /etc/localtime
               name: localtime
               readOnly: true
@@ -282,6 +290,9 @@ spec:
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
+        {{- if and .Values.features.enableSecureServing .Values.controller.serviceMonitor.enabled }}
+        {{- include "kubeovn.metricsTLSVolume" . | nindent 8 }}
+        {{- end }}
         - name: localtime
           hostPath:
             path: /etc/localtime

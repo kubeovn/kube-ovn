@@ -3,10 +3,13 @@ package metrics
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -21,34 +24,15 @@ import (
 )
 
 func TLSVersionFromString(version string) (uint16, error) {
-	switch version {
-	case "1.0", "TLS 1.0", "TLS10":
-		return tls.VersionTLS10, nil
-	case "1.1", "TLS 1.1", "TLS11":
-		return tls.VersionTLS11, nil
-	case "1.2", "TLS 1.2", "TLS12":
-		return tls.VersionTLS12, nil
-	case "1.3", "TLS 1.3", "TLS13":
-		return tls.VersionTLS13, nil
-	case "", "auto", "default":
-		return 0, nil
-	default:
-		return 0, fmt.Errorf("unsupported TLS version: %s", version)
-	}
+	return util.TLSVersionValue(version)
 }
 
 func CipherSuiteFromName(name string) (uint16, error) {
-	for _, c := range tls.CipherSuites() {
-		if c.Name == name {
-			return c.ID, nil
-		}
+	suite, err := util.SecureTLSCipherSuite(name)
+	if err != nil {
+		return 0, err
 	}
-	for _, c := range tls.InsecureCipherSuites() {
-		if c.Name == name {
-			return 0, fmt.Errorf("insecure cipher suite: %s", name)
-		}
-	}
-	return 0, fmt.Errorf("unsupported TLS cipher suite: %s", name)
+	return suite.ID, nil
 }
 
 func CipherSuitesFromNames(suites []string) ([]uint16, error) {
@@ -75,13 +59,32 @@ func CurvePreferencesFromNames(names []string) ([]tls.CurveID, error) {
 	return util.CurvePreferencesFromNames(names)
 }
 
+// ValidateTLSPolicy checks whether Go can apply the configured metrics policy.
+func ValidateTLSPolicy(minVersion, maxVersion string, cipherSuites, curvePreferences []string) error {
+	if err := util.ValidateTLSPolicy(minVersion, maxVersion, cipherSuites, curvePreferences); err != nil {
+		return err
+	}
+	maximum, _ := TLSVersionFromString(maxVersion)
+	for _, name := range cipherSuites {
+		suite, _ := util.SecureTLSCipherSuite(name)
+		if slices.Contains(suite.SupportedVersions, tls.VersionTLS13) {
+			return fmt.Errorf("secure metrics serving cannot configure TLS 1.3 cipher suite %s in Go", name)
+		}
+	}
+	if maximum != 0 && maximum < tls.VersionTLS13 && len(cipherSuites) != 0 &&
+		!slices.ContainsFunc(cipherSuites, func(name string) bool { return strings.HasPrefix(name, "TLS_ECDHE_RSA_") }) {
+		return errors.New("secure metrics serving requires a cipher suite compatible with its RSA certificate")
+	}
+	return nil
+}
+
 // Run creates a listener on addr and starts serving metrics.
 // The listener is created synchronously before this function blocks on
 // serving, so callers can rely on the bind completing before Run returns
 // an error or starts serving.
 func Run(ctx context.Context, config *rest.Config, addr string, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) error {
 	if secureServing {
-		if err := util.ValidateTLSPolicy(tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences); err != nil {
+		if err := ValidateTLSPolicy(tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences); err != nil {
 			return fmt.Errorf("invalid TLS policy: %w", err)
 		}
 	}
@@ -89,6 +92,7 @@ func Run(ctx context.Context, config *rest.Config, addr string, secureServing, w
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
+	defer listener.Close()
 	return ServeWithListener(ctx, config, listener, secureServing, withPprof, tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences)
 }
 
@@ -96,6 +100,11 @@ func Run(ctx context.Context, config *rest.Config, addr string, secureServing, w
 // This avoids the race condition where the listener creation and address
 // transfer happen concurrently, causing bind failures.
 func ServeWithListener(ctx context.Context, config *rest.Config, listener net.Listener, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) error {
+	if secureServing {
+		if err := ValidateTLSPolicy(tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences); err != nil {
+			return fmt.Errorf("invalid TLS policy: %w", err)
+		}
+	}
 	if config == nil {
 		config = ctrl.GetConfigOrDie()
 	}
@@ -164,9 +173,6 @@ func ServeWithListener(ctx context.Context, config *rest.Config, listener net.Li
 		if err != nil {
 			return fmt.Errorf("failed to parse TLS cipher suites: %w", err)
 		}
-		if maxVersion != 0 && minVersion > maxVersion {
-			return fmt.Errorf("tls: MinVersion (%s) must be less than or equal to MaxVersion (%s)", tlsMinVersion, tlsMaxVersion)
-		}
 		curvePreferences, err := CurvePreferencesFromNames(tlsCurvePreferences)
 		if err != nil {
 			return fmt.Errorf("failed to parse TLS curve preferences: %w", err)
@@ -178,7 +184,7 @@ func ServeWithListener(ctx context.Context, config *rest.Config, listener net.Li
 			CipherSuites:     cipherSuites,
 			CurvePreferences: curvePreferences,
 		}
-		getConfigForClient, err := tlsGetConfigForClient(tlsConfig)
+		getConfigForClient, err := tlsGetConfigForClient(ctx, tlsConfig)
 		if err != nil {
 			return fmt.Errorf("failed to set GetConfigForClient for TLS config: %w", err)
 		}

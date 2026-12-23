@@ -365,4 +365,27 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- range $group := .Values.networking.TLS_CURVE_PREFERENCES }}{{ if not (has $group $supportedGroups) }}{{ fail (printf "unsupported TLS key exchange group %q" $group) }}{{ end }}{{ end -}}
 {{- $supportedCiphers := list "TLS_AES_128_GCM_SHA256" "TLS_AES_256_GCM_SHA384" "TLS_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" -}}
 {{- range $cipher := .Values.networking.TLS_CIPHER_SUITES }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
+{{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)
+    "groups" .Values.networking.TLS_CURVE_PREFERENCES "ciphers" .Values.networking.TLS_CIPHER_SUITES "metricsTLS" .Values.func.SECURE_SERVING) -}}
+{{- end -}}
+
+{{- define "kubeovn.validateTLSCompatibility" -}}
+{{- if and (lt .maximum 13) .groups (empty (without .groups "X25519MLKEM768" "SecP256r1MLKEM768" "SecP384r1MLKEM1024" "MLKEM1024")) -}}
+  {{- fail "the configured TLS key exchange groups require TLS 1.3" -}}
+{{- end -}}
+{{- $compatible := empty .ciphers -}}
+{{- $compatibleRSA := empty .ciphers -}}
+{{- range $cipher := .ciphers -}}
+  {{- if not (hasPrefix "TLS_ECDHE_" $cipher) -}}
+    {{- if $.metricsTLS }}{{ fail (printf "Go secure metrics serving cannot configure TLS 1.3 cipher suite %s" $cipher) }}{{ end -}}
+    {{- if eq $.maximum 13 }}{{ $compatible = true }}{{ end -}}
+  {{- else if and (le $.minimum 12) (or (ge $.maximum 12) (contains "_CBC_" $cipher)) -}}
+    {{- $compatible = true -}}
+    {{- if hasPrefix "TLS_ECDHE_RSA_" $cipher }}{{ $compatibleRSA = true }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+{{- if not $compatible }}{{ fail "no configured TLS cipher suite supports the enabled versions" }}{{ end -}}
+{{- if and .metricsTLS (lt .maximum 13) (not $compatibleRSA) -}}
+  {{- fail "secure metrics serving requires a cipher suite compatible with its RSA certificate" -}}
+{{- end -}}
 {{- end -}}

@@ -69,13 +69,16 @@ func TestValidateTLSPolicy(t *testing.T) {
 	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS13", []string{"TLS_UNKNOWN_SUITE"}, nil), "unsupported TLS cipher suite")
 	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS13", []string{"TLS_RSA_WITH_RC4_128_SHA"}, nil), "insecure")
 	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS13", nil, []string{"not-a-group"}), "unsupported TLS curve")
+	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS12", nil, []string{"X25519MLKEM768"}), "require TLS 1.3")
+	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS12", []string{"TLS_AES_128_GCM_SHA256"}, nil), "no configured TLS cipher suite")
 }
 
 func TestKubeOVNTLSServiceDNSNames(t *testing.T) {
-	names := KubeOVNTLSServiceDNSNames("kube-system")
+	names := KubeOVNTLSServiceDNSNames("kube-system", "")
 	require.Contains(t, names, KubeOVNTLSCommonName)
 	require.Contains(t, names, "ovn-nb")
 	require.Contains(t, names, "ovn-nb.kube-system.svc")
 	require.Contains(t, names, "kube-ovn-controller.kube-system.svc.cluster.local")
-	require.NotContains(t, KubeOVNTLSServiceDNSNames(""), ".svc")
+	require.NotContains(t, KubeOVNTLSServiceDNSNames("", ""), ".svc")
+	require.Contains(t, KubeOVNTLSServiceDNSNames("networking", "cluster.example"), "ovn-sb.networking.svc.cluster.example")
 }

@@ -331,7 +331,7 @@ kind-install: kind-load-image
 	@echo "Generating CRDs with controller-gen and syncing static CRD bundles..."
 	$(MAKE) gen-crd
 	@echo "Installing kube-ovn with synced generated CRDs..."
-	sed 's/VERSION=.*/VERSION=$(VERSION)/' dist/images/install.sh | bash
+	sed 's/^VERSION=.*/VERSION=$(VERSION)/' dist/images/install.sh | bash
 	kubectl describe no
 
 .PHONY: kind-install-ipv4

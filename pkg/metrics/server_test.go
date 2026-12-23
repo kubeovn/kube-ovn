@@ -2,9 +2,62 @@ package metrics
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestMetricsServesMountedCertificate(t *testing.T) {
+	const service = "kube-ovn-controller.kube-system.svc"
+	dir := t.TempDir()
+	t.Setenv(util.EnvMetricsTLSCertDir, dir)
+	data, err := util.GenerateKubeOVNTLSSecretData(time.Now(), time.Hour, time.Hour, service)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tls.crt"), data["cert"], 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tls.key"), data["key"], 0o600))
+
+	// #nosec G402 -- configured TLS policy under test.
+	config := &tls.Config{MinVersion: tls.VersionTLS13}
+	config.GetConfigForClient, err = tlsGetConfigForClient(t.Context(), config)
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = config
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(data["cacert"]))
+	transport := &http.Transport{TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		RootCAs:    roots,
+		ServerName: service,
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+}
+
+func TestValidateMetricsTLSPolicy(t *testing.T) {
+	require.NoError(t, ValidateTLSPolicy(" TLS13 ", "TLS13", nil, []string{"X25519MLKEM768"}))
+	require.ErrorContains(t, ValidateTLSPolicy("TLS13", "TLS13", []string{"TLS_AES_128_GCM_SHA256"}, nil), "cannot configure TLS 1.3 cipher")
+	require.ErrorContains(t, ValidateTLSPolicy("TLS12", "TLS12", []string{"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"}, nil), "RSA certificate")
+}
 
 func TestTLSVersionFromString(t *testing.T) {
 	tests := []struct {

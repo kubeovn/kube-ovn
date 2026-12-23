@@ -197,7 +197,11 @@ spec:
             - name: TLS_CURVE_PREFERENCES
               value: "{{ join "," .Values.networking.TLS_CURVE_PREFERENCES }}"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
+              {{- if eq .Values.installMode "dataPlaneOnly" }}
+              value: "0"
+              {{- else }}
               value: "{{ include "kubeovn.kubeOVNTLSRotationInterval" . }}"
+              {{- end }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:

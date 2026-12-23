@@ -90,6 +90,12 @@ func StartPprofServerIfNeeded(ctx context.Context, enablePprof, servePprofInMetr
 
 func StartMetricsOrHealthServer(ctx context.Context, enableMetrics bool, addrs []string, port int, config *rest.Config, secureServing, withPprof bool, tlsMinVersion, tlsMaxVersion string, tlsCipherSuites, tlsCurvePreferences []string) {
 	if enableMetrics {
+		if secureServing {
+			if err := ValidateTLSPolicy(tlsMinVersion, tlsMaxVersion, tlsCipherSuites, tlsCurvePreferences); err != nil {
+				util.LogFatalAndExit(err, "invalid metrics TLS policy")
+				return
+			}
+		}
 		InitKlogMetrics()
 		InitClientGoMetrics()
 		for _, addr := range addrs {

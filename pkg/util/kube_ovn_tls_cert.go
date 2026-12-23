@@ -24,7 +24,10 @@ const (
 // KubeOVNTLSServiceDNSNames returns the stable service identities for Kube-OVN
 // metrics, OVN database services, and their in-cluster DNS names. The short
 // names retain compatibility with clients that run in the same namespace.
-func KubeOVNTLSServiceDNSNames(namespace string) []string {
+func KubeOVNTLSServiceDNSNames(namespace, clusterDomain string) []string {
+	if clusterDomain == "" {
+		clusterDomain = "cluster.local"
+	}
 	services := []string{
 		"ovn-central",
 		"ovn-nb",
@@ -53,7 +56,7 @@ func KubeOVNTLSServiceDNSNames(namespace string) []string {
 		qualified := service + "." + namespace
 		addName(qualified)
 		addName(qualified + ".svc")
-		addName(qualified + ".svc.cluster.local")
+		addName(qualified + ".svc." + clusterDomain)
 	}
 	return names
 }

@@ -87,12 +87,10 @@ func TestReconcileKubeOVNTLSRotatesExpiredSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to get kube-ovn-tls secret: %v", err)
 	}
-	if got := secret.Annotations[kubeOVNTLSCertHashAnnotation]; got != oldHash {
-		t.Fatalf("cert hash annotation = %q, want active hash %q", got, oldHash)
+	if !bytes.Equal(secret.Data["cert"], expiredData["cert"]) {
+		t.Fatal("rotation changed the active leaf before confirmation")
 	}
-	if got := secret.Annotations[kubeOVNTLSRotationPhaseAnnotation]; got != kubeOVNTLSPhaseTrustPending {
-		t.Fatalf("rotation phase = %q, want %q", got, kubeOVNTLSPhaseTrustPending)
-	}
+	assertKubeOVNTLSRotationPhase(t, secret, kubeOVNTLSPhaseTrustLoaded)
 	for _, key := range []string{kubeOVNTLSNextCAKey, kubeOVNTLSNextCertKey, kubeOVNTLSNextKeyKey} {
 		if len(secret.Data[key]) == 0 {
 			t.Fatalf("staged secret data %s is empty", key)
@@ -118,10 +116,6 @@ func TestKubeOVNTLSRotationPublishesTrustBeforeLeaf(t *testing.T) {
 	oldKey := append([]byte(nil), secret.Data["key"]...)
 	nextCert := append([]byte(nil), secret.Data[kubeOVNTLSNextCertKey]...)
 	nextCA := append([]byte(nil), secret.Data[kubeOVNTLSNextCAKey]...)
-	assertKubeOVNTLSRotationPhase(t, secret, kubeOVNTLSPhaseTrustPending)
-
-	advanceKubeOVNTLSRotation(t, c, client, namespace)
-	secret = getKubeOVNTLSSecret(t, client, namespace)
 	assertKubeOVNTLSRotationPhase(t, secret, kubeOVNTLSPhaseTrustLoaded)
 	if !bytes.Equal(secret.Data["cert"], oldCert) || !bytes.Equal(secret.Data["key"], oldKey) {
 		t.Fatal("rotation changed the active leaf before the trust bundle was distributed")
@@ -129,6 +123,11 @@ func TestKubeOVNTLSRotationPublishesTrustBeforeLeaf(t *testing.T) {
 	if got := countPEMCertificates(t, secret.Data["cacert"]); got != 2 {
 		t.Fatalf("trust bundle certificate count = %d, want 2", got)
 	}
+
+	if err = c.reconcileKubeOVNTLSAt(t.Context(), now.Add(time.Hour)); err != nil {
+		t.Fatalf("reconcile unconfirmed rotation: %v", err)
+	}
+	assertKubeOVNTLSRotationPhase(t, getKubeOVNTLSSecret(t, client, namespace), kubeOVNTLSPhaseTrustLoaded)
 
 	advanceKubeOVNTLSRotation(t, c, client, namespace)
 	secret = getKubeOVNTLSSecret(t, client, namespace)
@@ -139,6 +138,10 @@ func TestKubeOVNTLSRotationPublishesTrustBeforeLeaf(t *testing.T) {
 	if got := countPEMCertificates(t, secret.Data["cacert"]); got != 2 {
 		t.Fatalf("trust bundle certificate count after leaf switch = %d, want 2", got)
 	}
+	if err = c.reconcileKubeOVNTLSAt(t.Context(), now.Add(time.Hour)); err != nil {
+		t.Fatalf("reconcile unconfirmed leaf switch: %v", err)
+	}
+	assertKubeOVNTLSRotationPhase(t, getKubeOVNTLSSecret(t, client, namespace), kubeOVNTLSPhaseLeafLoaded)
 
 	advanceKubeOVNTLSRotation(t, c, client, namespace)
 	secret = getKubeOVNTLSSecret(t, client, namespace)
@@ -160,6 +163,36 @@ func TestKubeOVNTLSRotationPublishesTrustBeforeLeaf(t *testing.T) {
 	if got := secret.Annotations[kubeOVNTLSCertHashAnnotation]; got != hash {
 		t.Fatalf("cert hash annotation = %q, want %q", got, hash)
 	}
+}
+
+func TestKubeOVNTLSRotationAdoptsExternalReplacement(t *testing.T) {
+	const namespace = "kube-system"
+	now := time.Now()
+	oldData, oldHash, err := generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := fake.NewSimpleClientset(testKubeOVNTLSSecret(namespace, oldData, map[string]string{kubeOVNTLSCertHashAnnotation: oldHash}))
+	c := &Controller{config: &Configuration{KubeClient: client, PodNamespace: namespace}}
+	if err = c.reconcileKubeOVNTLSAt(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	secret := getKubeOVNTLSSecret(t, client, namespace)
+	assertKubeOVNTLSRotationPhase(t, secret, kubeOVNTLSPhaseTrustLoaded)
+
+	secret.Data, _, err = generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.CoreV1().Secrets(namespace).Update(t.Context(), secret, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.reconcileKubeOVNTLSAt(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	got := getKubeOVNTLSSecret(t, client, namespace)
+	assertKubeOVNTLSRotationPhase(t, got, "")
+	assertSecretDataEqual(t, got.Data, secret.Data)
 }
 
 func TestGenerateKubeOVNTLSDataAddsServingAndClientIdentity(t *testing.T) {
@@ -203,9 +236,6 @@ func TestStartKubeOVNTLSManagerPeriodicallyRotatesExpiredSecret(t *testing.T) {
 	c := &Controller{config: &Configuration{KubeClient: client, PodNamespace: namespace}}
 	t.Setenv(util.EnvSSLEnabled, "true")
 	t.Setenv(util.EnvKubeOVNTLSRotationInterval, "10ms")
-	oldPropagationDelay := kubeOVNTLSPropagationDelay
-	kubeOVNTLSPropagationDelay = 0
-	t.Cleanup(func() { kubeOVNTLSPropagationDelay = oldPropagationDelay })
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -263,11 +293,11 @@ func TestKubeOVNTLSRotationInterval(t *testing.T) {
 func advanceKubeOVNTLSRotation(t *testing.T, c *Controller, client *fake.Clientset, namespace string) {
 	t.Helper()
 	secret := getKubeOVNTLSSecret(t, client, namespace)
-	readyAt, err := time.Parse(time.RFC3339Nano, secret.Annotations[kubeOVNTLSRotationReadyAnnotation])
-	if err != nil {
-		t.Fatalf("parse rotation ready time: %v", err)
+	secret.Annotations[kubeOVNTLSRotationAckAnnotation] = secret.Annotations[kubeOVNTLSRotationPhaseAnnotation] + ":" + secret.Annotations[kubeOVNTLSCertHashAnnotation]
+	if _, err := client.CoreV1().Secrets(namespace).Update(t.Context(), secret, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("confirm rotation phase: %v", err)
 	}
-	if err = c.reconcileKubeOVNTLSAt(context.Background(), readyAt.Add(time.Second)); err != nil {
+	if err := c.reconcileKubeOVNTLS(t.Context()); err != nil {
 		t.Fatalf("advance rotation: %v", err)
 	}
 }
