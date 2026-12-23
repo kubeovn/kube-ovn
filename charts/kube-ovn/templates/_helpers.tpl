@@ -358,6 +358,10 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
 {{- $min := .Values.networking.TLS_MIN_VERSION | default "TLS12" -}}
 {{- $max := .Values.networking.TLS_MAX_VERSION | default "TLS13" -}}
+{{- if not .Values.networking.ENABLE_SSL -}}
+  {{- if has $min (list "auto" "default") }}{{ $min = "TLS12" }}{{ end -}}
+  {{- if has $max (list "auto" "default") }}{{ $max = "TLS13" }}{{ end -}}
+{{- end -}}
 {{- if not (hasKey $order $min) }}{{ fail (printf "unsupported TLS minimum version %q" $min) }}{{ end -}}
 {{- if not (hasKey $order $max) }}{{ fail (printf "unsupported TLS maximum version %q" $max) }}{{ end -}}
 {{- if gt (index $order $min) (index $order $max) }}{{ fail (printf "TLS minimum version %s is greater than maximum version %s" $min $max) }}{{ end -}}

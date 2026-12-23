@@ -246,7 +246,7 @@ spec:
               - NET_BIND_SERVICE
               - NET_RAW
         env:
-          {{- if and .Values.features.enableSecureServing .Values.agent.serviceMonitor.enabled }}
+          {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing .Values.agent.serviceMonitor.enabled }}
           {{- include "kubeovn.metricsTLSEnv" . | nindent 10 }}
           {{- end }}
           - name: ENABLE_SSL
@@ -281,7 +281,7 @@ spec:
             {{- toYaml . | nindent 10 }}
           {{- end }}
         volumeMounts:
-          {{- if and .Values.features.enableSecureServing .Values.agent.serviceMonitor.enabled }}
+          {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing .Values.agent.serviceMonitor.enabled }}
           {{- include "kubeovn.metricsTLSMount" . | nindent 10 }}
           {{- end }}
           {{- if .Values.features.enableTproxy }}
@@ -479,7 +479,7 @@ spec:
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
-        {{- if and .Values.features.enableSecureServing .Values.agent.serviceMonitor.enabled }}
+        {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing .Values.agent.serviceMonitor.enabled }}
         {{- include "kubeovn.metricsTLSVolume" . | nindent 8 }}
         {{- end }}
         - name: ipsec-protection

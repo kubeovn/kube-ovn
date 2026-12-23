@@ -97,6 +97,33 @@ tests:
           errorPattern: controller.serviceMonitor.tlsConfig with certificate verification is required
         template: controller/controller-servicemonitor.yaml
 
+  - it: skips TLS configuration when metrics are disabled
+    set:
+      networking.enableMetrics: false
+      features.enableSecureServing: true
+      controller.serviceMonitor.enabled: true
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].scheme
+        template: controller/controller-servicemonitor.yaml
+      - hasDocuments:
+          count: 0
+        template: metrics-tls-secret.yaml
+
+  - it: accepts Go TLS defaults for a metrics-only listener
+    template: controller/controller-deployment.yaml
+    set:
+      features.enableSecureServing: true
+      networking.tlsMinVersion: auto
+      networking.tlsMaxVersion: default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=auto
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-max-version=default
+
   - it: rejects a TLS 1.3 group for a TLS 1.2 listener
     template: controller/controller-deployment.yaml
     set:

@@ -69,21 +69,25 @@ class DatabaseModeTest(unittest.TestCase):
     def test_installer_validates_tls_before_contacting_cluster(self):
         installer = ROOT / "dist/images/install.sh"
         cases = (
-            ("true", "TLS13", "TLS_AES_128_GCM_SHA256", "cannot configure TLS 1.3 cipher suite"),
-            ("false", "TLS13", "TLS_AES_128_GCM_SHA256", "kubectl reached"),
-            ("true", "TLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "kubectl reached"),
-            ("false", "TLS11", "", "OVN database TLS requires"),
+            ({"TLS_CIPHER_SUITES": "TLS_AES_128_GCM_SHA256"}, "cannot configure TLS 1.3 cipher suite"),
+            ({"ENABLE_METRICS": "false", "TLS_CIPHER_SUITES": "TLS_AES_128_GCM_SHA256"}, "kubectl reached"),
+            ({"TLS_MIN_VERSION": "TLS12", "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}, "kubectl reached"),
+            ({"TLS_MIN_VERSION": "TLS11"}, "OVN database TLS requires"),
+            ({"TLS_CURVE_PREFERENCES": "X25519,"}, "contains an empty value"),
+            ({"ENABLE_METRICS": "false", "TLS_MIN_VERSION": "TLS12", "TLS_MAX_VERSION": "TLS12",
+              "TLS_CIPHER_SUITES": " TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 "}, "kubectl reached"),
+            ({"ENABLE_SSL": "false", "TLS_MIN_VERSION": "auto", "TLS_MAX_VERSION": "default"}, "kubectl reached"),
         )
-        for metrics, version, suite, expected in cases:
-            with self.subTest(metrics=metrics, version=version, suite=suite):
+        for settings, expected in cases:
+            with self.subTest(settings=settings):
                 result = subprocess.run(
                     ["bash", "-c",
                      'kubectl() { echo "kubectl reached" >&2; return 70; }; export -f kubectl; bash "$1"',
                      "_", str(installer)],
-                    env={**os.environ, "ENABLE_IC": "false", "ENABLE_SSL": "true",
-                         "ENABLE_METRICS": metrics, "SECURE_SERVING": "true",
-                         "TLS_MIN_VERSION": version, "TLS_MAX_VERSION": "TLS13",
-                         "TLS_CURVE_PREFERENCES": " X25519 ", "TLS_CIPHER_SUITES": suite},
+                    env={**os.environ, "ENABLE_IC": "", "ENABLE_SSL": "true",
+                         "ENABLE_METRICS": "true", "SECURE_SERVING": "true",
+                         "TLS_MIN_VERSION": "TLS13", "TLS_MAX_VERSION": "TLS13",
+                         "TLS_CURVE_PREFERENCES": " X25519 ", "TLS_CIPHER_SUITES": "", **settings},
                     text=True, capture_output=True, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)

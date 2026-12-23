@@ -63,7 +63,7 @@ GATEWAY_NETFILTER_DETECT_TIMEOUT=${GATEWAY_NETFILTER_DETECT_TIMEOUT:-30s}
 NODE_LOCAL_DNS_IP=${NODE_LOCAL_DNS_IP:-}
 # comma-separated list of destination IP CIDRs that should skip conntrack processing
 SKIP_CONNTRACK_DST_CIDRS=${SKIP_CONNTRACK_DST_CIDRS:-}
-ENABLE_IC=${ENABLE_IC:-$(kubectl get node --show-labels | grep -qw "ovn.kubernetes.io/ic-gw" && echo true || echo false)}
+ENABLE_IC=${ENABLE_IC:-}
 # exchange link names of OVS bridge and the provider nic
 # in the default provider-network
 EXCHANGE_LINK_NAME=${EXCHANGE_LINK_NAME:-false}
@@ -132,6 +132,13 @@ function component_tls_args {
 
 function tls_version_number {
   case "$1" in
+    auto | default)
+      if [[ "$ENABLE_SSL" != true ]]; then
+        echo "$2"
+        return
+      fi
+      echo "unsupported OVN database TLS version: $1" >&2
+      return 1 ;;
     1.0 | "TLS 1.0" | TLS10) echo 10 ;;
     1.1 | "TLS 1.1" | TLS11) echo 11 ;;
     1.2 | "TLS 1.2" | TLS12) echo 12 ;;
@@ -142,8 +149,8 @@ function tls_version_number {
 
 function validate_tls_policy {
   local minimum maximum
-  minimum=$(tls_version_number "$TLS_MIN_VERSION") || return 1
-  maximum=$(tls_version_number "$TLS_MAX_VERSION") || return 1
+  minimum=$(tls_version_number "$TLS_MIN_VERSION" 12) || return 1
+  maximum=$(tls_version_number "$TLS_MAX_VERSION" 13) || return 1
   if ((minimum > maximum)); then
     echo "TLS_MIN_VERSION must be less than or equal to TLS_MAX_VERSION" >&2
     return 1
@@ -155,6 +162,10 @@ function validate_tls_policy {
 
   local group has_classical=false
   local -a groups
+  if [[ "$TLS_CURVE_PREFERENCES" == *, ]]; then
+    echo "TLS_CURVE_PREFERENCES contains an empty value" >&2
+    return 1
+  fi
   IFS=, read -r -a groups <<< "$TLS_CURVE_PREFERENCES"
   for group in "${groups[@]}"; do
     group="${group#"${group%%[![:space:]]*}"}"
@@ -181,6 +192,13 @@ function validate_tls_policy {
   fi
   IFS=, read -r -a suites <<< "$TLS_CIPHER_SUITES"
   for suite in "${suites[@]}"; do
+    if [[ "$metrics_tls" == false ]]; then
+      suite="${suite#"${suite%%[![:space:]]*}"}"
+      suite="${suite%"${suite##*[![:space:]]}"}"
+      if [[ -z "$suite" ]]; then
+        continue
+      fi
+    fi
     case "$suite" in
       TLS_AES_128_GCM_SHA256 | TLS_AES_256_GCM_SHA384 | TLS_CHACHA20_POLY1305_SHA256)
         if [[ "$metrics_tls" == true ]]; then
@@ -375,6 +393,7 @@ then
 fi
 
 validate_tls_policy
+ENABLE_IC=${ENABLE_IC:-$(kubectl get node --show-labels | grep -qw "ovn.kubernetes.io/ic-gw" && echo true || echo false)}
 
 echo "-------------------------------"
 echo "Kube-OVN Version:     $VERSION"
