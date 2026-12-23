@@ -17,7 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -56,13 +55,32 @@ func (c *Controller) startKubeOVNTLSManager(ctx context.Context) {
 	if interval <= 0 {
 		return
 	}
-	reconcileInterval := min(interval, kubeOVNTLSStageReconcileInterval)
+	go c.runKubeOVNTLSManager(ctx, interval, min(interval, kubeOVNTLSStageReconcileInterval))
+}
 
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		if err := c.reconcileKubeOVNTLS(ctx); err != nil {
-			klog.Errorf("failed to reconcile kube-ovn TLS secret: %v", err)
+func (c *Controller) runKubeOVNTLSManager(ctx context.Context, interval, stageInterval time.Duration) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	rotating := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			active, err := c.reconcileKubeOVNTLSAt(ctx, time.Now())
+			if err != nil {
+				klog.Errorf("failed to reconcile kube-ovn TLS secret: %v", err)
+				rotating = rotating || active
+			} else {
+				rotating = active
+			}
+			delay := interval
+			if rotating {
+				delay = stageInterval
+			}
+			timer.Reset(delay)
 		}
-	}, reconcileInterval)
+	}
 }
 
 func kubeOVNTLSRotationInterval() (time.Duration, error) {
@@ -77,16 +95,12 @@ func kubeOVNTLSRotationInterval() (time.Duration, error) {
 	return interval, nil
 }
 
-func (c *Controller) reconcileKubeOVNTLS(ctx context.Context) error {
-	return c.reconcileKubeOVNTLSAt(ctx, time.Now())
-}
-
-func (c *Controller) reconcileKubeOVNTLSAt(ctx context.Context, now time.Time) error {
+func (c *Controller) reconcileKubeOVNTLSAt(ctx context.Context, now time.Time) (bool, error) {
 	secret, err := c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace).Get(ctx, kubeOVNTLSSecretName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		data, hash, genErr := generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration, c.config.PodNamespace)
 		if genErr != nil {
-			return genErr
+			return false, genErr
 		}
 		secret = &corev1.Secret{
 			Name:      kubeOVNTLSSecretName,
@@ -97,49 +111,51 @@ func (c *Controller) reconcileKubeOVNTLSAt(ctx context.Context, now time.Time) e
 			Data: data,
 		}
 		if _, err = c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	hash, err := kubeOVNTLSHash(secret.Data)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if secret.Annotations[kubeOVNTLSCertHashAnnotation] != hash {
 		// An external replacement supersedes the staged material.
 		clearKubeOVNTLSRotation(secret)
-		return c.updateKubeOVNTLSSecret(ctx, secret)
+		return false, c.updateKubeOVNTLSSecret(ctx, secret)
 	}
 
 	if phase := secret.Annotations[kubeOVNTLSRotationPhaseAnnotation]; phase != "" {
 		if len(secret.Data[kubeOVNTLSNextCAKey]) == 0 && len(secret.Data[kubeOVNTLSNextCertKey]) == 0 && len(secret.Data[kubeOVNTLSNextKeyKey]) == 0 {
 			clearKubeOVNTLSRotation(secret)
-			return c.updateKubeOVNTLSSecret(ctx, secret)
+			return false, c.updateKubeOVNTLSSecret(ctx, secret)
 		}
-		return c.advanceKubeOVNTLSRotation(ctx, now, secret, phase, hash)
+		err = c.advanceKubeOVNTLSRotation(ctx, now, secret, phase, hash)
+		return err != nil || secret.Annotations[kubeOVNTLSRotationPhaseAnnotation] != "", err
 	}
 
 	renew, err := kubeOVNTLSNeedsRenewal(now, secret.Data, c.config.PodNamespace)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if renew {
 		data, _, genErr := generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration, c.config.PodNamespace)
 		if genErr != nil {
-			return genErr
+			return false, genErr
 		}
 		secret.Data[kubeOVNTLSNextCAKey] = data["cacert"]
 		secret.Data[kubeOVNTLSNextCertKey] = data["cert"]
 		secret.Data[kubeOVNTLSNextKeyKey] = data["key"]
-		return c.advanceKubeOVNTLSRotation(ctx, now, secret, kubeOVNTLSPhaseTrustPending, hash)
+		err = c.advanceKubeOVNTLSRotation(ctx, now, secret, kubeOVNTLSPhaseTrustPending, hash)
+		return err == nil, err
 	}
 
-	return nil
+	return false, nil
 }
 
 func (c *Controller) advanceKubeOVNTLSRotation(ctx context.Context, now time.Time, secret *corev1.Secret, phase, hash string) error {
