@@ -673,3 +673,42 @@ func TestUpdateDenyAllSgPortsIncludesExternalPortsWithExternalVpc(t *testing.T) 
 		}
 	}
 }
+
+// A SecurityGroup's ports are rebuilt from the tagged logical switch ports when the sg-resync
+// annotation changes value; a spec change still only queues the group's ACL update.
+func TestEnqueueUpdateSgResyncAnnotation(t *testing.T) {
+	newSg := func(annotations map[string]string, ingressPriority int) *kubeovnv1.SecurityGroup {
+		return &kubeovnv1.SecurityGroup{
+			Name:        "sg1",
+			Annotations: annotations,
+			Spec:        kubeovnv1.SecurityGroupSpec{IngressRules: []kubeovnv1.SecurityGroupRule{{Priority: ingressPriority}}},
+		}
+	}
+	tests := []struct {
+		name                 string
+		oldSg, newSg         *kubeovnv1.SecurityGroup
+		wantPorts, wantAddUp int
+	}{
+		{"annotation added", newSg(nil, 1), newSg(map[string]string{util.SgResyncAnnotation: "1"}, 1), 1, 0},
+		{"annotation value changed", newSg(map[string]string{util.SgResyncAnnotation: "1"}, 1), newSg(map[string]string{util.SgResyncAnnotation: "2"}, 1), 1, 0},
+		{"annotation unchanged", newSg(map[string]string{util.SgResyncAnnotation: "1"}, 1), newSg(map[string]string{util.SgResyncAnnotation: "1"}, 1), 0, 0},
+		{"no annotation, no change", newSg(nil, 1), newSg(nil, 1), 0, 0},
+		{"spec change only", newSg(nil, 1), newSg(nil, 2), 0, 1},
+		{"spec and annotation change", newSg(nil, 1), newSg(map[string]string{util.SgResyncAnnotation: "x"}, 2), 1, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Controller{
+				syncSgPortsQueue:   newTypedRateLimitingQueue[string]("TestEnqueueUpdateSgPorts", nil),
+				addOrUpdateSgQueue: newTypedRateLimitingQueue[string]("TestEnqueueUpdateSgAddUpdate", nil),
+			}
+			c.enqueueUpdateSg(tt.oldSg, tt.newSg)
+			require.Equal(t, tt.wantPorts, c.syncSgPortsQueue.Len())
+			require.Equal(t, tt.wantAddUp, c.addOrUpdateSgQueue.Len())
+			if tt.wantPorts == 1 {
+				key, _ := c.syncSgPortsQueue.Get()
+				require.Equal(t, "sg1", key)
+			}
+		})
+	}
+}

@@ -35,10 +35,17 @@ func (c *Controller) enqueueAddSg(obj any) {
 func (c *Controller) enqueueUpdateSg(oldObj, newObj any) {
 	oldSg := oldObj.(*kubeovnv1.SecurityGroup)
 	newSg := newObj.(*kubeovnv1.SecurityGroup)
+	key := cache.MetaObjectToName(newSg).String()
 	if !reflect.DeepEqual(oldSg.Spec, newSg.Spec) {
-		key := cache.MetaObjectToName(newSg).String()
 		klog.V(3).Infof("enqueue update securityGroup %s", key)
 		c.addOrUpdateSgQueue.Add(key)
+	}
+	// A system that tags logical switch ports with associated_sg_<name>=true itself (for example
+	// VM NICs it attaches to a kube-ovn subnet) changes this annotation to have the group's port
+	// group and address sets rebuilt from the tagged ports; kube-ovn does not watch port tags.
+	if oldSg.Annotations[util.SgResyncAnnotation] != newSg.Annotations[util.SgResyncAnnotation] {
+		klog.V(3).Infof("enqueue port resync for securityGroup %s", key)
+		c.syncSgPortsQueue.Add(key)
 	}
 }
 

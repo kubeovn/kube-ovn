@@ -108,6 +108,9 @@ const (
 	IngressBurstAnnotationTemplate  = "%s.kubernetes.io/ingress_burst"
 	EgressBurstAnnotationTemplate   = "%s.kubernetes.io/egress_burst"
 	SecurityGroupAnnotationTemplate = "%s.kubernetes.io/security_groups"
+	// SgResyncAnnotation on a SecurityGroup: changing its value makes the controller rebuild the
+	// group's port group and address sets from the ports tagged associated_sg_<name>=true
+	SgResyncAnnotation              = "ovn.kubernetes.io/sg-resync"
 	DefaultRouteAnnotationTemplate  = "%s.kubernetes.io/default_route"
 	VfRepresentorNameTemplate       = "%s.kubernetes.io/vf_representor"
 	VfNameTemplate                  = "%s.kubernetes.io/vf"
