@@ -187,7 +187,7 @@ networking:
   # -- Enable listening on the metrics endpoint for the CNI daemons.
   # @section -- Network parameters of the CNI
   enableMetrics: true
-  # -- Existing Secret with the RSA serving certificate and private key for secure metrics. Empty lets the chart create one.
+  # -- Existing Secret with the RSA serving certificate and private key for secure metrics. Empty selects chart management; kube-ovn-metrics-tls is reserved.
   # @section -- Network parameters of the CNI
   metricsTLSSecretName: ""
 

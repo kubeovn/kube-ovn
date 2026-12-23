@@ -124,8 +124,8 @@ bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
 
 {{- define "kubeovn.validateTLSPolicy" -}}
 {{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
-{{- $min := .Values.networking.tlsMinVersion | default "TLS12" -}}
-{{- $max := .Values.networking.tlsMaxVersion | default "TLS13" -}}
+{{- $min := .Values.networking.tlsMinVersion | default "TLS12" | toString -}}
+{{- $max := .Values.networking.tlsMaxVersion | default "TLS13" | toString -}}
 {{- if not .Values.networking.enableSsl -}}
   {{- if has $min (list "auto" "default") }}{{ $min = "TLS12" }}{{ end -}}
   {{- if has $max (list "auto" "default") }}{{ $max = "TLS13" }}{{ end -}}

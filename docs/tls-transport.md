@@ -62,3 +62,6 @@ before applying the workloads and set `networking.metricsTLSSecretName` to
 its name. Supply the RSA serving chain and key as `tls.crt` and `tls.key`
 in the Kube-OVN namespace. The leaf must cover the Service DNS names used in
 the ServiceMonitors. Configure Prometheus to trust the corresponding CA.
+Use a name other than the chart-owned `kube-ovn-metrics-tls`. When moving
+from a chart-owned Secret, prepare the separately named Secret and the
+corresponding collector trust before applying the new values.
