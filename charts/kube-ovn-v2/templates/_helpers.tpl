@@ -110,6 +110,15 @@ a dry-run/template call and return nothing.
 {{- end -}}
 {{- end -}}
 
+{{- define "kubeovn.serviceMonitorAuthorization" -}}
+{{- with .authorization -}}
+authorization:
+  {{- toYaml . | nindent 2 }}
+{{- else -}}
+bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+{{- end -}}
+{{- end -}}
+
 {{- define "kubeovn.validateTLSPolicy" -}}
 {{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
 {{- $min := .Values.networking.tlsMinVersion | default "TLS12" -}}
@@ -122,10 +131,14 @@ a dry-run/template call and return nothing.
 {{- $supportedCiphers := list "TLS_AES_128_GCM_SHA256" "TLS_AES_256_GCM_SHA384" "TLS_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" -}}
 {{- range $cipher := .Values.networking.tlsCipherSuites }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
 {{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)
-    "groups" .Values.networking.tlsCurvePreferences "ciphers" .Values.networking.tlsCipherSuites "metricsTLS" .Values.features.enableSecureServing) -}}
+    "groups" .Values.networking.tlsCurvePreferences "ciphers" .Values.networking.tlsCipherSuites
+    "metricsTLS" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) "ovnTLS" .Values.networking.enableSsl) -}}
 {{- end -}}
 
 {{- define "kubeovn.validateTLSCompatibility" -}}
+{{- if and .ovnTLS (lt .minimum 12) -}}
+  {{- fail "OVN database TLS requires a minimum version of TLS 1.2 or newer" -}}
+{{- end -}}
 {{- if and (lt .maximum 13) .groups (empty (without .groups "X25519MLKEM768" "SecP256r1MLKEM768" "SecP384r1MLKEM1024" "MLKEM1024")) -}}
   {{- fail "the configured TLS key exchange groups require TLS 1.3" -}}
 {{- end -}}
@@ -141,8 +154,8 @@ a dry-run/template call and return nothing.
   {{- end -}}
 {{- end -}}
 {{- if not $compatible }}{{ fail "no configured TLS cipher suite supports the enabled versions" }}{{ end -}}
-{{- if and .metricsTLS (lt .maximum 13) (not $compatibleRSA) -}}
-  {{- fail "secure metrics serving requires a cipher suite compatible with its RSA certificate" -}}
+{{- if and (or .metricsTLS .ovnTLS) (lt .maximum 13) (not $compatibleRSA) -}}
+  {{- fail "TLS requires a cipher suite compatible with the RSA serving certificate" -}}
 {{- end -}}
 {{- end -}}
 

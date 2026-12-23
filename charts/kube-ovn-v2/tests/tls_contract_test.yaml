@@ -10,6 +10,11 @@ tests:
     set:
       features.enableSecureServing: true
       controller.serviceMonitor.enabled: true
+      controller.serviceMonitor.authorization:
+        type: Bearer
+        credentials:
+          name: prometheus-kube-ovn-token
+          key: token
       controller.serviceMonitor.tlsConfig:
         ca:
           secret:
@@ -38,6 +43,13 @@ tests:
       - equal:
           path: spec.endpoints[0].tlsConfig.serverName
           value: kube-ovn-controller.kube-system.svc
+        template: controller/controller-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].authorization.credentials.name
+          value: prometheus-kube-ovn-token
+        template: controller/controller-servicemonitor.yaml
+      - notExists:
+          path: spec.endpoints[0].bearerTokenFile
         template: controller/controller-servicemonitor.yaml
       - equal:
           path: spec.endpoints[0].scheme
@@ -108,3 +120,26 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: no configured TLS cipher suite supports the enabled versions
+
+  - it: rejects TLS versions OVN cannot apply
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS11
+    asserts:
+      - failedTemplate:
+          errorPattern: OVN database TLS requires a minimum version of TLS 1.2 or newer
+
+  - it: rejects an ECDSA-only TLS 1.2 policy for the chart-issued OVN RSA certificate
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS12
+      networking.tlsMaxVersion: TLS12
+      networking.tlsCurvePreferences:
+        - X25519
+      networking.tlsCipherSuites:
+        - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    asserts:
+      - failedTemplate:
+          errorPattern: TLS requires a cipher suite compatible with the RSA serving certificate

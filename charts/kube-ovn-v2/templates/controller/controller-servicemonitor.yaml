@@ -19,9 +19,9 @@ metadata:
     {{- end }}
 spec:
   endpoints:
-    - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
-      interval: 15s
+    - interval: 15s
       port: metrics
+      {{- include "kubeovn.serviceMonitorAuthorization" .Values.controller.serviceMonitor | nindent 6 }}
       {{- if .Values.features.enableSecureServing }}
       scheme: https
       {{- with .Values.controller.serviceMonitor.tlsConfig }}

@@ -139,10 +139,10 @@ networking:
   # -- Deploy the CNI with SSL encryption in between components.
   # @section -- Network parameters of the CNI
   enableSsl: false
-  # -- Minimum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13.
+  # -- Minimum TLS version for OVN NB/SB database servers and kube-ovn secure-serving endpoints. OVN supports TLS12 and TLS13.
   # @section -- Network parameters of the CNI
   tlsMinVersion: TLS13
-  # -- Maximum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13.
+  # -- Maximum TLS version for OVN NB/SB database servers and kube-ovn secure-serving endpoints. OVN supports TLS12 and TLS13.
   # @section -- Network parameters of the CNI
   tlsMaxVersion: TLS13
   # -- Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.
@@ -980,6 +980,9 @@ monitor:
     # -- Monitoring-owned TLS client configuration used for the generated ServiceMonitor.
     # @section -- OVN monitoring daemon configuration
     tlsConfig: {}
+    # -- Prometheus authorization settings. Set credentials to use a Secret containing a bearer token.
+    # @section -- OVN monitoring daemon configuration
+    authorization: {}
 
 # -- Configuration for kube-ovn-controller, the controller responsible for syncing K8s with OVN.
 # @section -- Kube-OVN controller configuration
@@ -1094,6 +1097,9 @@ controller:
     # -- Monitoring-owned TLS client configuration used for the generated ServiceMonitor.
     # @section -- Kube-OVN controller configuration
     tlsConfig: {}
+    # -- Prometheus authorization settings. Set credentials to use a Secret containing a bearer token.
+    # @section -- Kube-OVN controller configuration
+    authorization: {}
 
 # -- Configuration for ovn-central, the daemon containing the northbound/southbound DBs and northd.
 # @section -- OVN-central daemon configuration
@@ -1372,6 +1378,9 @@ agent:
     # -- Monitoring-owned TLS client configuration used for the generated ServiceMonitor.
     # @section -- CNI agent configuration
     tlsConfig: {}
+    # -- Prometheus authorization settings. Set credentials to use a Secret containing a bearer token.
+    # @section -- CNI agent configuration
+    authorization: {}
 
   # -- Mirroring of the traffic for debug or analysis.
   # https://kubeovn.github.io/docs/stable/en/guide/mirror/

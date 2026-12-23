@@ -66,6 +66,24 @@ esac
 
 
 class DatabaseModeTest(unittest.TestCase):
+    def test_tls_versions_default_to_the_ovs_supported_range(self):
+        script = ROOT / "dist/images/ovn-db-ssl-options.sh"
+        for minimum, maximum, expected in (("", "TLS12", "TLSv1.2"),
+                                           ("TLS12", "", "TLSv1.2,TLSv1.3"),
+                                           ("TLS11", "TLS13", None)):
+            with self.subTest(minimum=minimum, maximum=maximum):
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; ovn_db_ssl_protocols', "_", str(script)],
+                    env={**os.environ, "TLS_MIN_VERSION": minimum, "TLS_MAX_VERSION": maximum},
+                    text=True, capture_output=True, check=False,
+                )
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("unsupported TLS version", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_split_standalone_probes_require_healthy_storage(self):
         for ic, prefix in ((False, "ovn"), (True, "ovn_ic_")):
             for component, suffix in (("nb", "Northbound"), ("sb", "Southbound")):

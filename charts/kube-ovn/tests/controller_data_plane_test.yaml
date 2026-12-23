@@ -2,6 +2,17 @@ suite: Kube-OVN controller data plane deployment
 templates:
   - controller-deploy.yaml
 tests:
+  - it: accepts OpenSSL TLS 1.3 ciphers in a control-plane-only install
+    set:
+      installMode: controlPlaneOnly
+      networking.ENABLE_SSL: true
+      func.SECURE_SERVING: true
+      networking.TLS_CIPHER_SUITES:
+        - TLS_AES_128_GCM_SHA256
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: renders the fixed default TLS settings
     set:
       installMode: full
