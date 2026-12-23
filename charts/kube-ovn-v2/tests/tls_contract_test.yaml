@@ -110,6 +110,26 @@ tests:
           count: 0
         template: metrics-tls-secret.yaml
 
+  - it: mounts a precreated serving secret without generating a replacement
+    set:
+      features.enableSecureServing: true
+      networking.metricsTLSSecretName: external-serving-tls
+      controller.serviceMonitor.enabled: true
+      controller.serviceMonitor.tlsConfig:
+        ca:
+          secret:
+            name: monitoring-owned-ca
+            key: ca.crt
+        serverName: kube-ovn-controller.kube-system.svc
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
+          value: external-serving-tls
+        template: controller/controller-deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: metrics-tls-secret.yaml
+
   - it: accepts Go TLS defaults for a metrics-only listener
     template: controller/controller-deployment.yaml
     set:

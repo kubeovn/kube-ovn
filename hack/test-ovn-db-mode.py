@@ -82,7 +82,8 @@ class DatabaseModeTest(unittest.TestCase):
             with self.subTest(settings=settings):
                 result = subprocess.run(
                     ["bash", "-c",
-                     'kubectl() { echo "kubectl reached" >&2; return 70; }; export -f kubectl; bash "$1"',
+                     'kubectl() { echo "kubectl reached: [$TLS_CIPHER_SUITES]" >&2; return 70; }; '
+                     'export -f kubectl; bash "$1"',
                      "_", str(installer)],
                     env={**os.environ, "ENABLE_IC": "", "ENABLE_SSL": "true",
                          "ENABLE_METRICS": "true", "SECURE_SERVING": "true",
@@ -94,6 +95,8 @@ class DatabaseModeTest(unittest.TestCase):
                 self.assertIn(expected, result.stderr)
                 if expected != "kubectl reached":
                     self.assertNotIn("kubectl reached", result.stderr)
+                elif "TLS_CIPHER_SUITES" in settings:
+                    self.assertIn(f'[{settings["TLS_CIPHER_SUITES"].strip()}]', result.stderr)
 
     def test_tls_versions_default_to_the_ovs_supported_range(self):
         script = ROOT / "dist/images/ovn-db-ssl-options.sh"

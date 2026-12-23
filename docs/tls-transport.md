@@ -55,3 +55,9 @@ Secret containing the bearer token for scraping metrics.
 The chart stores the serving certificate in a separate Secret from the OVN
 database certificate. The metrics servers reload the serving certificate
 after the mounted Secret changes.
+
+For template-based GitOps or v1-to-v2 migration, create the serving Secret
+before applying the workloads and set `networking.metricsTLSSecretName` to
+its name. Supply the RSA serving chain and key as `tls.crt` and `tls.key`
+in the Kube-OVN namespace. The leaf must cover the Service DNS names used in
+the ServiceMonitors. Configure Prometheus to trust the corresponding CA.

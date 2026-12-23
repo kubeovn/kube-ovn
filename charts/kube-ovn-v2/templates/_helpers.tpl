@@ -91,7 +91,7 @@ a dry-run/template call and return nothing.
 {{- define "kubeovn.metricsTLSVolume" -}}
 - name: metrics-serving-tls
   secret:
-    secretName: kube-ovn-metrics-tls
+    secretName: {{ .Values.networking.metricsTLSSecretName | default "kube-ovn-metrics-tls" | quote }}
     items:
       - key: tls.crt
         path: tls.crt

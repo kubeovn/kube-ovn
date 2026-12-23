@@ -183,7 +183,7 @@ function validate_tls_policy {
   fi
 
   local metrics_tls=false suite suite_minimum compatible=false compatible_rsa=false
-  local -a suites
+  local -a suites normalized_suites=()
   if [[ "$SECURE_SERVING" == true && "$ENABLE_METRICS" == true ]]; then
     metrics_tls=true
   fi
@@ -199,6 +199,7 @@ function validate_tls_policy {
         continue
       fi
     fi
+    normalized_suites+=("$suite")
     case "$suite" in
       TLS_AES_128_GCM_SHA256 | TLS_AES_256_GCM_SHA384 | TLS_CHACHA20_POLY1305_SHA256)
         if [[ "$metrics_tls" == true ]]; then
@@ -232,6 +233,8 @@ function validate_tls_policy {
     echo "TLS requires a cipher suite compatible with the RSA serving certificate" >&2
     return 1
   fi
+  local IFS=,
+  TLS_CIPHER_SUITES="${normalized_suites[*]}"
 }
 
 # Single-replica ovn-central mode: deploy a single Deployment-managed pod with
