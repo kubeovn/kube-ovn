@@ -2,6 +2,17 @@ suite: Kube-OVN controller data plane deployment
 templates:
   - controller-deploy.yaml
 tests:
+  - it: accepts OpenSSL TLS 1.3 ciphers in a control-plane-only install
+    set:
+      installMode: controlPlaneOnly
+      networking.ENABLE_SSL: true
+      func.SECURE_SERVING: true
+      networking.TLS_CIPHER_SUITES:
+        - TLS_AES_128_GCM_SHA256
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: renders the fixed default TLS settings
     set:
       installMode: full
@@ -36,6 +47,7 @@ tests:
     set:
       installMode: full
       MASTER_NODES: "10.0.0.1"
+      networking.TLS_MIN_VERSION: TLS12
       networking.TLS_CIPHER_SUITES:
         - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
         - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
@@ -64,6 +76,68 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --tls-curve-preferences=X25519
+
+  - it: accepts a supported group with surrounding whitespace
+    set:
+      networking.ENABLE_SSL: true
+      networking.TLS_MIN_VERSION: TLS12
+      networking.TLS_MAX_VERSION: TLS12
+      networking.TLS_CURVE_PREFERENCES:
+        - " X25519 "
+    asserts:
+      - isKind:
+          of: Deployment
+
+  - it: accepts numeric YAML TLS versions
+    set:
+      networking.ENABLE_SSL: true
+      networking.TLS_MIN_VERSION: 1.2
+      networking.TLS_MAX_VERSION: 1.3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=1.2
+
+  - it: keeps inactive TLS settings when OVN and metrics use plain transport
+    set:
+      networking.ENABLE_SSL: false
+      networking.ENABLE_METRICS: true
+      func.SECURE_SERVING: false
+      networking.TLS_CIPHER_SUITES:
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --secure-serving=false
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+
+  - it: keeps inactive OVN server versions in a tenant-only SSL install
+    set:
+      installMode: dataPlaneOnly
+      externalOvnCentral.nbEndpoint: 10.0.0.10
+      externalOvnCentral.sbEndpoint: 10.0.0.10
+      networking.ENABLE_SSL: true
+      networking.TLS_MIN_VERSION: TLS11
+      func.SECURE_SERVING: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=TLS11
+
+  - it: validates SSL client groups in a tenant-only install
+    set:
+      installMode: dataPlaneOnly
+      externalOvnCentral.nbEndpoint: 10.0.0.10
+      externalOvnCentral.sbEndpoint: 10.0.0.10
+      networking.ENABLE_SSL: true
+      networking.TLS_CURVE_PREFERENCES:
+        - invalid-group
+      func.SECURE_SERVING: false
+    asserts:
+      - failedTemplate:
+          errorPattern: unsupported TLS key exchange group
 
   - it: uses one dataPlaneOnly controller replica for one node
     set:

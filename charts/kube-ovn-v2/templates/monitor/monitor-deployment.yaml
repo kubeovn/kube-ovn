@@ -97,6 +97,9 @@ spec:
               add:
                 - NET_BIND_SERVICE
           env:
+            {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing (or .Values.networking.metricsTLSSecretName .Values.monitor.serviceMonitor.enabled) }}
+            {{- include "kubeovn.metricsTLSEnv" . | nindent 12 }}
+            {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
             - name: TLS_CURVE_PREFERENCES
@@ -131,6 +134,9 @@ spec:
             {{- toYaml . | trim | nindent 12 }}
           {{- end }}
           volumeMounts:
+            {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing (or .Values.networking.metricsTLSSecretName .Values.monitor.serviceMonitor.enabled) }}
+            {{- include "kubeovn.metricsTLSMount" . | nindent 12 }}
+            {{- end }}
             - mountPath: /var/run/ovn
               name: host-run-ovn
             - mountPath: /etc/ovn
@@ -153,7 +159,7 @@ spec:
             httpGet:
               port: 10661
               path: /livez
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
             timeoutSeconds: 5
           readinessProbe:
             failureThreshold: 3
@@ -163,11 +169,14 @@ spec:
             httpGet:
               port: 10661
               path: /livez
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
             timeoutSeconds: 5
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
+        {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing (or .Values.networking.metricsTLSSecretName .Values.monitor.serviceMonitor.enabled) }}
+        {{- include "kubeovn.metricsTLSVolume" . | nindent 8 }}
+        {{- end }}
         - name: host-run-ovn
           hostPath:
             path: /run/ovn

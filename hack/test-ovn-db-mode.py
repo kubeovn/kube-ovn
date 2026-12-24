@@ -66,6 +66,58 @@ esac
 
 
 class DatabaseModeTest(unittest.TestCase):
+    def test_installer_validates_tls_before_contacting_cluster(self):
+        installer = ROOT / "dist/images/install.sh"
+        cases = (
+            ({"TLS_CIPHER_SUITES": "TLS_AES_128_GCM_SHA256"}, "cannot configure TLS 1.3 cipher suite"),
+            ({"ENABLE_METRICS": "false", "TLS_CIPHER_SUITES": "TLS_AES_128_GCM_SHA256"}, "kubectl reached"),
+            ({"TLS_MIN_VERSION": "TLS12", "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}, "kubectl reached"),
+            ({"TLS_MIN_VERSION": "TLS11"}, "OVN database TLS requires"),
+            ({"TLS_CURVE_PREFERENCES": "X25519,"}, "contains an empty value"),
+            ({"ENABLE_METRICS": "false", "TLS_MIN_VERSION": "TLS12", "TLS_MAX_VERSION": "TLS12",
+              "TLS_CIPHER_SUITES": " TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 "}, "kubectl reached"),
+            ({"ENABLE_SSL": "false", "TLS_MIN_VERSION": "auto", "TLS_MAX_VERSION": "default"}, "kubectl reached"),
+            ({"ENABLE_SSL": "false", "SECURE_SERVING": "false",
+              "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}, "kubectl reached"),
+        )
+        for settings, expected in cases:
+            with self.subTest(settings=settings):
+                result = subprocess.run(
+                    ["bash", "-c",
+                     'kubectl() { echo "kubectl reached: [$TLS_CIPHER_SUITES]" >&2; return 70; }; '
+                     'export -f kubectl; bash "$1"',
+                     "_", str(installer)],
+                    env={**os.environ, "ENABLE_IC": "", "ENABLE_SSL": "true",
+                         "ENABLE_METRICS": "true", "SECURE_SERVING": "true",
+                         "TLS_MIN_VERSION": "TLS13", "TLS_MAX_VERSION": "TLS13",
+                         "TLS_CURVE_PREFERENCES": " X25519 ", "TLS_CIPHER_SUITES": "", **settings},
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                if expected != "kubectl reached":
+                    self.assertNotIn("kubectl reached", result.stderr)
+                elif "TLS_CIPHER_SUITES" in settings:
+                    self.assertIn(f'[{settings["TLS_CIPHER_SUITES"].strip()}]', result.stderr)
+
+    def test_tls_versions_default_to_the_ovs_supported_range(self):
+        script = ROOT / "dist/images/ovn-db-ssl-options.sh"
+        for minimum, maximum, expected in (("", "TLS12", "TLSv1.2"),
+                                           ("TLS12", "", "TLSv1.2,TLSv1.3"),
+                                           ("TLS11", "TLS13", None)):
+            with self.subTest(minimum=minimum, maximum=maximum):
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; ovn_db_ssl_protocols', "_", str(script)],
+                    env={**os.environ, "TLS_MIN_VERSION": minimum, "TLS_MAX_VERSION": maximum},
+                    text=True, capture_output=True, check=False,
+                )
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("unsupported TLS version", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_split_standalone_probes_require_healthy_storage(self):
         for ic, prefix in ((False, "ovn"), (True, "ovn_ic_")):
             for component, suffix in (("nb", "Northbound"), ("sb", "Southbound")):

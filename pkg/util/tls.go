@@ -89,3 +89,90 @@ func NormalizeCurvePreferences(value string) (string, error) {
 	}
 	return strings.Join(names, ":"), nil
 }
+
+func TLSVersionValue(version string) (uint16, error) {
+	switch strings.TrimSpace(version) {
+	case "", "auto", "default":
+		return 0, nil
+	case "1.0", "TLS 1.0", "TLS10":
+		return tls.VersionTLS10, nil
+	case "1.1", "TLS 1.1", "TLS11":
+		return tls.VersionTLS11, nil
+	case "1.2", "TLS 1.2", "TLS12":
+		return tls.VersionTLS12, nil
+	case "1.3", "TLS 1.3", "TLS13":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("unsupported TLS version: %s", version)
+	}
+}
+
+func SecureTLSCipherSuite(name string) (*tls.CipherSuite, error) {
+	for _, suite := range tls.CipherSuites() {
+		if suite.Name == name {
+			return suite, nil
+		}
+	}
+	for _, suite := range tls.InsecureCipherSuites() {
+		if suite.Name == name {
+			return nil, fmt.Errorf("insecure cipher suite: %s", name)
+		}
+	}
+	return nil, fmt.Errorf("unsupported TLS cipher suite: %s", name)
+}
+
+// ValidateTLSPolicy checks the common policy that is rendered to both Go and
+// OpenSSL implementations before any listener or client is replaced.
+func ValidateTLSPolicy(minVersion, maxVersion string, cipherSuites, curvePreferences []string) error {
+	minimum, err := TLSVersionValue(minVersion)
+	if err != nil {
+		return fmt.Errorf("invalid TLS minimum version: %w", err)
+	}
+	maximum, err := TLSVersionValue(maxVersion)
+	if err != nil {
+		return fmt.Errorf("invalid TLS maximum version: %w", err)
+	}
+	if maximum != 0 && minimum > maximum {
+		return fmt.Errorf("TLS minimum version %s is greater than maximum version %s", minVersion, maxVersion)
+	}
+
+	if minimum == 0 {
+		minimum = tls.VersionTLS12
+	}
+	if maximum == 0 {
+		maximum = tls.VersionTLS13
+	}
+	if minimum > maximum {
+		return fmt.Errorf("TLS default minimum version is greater than maximum version %s", maxVersion)
+	}
+
+	hasCompatibleSuite := len(cipherSuites) == 0
+	for _, name := range cipherSuites {
+		suite, err := SecureTLSCipherSuite(name)
+		if err != nil {
+			return err
+		}
+		for _, version := range suite.SupportedVersions {
+			if version >= minimum && version <= maximum {
+				hasCompatibleSuite = true
+			}
+		}
+	}
+	if !hasCompatibleSuite {
+		return errors.New("no configured TLS cipher suite supports the enabled versions")
+	}
+	curves, err := CurvePreferencesFromNames(curvePreferences)
+	if err != nil {
+		return err
+	}
+	if len(curves) != 0 && maximum < tls.VersionTLS13 {
+		for _, curve := range curves {
+			switch curve {
+			case tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519:
+				return nil
+			}
+		}
+		return errors.New("the configured TLS key exchange groups require TLS 1.3")
+	}
+	return nil
+}

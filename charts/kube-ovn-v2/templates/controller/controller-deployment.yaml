@@ -1,3 +1,4 @@
+{{- include "kubeovn.validateTLSPolicy" . }}
 {{- $controllerImage := include "kubeovn.imageSpec" (dict "root" . "image" .Values.controller.image) | fromYaml -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -203,12 +204,19 @@ spec:
                 - NET_BIND_SERVICE
                 - NET_RAW
           env:
+            {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing (or .Values.networking.metricsTLSSecretName .Values.controller.serviceMonitor.enabled) }}
+            {{- include "kubeovn.metricsTLSEnv" . | nindent 12 }}
+            {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
             - name: TLS_CURVE_PREFERENCES
               value: "{{ join "," .Values.networking.tlsCurvePreferences }}"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL
               value: "{{ .Values.networking.kubeOvnTlsRotationInterval }}"
+            - name: KUBE_OVN_TLS_CLUSTER_DOMAIN
+              value: {{ .Values.clusterDomain | quote }}
+            - name: KUBE_OVN_TLS_CENTRAL_NAMESPACE
+              value: {{ include "kubeovn.centralNamespace" . | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -248,6 +256,9 @@ spec:
               {{- toYaml . | nindent 12 }}
             {{- end }}
           volumeMounts:
+            {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing (or .Values.networking.metricsTLSSecretName .Values.controller.serviceMonitor.enabled) }}
+            {{- include "kubeovn.metricsTLSMount" . | nindent 12 }}
+            {{- end }}
             - mountPath: /etc/localtime
               name: localtime
               readOnly: true
@@ -262,14 +273,14 @@ spec:
             httpGet:
               port: 10660
               path: /readyz
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
             periodSeconds: 3
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
               port: 10660
               path: /readyz
-              scheme: '{{ ternary "HTTPS" "HTTP" .Values.features.enableSecureServing }}'
+              scheme: '{{ ternary "HTTPS" "HTTP" (and .Values.networking.enableMetrics .Values.features.enableSecureServing) }}'
             initialDelaySeconds: 300
             periodSeconds: 7
             failureThreshold: 5
@@ -281,6 +292,9 @@ spec:
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
+        {{- if and .Values.networking.enableMetrics .Values.features.enableSecureServing (or .Values.networking.metricsTLSSecretName .Values.controller.serviceMonitor.enabled) }}
+        {{- include "kubeovn.metricsTLSVolume" . | nindent 8 }}
+        {{- end }}
         - name: localtime
           hostPath:
             path: /etc/localtime

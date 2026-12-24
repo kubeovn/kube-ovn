@@ -443,6 +443,11 @@ func ParseFlags() (*Configuration, error) {
 	if err := config.LeaderElection.validate(); err != nil {
 		return nil, err
 	}
+	if config.EnableMetrics && config.SecureServing {
+		if err := util.ValidateTLSPolicy(config.TLSMinVersion, config.TLSMaxVersion, config.TLSCipherSuites, config.TLSCurvePreferences); err != nil {
+			return nil, fmt.Errorf("invalid controller TLS policy: %w", err)
+		}
+	}
 	if config.OvsDbInactivityTimeout > 0 && config.OvsDbConnectTimeout >= config.OvsDbInactivityTimeout {
 		return nil, errors.New("OVS DB inactivity timeout value should be greater than reconnect timeout value")
 	}

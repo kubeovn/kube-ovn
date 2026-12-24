@@ -144,6 +144,14 @@ helm template kube-ovn ./charts/kube-ovn-v2 -f your-values.yaml > v2-manifests.y
 
 ### Migration order
 
+When migrating with secure ServiceMonitors enabled, create a serving TLS
+Secret in the Kube-OVN namespace before recreating workloads. Set
+`networking.metricsTLSSecretName` in `your-values.yaml` to its name. Include
+the RSA serving chain (`tls.crt`) and key (`tls.key`), and configure the
+ServiceMonitors with the CA and Service DNS names covered by the certificate.
+Use the same Secret and values for the final Helm upgrade and for template-based
+GitOps so that workload recreation does not replace the serving CA.
+
 Migrate components in the order below — least critical first, data-plane last — and **wait for each
 component to become healthy before proceeding** to the next.
 
@@ -602,6 +610,15 @@ false
 			<td>Agent serviceMonitor configuration.</td>
 		</tr>
 		<tr>
+			<td>agent.serviceMonitor.authorization</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Prometheus authorization settings. Set credentials to use a Secret containing a bearer token.</td>
+		</tr>
+		<tr>
 			<td>agent.serviceMonitor.enabled</td>
 			<td>bool</td>
 			<td><pre lang="json">
@@ -609,6 +626,15 @@ false
 </pre>
 </td>
 			<td>Enable the deployment of the ServiceMonitor for the agent.</td>
+		</tr>
+		<tr>
+			<td>agent.serviceMonitor.tlsConfig</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Monitoring-owned TLS client configuration used for the generated ServiceMonitor.</td>
 		</tr>
 	</tbody>
 </table>
@@ -1556,6 +1582,15 @@ false
 			<td>Controller serviceMonitor configuration.</td>
 		</tr>
 		<tr>
+			<td>controller.serviceMonitor.authorization</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Prometheus authorization settings. Set credentials to use a Secret containing a bearer token.</td>
+		</tr>
+		<tr>
 			<td>controller.serviceMonitor.enabled</td>
 			<td>bool</td>
 			<td><pre lang="json">
@@ -1563,6 +1598,15 @@ false
 </pre>
 </td>
 			<td>Enable the deployment of the ServiceMonitor for the Kube-OVN controller.</td>
+		</tr>
+		<tr>
+			<td>controller.serviceMonitor.tlsConfig</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Monitoring-owned TLS client configuration used for the generated ServiceMonitor.</td>
 		</tr>
 		<tr>
 			<td>controller.tolerations</td>
@@ -2253,6 +2297,15 @@ false
 			<td>kube-ovn-monitor serviceMonitor configuration.</td>
 		</tr>
 		<tr>
+			<td>monitor.serviceMonitor.authorization</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Prometheus authorization settings. Set credentials to use a Secret containing a bearer token.</td>
+		</tr>
+		<tr>
 			<td>monitor.serviceMonitor.enabled</td>
 			<td>bool</td>
 			<td><pre lang="json">
@@ -2260,6 +2313,15 @@ false
 </pre>
 </td>
 			<td>Enable the deployment of the ServiceMonitor for the kube-ovn-monitor.</td>
+		</tr>
+		<tr>
+			<td>monitor.serviceMonitor.tlsConfig</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Monitoring-owned TLS client configuration used for the generated ServiceMonitor.</td>
 		</tr>
 		<tr>
 			<td>monitor.tolerations</td>
@@ -2601,6 +2663,15 @@ false
 			<td>Upper bound applied to the auto-detected pod MTU (0 disables the cap). Useful when the underlay uses jumbo frames but pod traffic egresses to a 1500-byte path (e.g. the internet), where the uncapped value would cause fragmentation or PMTUD-dependent blackholes. Ignored when .networking.pods.mtu is set. This applies to custom and default subnets.</td>
 		</tr>
 		<tr>
+			<td>networking.metricsTLSSecretName</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Existing Secret with the RSA serving certificate and private key for secure metrics. Empty selects chart management; kube-ovn-metrics-tls is reserved.</td>
+		</tr>
+		<tr>
 			<td>networking.networkType</td>
 			<td>string</td>
 			<td><pre lang="json">
@@ -2807,7 +2878,7 @@ false
 "TLS13"
 </pre>
 </td>
-			<td>Maximum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13.</td>
+			<td>Maximum TLS version for OVN NB/SB database servers and kube-ovn secure-serving endpoints. OVN supports TLS12 and TLS13.</td>
 		</tr>
 		<tr>
 			<td>networking.tlsMinVersion</td>
@@ -2816,7 +2887,7 @@ false
 "TLS13"
 </pre>
 </td>
-			<td>Minimum TLS version for OVN NB/SB database server and kube-ovn secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13.</td>
+			<td>Minimum TLS version for OVN NB/SB database servers and kube-ovn secure-serving endpoints. OVN supports TLS12 and TLS13.</td>
 		</tr>
 		<tr>
 			<td>networking.tunnelType</td>

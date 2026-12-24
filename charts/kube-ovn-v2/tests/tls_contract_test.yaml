@@ -1,0 +1,257 @@
+suite: TLS transport contract (v2)
+templates:
+  - controller/controller-servicemonitor.yaml
+  - monitor/monitor-servicemonitor.yaml
+  - agent/agent-servicemonitor.yaml
+  - controller/controller-deployment.yaml
+  - monitor/monitor-deployment.yaml
+  - agent/agent-daemonset.yaml
+  - metrics-tls-secret.yaml
+tests:
+  - it: renders monitoring-owned TLS settings for secure metrics endpoints
+    set:
+      features.enableSecureServing: true
+      controller.serviceMonitor.enabled: true
+      controller.serviceMonitor.authorization:
+        type: Bearer
+        credentials:
+          name: prometheus-kube-ovn-token
+          key: token
+      controller.serviceMonitor.tlsConfig:
+        ca:
+          secret:
+            name: prometheus-kube-ovn-ca
+            key: cacert
+        serverName: kube-ovn-controller.kube-system.svc
+      monitor.serviceMonitor.enabled: true
+      monitor.serviceMonitor.tlsConfig:
+        ca:
+          secret:
+            name: prometheus-kube-ovn-ca
+            key: cacert
+        serverName: kube-ovn-monitor.kube-system.svc
+      agent.serviceMonitor.enabled: true
+      agent.serviceMonitor.tlsConfig:
+        ca:
+          secret:
+            name: kube-ovn-metrics-tls
+            key: ca.crt
+        serverName: kube-ovn-cni.kube-system.svc
+    asserts:
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: https
+        template: controller/controller-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].tlsConfig.serverName
+          value: kube-ovn-controller.kube-system.svc
+        template: controller/controller-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].authorization.credentials.name
+          value: prometheus-kube-ovn-token
+        template: controller/controller-servicemonitor.yaml
+      - notExists:
+          path: spec.endpoints[0].bearerTokenFile
+        template: controller/controller-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: https
+        template: monitor/monitor-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].tlsConfig
+          value:
+            ca:
+              secret:
+                name: prometheus-kube-ovn-ca
+                key: cacert
+            serverName: kube-ovn-monitor.kube-system.svc
+        template: monitor/monitor-servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].scheme
+          value: https
+        template: agent/agent-servicemonitor.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: metrics-serving-tls
+            secret:
+              secretName: kube-ovn-metrics-tls
+              items:
+                - key: tls.crt
+                  path: tls.crt
+                - key: tls.key
+                  path: tls.key
+        template: controller/controller-deployment.yaml
+      - isNotEmpty:
+          path: data["ca.crt"]
+        template: metrics-tls-secret.yaml
+      - equal:
+          path: spec.endpoints[0].tlsConfig.serverName
+          value: kube-ovn-cni.kube-system.svc
+        template: agent/agent-servicemonitor.yaml
+
+  - it: requires monitoring-owned trust for a secure controller ServiceMonitor
+    set:
+      features.enableSecureServing: true
+      controller.serviceMonitor.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: controller.serviceMonitor.tlsConfig with certificate verification is required
+        template: controller/controller-servicemonitor.yaml
+
+  - it: skips TLS configuration when metrics are disabled
+    set:
+      networking.enableMetrics: false
+      features.enableSecureServing: true
+      controller.serviceMonitor.enabled: true
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].scheme
+        template: controller/controller-servicemonitor.yaml
+      - hasDocuments:
+          count: 0
+        template: metrics-tls-secret.yaml
+
+  - it: rejects Secret credentials for an HTTP scrape
+    template: agent/agent-servicemonitor.yaml
+    set:
+      agent.serviceMonitor.enabled: true
+      agent.serviceMonitor.authorization:
+        type: Bearer
+        credentials:
+          name: prometheus-kube-ovn-token
+          key: token
+    asserts:
+      - failedTemplate:
+          errorPattern: agent.serviceMonitor.authorization requires secure metrics serving
+
+  - it: mounts a precreated serving secret without generating a replacement
+    set:
+      features.enableSecureServing: true
+      networking.metricsTLSSecretName: external-serving-tls
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
+          value: external-serving-tls
+        template: controller/controller-deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
+          value: external-serving-tls
+        template: monitor/monitor-deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "metrics-serving-tls")].secret.secretName
+          value: external-serving-tls
+        template: agent/agent-daemonset.yaml
+      - hasDocuments:
+          count: 0
+        template: metrics-tls-secret.yaml
+
+  - it: accepts Go TLS defaults for a metrics-only listener
+    template: controller/controller-deployment.yaml
+    set:
+      features.enableSecureServing: true
+      networking.tlsMinVersion: auto
+      networking.tlsMaxVersion: default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=auto
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-max-version=default
+
+  - it: accepts numeric YAML TLS versions
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: 1.2
+      networking.tlsMaxVersion: 1.3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-min-version=1.2
+
+  - it: rejects an external name that would remove the current chart-owned Secret
+    template: metrics-tls-secret.yaml
+    set:
+      networking.metricsTLSSecretName: kube-ovn-metrics-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: networking.metricsTLSSecretName must differ from the chart-owned kube-ovn-metrics-tls Secret
+
+  - it: keeps inactive TLS settings when OVN and metrics use plain transport
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: false
+      networking.enableMetrics: true
+      features.enableSecureServing: false
+      networking.tlsCipherSuites:
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --secure-serving=false
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+
+  - it: rejects a TLS 1.3 group for a TLS 1.2 listener
+    template: controller/controller-deployment.yaml
+    set:
+      features.enableSecureServing: true
+      networking.tlsMinVersion: TLS12
+      networking.tlsMaxVersion: TLS12
+      networking.tlsCurvePreferences:
+        - X25519MLKEM768
+    asserts:
+      - failedTemplate:
+          errorPattern: the configured TLS key exchange groups require TLS 1.3
+
+  - it: accepts a supported group with surrounding whitespace
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS12
+      networking.tlsMaxVersion: TLS12
+      networking.tlsCurvePreferences:
+        - " X25519 "
+    asserts:
+      - isKind:
+          of: Deployment
+
+  - it: rejects a TLS 1.3 cipher for a TLS 1.2 listener
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS12
+      networking.tlsMaxVersion: TLS12
+      networking.tlsCurvePreferences:
+        - X25519
+      networking.tlsCipherSuites:
+        - TLS_AES_128_GCM_SHA256
+    asserts:
+      - failedTemplate:
+          errorPattern: no configured TLS cipher suite supports the enabled versions
+
+  - it: rejects TLS versions OVN cannot apply
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS11
+    asserts:
+      - failedTemplate:
+          errorPattern: OVN database TLS requires a minimum version of TLS 1.2 or newer
+
+  - it: rejects an ECDSA-only TLS 1.2 policy for the chart-issued OVN RSA certificate
+    template: controller/controller-deployment.yaml
+    set:
+      networking.enableSsl: true
+      networking.tlsMinVersion: TLS12
+      networking.tlsMaxVersion: TLS12
+      networking.tlsCurvePreferences:
+        - X25519
+      networking.tlsCipherSuites:
+        - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    asserts:
+      - failedTemplate:
+          errorPattern: TLS requires a cipher suite compatible with the RSA serving certificate
