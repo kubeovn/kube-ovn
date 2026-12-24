@@ -1548,8 +1548,8 @@ func (c *OVNNbClient) loadBalancerUpdateIPPortMappingOps(lbName, vipEndpoint str
 
 // LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck reconciles a service VIP,
 // its attachments, backend mapping, and optional health check in one NB
-// transaction.
-func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error {
+// transaction. Empty healthCheckOptions select the default health check options.
+func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals, healthCheckOptions map[string]string) error {
 	var plan loadBalancerMigrationPlan
 	if err := c.planLoadBalancerVIPMigration(&plan, lbName, vip, backends, oldVIP, oldLBNames, attachments); err != nil {
 		return err
@@ -1567,22 +1567,11 @@ func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName
 		}
 		ops = append(ops, healthCheckOps...)
 	} else {
-		lbhc, err := c.newLoadBalancerHealthCheck(lbName, vip, externals)
+		healthCheckOps, err := c.loadBalancerHealthCheckOps(lbName, vip, externals, healthCheckOptions)
 		if err != nil {
 			return err
 		}
-		if lbhc != nil {
-			createOps, err := c.Create(lbhc)
-			if err != nil {
-				return fmt.Errorf("generate operations for creating health check for vip %s: %w", vip, err)
-			}
-			healthCheckOps, err := c.LoadBalancerUpdateHealthCheckOp(lbName, []string{lbhc.UUID}, ovsdb.MutateOperationInsert)
-			if err != nil {
-				return fmt.Errorf("generate operations for adding health check for vip %s: %w", vip, err)
-			}
-			ops = append(ops, createOps...)
-			ops = append(ops, healthCheckOps...)
-		}
+		ops = append(ops, healthCheckOps...)
 	}
 	if len(ops) == 0 {
 		return nil
@@ -1593,8 +1582,9 @@ func (c *OVNNbClient) LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName
 	return nil
 }
 
-// LoadBalancerAddHealthCheck adds health check
-func (c *OVNNbClient) LoadBalancerAddHealthCheck(lbName, vipEndpoint string, ignoreHealthCheck bool, ipPortMapping, externals map[string]string) error {
+// LoadBalancerAddHealthCheck adds health check, or updates the options of the existing one.
+// Empty healthCheckOptions select the default health check options.
+func (c *OVNNbClient) LoadBalancerAddHealthCheck(lbName, vipEndpoint string, ignoreHealthCheck bool, ipPortMapping, externals, healthCheckOptions map[string]string) error {
 	klog.Infof("lb %s health check use ip port mapping %v", lbName, ipPortMapping)
 	if ignoreHealthCheck {
 		ops, err := c.loadBalancerDisableHealthCheckOps(lbName, vipEndpoint, ipPortMapping)
@@ -1617,7 +1607,7 @@ func (c *OVNNbClient) LoadBalancerAddHealthCheck(lbName, vipEndpoint string, ign
 		return err
 	}
 	klog.Infof("add health check for lb %s with vip %s and health check vip maps %v", lbName, vipEndpoint, ipPortMapping)
-	if err := c.AddLoadBalancerHealthCheck(lbName, vipEndpoint, externals); err != nil {
+	if err := c.AddLoadBalancerHealthCheck(lbName, vipEndpoint, externals, healthCheckOptions); err != nil {
 		klog.Errorf("failed to create lb health check: %v", err)
 		return err
 	}

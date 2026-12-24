@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -259,8 +260,11 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		subnetClient.DeleteSync(externalSubnetName)
 	})
 
-	framework.ConformanceIt("should create Service and Endpoints for selector mode, update on scale, and clean up on delete", func() {
-		// --- Setup underlay networking ---
+	// setupRouterLBRuleUnderlay creates the provider network, vlan and external underlay
+	// subnet, and enables the centralized external gateway.
+	setupRouterLBRuleUnderlay := func() {
+		ginkgo.GinkgoHelper()
+
 		ginkgo.By("Creating provider network " + providerNetworkName)
 		pn := makeProviderNetwork(providerNetworkName, false, linkMap)
 		_ = providerNetworkClient.CreateSync(pn)
@@ -346,8 +350,13 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 			}
 			return true, nil
 		}, "external gateway nodes are ready")
+	}
 
-		// --- Setup VPC ---
+	// setupRouterLBRuleVPC creates the VPC with its overlay subnet and a NAT EIP, and returns
+	// the EIP addresses and their VIP annotation value.
+	setupRouterLBRuleVPC := func() (eipIPs []string, eipVip string) {
+		ginkgo.GinkgoHelper()
+
 		ginkgo.By("Creating VPC " + vpcName + " with enableExternal=true")
 		vpc := framework.MakeVpc(vpcName, "", true, false, []string{namespaceName})
 		_ = vpcClient.CreateSync(vpc)
@@ -361,7 +370,7 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		ginkgo.By("Creating NAT OvnEip " + eipName)
 		eip := framework.MakeOvnEip(eipName, externalSubnetName, "", "", "", util.OvnEipTypeNAT)
 		eip = ovnEipClient.CreateSync(eip)
-		eipIPs := make([]string, 0, 2)
+		eipIPs = make([]string, 0, 2)
 		if eip.Status.V4Ip != "" {
 			eipIPs = append(eipIPs, eip.Status.V4Ip)
 		}
@@ -377,7 +386,7 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		if eip.Status.V6Ip != "" {
 			eipVipParts = append(eipVipParts, eip.Status.V6Ip)
 		}
-		eipVip := strings.Join(eipVipParts, ",")
+		eipVip = strings.Join(eipVipParts, ",")
 
 		// --- Wait for LRP EIP auto-created by VPC controller ---
 		ginkgo.By("Waiting for LRP EIP " + lrpEipName + " to become ready")
@@ -388,8 +397,13 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 			}
 			return lrpEip.Status.Ready, nil
 		}, "LRP EIP "+lrpEipName+" is ready")
+		return eipIPs, eipVip
+	}
 
-		// --- Deploy backend pods ---
+	// setupRouterLBRulePods creates the two backend pods and the client pod.
+	setupRouterLBRulePods := func() *appsv1.StatefulSet {
+		ginkgo.GinkgoHelper()
+
 		ginkgo.By("Creating StatefulSet " + stsName + " in subnet " + overlaySubnetName)
 		labels := map[string]string{"app": backendLabel}
 		annotations := map[string]string{util.LogicalSwitchAnnotation: overlaySubnetName}
@@ -398,12 +412,27 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		sts.Spec.Template.Spec.Containers[0].Command = []string{"/agnhost", "netexec", "--http-port", "80"}
 		sts = stsClient.CreateSync(sts)
 
-		// --- Client pod for connectivity checks ---
 		ginkgo.By("Creating client pod " + clientPodName)
 		clientPod := framework.MakePod(namespaceName, clientPodName, nil,
 			map[string]string{util.LogicalSwitchAnnotation: overlaySubnetName},
 			framework.AgnhostImage, nil, nil)
 		podClient.CreateSync(clientPod)
+		return sts
+	}
+
+	// setupRouterLBRuleBackends prepares the underlay external network, the VPC with its
+	// overlay subnet, a NAT EIP, two backend pods and a client pod.
+	setupRouterLBRuleBackends := func() (sts *appsv1.StatefulSet, eipIPs []string, eipVip string) {
+		ginkgo.GinkgoHelper()
+
+		setupRouterLBRuleUnderlay()
+		eipIPs, eipVip = setupRouterLBRuleVPC()
+		sts = setupRouterLBRulePods()
+		return sts, eipIPs, eipVip
+	}
+
+	framework.ConformanceIt("should create Service and Endpoints for selector mode, update on scale, and clean up on delete", func() {
+		sts, eipIPs, eipVip := setupRouterLBRuleBackends()
 
 		pods := stsClient.GetPods(sts)
 		framework.ExpectHaveLen(pods.Items, 2)
@@ -595,5 +624,56 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		// Direct-endpoint RLR deleted in AfterEach.
 
 		_ = nodeNames // used in BeforeEach linkMap construction
+	})
+
+	framework.ConformanceIt("should apply, update in place and reset the OVN health check options", func() {
+		f.SkipVersionPriorTo(1, 18, "Configurable RouterLBRule health check options were introduced in v1.18")
+		_, eipIPs, _ := setupRouterLBRuleBackends()
+
+		ginkgo.By("Creating RouterLBRule " + selRlrName + " with health check options")
+		configured := kubeovnv1.LBRuleHealthCheck{Interval: 7, Timeout: 30, SuccessCount: 2, FailureCount: 4}
+		selPorts := []kubeovnv1.RouterLBRulePort{{Name: "http", Port: rlrFrontPort, TargetPort: backendPort, Protocol: "TCP"}}
+		rule := framework.MakeRouterLBRule(selRlrName, vpcName, eipName, namespaceName,
+			"", []string{"app:" + backendLabel}, nil, selPorts)
+		rule.Annotations = map[string]string{util.ServiceHealthCheck: "true"}
+		rule.Spec.HealthCheck = configured.DeepCopy()
+		_ = rlrClient.CreateSync(rule, framework.RouterLBRuleIsReady, "Status.Service is set")
+
+		vipEndpoints := make([]string, 0, len(eipIPs))
+		for _, ip := range eipIPs {
+			vipEndpoints = append(vipEndpoints, util.JoinHostPort(ip, rlrFrontPort))
+		}
+		created := make(map[string]string, len(vipEndpoints))
+		for _, vipEndpoint := range vipEndpoints {
+			ginkgo.By("Waiting for the OVN health check of " + vipEndpoint + " to use the configured options")
+			created[vipEndpoint] = framework.WaitForLoadBalancerHealthCheckOptions(vipEndpoint, framework.LBRuleHealthCheckOptions(configured)).UUID
+		}
+
+		ginkgo.By("Updating the interval of RouterLBRule " + selRlrName)
+		curRule := rlrClient.Get(selRlrName)
+		updRule := curRule.DeepCopy()
+		updRule.Spec.HealthCheck.Interval = 9
+		_ = rlrClient.Patch(curRule, updRule)
+		configured.Interval = 9
+		for _, vipEndpoint := range vipEndpoints {
+			updated := framework.WaitForLoadBalancerHealthCheckOptions(vipEndpoint, framework.LBRuleHealthCheckOptions(configured))
+			framework.ExpectEqual(updated.UUID, created[vipEndpoint], "health check must be updated in place")
+		}
+
+		ginkgo.By("Removing the health check options of RouterLBRule " + selRlrName)
+		curRule = rlrClient.Get(selRlrName)
+		updRule = curRule.DeepCopy()
+		updRule.Spec.HealthCheck = nil
+		_ = rlrClient.Patch(curRule, updRule)
+		for _, vipEndpoint := range vipEndpoints {
+			restored := framework.WaitForLoadBalancerHealthCheckOptions(vipEndpoint, framework.LBRuleHealthCheckOptions(framework.DefaultLBRuleHealthCheck()))
+			framework.ExpectEqual(restored.UUID, created[vipEndpoint], "health check must be reset in place")
+		}
+
+		svc, err := serviceClient.ServiceInterface.Get(context.TODO(), "rlr-"+selRlrName, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		for _, key := range util.ServiceHealthCheckOptionAnnotations {
+			framework.ExpectNotHaveKey(svc.Annotations, key)
+		}
 	})
 })

@@ -401,6 +401,36 @@ func TestReconcileResourceLoadBalancersCleansHealthChecks(t *testing.T) {
 	require.Empty(t, healthChecks)
 }
 
+func TestReconcileResourceLoadBalancersHealthCheckOptions(t *testing.T) {
+	nbClient := newResourceLoadBalancerTestClient(t)
+	reconciliation := resourceLoadBalancerFixture(t, nbClient)
+	const vip = "10.96.0.10:80"
+	configured := map[string]string{"interval": "7", "timeout": "30", "success_count": "2", "failure_count": "4"}
+	reconciliation.LoadBalancers[0].HealthCheckOptions = map[string]map[string]string{vip: maps.Clone(configured)}
+	require.NoError(t, nbClient.ReconcileLoadBalancers(reconciliation))
+	healthChecks, err := nbClient.ListLoadBalancerHealthChecks(nil)
+	require.NoError(t, err)
+	require.Len(t, healthChecks, 1)
+	require.Equal(t, configured, healthChecks[0].Options, "a new health check must use the configured options")
+	uuid := healthChecks[0].UUID
+
+	reconciliation.LoadBalancers[0].HealthCheckOptions[vip]["interval"] = "9"
+	require.NoError(t, nbClient.ReconcileLoadBalancers(reconciliation))
+	healthChecks, err = nbClient.ListLoadBalancerHealthChecks(nil)
+	require.NoError(t, err)
+	require.Len(t, healthChecks, 1)
+	require.Equal(t, uuid, healthChecks[0].UUID, "options must be updated in place")
+	require.Equal(t, "9", healthChecks[0].Options["interval"])
+
+	reconciliation.LoadBalancers[0].HealthCheckOptions = nil
+	require.NoError(t, nbClient.ReconcileLoadBalancers(reconciliation))
+	healthChecks, err = nbClient.ListLoadBalancerHealthChecks(nil)
+	require.NoError(t, err)
+	require.Len(t, healthChecks, 1)
+	require.Equal(t, uuid, healthChecks[0].UUID, "defaults must be restored in place")
+	require.Equal(t, DefaultLoadBalancerHealthCheckOptions(), healthChecks[0].Options)
+}
+
 func TestReconcileResourceLoadBalancersDeletesSharedHealthCheckOnce(t *testing.T) {
 	nbClient := newResourceLoadBalancerTestClient(t)
 	reconciliation := resourceLoadBalancerFixture(t, nbClient)
