@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	godbus "github.com/godbus/dbus/v5"
+	"github.com/kubeovn/gonetworkmanager/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
@@ -52,6 +54,63 @@ func TestNetworkManagerSyncerRetriesConnection(t *testing.T) {
 	for i := int32(1); i <= 2; i++ {
 		require.ErrorIs(t, syncer.SetManaged("eth0", false), errNetworkManagerUnavailable)
 		require.Eventually(t, func() bool { return connections.Load() == i }, 5*time.Second, 10*time.Millisecond)
+	}
+}
+
+// signalOnlyManager is a NetworkManager client that only has signals.
+type signalOnlyManager struct {
+	gonetworkmanager.NetworkManager
+	signals     chan *godbus.Signal
+	unsubscribe atomic.Int32
+}
+
+func (m *signalOnlyManager) Subscribe() <-chan *godbus.Signal { return m.signals }
+func (m *signalOnlyManager) Unsubscribe()                     { m.unsubscribe.Add(1) }
+
+// When the system bus drops, godbus closes the signal channels. The watch must
+// then stop instead of dereferencing the nil event, forget the dead connection,
+// and connect again on its own, without waiting for a SetManaged call, so that
+// IP configuration changes are watched again once the bus is back.
+func TestNetworkManagerWatchStopsWhenSignalChannelCloses(t *testing.T) {
+	connections := systemBus(t)
+	manager := &signalOnlyManager{signals: make(chan *godbus.Signal)}
+	syncer := newNetworkManagerSyncer(true)
+	syncer.reconnectMin = time.Millisecond
+	syncer.reconnectMax = 5 * time.Millisecond
+	t.Cleanup(func() { close(syncer.done) })
+	syncer.manager = manager
+	syncer.watch(manager)
+
+	close(manager.signals)
+	require.Eventually(t, func() bool { return manager.unsubscribe.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	// The fake bus drops every connection, so the syncer keeps retrying.
+	require.Eventually(t, func() bool { return connections.Load() >= 2 }, 5*time.Second, 10*time.Millisecond)
+	syncer.connectLock.Lock()
+	require.Nil(t, syncer.manager, "the dead connection must be forgotten")
+	syncer.connectLock.Unlock()
+}
+
+// Once a reconnect attempt works, the syncer keeps that connection and stops
+// retrying.
+func TestNetworkManagerReconnectStopsOnceConnected(t *testing.T) {
+	manager := &signalOnlyManager{signals: make(chan *godbus.Signal)}
+	syncer := newNetworkManagerSyncer(true)
+	syncer.reconnectMin = time.Millisecond
+	syncer.reconnectMax = time.Millisecond
+	t.Cleanup(func() { close(syncer.done) })
+	// A connection made elsewhere (for example by SetManaged) also counts.
+	syncer.manager = manager
+
+	finished := make(chan struct{})
+	go func() {
+		syncer.reconnect()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect kept retrying although a connection was up")
 	}
 }
 
