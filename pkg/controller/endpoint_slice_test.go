@@ -145,7 +145,7 @@ func TestEnqueueEndpointSliceServiceUsesLatestStateAfterSyncDelay(t *testing.T) 
 
 	c.enqueueEndpointSliceService("default/service")
 	c.enqueueEndpointSliceService("default/service")
-	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return fakeClock.Waiters() >= 2 }, time.Second, time.Millisecond)
 
 	fakeClock.Step(999 * time.Millisecond)
 	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
@@ -191,6 +191,7 @@ func TestEnqueueEndpointSliceServicePriorityIsNotSuppressedByRegularDelay(t *tes
 	c.enqueueEndpointSliceService("default/service", regularService)
 	c.enqueueEndpointSliceService("default/service", priorityService)
 
+	require.Eventually(t, func() bool { return priorityClock.Waiters() >= 2 }, time.Second, time.Millisecond)
 	priorityClock.Step(time.Second)
 	require.Eventually(t, func() bool { return priorityQueue.Len() == 1 }, time.Second, time.Millisecond)
 }
@@ -210,7 +211,7 @@ func TestEndpointSliceRetryHonorsMinimumSyncPeriod(t *testing.T) {
 	require.True(t, processNextWorkItem("endpoint slice", queue, func(string) error {
 		return errors.New("transient failure")
 	}, getWorkItemKey))
-	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return fakeClock.Waiters() >= 2 }, time.Second, time.Millisecond)
 
 	fakeClock.Step(999 * time.Millisecond)
 	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
