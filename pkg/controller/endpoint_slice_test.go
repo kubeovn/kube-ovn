@@ -186,7 +186,10 @@ func TestEnqueueEndpointSliceServicePriorityIsNotSuppressedByRegularDelay(t *tes
 		priorityEndpointSliceQueue:    priorityQueue,
 	}
 	regularService := &corev1.Service{}
-	priorityService := &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort}}
+	priorityService := &corev1.Service{Spec: corev1.ServiceSpec{
+		Type:  corev1.ServiceTypeNodePort,
+		Ports: []corev1.ServicePort{{NodePort: 30080}},
+	}}
 
 	c.enqueueEndpointSliceService("default/service", regularService)
 	c.enqueueEndpointSliceService("default/service", priorityService)
