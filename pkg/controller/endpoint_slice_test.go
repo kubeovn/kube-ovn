@@ -222,6 +222,10 @@ func TestEndpointSliceRetryHonorsMinimumSyncPeriod(t *testing.T) {
 	require.Eventually(t, func() bool { return queue.Len() == 1 }, time.Second, time.Millisecond)
 }
 
+func TestNewEndpointSliceRateLimiterWithoutMinimumDelay(t *testing.T) {
+	require.Nil(t, newEndpointSliceRateLimiter(0))
+}
+
 func TestNodePortNodeAddresses(t *testing.T) {
 	node := &corev1.Node{Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
 		{Type: corev1.NodeExternalIP, Address: "203.0.113.10"},
