@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -41,6 +42,17 @@ func findServiceKey(endpointSlice *discoveryv1.EndpointSlice) string {
 	return endpointSlice.Namespace + "/" + service
 }
 
+func (c *Controller) addEndpointSliceKey(queue workqueue.TypedRateLimitingInterface[string], key string) {
+	if queue == nil || key == "" {
+		return
+	}
+	if c.config == nil || c.config.EndpointSliceMinSyncPeriod <= 0 {
+		queue.Add(key)
+		return
+	}
+	queue.AddAfter(key, c.config.EndpointSliceMinSyncPeriod)
+}
+
 func (c *Controller) enqueueAddEndpointSlice(obj any) {
 	if !c.config.EnableLb {
 		return
@@ -49,7 +61,7 @@ func (c *Controller) enqueueAddEndpointSlice(obj any) {
 	key := findServiceKey(obj.(*discoveryv1.EndpointSlice))
 	if key != "" {
 		klog.V(3).Infof("enqueue add endpointSlice %s", key)
-		c.addOrUpdateEndpointSliceQueue.Add(key)
+		c.addEndpointSliceKey(c.addOrUpdateEndpointSliceQueue, key)
 	}
 }
 
@@ -71,7 +83,7 @@ func (c *Controller) enqueueUpdateEndpointSlice(oldObj, newObj any) {
 	key := findServiceKey(newEndpointSlice)
 	if key != "" {
 		klog.V(3).Infof("enqueue update endpointSlice for service %s", key)
-		c.addOrUpdateEndpointSliceQueue.Add(key)
+		c.addEndpointSliceKey(c.addOrUpdateEndpointSliceQueue, key)
 	}
 }
 
