@@ -14,6 +14,7 @@ func TestNewEndpointSliceRateLimiterMinimumDelay(t *testing.T) {
 	require.NotNil(t, rateLimiter)
 	require.GreaterOrEqual(t, rateLimiter.When("default/service"), time.Second)
 }
+
 func TestFindServiceKey(t *testing.T) {
 	tests := []struct {
 		name          string
