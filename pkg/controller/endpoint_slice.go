@@ -22,6 +22,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -80,10 +81,37 @@ func (c *Controller) enqueueEndpointSliceService(key string, services ...*v1.Ser
 		}
 	}
 	if priority && c.priorityEndpointSliceQueue != nil {
-		c.priorityEndpointSliceQueue.Add(key)
+		c.addEndpointSliceKey(c.priorityEndpointSliceQueue, key)
 		return
 	}
-	c.addOrUpdateEndpointSliceQueue.Add(key)
+	c.addEndpointSliceKey(c.addOrUpdateEndpointSliceQueue, key)
+}
+
+// addEndpointSliceKey mirrors kube-proxy's EndpointSlice sync behavior. The
+// informer cache always contains the latest object, so delaying the Service key
+// lets a burst of Slice updates collapse into one reconciliation of the latest
+// aggregate. The workqueue itself also deduplicates keys that are already dirty
+// or being processed.
+func (c *Controller) addEndpointSliceKey(queue workqueue.TypedRateLimitingInterface[string], key string) {
+	if queue == nil || key == "" {
+		return
+	}
+	if c.config == nil || c.config.EndpointSliceMinSyncPeriod <= 0 {
+		queue.Add(key)
+		return
+	}
+	if c.endpointSliceSyncScheduled != nil {
+		if _, loaded := c.endpointSliceSyncScheduled.LoadOrStore(key, struct{}{}); loaded {
+			return
+		}
+	}
+	queue.AddAfter(key, c.config.EndpointSliceMinSyncPeriod)
+}
+
+func (c *Controller) startEndpointSliceReconcile(key string) {
+	if c.endpointSliceSyncScheduled != nil {
+		c.endpointSliceSyncScheduled.Delete(key)
+	}
 }
 
 func (c *Controller) enqueueAddEndpointSlice(obj any) {
@@ -219,6 +247,7 @@ type serviceEndpointVIPState struct {
 }
 
 func (c *Controller) handleUpdateEndpointSlice(key string) error {
+	c.startEndpointSliceReconcile(key)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))

@@ -7,12 +7,15 @@ import (
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+	clocktesting "k8s.io/utils/clock/testing"
 
 	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 
@@ -122,6 +125,40 @@ func TestEnqueueEndpointSliceServicePriority(t *testing.T) {
 			priorityQueue.ShutDown()
 		})
 	}
+}
+
+func TestEnqueueEndpointSliceServiceUsesLatestStateAfterSyncDelay(t *testing.T) {
+	fakeClock := clocktesting.NewFakeClock(time.Now())
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-endpoint-slice-delay",
+			Clock: fakeClock,
+		},
+	)
+	defer queue.ShutDown()
+
+	c := &Controller{
+		config:                        &Configuration{EndpointSliceMinSyncPeriod: time.Second},
+		addOrUpdateEndpointSliceQueue: queue,
+		endpointSliceSyncScheduled:    xsync.NewMap[string, struct{}](),
+	}
+
+	c.enqueueEndpointSliceService("default/service")
+	c.enqueueEndpointSliceService("default/service")
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+
+	fakeClock.Step(999 * time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+	fakeClock.Step(time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 1 }, time.Second, time.Millisecond)
+
+	key, shutdown := queue.Get()
+	require.False(t, shutdown)
+	require.Equal(t, "default/service", key)
+	queue.Done(key)
+	fakeClock.Step(2 * time.Second)
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
 }
 
 func TestNodePortNodeAddresses(t *testing.T) {

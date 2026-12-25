@@ -321,6 +321,7 @@ type Controller struct {
 	epsIndexer                    cache.Indexer
 	addOrUpdateEndpointSliceQueue workqueue.TypedRateLimitingInterface[string]
 	priorityEndpointSliceQueue    workqueue.TypedRateLimitingInterface[string]
+	endpointSliceSyncScheduled    *xsync.Map[string, struct{}]
 	epKeyMutex                    keymutex.KeyMutex
 	serviceL2StatusMutex          sync.RWMutex
 	serviceL2StatusIndexer        cache.Indexer
@@ -729,6 +730,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		endpointSlicesSynced:          endpointSliceInformer.Informer().HasSynced,
 		addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue[string]("UpdateEndpointSlice", nil),
 		priorityEndpointSliceQueue:    newTypedRateLimitingQueue[string]("PriorityUpdateEndpointSlice", nil),
+		endpointSliceSyncScheduled:    xsync.NewMap[string, struct{}](),
 		epKeyMutex:                    keymutex.NewHashed(numKeyLocks),
 		switchLBRuleKeyMutex:          keymutex.NewHashed(numKeyLocks),
 
