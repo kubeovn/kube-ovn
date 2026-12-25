@@ -100,18 +100,7 @@ func (c *Controller) addEndpointSliceKey(queue workqueue.TypedRateLimitingInterf
 		queue.Add(key)
 		return
 	}
-	if c.endpointSliceSyncScheduled != nil {
-		if _, loaded := c.endpointSliceSyncScheduled.LoadOrStore(key, struct{}{}); loaded {
-			return
-		}
-	}
 	queue.AddAfter(key, c.config.EndpointSliceMinSyncPeriod)
-}
-
-func (c *Controller) startEndpointSliceReconcile(key string) {
-	if c.endpointSliceSyncScheduled != nil {
-		c.endpointSliceSyncScheduled.Delete(key)
-	}
 }
 
 func (c *Controller) enqueueAddEndpointSlice(obj any) {
@@ -247,7 +236,6 @@ type serviceEndpointVIPState struct {
 }
 
 func (c *Controller) handleUpdateEndpointSlice(key string) error {
-	c.startEndpointSliceReconcile(key)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", key))

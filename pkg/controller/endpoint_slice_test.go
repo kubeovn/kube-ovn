@@ -1,13 +1,13 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -141,7 +141,6 @@ func TestEnqueueEndpointSliceServiceUsesLatestStateAfterSyncDelay(t *testing.T) 
 	c := &Controller{
 		config:                        &Configuration{EndpointSliceMinSyncPeriod: time.Second},
 		addOrUpdateEndpointSliceQueue: queue,
-		endpointSliceSyncScheduled:    xsync.NewMap[string, struct{}](),
 	}
 
 	c.enqueueEndpointSliceService("default/service")
@@ -159,6 +158,64 @@ func TestEnqueueEndpointSliceServiceUsesLatestStateAfterSyncDelay(t *testing.T) 
 	queue.Done(key)
 	fakeClock.Step(2 * time.Second)
 	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+}
+
+func TestEnqueueEndpointSliceServicePriorityIsNotSuppressedByRegularDelay(t *testing.T) {
+	regularClock := clocktesting.NewFakeClock(time.Now())
+	priorityClock := clocktesting.NewFakeClock(time.Now())
+	regularQueue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-regular-endpoint-slice-delay",
+			Clock: regularClock,
+		},
+	)
+	priorityQueue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-priority-endpoint-slice-delay",
+			Clock: priorityClock,
+		},
+	)
+	defer regularQueue.ShutDown()
+	defer priorityQueue.ShutDown()
+
+	c := &Controller{
+		config:                        &Configuration{EndpointSliceMinSyncPeriod: time.Second},
+		addOrUpdateEndpointSliceQueue: regularQueue,
+		priorityEndpointSliceQueue:    priorityQueue,
+	}
+	regularService := &corev1.Service{}
+	priorityService := &corev1.Service{Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort}}
+
+	c.enqueueEndpointSliceService("default/service", regularService)
+	c.enqueueEndpointSliceService("default/service", priorityService)
+
+	priorityClock.Step(time.Second)
+	require.Eventually(t, func() bool { return priorityQueue.Len() == 1 }, time.Second, time.Millisecond)
+}
+
+func TestEndpointSliceRetryHonorsMinimumSyncPeriod(t *testing.T) {
+	fakeClock := clocktesting.NewFakeClock(time.Now())
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		newEndpointSliceRateLimiter(time.Second),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-endpoint-slice-retry-delay",
+			Clock: fakeClock,
+		},
+	)
+	defer queue.ShutDown()
+
+	queue.Add("default/service")
+	require.True(t, processNextWorkItem("endpoint slice", queue, func(string) error {
+		return errors.New("transient failure")
+	}, getWorkItemKey))
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+
+	fakeClock.Step(999 * time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+	fakeClock.Step(time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 1 }, time.Second, time.Millisecond)
 }
 
 func TestNodePortNodeAddresses(t *testing.T) {

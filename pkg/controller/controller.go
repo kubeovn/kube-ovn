@@ -321,7 +321,6 @@ type Controller struct {
 	epsIndexer                    cache.Indexer
 	addOrUpdateEndpointSliceQueue workqueue.TypedRateLimitingInterface[string]
 	priorityEndpointSliceQueue    workqueue.TypedRateLimitingInterface[string]
-	endpointSliceSyncScheduled    *xsync.Map[string, struct{}]
 	epKeyMutex                    keymutex.KeyMutex
 	serviceL2StatusMutex          sync.RWMutex
 	serviceL2StatusIndexer        cache.Indexer
@@ -437,6 +436,37 @@ func newTypedRateLimitingQueue[T comparable](name string, rateLimiter workqueue.
 		rateLimiter = workqueue.DefaultTypedControllerRateLimiter[T]()
 	}
 	return workqueue.NewTypedRateLimitingQueueWithConfig(rateLimiter, workqueue.TypedRateLimitingQueueConfig[T]{Name: name})
+}
+
+type minimumDelayRateLimiter struct {
+	delegate workqueue.TypedRateLimiter[string]
+	minDelay time.Duration
+}
+
+func (r *minimumDelayRateLimiter) When(item string) time.Duration {
+	delay := r.delegate.When(item)
+	if delay < r.minDelay {
+		return r.minDelay
+	}
+	return delay
+}
+
+func (r *minimumDelayRateLimiter) Forget(item string) {
+	r.delegate.Forget(item)
+}
+
+func (r *minimumDelayRateLimiter) NumRequeues(item string) int {
+	return r.delegate.NumRequeues(item)
+}
+
+func newEndpointSliceRateLimiter(minDelay time.Duration) workqueue.TypedRateLimiter[string] {
+	if minDelay <= 0 {
+		return nil
+	}
+	return &minimumDelayRateLimiter{
+		delegate: workqueue.DefaultTypedControllerRateLimiter[string](),
+		minDelay: minDelay,
+	}
 }
 
 // enqueueUpdateIfTerminating routes an object that is already marked for deletion to the update
@@ -728,9 +758,8 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 
 		endpointSlicesLister:          endpointSliceInformer.Lister(),
 		endpointSlicesSynced:          endpointSliceInformer.Informer().HasSynced,
-		addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue[string]("UpdateEndpointSlice", nil),
-		priorityEndpointSliceQueue:    newTypedRateLimitingQueue[string]("PriorityUpdateEndpointSlice", nil),
-		endpointSliceSyncScheduled:    xsync.NewMap[string, struct{}](),
+		addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue("UpdateEndpointSlice", newEndpointSliceRateLimiter(config.EndpointSliceMinSyncPeriod)),
+		priorityEndpointSliceQueue:    newTypedRateLimitingQueue("PriorityUpdateEndpointSlice", newEndpointSliceRateLimiter(config.EndpointSliceMinSyncPeriod)),
 		epKeyMutex:                    keymutex.NewHashed(numKeyLocks),
 		switchLBRuleKeyMutex:          keymutex.NewHashed(numKeyLocks),
 
