@@ -135,11 +135,15 @@ type Configuration struct {
 	ControllerRuntimeMode string
 	LeaderElection        LeaderElectionConfiguration
 
-	WorkerNum       int
-	PprofPort       int32
-	EnablePprof     bool
-	SecureServing   bool
-	NodePgProbeTime int
+	WorkerNum int
+	// EndpointSliceMinSyncPeriod bounds how frequently EndpointSlice changes are
+	// reconciled for the same Service. A zero value preserves immediate queueing
+	// for tests and callers that construct Controller directly.
+	EndpointSliceMinSyncPeriod time.Duration
+	PprofPort                  int32
+	EnablePprof                bool
+	SecureServing              bool
+	NodePgProbeTime            int
 
 	NetworkType             string
 	DefaultProviderName     string
@@ -253,12 +257,13 @@ func ParseFlags() (*Configuration, error) {
 		argClusterUDPSessionLoadBalancer  = pflag.String("cluster-udp-session-loadbalancer", "cluster-udp-session-loadbalancer", "The name for cluster udp session loadbalancer")
 		argClusterSctpSessionLoadBalancer = pflag.String("cluster-sctp-session-loadbalancer", "cluster-sctp-session-loadbalancer", "The name for cluster sctp session loadbalancer")
 
-		argWorkerNum             = pflag.Int("worker-num", 3, "The parallelism of each worker")
-		argControllerRuntimeMode = pflag.String("controller-runtime-mode", ControllerRuntimeModeDisabled, "Controller-runtime migration mode: disabled, manager, vlan, ippool, subnet-shadow, or subnet-status")
-		argEnablePprof           = pflag.Bool("enable-pprof", false, "Enable pprof")
-		argPprofPort             = pflag.Int32("pprof-port", 10660, "The port to get profiling data")
-		argSecureServing         = pflag.Bool("secure-serving", false, "Enable secure serving")
-		argNodePgProbeTime       = pflag.Int("nodepg-probe-time", 1, "The probe interval for node port-group, the unit is minute")
+		argWorkerNum                  = pflag.Int("worker-num", 3, "The parallelism of each worker")
+		argEndpointSliceMinSyncPeriod = pflag.Duration("endpoint-slice-min-sync-period", time.Second, "The minimum interval between EndpointSlice reconciliations for the same Service")
+		argControllerRuntimeMode      = pflag.String("controller-runtime-mode", ControllerRuntimeModeDisabled, "Controller-runtime migration mode: disabled, manager, vlan, ippool, subnet-shadow, or subnet-status")
+		argEnablePprof                = pflag.Bool("enable-pprof", false, "Enable pprof")
+		argPprofPort                  = pflag.Int32("pprof-port", 10660, "The port to get profiling data")
+		argSecureServing              = pflag.Bool("secure-serving", false, "Enable secure serving")
+		argNodePgProbeTime            = pflag.Int("nodepg-probe-time", 1, "The probe interval for node port-group, the unit is minute")
 
 		argNetworkType                 = pflag.String("network-type", util.NetworkTypeGeneve, "The ovn network type")
 		argDefaultProviderName         = pflag.String("default-provider-name", "provider", "The vlan or vxlan type default provider interface name")
@@ -372,6 +377,7 @@ func ParseFlags() (*Configuration, error) {
 		ClusterUDPSessionLoadBalancer:  *argClusterUDPSessionLoadBalancer,
 		ClusterSctpSessionLoadBalancer: *argClusterSctpSessionLoadBalancer,
 		WorkerNum:                      *argWorkerNum,
+		EndpointSliceMinSyncPeriod:     *argEndpointSliceMinSyncPeriod,
 		EnablePprof:                    *argEnablePprof,
 		PprofPort:                      *argPprofPort,
 		SecureServing:                  *argSecureServing,
@@ -439,6 +445,9 @@ func ParseFlags() (*Configuration, error) {
 	}
 	if err := validateControllerRuntimeMode(config.ControllerRuntimeMode); err != nil {
 		return nil, err
+	}
+	if config.EndpointSliceMinSyncPeriod < 0 {
+		return nil, errors.New("--endpoint-slice-min-sync-period must not be negative")
 	}
 	if err := config.LeaderElection.validate(); err != nil {
 		return nil, err
