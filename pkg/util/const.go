@@ -183,6 +183,10 @@ const (
 	DefaultLBHealthCheckTimeout      = 20
 	DefaultLBHealthCheckSuccessCount = 3
 	DefaultLBHealthCheckFailureCount = 3
+	// UDP overrides of the defaults: OVN counts a UDP probe as successful only when its timeout expires
+	// without an ICMP port unreachable, and new service monitors start offline.
+	DefaultLBHealthCheckUDPTimeout      = 2
+	DefaultLBHealthCheckUDPSuccessCount = 1
 	// MaxLBHealthCheckSeconds is the upper bound of the health check interval and timeout
 	MaxLBHealthCheckSeconds = 3600
 
