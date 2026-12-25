@@ -268,14 +268,15 @@ spec:
             periodSeconds: 7
             failureThreshold: 5
             timeoutSeconds: 5
+{{- $existingWorkload := lookup "apps/v1" "Deployment" .Values.namespace "kube-ovn-controller" }}
           resources:
             requests:
-              cpu: {{ index .Values "kube-ovn-controller" "requests" "cpu" }}
-              memory: {{ index .Values "kube-ovn-controller" "requests" "memory" }}
+              cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "kube-ovn-controller" "section" "requests" "name" "cpu")) "new" (index .Values "kube-ovn-controller" "requests" "cpu")) | quote }}
+              memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "kube-ovn-controller" "section" "requests" "name" "memory")) "new" (index .Values "kube-ovn-controller" "requests" "memory")) | quote }}
             limits:
-              cpu: {{ index .Values "kube-ovn-controller" "limits" "cpu" }}
-              memory: {{ index .Values "kube-ovn-controller" "limits" "memory" }}
-              ephemeral-storage: {{ index .Values "kube-ovn-controller" "limits" "ephemeral-storage" }}
+              cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "kube-ovn-controller" "section" "limits" "name" "cpu")) "new" (index .Values "kube-ovn-controller" "limits" "cpu")) | quote }}
+              memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "kube-ovn-controller" "section" "limits" "name" "memory")) "new" (index .Values "kube-ovn-controller" "limits" "memory")) | quote }}
+              ephemeral-storage: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "kube-ovn-controller" "section" "limits" "name" "ephemeral-storage")) "new" (index .Values "kube-ovn-controller" "limits" "ephemeral-storage")) | quote }}
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:

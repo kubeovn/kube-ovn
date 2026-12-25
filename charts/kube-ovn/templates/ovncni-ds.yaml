@@ -312,14 +312,15 @@ spec:
             path: /livez
             scheme: '{{ ternary "HTTPS" "HTTP" .Values.func.SECURE_SERVING }}'
           timeoutSeconds: 5
+{{- $existingWorkload := lookup "apps/v1" "DaemonSet" .Values.namespace "kube-ovn-cni" }}
         resources:
           requests:
-            cpu: {{ index .Values "kube-ovn-cni" "requests" "cpu" }}
-            memory: {{ index .Values "kube-ovn-cni" "requests" "memory" }}
+            cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "cni-server" "section" "requests" "name" "cpu")) "new" (index .Values "kube-ovn-cni" "requests" "cpu")) | quote }}
+            memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "cni-server" "section" "requests" "name" "memory")) "new" (index .Values "kube-ovn-cni" "requests" "memory")) | quote }}
           limits:
-            cpu: {{ index .Values "kube-ovn-cni" "limits" "cpu" }}
-            memory: {{ index .Values "kube-ovn-cni" "limits" "memory" }}
-            ephemeral-storage: {{ index .Values "kube-ovn-cni" "limits" "ephemeral-storage" }}
+            cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "cni-server" "section" "limits" "name" "cpu")) "new" (index .Values "kube-ovn-cni" "limits" "cpu")) | quote }}
+            memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "cni-server" "section" "limits" "name" "memory")) "new" (index .Values "kube-ovn-cni" "limits" "memory")) | quote }}
+            ephemeral-storage: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "cni-server" "section" "limits" "name" "ephemeral-storage")) "new" (index .Values "kube-ovn-cni" "limits" "ephemeral-storage")) | quote }}
       {{- if .Values.func.ENABLE_TPROXY }}
       - name: tproxy
         image: {{ .Values.global.registry.address }}/{{ .Values.global.images.kubeovn.repository }}:{{ .Values.global.images.kubeovn.tag }}

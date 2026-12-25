@@ -191,14 +191,15 @@ spec:
             periodSeconds: 5
             failureThreshold: 5
             timeoutSeconds: 45
+{{- $existingWorkload := lookup "apps/v1" "DaemonSet" .Values.namespace "ovs-ovn" }}
           resources:
             requests:
-              cpu: {{ index .Values "ovs-ovn" "requests" "cpu" }}
-              memory: {{ index .Values "ovs-ovn" "requests" "memory" }}
+              cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "ovs-ovn" "section" "requests" "name" "cpu")) "new" (index .Values "ovs-ovn" "requests" "cpu")) | quote }}
+              memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "ovs-ovn" "section" "requests" "name" "memory")) "new" (index .Values "ovs-ovn" "requests" "memory")) | quote }}
             limits:
-              cpu: {{ index .Values "ovs-ovn" "limits" "cpu" }}
-              memory: {{ index .Values "ovs-ovn" "limits" "memory" }}
-              ephemeral-storage: {{ index .Values "ovs-ovn" "limits" "ephemeral-storage" }}
+              cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "ovs-ovn" "section" "limits" "name" "cpu")) "new" (index .Values "ovs-ovn" "limits" "cpu")) | quote }}
+              memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "ovs-ovn" "section" "limits" "name" "memory")) "new" (index .Values "ovs-ovn" "limits" "memory")) | quote }}
+              ephemeral-storage: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" "ovs-ovn" "section" "limits" "name" "ephemeral-storage")) "new" (index .Values "ovs-ovn" "limits" "ephemeral-storage")) | quote }}
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:

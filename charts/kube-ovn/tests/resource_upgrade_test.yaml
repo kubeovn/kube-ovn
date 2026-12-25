@@ -1,0 +1,194 @@
+suite: Kube-OVN resource preservation on upgrade
+
+templates:
+  - central-deploy.yaml
+  - controller-deploy.yaml
+  - ovncni-ds.yaml
+  - ovsovn-ds.yaml
+
+tests:
+  - it: keeps the larger existing resource quantities during an upgrade
+    release:
+      upgrade: true
+    kubernetesProvider: &existingWorkloads
+      scheme:
+        apps/v1/Deployment:
+          gvr:
+            group: apps
+            version: v1
+            resource: deployments
+          namespaced: true
+        apps/v1/DaemonSet:
+          gvr:
+            group: apps
+            version: v1
+            resource: daemonsets
+          namespaced: true
+      objects:
+        - apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: ovn-central
+            namespace: kube-system
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: ovn-central
+                    resources: &centralResources
+                      requests:
+                        cpu: '2'
+                        memory: 2Gi
+                      limits:
+                        cpu: '2'
+                        memory: 2Gi
+                        ephemeral-storage: 8Gi
+                  - name: ovn-nb
+                    resources: *centralResources
+                  - name: ovn-sb
+                    resources: *centralResources
+                  - name: ovn-northd
+                    resources: *centralResources
+        - apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: kube-ovn-controller
+            namespace: kube-system
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: kube-ovn-controller
+                    resources: *centralResources
+        - apiVersion: apps/v1
+          kind: DaemonSet
+          metadata:
+            name: kube-ovn-cni
+            namespace: kube-system
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: cni-server
+                    resources: *centralResources
+        - apiVersion: apps/v1
+          kind: DaemonSet
+          metadata:
+            name: ovs-ovn
+            namespace: kube-system
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: ovs-ovn
+                    resources: *centralResources
+    set:
+      MASTER_NODES: 10.0.0.1
+    asserts:
+      - template: central-deploy.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value: *centralResources
+      - template: central-deploy.yaml
+        equal:
+          path: spec.template.spec.containers[3].resources
+          value: *centralResources
+      - template: controller-deploy.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value: *centralResources
+      - template: ovncni-ds.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value: *centralResources
+      - template: ovsovn-ds.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value: *centralResources
+
+  - it: uses larger values during an upgrade
+    release:
+      upgrade: true
+    kubernetesProvider: *existingWorkloads
+    set:
+      MASTER_NODES: 10.0.0.1
+      ovn-central.componentResources.manager.requests.cpu: '3'
+      ovn-central.componentResources.manager.requests.memory: 4Gi
+      ovn-central.componentResources.manager.limits.cpu: '3'
+      ovn-central.componentResources.manager.limits.memory: 4Gi
+      ovn-central.componentResources.manager.limits.ephemeral-storage: 9Gi
+      ovn-central.componentResources.nb.requests.cpu: '3'
+      ovn-central.componentResources.nb.requests.memory: 4Gi
+      ovn-central.componentResources.nb.limits.cpu: '3'
+      ovn-central.componentResources.nb.limits.memory: 4Gi
+      ovn-central.componentResources.nb.limits.ephemeral-storage: 9Gi
+      ovn-central.componentResources.sb.requests.cpu: '3'
+      ovn-central.componentResources.sb.requests.memory: 4Gi
+      ovn-central.componentResources.sb.limits.cpu: '3'
+      ovn-central.componentResources.sb.limits.memory: 4Gi
+      ovn-central.componentResources.sb.limits.ephemeral-storage: 9Gi
+      ovn-central.componentResources.northd.requests.cpu: '3'
+      ovn-central.componentResources.northd.requests.memory: 4Gi
+      ovn-central.componentResources.northd.limits.cpu: '3'
+      ovn-central.componentResources.northd.limits.memory: 4Gi
+      ovn-central.componentResources.northd.limits.ephemeral-storage: 9Gi
+      kube-ovn-controller.requests.cpu: '3'
+      kube-ovn-controller.requests.memory: 4Gi
+      kube-ovn-controller.limits.cpu: '3'
+      kube-ovn-controller.limits.memory: 4Gi
+      kube-ovn-controller.limits.ephemeral-storage: 9Gi
+      kube-ovn-cni.requests.cpu: '3'
+      kube-ovn-cni.requests.memory: 4Gi
+      kube-ovn-cni.limits.cpu: '3'
+      kube-ovn-cni.limits.memory: 4Gi
+      kube-ovn-cni.limits.ephemeral-storage: 9Gi
+      ovs-ovn.requests.cpu: '3'
+      ovs-ovn.requests.memory: 4Gi
+      ovs-ovn.limits.cpu: '3'
+      ovs-ovn.limits.memory: 4Gi
+      ovs-ovn.limits.ephemeral-storage: 9Gi
+    asserts:
+      - template: central-deploy.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: '3'
+              memory: 4Gi
+            limits:
+              cpu: '3'
+              memory: 4Gi
+              ephemeral-storage: 9Gi
+      - template: controller-deploy.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: '3'
+              memory: 4Gi
+            limits:
+              cpu: '3'
+              memory: 4Gi
+              ephemeral-storage: 9Gi
+      - template: ovncni-ds.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: '3'
+              memory: 4Gi
+            limits:
+              cpu: '3'
+              memory: 4Gi
+              ephemeral-storage: 9Gi
+      - template: ovsovn-ds.yaml
+        equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: '3'
+              memory: 4Gi
+            limits:
+              cpu: '3'
+              memory: 4Gi
+              ephemeral-storage: 9Gi

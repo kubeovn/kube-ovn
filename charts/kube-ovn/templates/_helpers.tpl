@@ -353,3 +353,69 @@ Otherwise, auto-detect based on the currently deployed DaemonSet.
 {{- define "kubeovn.runAsUser" -}}
   65534
 {{- end -}}
+
+{{/*
+Return a resource quantity converted to a comparable numeric value.
+*/}}
+{{- define "kubeovn.resourceQuantityValue" -}}
+{{- $quantity := trim (toString .) -}}
+{{- if eq $quantity "" -}}
+0
+{{- else -}}
+  {{- $number := regexFind "^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?" $quantity -}}
+  {{- $suffix := regexReplaceAll "^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?" $quantity "" -}}
+  {{- $multipliers := dict
+      "" 1.0
+      "n" 0.000000001
+      "u" 0.000001
+      "m" 0.001
+      "k" 1000.0
+      "K" 1000.0
+      "M" 1000000.0
+      "G" 1000000000.0
+      "T" 1000000000000.0
+      "P" 1000000000000000.0
+      "E" 1000000000000000000.0
+      "Ki" 1024.0
+      "Mi" 1048576.0
+      "Gi" 1073741824.0
+      "Ti" 1099511627776.0
+      "Pi" 1125899906842624.0
+      "Ei" 1152921504606846976.0
+  -}}
+  {{- if or (eq $number "") (not (hasKey $multipliers $suffix)) -}}
+    {{- fail (printf "invalid resource quantity %q" $quantity) -}}
+  {{- end -}}
+  {{- mulf ($number | float64) (get $multipliers $suffix) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Select the larger of an existing resource quantity and a chart value. */}}
+{{- define "kubeovn.maxResourceQuantity" -}}
+{{- $old := trim (toString (default "" (index . "old"))) -}}
+{{- $new := trim (toString (default "" (index . "new"))) -}}
+{{- if eq $old "" -}}
+{{- $new -}}
+{{- else if eq $new "" -}}
+{{- $old -}}
+{{- else if ge (include "kubeovn.resourceQuantityValue" $old | float64) (include "kubeovn.resourceQuantityValue" $new | float64) -}}
+{{- $old -}}
+{{- else -}}
+{{- $new -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Read a resource quantity from a named container in an existing workload. */}}
+{{- define "kubeovn.existingResourceQuantity" -}}
+{{- $workload := index . "workload" -}}
+{{- $containerName := index . "container" -}}
+{{- $section := index . "section" -}}
+{{- $name := index . "name" -}}
+{{- $containers := dig "spec" "template" "spec" "containers" (list) $workload -}}
+{{- range $container := $containers -}}
+  {{- if eq (default "" (index $container "name")) $containerName -}}
+    {{- $resources := dig "resources" (dict) $container -}}
+    {{- dig $section $name "" $resources -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}

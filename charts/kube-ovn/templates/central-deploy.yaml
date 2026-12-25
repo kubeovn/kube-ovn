@@ -9,6 +9,7 @@ OVN_CENTRAL_MODE. `lookup` returns empty during dry-run / template, so this
 only fires on a real install/upgrade against a cluster.
 */}}
 {{- $existing := lookup "apps/v1" "Deployment" .Values.namespace "ovn-central" }}
+{{- $existingWorkload := lookup "apps/v1" (ternary "StatefulSet" "Deployment" (index .Values "ovn-central" "hcp" "enabled")) (include "kubeovn.centralNamespace" .) "ovn-central" }}
 {{- if not (index .Values "ovn-central" "hcp" "enabled") }}
 {{- if $existing }}
   {{- range $existing.spec.template.spec.volumes }}
@@ -193,8 +194,15 @@ spec:
               value: "{{ $.Values.networking.OVN_NORTHD_N_THREADS }}"
             - name: ENABLE_COMPACT
               value: "{{ $.Values.networking.ENABLE_COMPACT }}"
+          {{- $containerName := ternary "ovn-central" (printf "ovn-%s" $component) (eq $component "manager") }}
           resources:
-            {{- toYaml (index $.Values "ovn-central" "componentResources" $component) | nindent 12 }}
+            requests:
+              cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" $containerName "section" "requests" "name" "cpu")) "new" (index $.Values "ovn-central" "componentResources" $component "requests" "cpu")) | quote }}
+              memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" $containerName "section" "requests" "name" "memory")) "new" (index $.Values "ovn-central" "componentResources" $component "requests" "memory")) | quote }}
+            limits:
+              cpu: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" $containerName "section" "limits" "name" "cpu")) "new" (index $.Values "ovn-central" "componentResources" $component "limits" "cpu")) | quote }}
+              memory: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" $containerName "section" "limits" "name" "memory")) "new" (index $.Values "ovn-central" "componentResources" $component "limits" "memory")) | quote }}
+              ephemeral-storage: {{ include "kubeovn.maxResourceQuantity" (dict "old" (include "kubeovn.existingResourceQuantity" (dict "workload" $existingWorkload "container" $containerName "section" "limits" "name" "ephemeral-storage")) "new" (index $.Values "ovn-central" "componentResources" $component "limits" "ephemeral-storage")) | quote }}
           volumeMounts:
             - mountPath: /var/run/ovn
               name: {{ ternary "run-ovn" "host-run-ovn" (index $.Values "ovn-central" "hcp" "enabled") }}
