@@ -2,10 +2,18 @@ package controller
 
 import (
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestNewEndpointSliceRateLimiterMinimumDelay(t *testing.T) {
+	rateLimiter := newEndpointSliceRateLimiter(time.Second)
+	require.NotNil(t, rateLimiter)
+	require.GreaterOrEqual(t, rateLimiter.When("default/service"), time.Second)
+}
 
 func TestFindServiceKey(t *testing.T) {
 	tests := []struct {
