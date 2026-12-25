@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/client-go/util/workqueue"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -19,6 +20,16 @@ func TestNewEndpointSliceRateLimiterMinimumDelay(t *testing.T) {
 	rateLimiter := newEndpointSliceRateLimiter(time.Second)
 	require.NotNil(t, rateLimiter)
 	require.GreaterOrEqual(t, rateLimiter.When("default/service"), time.Second)
+	require.Nil(t, newEndpointSliceRateLimiter(0))
+}
+
+func TestAddEndpointSliceKeyWithoutDelay(t *testing.T) {
+	queue := newTypedRateLimitingQueue[string]("test-endpoint-slice-immediate", nil)
+	defer queue.ShutDown()
+
+	controller := &Controller{}
+	controller.addEndpointSliceKey(queue, "default/service")
+	require.Equal(t, 1, queue.Len())
 }
 
 func TestFindServiceKey(t *testing.T) {
