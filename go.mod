@@ -8,7 +8,7 @@ require (
 	github.com/cenkalti/backoff/v7 v7.1.0
 	github.com/cert-manager/cert-manager v1.22.0
 	github.com/cnf/structhash v0.0.0-20250313080605-df4c6cc74a9a
-	github.com/containerd/nerdctl/v2 v2.4.4
+	github.com/containerd/nerdctl/v2 v2.4.5
 	github.com/containernetworking/cni v1.3.1
 	github.com/containernetworking/plugins v1.10.0
 	github.com/digitalocean/go-openvswitch v0.0.0-20251118231545-85aec29b8ee6
