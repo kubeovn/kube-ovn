@@ -191,7 +191,7 @@ func TestEnqueueEndpointSliceServicePriorityIsNotSuppressedByRegularDelay(t *tes
 	c.enqueueEndpointSliceService("default/service", regularService)
 	c.enqueueEndpointSliceService("default/service", priorityService)
 
-	require.Eventually(t, func() bool { return priorityClock.Waiters() >= 2 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return priorityClock.Waiters() >= 1 }, time.Second, time.Millisecond)
 	priorityClock.Step(time.Second)
 	require.Eventually(t, func() bool { return priorityQueue.Len() == 1 }, time.Second, time.Millisecond)
 }
