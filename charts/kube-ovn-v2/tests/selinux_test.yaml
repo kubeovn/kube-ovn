@@ -1,0 +1,59 @@
+suite: SELinux options (v2)
+templates:
+  - central/central-deployment.yaml
+  - ovs-ovn/ovs-ovn-daemonset.yaml
+  - controller/controller-deployment.yaml
+  - agent/agent-daemonset.yaml
+  - monitor/monitor-deployment.yaml
+  - ic/ic-controller-deploy.yaml
+  - pinger/pinger-daemonset.yaml
+  - speaker/speaker.yaml
+  - hooks/post-delete-hook.yaml
+  - hooks/pre-upgrade-ovs-ovn.yaml
+  - hooks/upgrade-ovs-ovn.yaml
+tests:
+  - it: runs non-privileged pods as spc_t so SELinux enforcing hosts allow hostPath access
+    set:
+      masterNodes:
+        - 10.0.0.1
+      features.enableOvnInterconnections: true
+      bgpSpeaker.enabled: true
+    documentSelector:
+      path: spec.template.spec.securityContext.seccompProfile.type
+      value: RuntimeDefault
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+            level: s0
+
+  - it: keeps the default SELinux confinement for HCP ovn-central without hostPath volumes
+    template: central/central-deployment.yaml
+    set:
+      central.hcp.enabled: true
+      central.hcp.nbAddress: tcp:ovn-nb.example.com:6641
+      central.hcp.sbAddress: tcp:ovn-sb.example.com:6642
+    asserts:
+      - isKind:
+          of: StatefulSet
+      - notExists:
+          path: spec.template.spec.securityContext.seLinuxOptions
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+
+  - it: runs non-HCP ovn-central as spc_t for its hostPath volumes
+    template: central/central-deployment.yaml
+    set:
+      masterNodes:
+        - 10.0.0.1
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+            level: s0
