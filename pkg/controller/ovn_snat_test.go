@@ -93,10 +93,7 @@ func TestHandleUpdateOvnSnatRule_DeleteRemovesNatAndFinalizer(t *testing.T) {
 	t.Cleanup(ctrl.updateOvnEipQueue.ShutDown)
 
 	fc.mockOvnClient.EXPECT().
-		NatExists(snat.Status.Vpc, ovnnb.NATTypeSNAT, snat.Status.V4Eip, snat.Status.V4IpCidr).
-		Return(true, nil)
-	fc.mockOvnClient.EXPECT().
-		DeleteNat(snat.Status.Vpc, ovnnb.NATTypeSNAT, snat.Status.V4Eip, snat.Status.V4IpCidr).
+		DeleteNatForFinalization(snat.Status.Vpc, ovnnb.NATTypeSNAT, snat.Status.V4Eip, snat.Status.V4IpCidr).
 		Return(nil)
 
 	require.NoError(t, ctrl.handleUpdateOvnSnatRule(snat.Name))
@@ -131,12 +128,88 @@ func TestHandleUpdateOvnSnatRule_DeleteToleratesMissingNat(t *testing.T) {
 	t.Cleanup(ctrl.updateOvnEipQueue.ShutDown)
 
 	fc.mockOvnClient.EXPECT().
-		NatExists(snat.Status.Vpc, ovnnb.NATTypeSNAT, snat.Status.V4Eip, snat.Status.V4IpCidr).
-		Return(false, nil)
+		DeleteNatForFinalization(snat.Status.Vpc, ovnnb.NATTypeSNAT, snat.Status.V4Eip, snat.Status.V4IpCidr).
+		Return(nil)
 
 	require.NoError(t, ctrl.handleUpdateOvnSnatRule(snat.Name))
 
 	got, err := ctrl.config.KubeOvnClient.KubeovnV1().OvnSnatRules().Get(t.Context(), snat.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.NotContains(t, got.Finalizers, util.KubeOVNControllerFinalizer)
+}
+
+func deletingOvnSnatRule() *kubeovnv1.OvnSnatRule {
+	now := metav1.Now()
+	snat := &kubeovnv1.OvnSnatRule{
+		Name:              "test-snat",
+		Finalizers:        []string{util.KubeOVNControllerFinalizer},
+		DeletionTimestamp: &now,
+		Spec:              kubeovnv1.OvnSnatRuleSpec{OvnEip: "test-eip", Vpc: "test-vpc", V4IpCidr: "10.0.1.0/24"},
+	}
+	snat.Status = kubeovnv1.OvnSnatRuleStatus{
+		Vpc:      "test-vpc",
+		V4Eip:    "10.0.0.10",
+		V4IpCidr: "10.0.1.0/24",
+	}
+	return snat
+}
+
+func TestOvnSnatRuleDeleteWithoutItsLogicalRouter(t *testing.T) {
+	t.Parallel()
+
+	lookupErr := errors.New(`get logical router test-vpc nat: not found logical router "test-vpc"`)
+	handlers := map[string]func(*Controller, string) error{
+		"update": (*Controller).handleUpdateOvnSnatRule,
+		"delete": (*Controller).handleDelOvnSnatRule,
+	}
+	tests := []struct {
+		name          string
+		routerGone    bool
+		routerErr     error
+		wantErr       bool
+		wantFinalizer bool
+	}{
+		{name: "router absent", routerGone: true},
+		{name: "router in DB, missing from cache: error kept", wantErr: true, wantFinalizer: true},
+		{name: "database unavailable: error kept", routerErr: errors.New("nb unreachable"), wantErr: true, wantFinalizer: true},
+		{name: "query error with gone result: error kept", routerGone: true, routerErr: errors.New("timed out"), wantErr: true, wantFinalizer: true},
+	}
+	for handlerName, handle := range handlers {
+		for _, tt := range tests {
+			t.Run(handlerName+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				snat := deletingOvnSnatRule()
+				fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{OvnSnatRules: []*kubeovnv1.OvnSnatRule{snat}})
+				require.NoError(t, err)
+				ctrl := fc.fakeController
+				ctrl.resetOvnEipQueue = newTypedRateLimitingQueue[string]("ResetOvnEip", nil)
+				t.Cleanup(ctrl.resetOvnEipQueue.ShutDown)
+				ctrl.updateOvnEipQueue = newTypedRateLimitingQueue[string]("UpdateOvnEip", nil)
+				t.Cleanup(ctrl.updateOvnEipQueue.ShutDown)
+
+				fc.mockOvnClient.EXPECT().
+					DeleteNatForFinalization(snat.Status.Vpc, ovnnb.NATTypeSNAT, snat.Status.V4Eip, snat.Status.V4IpCidr).
+					Return(lookupErr)
+				fc.mockOvnClient.EXPECT().
+					LogicalRouterGoneFromDatabase(snat.Status.Vpc).
+					Return(tt.routerGone, tt.routerErr)
+
+				err = handle(ctrl, snat.Name)
+				if tt.wantErr {
+					require.ErrorIs(t, err, lookupErr)
+				} else {
+					require.NoError(t, err)
+				}
+
+				got, err := ctrl.config.KubeOvnClient.KubeovnV1().OvnSnatRules().Get(t.Context(), snat.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				if tt.wantFinalizer {
+					require.Contains(t, got.Finalizers, util.KubeOVNControllerFinalizer)
+				} else {
+					require.NotContains(t, got.Finalizers, util.KubeOVNControllerFinalizer)
+				}
+			})
+		}
+	}
 }

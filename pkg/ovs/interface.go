@@ -49,6 +49,7 @@ type LogicalRouter interface {
 	ListLogicalRouter(needVendorFilter bool, filter func(lr *ovnnb.LogicalRouter) bool) ([]ovnnb.LogicalRouter, error)
 	ListLogicalRouterNames(needVendorFilter bool, filter func(lr *ovnnb.LogicalRouter) bool) ([]string, error)
 	LogicalRouterExists(name string) (bool, error)
+	LogicalRouterGoneFromDatabase(name string) (bool, error)
 }
 
 type LogicalRouterPort interface {
@@ -276,6 +277,7 @@ type NAT interface {
 	UpdateDnatAndSnat(lrName, externalIP, logicalIP, lspName, externalMac, gatewayType string) error
 	DeleteNats(lrName, natType, logicalIP string) error
 	DeleteNat(lrName, natType, externalIP, logicalIP string) error
+	DeleteNatForFinalization(lrName, natType, externalIP, logicalIP string) error
 	NatExists(lrName, natType, externalIP, logicalIP string) (bool, error)
 	ListNats(lrName, natType, logicalIP string, externalIDs map[string]string) ([]*ovnnb.NAT, error)
 }
