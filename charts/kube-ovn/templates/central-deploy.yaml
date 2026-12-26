@@ -83,6 +83,11 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: {{ ternary "false" "true" (index .Values "ovn-central" "hcp" "enabled") }}
       securityContext:
+        {{- if not (index .Values "ovn-central" "hcp" "enabled") }}
+        seLinuxOptions:
+          type: spc_t
+          level: s0
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       initContainers:

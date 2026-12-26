@@ -1,0 +1,105 @@
+suite: SELinux options (v1)
+templates:
+  - central-deploy.yaml
+  - ovsovn-ds.yaml
+  - controller-deploy.yaml
+  - ovncni-ds.yaml
+  - monitor-deploy.yaml
+  - ic-controller-deploy.yaml
+  - pinger-ds.yaml
+  - post-delete-hook.yaml
+  - pre-upgrade-ovs-ovn.yaml
+  - upgrade-ovs-ovn.yaml
+tests:
+  - it: runs non-privileged pods as spc_t so SELinux enforcing hosts allow hostPath access
+    set:
+      MASTER_NODES: "10.0.0.1"
+      func.ENABLE_IC: true
+    documentSelector:
+      path: spec.template.spec.securityContext.seccompProfile.type
+      value: RuntimeDefault
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+            level: s0
+
+  - it: runs the OVS/OVN upgrade hooks as spc_t
+    kubernetesProvider:
+      scheme:
+        "apps/v1/DaemonSet":
+          gvr:
+            group: "apps"
+            version: "v1"
+            resource: "daemonsets"
+          namespaced: true
+        "v1/Node":
+          gvr:
+            version: "v1"
+            resource: "nodes"
+          namespaced: false
+      objects:
+        - kind: DaemonSet
+          apiVersion: apps/v1
+          metadata:
+            name: ovs-ovn
+            namespace: kube-system
+            annotations:
+              chart-version: kube-ovn-0.0.1
+          spec:
+            updateStrategy:
+              type: RollingUpdate
+        - kind: Node
+          apiVersion: v1
+          metadata:
+            name: node1
+            labels:
+              kube-ovn/role: master
+          status:
+            addresses:
+              - type: InternalIP
+                address: 10.0.0.1
+    templates:
+      - pre-upgrade-ovs-ovn.yaml
+      - upgrade-ovs-ovn.yaml
+    documentSelector:
+      path: kind
+      value: Job
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+            level: s0
+
+  - it: keeps the default SELinux confinement for HCP ovn-central without hostPath volumes
+    template: central-deploy.yaml
+    set:
+      ovn-central.hcp.enabled: true
+      ovn-central.hcp.nbAddress: tcp:ovn-nb.example.com:6641
+      ovn-central.hcp.sbAddress: tcp:ovn-sb.example.com:6642
+    asserts:
+      - isKind:
+          of: StatefulSet
+      - notExists:
+          path: spec.template.spec.securityContext.seLinuxOptions
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+
+  - it: runs non-HCP ovn-central as spc_t for its hostPath volumes
+    template: central-deploy.yaml
+    set:
+      MASTER_NODES: "10.0.0.1"
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+            level: s0
