@@ -1,16 +1,20 @@
 package controller
 
 import (
+	"cmp"
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/collection/set"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -127,6 +131,7 @@ func TestServiceHealthCheckOptions(t *testing.T) {
 	tests := []struct {
 		name        string
 		kind        string
+		protocol    corev1.Protocol
 		annotations map[string]string
 		want        map[string]string
 	}{
@@ -171,10 +176,37 @@ func TestServiceHealthCheckOptions(t *testing.T) {
 			annotations: healthCheckOptionAnnotations("7", "30", "2", "4"),
 			want:        ovs.DefaultLoadBalancerHealthCheckOptions(),
 		},
+		{
+			name:     "udp switch lb rule without annotations uses udp defaults",
+			kind:     switchLBRuleLBOwnerKind,
+			protocol: corev1.ProtocolUDP,
+			want:     options("5", "2", "1", "3"),
+		},
+		{
+			name:        "udp switch lb rule valid annotations override udp defaults",
+			kind:        switchLBRuleLBOwnerKind,
+			protocol:    corev1.ProtocolUDP,
+			annotations: healthCheckOptionAnnotations("7", "30", "2", "4"),
+			want:        options("7", "30", "2", "4"),
+		},
+		{
+			name:        "udp invalid annotations fall back to udp defaults per key",
+			kind:        routerLBRuleLBOwnerKind,
+			protocol:    corev1.ProtocolUDP,
+			annotations: healthCheckOptionAnnotations("3601", "abc", "0", "4"),
+			want:        options("5", "2", "1", "4"),
+		},
+		{
+			name:     "sctp keeps the defaults",
+			kind:     switchLBRuleLBOwnerKind,
+			protocol: corev1.ProtocolSCTP,
+			want:     ovs.DefaultLoadBalancerHealthCheckOptions(),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, serviceHealthCheckOptions(newService(tt.kind, tt.annotations)))
+			protocol := cmp.Or(tt.protocol, corev1.ProtocolTCP)
+			require.Equal(t, tt.want, serviceHealthCheckOptions(newService(tt.kind, tt.annotations), protocol))
 		})
 	}
 }
@@ -285,6 +317,59 @@ func TestRouterLBRuleHealthCheckReconcileAppliesOptionsInPlace(t *testing.T) {
 	require.Len(t, healthChecks, 1)
 	require.Equal(t, uuid, healthChecks[0].UUID)
 	require.Equal(t, ovs.DefaultLoadBalancerHealthCheckOptions(), healthChecks[0].Options)
+}
+
+func TestRouterLBRuleHealthCheckOptionsFollowPortProtocol(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := routerLBRuleHealthCheckReconcileFixture(t, "192.0.2.100,fd00::100")
+	dnsName, udp, dnsPort := "dns", corev1.ProtocolUDP, int32(5353)
+	svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{Name: dnsName, Protocol: udp, Port: 53})
+	for _, endpointSlice := range endpoints {
+		endpointSlice.Ports = append(endpointSlice.Ports, discoveryv1.EndpointPort{Name: &dnsName, Protocol: &udp, Port: &dnsPort})
+	}
+	healthChecksByVIP := func() (map[string]map[string]string, map[string]string) {
+		t.Helper()
+		healthChecks, err := nbClient.ListLoadBalancerHealthChecks(nil)
+		require.NoError(t, err)
+		options, uuids := make(map[string]map[string]string), make(map[string]string)
+		for _, healthCheck := range healthChecks {
+			options[healthCheck.Vip], uuids[healthCheck.Vip] = healthCheck.Options, healthCheck.UUID
+		}
+		return options, uuids
+	}
+	tcpDefaults := ovs.DefaultLoadBalancerHealthCheckOptions()
+	udpDefaults := map[string]string{"interval": "5", "timeout": "2", "success_count": "1", "failure_count": "3"}
+	want := map[string]map[string]string{
+		"192.0.2.100:80": tcpDefaults, "[fd00::100]:80": tcpDefaults,
+		"192.0.2.100:53": udpDefaults, "[fd00::100]:53": udpDefaults,
+	}
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	options, uuids := healthChecksByVIP()
+	require.Equal(t, want, options)
+
+	// UDP health checks created with the generic defaults are updated in place
+	udpHealthChecks, err := nbClient.ListLoadBalancerHealthChecks(func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
+		return strings.HasSuffix(lbhc.Vip, ":53")
+	})
+	require.NoError(t, err)
+	require.Len(t, udpHealthChecks, 2)
+	for i := range udpHealthChecks {
+		udpHealthChecks[i].Options = ovs.DefaultLoadBalancerHealthCheckOptions()
+		require.NoError(t, nbClient.UpdateLoadBalancerHealthCheck(&udpHealthChecks[i], &udpHealthChecks[i].Options))
+	}
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	options, updatedUUIDs := healthChecksByVIP()
+	require.Equal(t, want, options)
+	require.Equal(t, uuids, updatedUUIDs, "options must be updated in place")
+
+	// options set on the rule win for UDP ports too
+	maps.Copy(svc.Annotations, healthCheckOptionAnnotations("7", "30", "2", "4"))
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	configured := map[string]string{"interval": "7", "timeout": "30", "success_count": "2", "failure_count": "4"}
+	options, _ = healthChecksByVIP()
+	require.Equal(t, map[string]map[string]string{
+		"192.0.2.100:80": configured, "[fd00::100]:80": configured,
+		"192.0.2.100:53": configured, "[fd00::100]:53": configured,
+	}, options)
 }
 
 func TestServiceEndpointVIPPerVIPPathAppliesHealthCheckOptions(t *testing.T) {

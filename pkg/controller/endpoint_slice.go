@@ -201,7 +201,6 @@ type endpointSliceServiceProfile struct {
 	externalVIPNode      string
 	serviceL2StatusReady bool
 	healthCheckVIPs      map[string]bool
-	healthCheckOptions   map[string]string
 	distributedLocal     bool
 }
 
@@ -351,7 +350,6 @@ func (c *Controller) endpointSliceServiceProfile(svc *v1.Service) (endpointSlice
 		trafficClasses:       make(map[string]serviceLBTrafficClass),
 		serviceL2StatusReady: true,
 		healthCheckVIPs:      make(map[string]bool),
-		healthCheckOptions:   serviceHealthCheckOptions(svc),
 		distributedLocal:     serviceUsesDistributedLB(svc),
 	}
 
@@ -595,7 +593,9 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 	state.distributed = profile.distributedLocal && !isExternalVIP
 	state.template = serviceUsesTemplateLB(svc) && !isExternalVIP
 	state.healthCheck = profile.healthCheckVIPs[lbVip]
-	state.healthCheckOptions = profile.healthCheckOptions
+	if state.healthCheck {
+		state.healthCheckOptions = serviceHealthCheckOptions(svc, port.Protocol)
+	}
 	if isExternalVIP {
 		state.lb = serviceScopedExternalLBName(svc, port.Protocol, lbVip)
 	}
