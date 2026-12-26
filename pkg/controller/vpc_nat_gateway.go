@@ -117,7 +117,8 @@ func (c *Controller) resyncVpcNatGwConfig() {
 		klog.Info("finish clean up vpc nat gateway")
 		return
 	}
-	if vpcNatEnabled == "true" && VpcNatCmVersion == cm.ResourceVersion {
+	newlyEnabled := vpcNatEnabled != "true"
+	if !newlyEnabled && VpcNatCmVersion == cm.ResourceVersion {
 		return
 	}
 	gws, err := c.vpcNatGatewayLister.List(labels.Everything())
@@ -129,6 +130,12 @@ func (c *Controller) resyncVpcNatGwConfig() {
 	VpcNatCmVersion = cm.ResourceVersion
 	for _, gw := range gws {
 		c.addOrUpdateVpcNatGatewayQueue.Add(gw.Name)
+		// Config sync can finish after the startup CR scan. Even an initialized
+		// Pod may still need rule replay if the previous leader stopped after
+		// marking the Pod initialized but before invalidating the old rules.
+		if newlyEnabled && gw.DeletionTimestamp.IsZero() {
+			c.initVpcNatGatewayQueue.Add(gw.Name)
+		}
 	}
 	klog.Info("finish establishing vpc-nat-gateway")
 }
@@ -2403,45 +2410,6 @@ func (c *Controller) execNatGwQoSInPod(
 			err = fmt.Errorf("failed to exec nat gateway rule in pod %s/%s, err: %w", gwPod.Namespace, gwPod.Name, err)
 			klog.Error(err)
 			return err
-		}
-	}
-	return nil
-}
-
-func (c *Controller) initVpcNatGw() error {
-	klog.Infof("init all vpc nat gateways")
-	gws, err := c.vpcNatGatewayLister.List(labels.Everything())
-	if err != nil {
-		err = fmt.Errorf("failed to get vpc nat gw list, %w", err)
-		klog.Error(err)
-		return err
-	}
-	if len(gws) == 0 {
-		return nil
-	}
-
-	if vpcNatEnabled != "true" {
-		err := errors.New("iptables nat gw not enable")
-		klog.Warning(err)
-		return nil
-	}
-
-	for _, gw := range gws {
-		// Pods that are not running yet are included: a Pod that received its address while the
-		// controller was down gets no allocation event, and the init it still needs would
-		// otherwise never be triggered.
-		pods, err := c.getNatGwPods(gw.Name, c.natGwNamespace(gw), true)
-		if err != nil {
-			// the nat gw maybe deleted
-			err := fmt.Errorf("failed to get nat gw %s pods: %w", gw.Name, err)
-			klog.Error(err)
-			continue
-		}
-
-		for _, pod := range pods {
-			if isNatGateway, natGateway := c.checkIsPodVpcNatGw(pod); isNatGateway {
-				c.initVpcNatGatewayQueue.Add(natGateway)
-			}
 		}
 	}
 	return nil

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,7 @@ import (
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -142,6 +144,128 @@ func TestIsVpcNatGwChanged(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestVpcNatGatewayStartupReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		configFirst bool
+		disabled    bool
+		deleting    bool
+	}{
+		{name: "config first", configFirst: true},
+		{name: "gateway scan first"},
+		{name: "disabled", disabled: true},
+		{name: "deleting", configFirst: true, deleting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldEnabled, oldVersion := vpcNatEnabled, VpcNatCmVersion
+			t.Cleanup(func() { vpcNatEnabled, VpcNatCmVersion = oldEnabled, oldVersion })
+			vpcNatEnabled, VpcNatCmVersion = "unknown", ""
+
+			gw := &kubeovnv1.VpcNatGateway{
+				Name: "gw", UID: "gw-uid",
+				Spec: kubeovnv1.VpcNatGatewaySpec{Vpc: util.DefaultVpc, Subnet: "nat-subnet", LanIP: "10.20.0.10", Replicas: 1},
+			}
+			if tc.deleting {
+				now := metav1.Now()
+				gw.DeletionTimestamp = &now
+				gw.Finalizers = []string{util.KubeOVNControllerFinalizer}
+			}
+			c := newNatGwStartupController(t, gw, !tc.disabled)
+			c.enqueueAddVpcNatGw(gw)
+			require.Zero(t, c.initVpcNatGatewayQueue.Len())
+			if tc.configFirst {
+				c.resyncVpcNatGwConfig()
+			}
+			require.NoError(t, c.syncVpcNatGatewayCR())
+			if !tc.configFirst {
+				c.resyncVpcNatGwConfig()
+			}
+
+			if tc.disabled || tc.deleting {
+				require.Equal(t, 1, c.delVpcNatGatewayQueue.Len())
+				require.Zero(t, c.initVpcNatGatewayQueue.Len())
+				return
+			}
+			// The EIP Add handler skips allocated, Ready EIPs. The gateway
+			// replay worker must invalidate the previous instance's token.
+			require.NoError(t, c.handleAddIptablesEip("eip"))
+			require.Equal(t, 1, c.initVpcNatGatewayQueue.Len())
+			require.True(t, processNextWorkItem("init", c.initVpcNatGatewayQueue, c.handleInitVpcNatGw, getWorkItemKey))
+			require.Equal(t, 1, c.updateVpcFloatingIPQueue.Len())
+			require.Equal(t, 1, c.updateVpcDnatQueue.Len())
+			require.Equal(t, 1, c.updateVpcSnatQueue.Len())
+			require.Equal(t, 1, c.updateVpcEipQueue.Len())
+			require.True(t, processNextWorkItem("redo EIP", c.updateVpcEipQueue, c.handleUpdateVpcEip, getWorkItemKey))
+
+			token, err := c.natGwRedoToken(gw.Name)
+			require.NoError(t, err)
+			eip, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().Get(t.Context(), "eip", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.False(t, eip.Status.Ready)
+			require.Equal(t, "192.0.2.1", eip.Status.IP)
+			require.Equal(t, token, eip.Status.Redo)
+
+			// An ordinary config refresh must not replay every gateway again.
+			VpcNatCmVersion = "previous"
+			c.resyncVpcNatGwConfig()
+			require.Zero(t, c.initVpcNatGatewayQueue.Len())
+		})
+	}
+}
+
+func newNatGwStartupController(t *testing.T, gw *kubeovnv1.VpcNatGateway, enabled bool) *Controller {
+	t.Helper()
+	const ns = metav1.NamespaceSystem
+	sts := &appsv1.StatefulSet{
+		Name: util.GenNatGwName(gw.Name), Namespace: ns, UID: "sts-uid",
+		OwnerReferences: []metav1.OwnerReference{controllerOwnerReference(kubeovnv1.SchemeGroupVersion.String(), util.KindVpcNatGateway, gw.Name, gw.UID)},
+	}
+	pod := natGwInstancePod(sts.Name+"-0", ns, gw.Name, gw.Spec.LanIP, util.GenNatGwLabels(gw.Name), sts.UID)
+	pod.UID = "replacement"
+	pod.Annotations[util.AllocatedAnnotation] = "true"
+	pod.Annotations[util.RoutedAnnotation] = "true"
+	pod.Annotations[util.VpcNatGatewayInitInstanceAnnotation] = natGwPodInstanceToken(pod)
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		ConfigMaps: []*corev1.ConfigMap{
+			{
+				Name: util.VpcNatGatewayConfig, Namespace: ns, ResourceVersion: "1",
+				Data: map[string]string{"enable-vpc-nat-gw": strconv.FormatBool(enabled)},
+			},
+			{Name: util.VpcNatConfig, Namespace: ns, Data: map[string]string{"image": "nat-gw"}},
+		},
+		VpcNatGateways: []*kubeovnv1.VpcNatGateway{gw},
+		Subnets: []*kubeovnv1.Subnet{{
+			Name: gw.Spec.Subnet,
+			Spec: kubeovnv1.SubnetSpec{Provider: util.OvnProvider, Protocol: kubeovnv1.ProtocolIPv4},
+		}},
+		StatefulSets: []*appsv1.StatefulSet{sts},
+		Pods:         []*corev1.Pod{pod},
+		IptablesEips: []*kubeovnv1.IptablesEIP{{
+			Name:   "eip",
+			Spec:   kubeovnv1.IptablesEIPSpec{NatGwDp: gw.Name, V4ip: "192.0.2.1"},
+			Status: kubeovnv1.IptablesEIPStatus{IP: "192.0.2.1", Ready: true, Redo: "old-instance"},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	needSync, err := c.podNeedSync(pod)
+	require.NoError(t, err)
+	require.False(t, needSync)
+	require.False(t, natGwPodPendingInit(pod))
+	newQueue := func() workqueue.TypedRateLimitingInterface[string] {
+		q := newTypedRateLimitingQueue[string]("", nil)
+		t.Cleanup(q.ShutDown)
+		return q
+	}
+	c.delVpcNatGatewayQueue = newQueue()
+	c.updateVpcEipQueue = newQueue()
+	c.updateVpcFloatingIPQueue = newQueue()
+	c.updateVpcDnatQueue = newQueue()
+	c.updateVpcSnatQueue = newQueue()
+	c.updateVpcSubnetQueue = newQueue()
+	return c
 }
 
 // TestGetNatGwPodsReadsLivePods pins the Pods rule application works on to the live Pods. Redo
