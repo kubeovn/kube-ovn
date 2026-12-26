@@ -2,7 +2,10 @@ package ovs
 
 import (
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -11,10 +14,39 @@ import (
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func (c *OVNNbClient) AddLoadBalancerHealthCheck(lbName, vipEndpoint string, externals map[string]string) error {
-	lbhc, err := c.newLoadBalancerHealthCheck(lbName, vipEndpoint, externals)
+	return c.addLoadBalancerHealthCheck(lbName, vipEndpoint, "", externals)
+}
+
+func (c *OVNNbClient) AddLoadBalancerHealthCheckWithProtocol(lbName, vipEndpoint, protocol string, externals map[string]string) error {
+	return c.addLoadBalancerHealthCheck(lbName, vipEndpoint, protocol, externals)
+}
+
+func (c *OVNNbClient) addLoadBalancerHealthCheck(lbName, vipEndpoint, protocol string, externals map[string]string) error {
+	if err := requireName(lbName, "the lb name is required"); err != nil {
+		return err
+	}
+	if err := requireName(vipEndpoint, "the vip endpoint is required"); err != nil {
+		return err
+	}
+	_, existing, err := c.GetLoadBalancerHealthCheck(lbName, vipEndpoint, true)
+	if err != nil {
+		return logFmt("failed to get lb health check %s: %w", vipEndpoint, err)
+	}
+	desired := loadBalancerHealthCheckOptions(protocol)
+	if existing != nil {
+		if maps.Equal(existing.Options, desired) {
+			return nil
+		}
+		updated := *existing
+		updated.Options = desired
+		return c.UpdateLoadBalancerHealthCheck(&updated, &updated.Options)
+	}
+
+	lbhc, err := c.newLoadBalancerHealthCheckWithProtocol(lbName, vipEndpoint, protocol, externals)
 	if err != nil {
 		return logFmt("failed to new lb health check: %w", err)
 	}
@@ -24,6 +56,10 @@ func (c *OVNNbClient) AddLoadBalancerHealthCheck(lbName, vipEndpoint string, ext
 
 // newLoadBalancerHealthCheck return hc with basic information
 func (c *OVNNbClient) newLoadBalancerHealthCheck(lbName, vipEndpoint string, externals map[string]string) (*ovnnb.LoadBalancerHealthCheck, error) {
+	return c.newLoadBalancerHealthCheckWithProtocol(lbName, vipEndpoint, "", externals)
+}
+
+func (c *OVNNbClient) newLoadBalancerHealthCheckWithProtocol(lbName, vipEndpoint, protocol string, externals map[string]string) (*ovnnb.LoadBalancerHealthCheck, error) {
 	var (
 		exists bool
 		err    error
@@ -50,14 +86,23 @@ func (c *OVNNbClient) newLoadBalancerHealthCheck(lbName, vipEndpoint string, ext
 	return &ovnnb.LoadBalancerHealthCheck{
 		UUID:        ovsclient.NamedUUID(),
 		ExternalIDs: externals,
-		Options: map[string]string{
-			"timeout":       "20",
-			"interval":      "5",
-			"success_count": "3",
-			"failure_count": "3",
-		},
-		Vip: vipEndpoint,
+		Options:     loadBalancerHealthCheckOptions(protocol),
+		Vip:         vipEndpoint,
 	}, nil
+}
+
+func loadBalancerHealthCheckOptions(protocol string) map[string]string {
+	options := map[string]string{
+		"timeout":       strconv.Itoa(util.DefaultLBHealthCheckTimeout),
+		"interval":      strconv.Itoa(util.DefaultLBHealthCheckInterval),
+		"success_count": strconv.Itoa(util.DefaultLBHealthCheckSuccessCount),
+		"failure_count": strconv.Itoa(util.DefaultLBHealthCheckFailureCount),
+	}
+	if strings.EqualFold(protocol, util.ProtocolUDP) {
+		options["timeout"] = strconv.Itoa(util.DefaultLBHealthCheckUDPTimeout)
+		options["success_count"] = strconv.Itoa(util.DefaultLBHealthCheckUDPSuccessCount)
+	}
+	return options
 }
 
 // CreateLoadBalancerHealthCheck create lb health check

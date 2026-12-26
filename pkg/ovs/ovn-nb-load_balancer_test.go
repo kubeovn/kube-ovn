@@ -1222,6 +1222,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerMigrateVIP() {
 	require.NoError(t, nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
 		newLBName,
 		newVIP,
+		util.ProtocolTCP,
 		[]string{"^service_backends"},
 		oldVIP,
 		[]string{oldLBName},
@@ -1271,7 +1272,7 @@ func (suite *OvnClientTestSuite) testLoadBalancerMigrateVIPClearsEmptyMapping() 
 	// Cluster mode has no distributed backend mapping. Reconcile must still
 	// clear a mapping left behind when the VIP previously used Local mode.
 	require.NoError(t, nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
-		lbName, vip, []string{backend}, vip, nil, nil, nil, true, nil,
+		lbName, vip, util.ProtocolTCP, []string{backend}, vip, nil, nil, nil, true, nil,
 	))
 
 	lb, err := nbClient.GetLoadBalancer(lbName, false)
@@ -2118,7 +2119,7 @@ func testLoadBalancerDisableHealthCheck(t *testing.T, nbClient *OVNNbClient, met
 			require.NoError(t, nbClient.LoadBalancerAddHealthCheck(lbName, vip, ignoreHealthCheck, mapping, nil))
 		} else {
 			require.NoError(t, nbClient.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
-				lbName, vip, []string{backend}, vip, nil, nil, mapping, ignoreHealthCheck, nil,
+				lbName, vip, util.ProtocolTCP, []string{backend}, vip, nil, nil, mapping, ignoreHealthCheck, nil,
 			))
 		}
 	}

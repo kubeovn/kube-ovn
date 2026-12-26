@@ -698,10 +698,10 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 	klog.Infof("add vip endpoint %s, backends %v to LB %s", state.vip, state.backends, state.lb)
 	candidates := c.serviceLBMigrationCandidates(svc, state.port.Protocol, reconcileCtx.vpc, state.trafficClass)
 	if serviceLB, ok := c.OVNNbClient.(interface {
-		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error
+		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip, protocol string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error
 	}); ok {
 		if err := serviceLB.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
-			state.lb, state.vip, state.backends, state.vip, candidates, reconcileCtx.scopedLBAttachments,
+			state.lb, state.vip, string(state.port.Protocol), state.backends, state.vip, candidates, reconcileCtx.scopedLBAttachments,
 			state.mapping, !state.healthCheck, state.externals,
 		); err != nil {
 			return fmt.Errorf("reconcile vip %s: %w", state.vip, err)
@@ -716,7 +716,13 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 		); err != nil {
 			return fmt.Errorf("migrate vip %s: %w", state.vip, err)
 		}
-		if err := c.OVNNbClient.LoadBalancerAddHealthCheck(state.lb, state.vip, !state.healthCheck, state.mapping, state.externals); err != nil {
+		if serviceLB, ok := c.OVNNbClient.(interface {
+			LoadBalancerAddHealthCheckWithProtocol(lbName, vip, protocol string, ignoreHealthCheck bool, ipPortMapping, externals map[string]string) error
+		}); ok {
+			if err := serviceLB.LoadBalancerAddHealthCheckWithProtocol(state.lb, state.vip, string(state.port.Protocol), !state.healthCheck, state.mapping, state.externals); err != nil {
+				return fmt.Errorf("reconcile health check for vip %s on load balancer %s: %w", state.vip, state.lb, err)
+			}
+		} else if err := c.OVNNbClient.LoadBalancerAddHealthCheck(state.lb, state.vip, !state.healthCheck, state.mapping, state.externals); err != nil {
 			return fmt.Errorf("reconcile health check for vip %s on load balancer %s: %w", state.vip, state.lb, err)
 		}
 	}
