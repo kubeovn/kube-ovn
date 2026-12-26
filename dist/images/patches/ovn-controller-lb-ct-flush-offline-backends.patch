@@ -9,9 +9,10 @@ UDP flows with a fixed source port stay black-holed, and established TCP
 connections hang until the client gives up.
 
 Add the "ct_flush_offline" load balancer option (default false).  For
-such load balancers, northd publishes the offline health-checked
-backends in the Southbound Load_Balancer "offline_backends" option, in
-the same transaction as the logical flows that leave them out.  When an
+such load balancers, northd publishes the backends that the LB action
+leaves out (offline, not health checked or not distributed) in the
+Southbound Load_Balancer "offline_backends" option, in the same
+transaction as the logical flows that leave them out.  When an
 update adds a backend to that list, ovn-controller flushes the conntrack
 entries of its (VIP, backend, protocol) 5-tuples in the same
 ofctrl_put() as the new flows.  Once the new flows are in effect, the
@@ -46,27 +47,38 @@ Details:
   the current input and was not canceled, once the cancellation rule
   above was applied.
 - No flush when a backend goes back online, when the chassis first sees
-  the load balancer, or when either version lacks the option.
+  the load balancer, when either version lacks the option, or for a
+  backend that the previous version did not have, e.g. a new backend
+  that is not health checked yet: the load balancer did not send
+  traffic to it.
 - "ct_flush": offline flushes are queued apart from the removal flushes
   of "ct_flush" load balancers, so these cannot cancel them.  A 5-tuple
   queued for both is flushed once.  Both options on one load balancer is
   not supported; Kube-OVN never sets both.
 
-Known limitation: like "ct_flush", the flush matches the protocol, the
-VIP and port, and the backend and port in all conntrack zones, so it can
-also reset connections of another network on the same chassis with an
-identical tuple, e.g. Kube-OVN VPCs with overlapping addresses.
+Known limitations:
+
+- Schedule end: the schedule is bounded.  If the revalidators still have
+  not processed the new flows after the last step, e.g. because
+  ovs-vswitchd lacks CPU for minutes, a packet that hits a stale datapath
+  flow recreates the conntrack entry to the offline backend, and the flow
+  stays on that backend until the entry expires, which ongoing traffic
+  of the flow keeps postponing.
+- Scope: like "ct_flush", the flush matches the protocol, the VIP and
+  port, and the backend and port in all conntrack zones, so it can also
+  reset connections of another network on the same chassis with an
+  identical tuple, e.g. Kube-OVN VPCs with overlapping addresses.
 
 Signed-off-by: Bogdan Christescu <bogdan.christescu@swisscom.com>
 ---
  controller/lb.c             |  11 +-
- controller/lb.h             |   8 +
+ controller/lb.h             |   9 ++
  controller/ofctrl.c         | 287 +++++++++++++++++++++++++++++++++++-
  controller/ofctrl.h         |   6 +
- controller/ovn-controller.c | 186 ++++++++++++++++++++++-
+ controller/ovn-controller.c | 203 ++++++++++++++++++++++++-
  lib/lb.c                    |  22 ++-
  lib/lb.h                    |   2 +
- 7 files changed, 510 insertions(+), 12 deletions(-)
+ 7 files changed, 528 insertions(+), 12 deletions(-)
 
 diff --git a/controller/lb.c b/controller/lb.c
 index 3efc83e..cc0b73b 100644
@@ -105,7 +117,7 @@ index 3efc83e..cc0b73b 100644
          }
      }
 diff --git a/controller/lb.h b/controller/lb.h
-index 1c2e976..319334a 100644
+index 1c2e976..160cde9 100644
 --- a/controller/lb.h
 +++ b/controller/lb.h
 @@ -18,6 +18,8 @@
@@ -117,21 +129,22 @@ index 1c2e976..319334a 100644
  
  struct sbrec_load_balancer;
  
-@@ -31,6 +33,12 @@ struct ovn_controller_lb {
+@@ -31,6 +33,13 @@ struct ovn_controller_lb {
      struct ovn_lb_vip *vips;
      size_t n_vips;
      bool ct_flush; /* True if we should flush CT after backend removal. */
 +    bool ct_flush_offline; /* True if we should flush CT of backends that
 +                            * become offline. */
-+    struct sset offline_backends; /* "VIP=BACKEND" pairs of the health
-+                                   * checked backends that northd reports
-+                                   * as offline. */
++    struct sset offline_backends; /* "VIP=BACKEND" pairs of the backends
++                                   * that northd reports as left out of the
++                                   * LB action (offline, not health checked
++                                   * or not distributed). */
 +    struct uuid uuid; /* Copy of 'slb' UUID, valid after 'slb' is gone. */
  
      struct lport_addresses hairpin_snat_ips; /* IP (v4 and/or v6) to be used
                                                * as source for hairpinned
 diff --git a/controller/ofctrl.c b/controller/ofctrl.c
-index c90b200..a6248ef 100644
+index c90b200..a24538a 100644
 --- a/controller/ofctrl.c
 +++ b/controller/ofctrl.c
 @@ -14,6 +14,8 @@
@@ -160,11 +173,11 @@ index c90b200..a6248ef 100644
 + * but does not bound.  Nothing signals its end, so no single delay works.
 + * After a slow round, OVS shrinks the datapath flow limit, which makes
 + * eviction more aggressive and keeps long windows rare.  The schedule is
-+ * bounded because each flush matches no client source or zone, so
-+ * ovs-vswitchd dumps the whole conntrack table in its main thread, and it
-+ * can also reset identical tuples of other networks.  A packet that hits a
-+ * stale datapath flow after the last flush keeps its flow on the offline
-+ * backend until its conntrack entry expires.
++ * bounded: each flush matches no client source or zone, so ovs-vswitchd
++ * dumps the whole conntrack table in its main thread, and a flush can also
++ * reset identical tuples of other networks.  A packet that hits a stale
++ * datapath flow after the last flush keeps its flow on the offline backend
++ * until its conntrack entry expires.
 + */
 +static const long long int ct_flush_again_delays_msec[] = {
 +    2000, 2000, 4000, 8000, 16000, 32000, 32000,
@@ -232,7 +245,7 @@ index c90b200..a6248ef 100644
          poll_immediate_wake();
      }
  
-+    /* After receiving, which can detect that the connection dropped. */
++    /* Set after the receive loop, which detects a dropped connection. */
 +    ct_flush_again_ready = state == S_UPDATE_FLOWS
 +                           && rconn_is_connected(swconn);
 +
@@ -350,8 +363,8 @@ index c90b200..a6248ef 100644
 +/* Sends the due delayed flushes, each 5-tuple once, followed by a single
 + * barrier that all these batches wait for.  Call only after an engine run
 + * that was not canceled and after the cancellation of obsolete flushes, so
-+ * that the cancellation rule is applied first.  Unlike
-+ * ofctrl_put(), does not wait for a flow update backlog to drain. */
++ * that the cancellation rule is applied first.  Unlike ofctrl_put(), does
++ * not wait for a flow update backlog to drain. */
 +void
 +ofctrl_ct_flush_again_run(void)
 +{
@@ -558,7 +571,7 @@ index 0f61843..34ce09d 100644
  void ofctrl_destroy(void);
  uint64_t ofctrl_get_cur_cfg(void);
 diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
-index 2e109b2..2e2cfa0 100644
+index 2e109b2..78e4a52 100644
 --- a/controller/ovn-controller.c
 +++ b/controller/ovn-controller.c
 @@ -2817,6 +2817,14 @@ struct ed_type_lb_data {
@@ -576,7 +589,7 @@ index 2e109b2..2e2cfa0 100644
      /* Load balancer <-> resource cross reference */
      struct objdep_mgr deps_mgr;
      /* Objects processed in the current engine execution.
-@@ -2882,6 +2890,154 @@ lb_data_removed_five_tuples_remove(struct ed_type_lb_data *lb_data,
+@@ -2882,6 +2890,170 @@ lb_data_removed_five_tuples_remove(struct ed_type_lb_data *lb_data,
      }
  }
  
@@ -600,8 +613,11 @@ index 2e109b2..2e2cfa0 100644
 +/* Queues the 5-tuples of the backends that 'lb' newly lists as offline
 + * compared to 'old_lb', if both have the "ct_flush_offline" option.  northd
 + * updates the list in the same transaction as the flows that leave these
-+ * backends out, so the first flush goes out with these flows.  No flush for
-+ * a backend back online or a load balancer new to this chassis. */
++ * backends out, so the first flush goes out with these flows.  Only the
++ * backends that 'old_lb' already had, with the same protocol, are flushed:
++ * no flush for a backend back online, a backend new to the load balancer
++ * or a load balancer new to this chassis, as the load balancer did not
++ * send traffic to them. */
 +static void
 +lb_data_offline_five_tuples_add(struct ed_type_lb_data *lb_data,
 +                                const struct ovn_controller_lb *old_lb,
@@ -609,11 +625,22 @@ index 2e109b2..2e2cfa0 100644
 +{
 +    if (!ovs_feature_is_supported(OVS_CT_TUPLE_FLUSH_SUPPORT) ||
 +        !old_lb || !old_lb->ct_flush_offline || !lb->ct_flush_offline ||
-+        sset_is_empty(&lb->offline_backends)) {
++        old_lb->proto != lb->proto || sset_is_empty(&lb->offline_backends)) {
 +        return;
 +    }
 +
 +    struct ds key = DS_EMPTY_INITIALIZER;
++    struct sset old_backends = SSET_INITIALIZER(&old_backends);
++    for (size_t i = 0; i < old_lb->n_vips; i++) {
++        struct ovn_lb_vip *vip = &old_lb->vips[i];
++
++        const struct ovn_lb_backend *backend;
++        VECTOR_FOR_EACH_PTR (&vip->backends, backend) {
++            sset_add(&old_backends,
++                     lb_offline_backend_key(vip, backend, &key));
++        }
++    }
++
 +    for (size_t i = 0; i < lb->n_vips; i++) {
 +        struct ovn_lb_vip *vip = &lb->vips[i];
 +
@@ -621,7 +648,8 @@ index 2e109b2..2e2cfa0 100644
 +        VECTOR_FOR_EACH_PTR (&vip->backends, backend) {
 +            const char *name = lb_offline_backend_key(vip, backend, &key);
 +            if (!sset_contains(&lb->offline_backends, name) ||
-+                sset_contains(&old_lb->offline_backends, name)) {
++                sset_contains(&old_lb->offline_backends, name) ||
++                !sset_contains(&old_backends, name)) {
 +                continue;
 +            }
 +
@@ -633,6 +661,7 @@ index 2e109b2..2e2cfa0 100644
 +            }
 +        }
 +    }
++    sset_destroy(&old_backends);
 +    ds_destroy(&key);
 +}
 +
@@ -731,7 +760,7 @@ index 2e109b2..2e2cfa0 100644
  static void
  lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
                       const struct sbrec_load_balancer *sbrec_lb,
-@@ -2902,13 +3058,17 @@ lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
+@@ -2902,13 +3074,17 @@ lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
  
      sset_destroy(&template_vars_ref);
  
@@ -750,7 +779,7 @@ index 2e109b2..2e2cfa0 100644
          uuidset_insert(&lb_data->updated, uuid);
          uuidset_find_and_delete(&lb_data->deleted, uuid);
      } else {
-@@ -2924,6 +3084,7 @@ lb_data_local_lb_remove(struct ed_type_lb_data *lb_data,
+@@ -2924,6 +3100,7 @@ lb_data_local_lb_remove(struct ed_type_lb_data *lb_data,
  
      objdep_mgr_remove_obj(&lb_data->deps_mgr, uuid);
      hmap_remove(&lb_data->local_lbs, &lb->hmap_node);
@@ -758,7 +787,7 @@ index 2e109b2..2e2cfa0 100644
  
      lb_data_removed_five_tuples_add(lb_data, lb);
  
-@@ -2975,6 +3136,8 @@ en_lb_data_init(struct engine_node *node OVS_UNUSED,
+@@ -2975,6 +3152,8 @@ en_lb_data_init(struct engine_node *node OVS_UNUSED,
  
      hmap_init(&lb_data->local_lbs);
      hmap_init(&lb_data->removed_tuples);
@@ -767,7 +796,7 @@ index 2e109b2..2e2cfa0 100644
      objdep_mgr_init(&lb_data->deps_mgr);
      uuidset_init(&lb_data->objs_processed);
      lb_data->change_tracked = false;
-@@ -2998,12 +3161,16 @@ en_lb_data_run(struct engine_node *node, void *data)
+@@ -2998,12 +3177,16 @@ en_lb_data_run(struct engine_node *node, void *data)
          EN_OVSDB_GET(engine_get_input("SB_load_balancer", node));
  
      objdep_mgr_clear(&lb_data->deps_mgr);
@@ -785,7 +814,7 @@ index 2e109b2..2e2cfa0 100644
      }
  
      const struct sbrec_load_balancer *sbrec_lb;
-@@ -3016,6 +3183,12 @@ en_lb_data_run(struct engine_node *node, void *data)
+@@ -3016,6 +3199,12 @@ en_lb_data_run(struct engine_node *node, void *data)
                               &tv_data->local_templates, false);
      }
  
@@ -798,7 +827,7 @@ index 2e109b2..2e2cfa0 100644
      return EN_UPDATED;
  }
  
-@@ -3219,6 +3392,7 @@ en_lb_data_cleanup(void *data)
+@@ -3219,6 +3408,7 @@ en_lb_data_cleanup(void *data)
  
      ovn_controller_lbs_destroy(&lb_data->local_lbs);
      ovn_lb_5tuples_destroy(&lb_data->removed_tuples);
@@ -806,7 +835,7 @@ index 2e109b2..2e2cfa0 100644
      objdep_mgr_destroy(&lb_data->deps_mgr);
      uuidset_destroy(&lb_data->objs_processed);
      ovn_controller_lbs_destroy(&lb_data->old_lbs);
-@@ -8612,6 +8786,7 @@ main(int argc, char *argv[])
+@@ -8612,6 +8802,7 @@ main(int argc, char *argv[])
                      lb_data = engine_get_data(&en_lb_data);
                      if (lflow_output_data && pflow_output_data &&
                          ct_zones_data && lb_data) {
@@ -814,7 +843,7 @@ index 2e109b2..2e2cfa0 100644
                          stopwatch_start(OFCTRL_PUT_STOPWATCH_NAME,
                                          time_msec());
                          ofctrl_put(&lflow_output_data->flow_table,
-@@ -8619,6 +8794,7 @@ main(int argc, char *argv[])
+@@ -8619,6 +8810,7 @@ main(int argc, char *argv[])
                                     &ct_zones_data->ctx.pending,
                                     &ct_zones_data->ctx.current,
                                     &lb_data->removed_tuples,
@@ -822,13 +851,14 @@ index 2e109b2..2e2cfa0 100644
                                     runtime_data ?
                                          &runtime_data->local_datapaths : NULL,
                                     sbrec_meter_by_name,
-@@ -8630,6 +8806,12 @@ main(int argc, char *argv[])
+@@ -8630,6 +8822,13 @@ main(int argc, char *argv[])
                                     tracked_acl_ids,
                                     !daemon_started_recently());
                          stopwatch_stop(OFCTRL_PUT_STOPWATCH_NAME, time_msec());
-+                        /* Only after the filter above and an engine run
-+                         * that was not canceled; a canceled run forces a
-+                         * rerun that checks again. */
++                        /* Send the due delayed flushes only after the
++                         * filter above, and only if the engine run was not
++                         * canceled.  A canceled run forces another run,
++                         * which checks again. */
 +                        if (!engine_canceled()) {
 +                            ofctrl_ct_flush_again_run();
 +                        }
