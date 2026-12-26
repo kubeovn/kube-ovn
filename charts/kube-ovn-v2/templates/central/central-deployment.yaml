@@ -81,6 +81,11 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: {{ ternary "false" "true" .Values.central.hcp.enabled }}
       securityContext:
+        {{- if not .Values.central.hcp.enabled }}
+        seLinuxOptions:
+          type: spc_t
+          level: s0
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       resources:

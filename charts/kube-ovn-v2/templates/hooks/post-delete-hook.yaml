@@ -107,6 +107,9 @@ spec:
       serviceAccountName: kube-ovn-post-delete-hook
       automountServiceAccountToken: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       containers:
