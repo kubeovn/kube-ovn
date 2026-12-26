@@ -9,10 +9,14 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	appsv1listers "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -903,6 +907,125 @@ func TestHandleAddOrUpdateVpcNatGwImagePullSecretsOnCreate(t *testing.T) {
 					Get(context.Background(), util.GenNatGwName(gw.Name), metav1.GetOptions{})
 				require.NoError(t, err)
 				require.Equal(t, tt.expectedResult, sts.Spec.Template.Spec.ImagePullSecrets)
+			}
+		})
+	}
+}
+
+type natGwReplayWorker struct {
+	name    string
+	queue   workqueue.TypedRateLimitingInterface[string]
+	handler func(string) error
+}
+
+// setNatGwReplayState sets the feature state for one test and returns the replay workers of c.
+func setNatGwReplayState(t *testing.T, c *Controller, enabled string) []natGwReplayWorker {
+	t.Helper()
+	oldEnabled, oldVersion := vpcNatEnabled, VpcNatCmVersion
+	t.Cleanup(func() { vpcNatEnabled, VpcNatCmVersion = oldEnabled, oldVersion })
+	vpcNatEnabled, VpcNatCmVersion = enabled, ""
+
+	newQueue := func() workqueue.TypedRateLimitingInterface[string] {
+		queue := newTypedRateLimitingQueue[string]("", nil)
+		t.Cleanup(queue.ShutDown)
+		return queue
+	}
+	c.updateVpcEipQueue, c.updateVpcFloatingIPQueue = newQueue(), newQueue()
+	c.updateVpcDnatQueue, c.updateVpcSnatQueue = newQueue(), newQueue()
+	c.updateVpcSubnetQueue = newQueue()
+	return []natGwReplayWorker{
+		{"eip", c.updateVpcEipQueue, c.handleUpdateVpcEip},
+		{"fip", c.updateVpcFloatingIPQueue, c.handleUpdateVpcFloatingIP},
+		{"dnat", c.updateVpcDnatQueue, c.handleUpdateVpcDnat},
+		{"snat", c.updateVpcSnatQueue, c.handleUpdateVpcSnat},
+		{"subnet route", c.updateVpcSubnetQueue, c.handleUpdateNatGwSubnetRoute},
+	}
+}
+
+func TestNatGwReplayRetry(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		enabled    string
+		deleted    bool
+		podListErr error
+		requeues   int
+	}{
+		{name: "gateway deleted", enabled: "true", deleted: true},
+		{name: "feature disabled", enabled: "false"},
+		{name: "feature state unknown", enabled: "unknown", requeues: 1},
+		{name: "waiting for a pod", enabled: "true", requeues: 1},
+		// Only a missing gateway makes a replay obsolete, not a NotFound of a later request.
+		{name: "pod list failed", enabled: "true", podListErr: k8serrors.NewNotFound(corev1.Resource("pods"), ""), requeues: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := &FakeControllerOptions{}
+			if !tt.deleted {
+				opts.VpcNatGateways = []*kubeovnv1.VpcNatGateway{{Name: "gw"}}
+			}
+			fakeController, err := newFakeControllerWithOptions(t, opts)
+			require.NoError(t, err)
+			if tt.podListErr != nil {
+				fakeController.kubeClient.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.podListErr
+				})
+			}
+			for _, w := range setNatGwReplayState(t, fakeController.fakeController, tt.enabled) {
+				w.queue.Add("gw")
+				require.True(t, processNextWorkItem(w.name, w.queue, w.handler, getWorkItemKey))
+				assert.Equal(t, tt.requeues, w.queue.NumRequeues("gw"), w.name)
+			}
+		})
+	}
+}
+
+func TestNatGwReplayAfterReenable(t *testing.T) {
+	readyPod := func(name string) *corev1.Pod {
+		pod := natGwInstancePod(name, metav1.NamespaceSystem, "gw", "10.20.0.10", util.GenNatGwLabels("gw"), "owner-uid")
+		pod.Annotations[util.VpcNatGatewayInitInstanceAnnotation] = natGwPodInstanceToken(pod)
+		return pod
+	}
+	pendingPod := readyPod("pending")
+	pendingPod.Annotations, pendingPod.Status = nil, corev1.PodStatus{Phase: corev1.PodPending}
+
+	for _, tt := range []struct {
+		name     string
+		replicas int32
+		pods     []*corev1.Pod
+		replays  int
+	}{
+		// The replays must not wait for the init, which fails as long as one replica cannot start.
+		{name: "HA gateway with a pending replica", replicas: 2, pods: []*corev1.Pod{readyPod("ready"), pendingPod}, replays: 1},
+		{name: "StatefulSet not deleted yet", replicas: 1, pods: []*corev1.Pod{readyPod("ready")}, replays: 1},
+		{name: "StatefulSet deleted", replicas: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				ConfigMaps: []*corev1.ConfigMap{{
+					Name: util.VpcNatGatewayConfig, Namespace: metav1.NamespaceSystem, ResourceVersion: "1",
+					Data: map[string]string{"enable-vpc-nat-gw": "true"},
+				}},
+				VpcNatGateways: []*kubeovnv1.VpcNatGateway{{Name: "gw", Spec: kubeovnv1.VpcNatGatewaySpec{Replicas: tt.replicas}}},
+				Pods:           tt.pods,
+			})
+			require.NoError(t, err)
+			c := fakeController.fakeController
+			workers := setNatGwReplayState(t, c, "false")
+
+			c.resyncVpcNatGwConfig()
+			require.Equal(t, "true", vpcNatEnabled)
+			for _, w := range workers {
+				require.Equal(t, tt.replays, w.queue.Len(), w.name)
+				if tt.replays > 0 {
+					w.queue.Get()
+					w.queue.Done("gw")
+				}
+			}
+
+			// A config change while the feature stays enabled replays nothing.
+			VpcNatCmVersion = "0"
+			c.resyncVpcNatGwConfig()
+			for _, w := range workers {
+				assert.Zero(t, w.queue.Len(), w.name)
 			}
 		})
 	}

@@ -125,12 +125,34 @@ func (c *Controller) resyncVpcNatGwConfig() {
 		klog.Errorf("failed to get vpc nat gateway, %v", err)
 		return
 	}
+	reenabled := vpcNatEnabled == "false"
 	vpcNatEnabled = "true"
 	VpcNatCmVersion = cm.ResourceVersion
 	for _, gw := range gws {
 		c.addOrUpdateVpcNatGatewayQueue.Add(gw.Name)
+		if reenabled && c.natGwKeepsPod(gw) {
+			// Replays were dropped while disabled, and an initialized Pod raises no event that
+			// queues them again.
+			c.enqueueNatGwReplay(gw.Name)
+		}
 	}
 	klog.Info("finish establishing vpc-nat-gateway")
+}
+
+// natGwKeepsPod reports whether a re-enabled gateway can still run a Pod from before it was
+// disabled. Disabling leaves the Deployment of an HA gateway alone and deletes the StatefulSet of
+// any other gateway, whose old Pod stays as long as that deletion is pending or fails. A new Pod
+// needs no replay here: its initialization queues one.
+func (c *Controller) natGwKeepsPod(gw *kubeovnv1.VpcNatGateway) bool {
+	if util.IsNatGwHAMode(gw) {
+		return true
+	}
+	pods, err := c.listNatGwPods(gw)
+	if err != nil {
+		klog.Error(err)
+		return true
+	}
+	return slices.ContainsFunc(pods, func(pod *corev1.Pod) bool { return natGwPodInstanceToken(pod) != "" })
 }
 
 func (c *Controller) enqueueAddVpcNatGw(obj any) {
@@ -821,6 +843,12 @@ func (c *Controller) handleInitVpcNatGw(key string) (retErr error) {
 		}
 	}
 
+	c.enqueueNatGwReplay(key)
+	return nil
+}
+
+// enqueueNatGwReplay re-applies the rules and the subnet routes of the gateway.
+func (c *Controller) enqueueNatGwReplay(key string) {
 	// A previous attempt on a replaced Pod may have left these queues in back-off, which delays
 	// the data-plane restore far beyond the Pod becoming ready. Forget the failure counts so the
 	// redo runs as soon as this initialization succeeded.
@@ -835,7 +863,6 @@ func (c *Controller) handleInitVpcNatGw(key string) (retErr error) {
 	c.updateVpcSnatQueue.Add(key)
 	c.updateVpcSubnetQueue.Add(key)
 	c.updateVpcEipQueue.Add(key)
-	return nil
 }
 
 // natGwInitTargets returns the gateway Pods the init command can be run on. A Pod that is
@@ -901,9 +928,32 @@ func (c *Controller) restoreVpcNatGwQoS(gw *kubeovnv1.VpcNatGateway) error {
 	})
 }
 
+// getReplayNatGw returns the gateway of a queued replay, or nil without an error when the replay
+// is obsolete: the gateway is deleted, or the feature is disabled (resyncVpcNatGwConfig queues
+// the replays again once it is enabled).
+func (c *Controller) getReplayNatGw(key string) (*kubeovnv1.VpcNatGateway, error) {
+	gw, err := c.vpcNatGatewayLister.Get(key)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil, nil
+		}
+		klog.Error(err)
+		return nil, err
+	}
+	switch vpcNatEnabled {
+	case "true":
+		return gw, nil
+	case "false":
+		klog.Infof("vpc nat gateway is disabled, drop the replay of %s", key)
+		return nil, nil
+	default:
+		return nil, errors.New("iptables nat gw not enable")
+	}
+}
+
 func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
-	if vpcNatEnabled != "true" {
-		return errors.New("iptables nat gw not enable")
+	if gw, err := c.getReplayNatGw(natGwKey); gw == nil {
+		return err
 	}
 
 	c.vpcNatGwKeyMutex.LockKey(natGwKey)
@@ -935,8 +985,8 @@ func (c *Controller) handleUpdateVpcFloatingIP(natGwKey string) error {
 }
 
 func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
-	if vpcNatEnabled != "true" {
-		return errors.New("iptables nat gw not enable")
+	if gw, err := c.getReplayNatGw(natGwKey); gw == nil {
+		return err
 	}
 
 	c.vpcNatGwKeyMutex.LockKey(natGwKey)
@@ -964,8 +1014,8 @@ func (c *Controller) handleUpdateVpcEip(natGwKey string) error {
 }
 
 func (c *Controller) handleUpdateVpcSnat(natGwKey string) error {
-	if vpcNatEnabled != "true" {
-		return errors.New("iptables nat gw not enable")
+	if gw, err := c.getReplayNatGw(natGwKey); gw == nil {
+		return err
 	}
 
 	c.vpcNatGwKeyMutex.LockKey(natGwKey)
@@ -996,8 +1046,8 @@ func (c *Controller) handleUpdateVpcSnat(natGwKey string) error {
 }
 
 func (c *Controller) handleUpdateVpcDnat(natGwKey string) error {
-	if vpcNatEnabled != "true" {
-		return errors.New("iptables nat gw not enable")
+	if gw, err := c.getReplayNatGw(natGwKey); gw == nil {
+		return err
 	}
 
 	c.vpcNatGwKeyMutex.LockKey(natGwKey)
@@ -1070,17 +1120,9 @@ func (c *Controller) getIptablesVersion(pod *corev1.Pod) (version string, err er
 }
 
 func (c *Controller) handleUpdateNatGwSubnetRoute(natGwKey string) error {
-	gw, err := c.vpcNatGatewayLister.Get(natGwKey)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Error(err)
+	gw, err := c.getReplayNatGw(natGwKey)
+	if gw == nil {
 		return err
-	}
-
-	if vpcNatEnabled != "true" {
-		return errors.New("iptables nat gw not enable")
 	}
 
 	c.vpcNatGwKeyMutex.LockKey(natGwKey)
