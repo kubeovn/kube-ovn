@@ -9214,6 +9214,9 @@ ${OVN_CENTRAL_AFFINITY_BLOCK}
       automountServiceAccountToken: true
       hostNetwork: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -9300,6 +9303,9 @@ spec:
       hostNetwork: true
       hostPID: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -10012,6 +10018,9 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -10226,6 +10235,9 @@ spec:
       hostNetwork: true
       hostPID: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
 ${TPROXY_SECURITY_CONTEXT}
         seccompProfile:
           type: RuntimeDefault
@@ -10533,6 +10545,9 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -10765,6 +10780,9 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -10918,6 +10936,9 @@ spec:
       automountServiceAccountToken: true
       hostPID: false
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:

@@ -60,6 +60,9 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
