@@ -1,34 +1,50 @@
 #!/usr/bin/env python3
 """Check the conntrack flush of offline load balancer backends (ct_flush_offline).
 
-ovn-northd publishes the offline health-checked backends of load balancers
-with options:ct_flush_offline=true in the Southbound Load_Balancer
-options:offline_backends, in the same transaction as the logical flows that
-leave them out.  ovn-controller then flushes the conntrack entries of the
-(VIP, backend) pairs that newly appear in that list, and flushes them again
-on a bounded backoff schedule, because packets can hit stale datapath flows
-until the datapath flow cache has been revalidated: 2, 4, 8, 16, 32, 64 and
-96 seconds after the switch acknowledged the new flows, each delay being
-counted from the acknowledgement of the previous flush.  After a reconnect
-to the switch, the schedule resumes at its current step once the
-reinstalled flows are acknowledged, also when the flush of that step was
-sent but not acknowledged.  Queued flushes are cancelled at any step once
-no load balancer lists the backend offline and one uses it online: the
-backend comes back online, the load balancer loses the option, or another
-load balancer, new or not, uses it.  They are kept if no load balancer uses
-the backend anymore (removed from the VIP, load balancer deleted), because
-removing a backend does not flush its conntrack entries.  While a load
-balancer lists the backend offline, the "ct_flush" option of another load
-balancer that uses it does not cancel them either, and a 5-tuple that it
-removes in the same engine run is flushed once.  A due delayed flush is
-sent only after ovn-controller has processed the current Southbound state,
-so a recovery that was already received cancels it, even if ovn-controller
-was paused past the deadline.  A 5-tuple is flushed once
-per step, also when two load balancers list it in schedules that are due
-together.
+For non-template load balancers with options:ct_flush_offline=true,
+ovn-northd publishes the backends that the LB action leaves out in the
+Southbound Load_Balancer options:offline_backends, in the same transaction
+as the logical flows that leave them out.  These are the backends that
+their health check reports as offline, and the backends without a valid
+"ip_port_mappings" entry, whether the VIP is health checked or the load
+balancer is distributed.
+
+ovn-controller flushes the conntrack entries of the (VIP, backend) pairs
+that newly appear in that list.  Packets can hit stale datapath flows until
+the datapath flow cache has been revalidated, so it flushes them again 2,
+4, 8, 16, 32, 64 and 96 seconds after the switch acknowledged the new
+flows, each delay counted from the acknowledgement of the previous flush.
+
+- Schedule end (known limitation): a conntrack entry that a stale datapath
+  flow recreates after the last step keeps the flow on the offline backend
+  until the entry expires, which the packets of the flow keep postponing.
+- New backends: a backend that the load balancer did not have before is
+  not flushed when it is listed offline, e.g. a new backend without
+  "ip_port_mappings" entry.
+- Reconnect: after a reconnect to the switch, the schedule resumes at its
+  current step once the reinstalled flows are acknowledged, also when the
+  flush of that step was sent but not acknowledged.
+- Cancellation: queued flushes are cancelled at any step once no load
+  balancer lists the backend offline and one uses it online: the backend
+  comes back online, the load balancer loses the option, or another load
+  balancer, new or not, uses it.
+- Removal: queued flushes are kept if no load balancer uses the backend
+  anymore (removed from the VIP, load balancer deleted), because removing
+  a backend does not flush its conntrack entries.
+- "ct_flush": while a load balancer lists the backend offline, the
+  "ct_flush" option of another load balancer that uses it does not cancel
+  the queued flushes either, and a 5-tuple that it removes in the same
+  engine run is flushed once.
+- Engine: a due delayed flush is sent only after ovn-controller has
+  processed the current Southbound state, so a recovery that was already
+  received cancels it, even if ovn-controller was paused past the
+  deadline.
+- Deduplication: a 5-tuple is flushed once per step, also when two load
+  balancers list it in schedules that are due together.
+
 One simulated chassis runs ovs-vswitchd with the dummy datapath and
-ovn-controller; the flushes are observed through the ofctrl debug log, and
-packets injected into the dummy datapath check the conntrack entries.
+ovn-controller.  The flushes are observed through the ofctrl debug log,
+and packets injected into the dummy datapath check the conntrack entries.
 """
 
 import json
@@ -538,7 +554,8 @@ def checkFlush(env):
 
 
 def checkRepeatedBackend(env, check, base):
-    """A backend listed twice in a VIP is flushed once (and once again)."""
+    """A backend listed twice in a VIP is flushed once, and once again at the
+    first step of the schedule."""
     addLb(env, "dup", ("172.16.0.60",), ("b1", "b1", "b2"), True)
     vips = env.nb("--bare", "--columns=vips", "find", "Load_Balancer", "name=dup")
     assert vips.count("10.0.0.2:5353") == 2, vips
@@ -558,6 +575,73 @@ def checkRepeatedBackend(env, check, base):
 def b1Offline(base):
     return dict(base, flush=FLUSH_B1_OFFLINE,
                 late="172.16.0.40:53=10.0.0.2:5353")
+
+
+def checkUnmappedBackend(env, check, base):
+    """A backend of a health checked VIP without "ip_port_mappings" entry is
+    not health checked itself, so northd leaves it out of the LB action and
+    publishes it offline.  A backend added to the VIP without mapping is not
+    flushed, as the load balancer never sent traffic to it.  A backend that
+    loses its mapping is flushed, although its Service_Monitor, which other
+    load balancers share, is online.  Once the mapping is back, the backend
+    is online again and the rest of the schedule is cancelled.  Unmapped
+    backends of a distributed load balancer are listed offline even without
+    a health check, so adding one does not flush them."""
+    case = "unmapped backend"
+    vip, b1, b2, b3 = "172.16.0.100", *(BACKENDS[b][0] for b in ("b1", "b2", "b3"))
+    line = flushLine(vip, b1)
+    entry = f"{vip}:{VIP_PORT}={{}}:{BACKEND_PORT}".format
+    addLb(env, "mapped", (vip,), ("b1", "b2"), True)
+    check.expect(f"{case}: new LB", dict(base, mapped=None), [])
+
+    members = ",".join(vipKey(ip, BACKEND_PORT) for ip in (b1, b2, b3))
+    env.nb("set", "Load_Balancer", "mapped", f'vips:"{vipKey(vip, VIP_PORT)}"="{members}"')
+    check.expect(f"{case}: new backend b3 without mapping", dict(base, mapped=entry(b3)), [])
+
+    mark = againMark(env)
+    env.nb("remove", "Load_Balancer", "mapped", "ip_port_mappings", b1)
+    offline = ",".join((entry(b1), entry(b3)))
+    check.expect(f"{case}: mapping of b1 removed", dict(base, mapped=offline), [line])
+    # Restore the mapping after the third delayed flush, which leaves eight
+    # seconds before the fourth one is due.
+    waitFor(f"{case}: delayed CT flush of step 3", lambda: bool(againFlushes(env, mark, [line], 3)),
+            timeout=FLUSH_AGAIN_DELAYS[1] + FLUSH_AGAIN_DELAYS[2] + 8)
+    env.nb("set", "Load_Balancer", "mapped", f'ip_port_mappings:{b1}="b1:10.0.0.254"')
+    check.expect(f"{case}: mapping of b1 restored", dict(base, mapped=entry(b3)), [], again=False)
+    processed = time.monotonic()
+    steps = [step for _, step, _ in againFlushes(env, mark, [line])]
+    if steps != [1, 2, 3]:
+        raise AssertionError(f"{case}: delayed CT flush steps {steps} before the mapping was "
+                             "restored, expected 1..3; the environment is too slow for this check")
+    # Wait well past the time the fourth delayed flush was due.
+    time.sleep(max(0, processed + FLUSH_AGAIN_DELAYS[3] + SCHEDULE_SLACK - time.monotonic()))
+    later = [text for _, step, text in againFlushes(env, mark, [line]) if step > 3]
+    if later:
+        raise AssertionError(f"{case}: CT flushed again after the mapping was restored:\n"
+                             + "\n".join(later))
+    print(f"PASS: {case}: no delayed CT flush after the mapping was restored", flush=True)
+    checkSameTransaction(env, "mapped", offline, vip, f"ct_lb_mark(backends={b2}:{BACKEND_PORT})")
+
+    env.nb("lb-del", "mapped")
+    check.expect(f"{case}: LB deleted", base, [], again=False)
+
+    # A distributed load balancer leaves unmapped backends out of its LB
+    # action even without a health check.  northd lists them offline from
+    # the start, and adding a health check does not flush them.
+    case = "distributed LB"
+    vip = "172.16.0.110"
+    offline = f"{vip}:{VIP_PORT}={b2}:{BACKEND_PORT}"
+    env.nb("lb-add", "dist", vipKey(vip, VIP_PORT),
+           ",".join(vipKey(ip, BACKEND_PORT) for ip in (b1, b2)), "udp", "--",
+           "set", "Load_Balancer", "dist", "options:distributed=true",
+           "options:ct_flush_offline=true", f'ip_port_mappings:{b1}="b1:10.0.0.254"')
+    env.nb("--wait=sb", "ls-lb-add", "sw", "dist")
+    check.expect(f"{case}: new LB without health check", dict(base, dist=offline), [])
+    env.nb("--", "--id=@hc", "create", "Load_Balancer_Health_Check",
+           f'vip="{vipKey(vip, VIP_PORT)}"', "--", "add", "Load_Balancer", "dist", "health_check", "@hc")
+    check.expect(f"{case}: health check added", dict(base, dist=offline), [])
+    env.nb("lb-del", "dist")
+    check.expect(f"{case}: LB deleted", base, [], again=False)
 
 
 def send(env, sport):
@@ -851,7 +935,7 @@ def checkDisconnectAfterAck(env, check, base):
     first delayed flush, and after the second one was sent, but before the
     switch acknowledged it.  Once the reconnected switch acknowledged the
     flows installed again, the schedule resumes at the second step: its
-    flush is sent again after its delay, then the third step follows, the
+    flush is sent again after its delay and the third step follows.  The
     schedule neither restarts nor skips a step.
 
     The switch is stopped once ovn-controller logged the barrier reply that
@@ -930,10 +1014,10 @@ def checkSharedTuple(env, check, base):
     """Two load balancers list the same 5-tuple (same VIP and port, backend
     and protocol) offline in separate flow updates, so ovn-controller keeps
     two schedules for it.  The switch is stopped before the first of these
-    flow updates and restarted after both immediate flushes were logged, so
-    that both schedules wait for the same reinstalled flows, whatever the
-    speed of the environment, after which they are due together: the
-    5-tuple is flushed once per step.
+    flow updates and restarted after both immediate flushes were logged.
+    Both schedules then wait for the same reinstalled flows, however slow
+    the environment is, and become due together: the 5-tuple is flushed
+    once per step.
 
     The health checks of the backend map it to a different logical port in
     each load balancer, so that each one has its own Service_Monitor."""
@@ -1130,22 +1214,25 @@ def lbDataStats(env):
 
 
 def checkCtFlushLb(env, check, base):
-    """A load balancer with the option lists a 5-tuple offline, and, in the
-    same engine run, a separate load balancer with the "ct_flush" option,
-    but without "ct_flush_offline", gains the same 5-tuple online, the
-    changes being processed in either order.  Adding the backend to the
-    "ct_flush" load balancer drops the queued removal flushes of the backends
-    that it still has, which must not cancel the offline flush.  Then the
-    "ct_flush" load balancer removes the 5-tuple in the same engine run, so
-    that it is queued for both reasons.  In each case, the 5-tuple is
-    flushed once, and its schedule continues while the first load balancer
-    lists it offline.
+    """A load balancer with the option lists a 5-tuple offline.  In the same
+    engine run, a separate load balancer with "ct_flush" but without
+    "ct_flush_offline" changes its backends.  There are three cases:
+
+    - it gains the 5-tuple, processed after the offline change;
+    - it gains the 5-tuple, processed before the offline change;
+    - it removes the 5-tuple, which is then queued both as offline and as
+      removed.
+
+    Gaining the backend drops the queued removal flushes of the backends
+    that the "ct_flush" load balancer still has, which must not cancel the
+    offline flush.  In each case, the 5-tuple is flushed once, and its
+    schedule continues while the first load balancer lists it offline.
 
     ovn-controller is paused during both changes, so that it processes them
     in one incremental run of the lb_data engine node, in the order of the
-    changes.  In each case, the health check of the backend maps it to its
-    own logical port, so that it has its own Service_Monitor, which a case
-    cannot inherit from the previous one."""
+    changes.  Each case maps the backend to its own logical port, so that it
+    gets its own Service_Monitor instead of inheriting the one of the
+    previous case."""
     vip, b1, b2 = "172.16.0.90", BACKENDS["b1"][0], BACKENDS["b2"][0]
     line = flushLine(vip, b1)
     offline = f"{vip}:{VIP_PORT}={b1}:{BACKEND_PORT}"
@@ -1263,9 +1350,10 @@ def checkSchedule(env, check, base):
     print(f"PASS: {case}: stale datapath flow recreated the conntrack entry to {b1} "
           "after the first delayed CT flush", flush=True)
 
-    # Each wait returns once a whole revalidation round ran after it was
-    # called, the second one once a round that started after the resume
-    # completed: the stale datapath flow no longer sends packets to b1.
+    # revalidator/wait returns once a full revalidation round has run after
+    # the call.  The second call returns once a round that started after the
+    # resume has completed, so the stale datapath flow no longer sends
+    # packets to b1.
     env.vswitchd("revalidator/wait")
     env.vswitchd("revalidator/wait")
     check.expect(f"{case} b1 online -> offline", b1Offline(base), B1_FLUSHES)
@@ -1309,6 +1397,76 @@ def checkSchedule(env, check, base):
           f"{previous - firstFlush:.3f}s after the first flush, then none", flush=True)
 
 
+def checkScheduleEnd(env, check, base):
+    """Known limitation: the schedule ends after its last step.  The
+    revalidators stay paused for the whole schedule, so a packet that hits
+    the stale datapath flow after the last delayed flush recreates the
+    conntrack entry to the offline backend, and nothing flushes it again.
+    The flow stays on the offline backend until its conntrack entry
+    expires, even after the revalidators have run, and the packets of the
+    flow keep postponing that expiry.
+
+    The backends are bound to another chassis and the packets are sent to
+    the MAC address of b1, so the test checks the backend of the conntrack
+    entry instead of the output port."""
+    case = "schedule end"
+    b1 = BACKENDS["b1"][0]
+    steps = len(FLUSH_AGAIN_DELAYS)
+    setStatus(env, {"b1": "online"})
+    check.expect(f"b1 offline -> online before {case}", base, [])
+    sport = findPort(env, range(44000, 44100), b1)
+    for _ in range(3):
+        send(env, sport)
+    waitBackend(env, sport, b1)
+
+    mark = againMark(env)
+    since = len(logLines(env))
+    env.vswitchd("revalidator/pause")
+    try:
+        setStatus(env, {"b1": "offline"})
+        check.expect(f"b1 online -> offline with {case}", b1Offline(base), B1_FLUSHES)
+        waitAgain(env, mark, steps, case,
+                  sum(FLUSH_AGAIN_DELAYS[1:]) + steps * SCHEDULE_SLACK)
+        waitStepAck(env, since, steps, case)
+        waitBackend(env, sport, None)
+        # The switch processed the last delayed flush: the stale datapath
+        # flow sends the next packet to b1 again.
+        send(env, sport)
+        waitBackend(env, sport, b1)
+        # Keep the conntrack entry alive until well past the time an eighth
+        # delayed flush would be due.
+        deadline = time.monotonic() + FLUSH_AGAIN_DELAYS[-1] + SCHEDULE_SLACK
+        while time.monotonic() < deadline:
+            time.sleep(5)
+            send(env, sport)
+            if backendOf(env, sport) != b1:
+                raise AssertionError(f"{case}: conntrack entry to {b1} removed after the "
+                                     f"last step: backend is {backendOf(env, sport)}")
+    finally:
+        env.vswitchd("revalidator/resume")
+    flushes = againFlushes(env, mark, B1_FLUSHES)
+    if len(flushes) != len(B1_FLUSHES) * steps:
+        raise AssertionError(f"{case}: {len(flushes)} delayed CT flushes, expected "
+                             f"{len(B1_FLUSHES) * steps}")
+    print(f"PASS: {case}: conntrack entry to {b1} recreated after the last delayed CT "
+          "flush is not flushed again", flush=True)
+
+    # Once a revalidation round that started after the resume completed,
+    # new packets of the flow still use its conntrack entry to b1.
+    env.vswitchd("revalidator/wait")
+    env.vswitchd("revalidator/wait")
+    send(env, sport)
+    time.sleep(1)
+    if backendOf(env, sport) != b1:
+        raise AssertionError(f"{case}: flow left {b1} after revalidation: backend is "
+                             f"{backendOf(env, sport)}")
+    print(f"PASS: {case}: flow stays on the offline backend {b1} after revalidation",
+          flush=True)
+
+    setStatus(env, {"b1": "online"})
+    check.expect(f"b1 offline -> online after {case}", base, [])
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="ovn-lb-ct-flush-") as directory:
         env = Env(directory)
@@ -1317,6 +1475,7 @@ def main():
             createTopology(env)
             check, base = checkFlush(env)
             base = checkRepeatedBackend(env, check, base)
+            checkUnmappedBackend(env, check, base)
             checkWarmCache(env, check, base)
             checkFastRecovery(env, check, base)
             checkPausedRecovery(env, check, base)
@@ -1328,6 +1487,7 @@ def main():
             checkRemoval(env, check, base)
             checkCtFlushLb(env, check, base)
             checkSchedule(env, check, base)
+            checkScheduleEnd(env, check, base)
             count = env.checkAgainFlushes()
             print(f"PASS: all {count} delayed CT flushes of all ovn-controller runs at a step "
                   f"of the {len(FLUSH_AGAIN_DELAYS)}-step schedule", flush=True)

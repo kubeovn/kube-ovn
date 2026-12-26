@@ -4,6 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,6 +69,110 @@ func expectStableBackend(namespace, client, address string, port int32, expected
 		framework.ExpectNoError(err)
 		framework.ExpectEqual(backend, expected)
 	}
+}
+
+// blackholeBackend makes a backend pod drop all its incoming traffic, like a
+// backend that stopped responding: its health check fails, and the packets of
+// its established connections are lost instead of being reset.
+func blackholeBackend(namespace, pod string) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Dropping all incoming traffic of backend pod " + namespace + "/" + pod)
+	cmd := "tc qdisc add dev eth0 ingress && tc filter add dev eth0 parent ffff: protocol all u32 match u32 0 0 action drop"
+	_, err := e2epodoutput.RunHostCmd(namespace, pod, cmd)
+	framework.ExpectNoError(err)
+}
+
+// persistentTCPClientOutput is the file of the client pod that receives the
+// HTTP responses of the persistent TCP connection, followed by
+// persistentTCPClientExit and the exit status of nc once the connection ends.
+const (
+	persistentTCPClientOutput = "/tmp/persistent-tcp.out"
+	persistentTCPClientExit   = "persistent TCP connection closed, nc exit status"
+)
+
+// startPersistentTCPClient opens a TCP connection from the client pod to the
+// address in the background and sends an HTTP keep-alive request for the
+// backend hostname every second over it, until the connection ends.
+func startPersistentTCPClient(namespace, client, address string, port int32) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By(fmt.Sprintf("Opening a persistent TCP connection from %s to %s", client, util.JoinHostPort(address, port)))
+	request := `while true; do printf 'GET /hostname HTTP/1.1\r\nHost: backend\r\n\r\n'; sleep 1; done`
+	script := fmt.Sprintf(`%s | nc %s %d > %s 2>&1; echo "%s $?" >> %s`,
+		request, address, port, persistentTCPClientOutput, persistentTCPClientExit, persistentTCPClientOutput)
+	// Create the output file before the client starts, so that it can be read
+	// right away.
+	cmd := fmt.Sprintf(": > %s && { nohup sh -c %s </dev/null >/dev/null 2>&1 & }", persistentTCPClientOutput, shellQuote(script))
+	_, err := e2epodoutput.RunHostCmd(namespace, client, cmd)
+	framework.ExpectNoError(err)
+}
+
+// shellQuote quotes s as a single shell word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// persistentTCPClientState returns the number of requests of the persistent
+// TCP connection of the client pod that each backend served, and whether the
+// connection ended. The response bodies are the backend hostnames, without
+// trailing newline.
+func persistentTCPClientState(namespace, client string, backendNames []string) (map[string]int, bool) {
+	ginkgo.GinkgoHelper()
+
+	output, err := e2epodoutput.RunHostCmd(namespace, client, "cat "+persistentTCPClientOutput)
+	framework.ExpectNoError(err)
+	served := make(map[string]int, len(backendNames))
+	for _, name := range backendNames {
+		if count := strings.Count(output, name); count != 0 {
+			served[name] = count
+		}
+	}
+	return served, strings.Contains(output, persistentTCPClientExit)
+}
+
+// tcpCounters returns the TCP counters of the network namespace of the pod,
+// from /proc/net/snmp and /proc/net/netstat, by "Tcp:" or "TcpExt:" prefixed
+// name, e.g. "Tcp:EstabResets".
+func tcpCounters(namespace, pod string) map[string]int {
+	ginkgo.GinkgoHelper()
+
+	output, err := e2epodoutput.RunHostCmd(namespace, pod, "cat /proc/net/snmp /proc/net/netstat")
+	framework.ExpectNoError(err)
+	headers := make(map[string][]string, 2)
+	counters := make(map[string]int)
+	for line := range strings.Lines(output) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || (fields[0] != "Tcp:" && fields[0] != "TcpExt:") {
+			continue
+		}
+		header, ok := headers[fields[0]]
+		if !ok {
+			headers[fields[0]] = fields
+			continue
+		}
+		framework.ExpectHaveLen(fields, len(header), "%s values:\n%s", fields[0], output)
+		for i := 1; i < len(fields); i++ {
+			value, err := strconv.Atoi(fields[i])
+			framework.ExpectNoError(err)
+			counters[fields[0]+header[i]] = value
+		}
+	}
+	framework.ExpectHaveKey(counters, "Tcp:EstabResets", "TCP counters:\n%s", output)
+	return counters
+}
+
+// tcpLocalAborts returns the number of TCP connections that the pod's network
+// namespace aborted itself (TcpExt TCPAbortOn* counters, e.g. retransmission
+// timeout or close with unread data), as opposed to resets by the peer.
+func tcpLocalAborts(counters map[string]int) int {
+	aborts := 0
+	for name, value := range counters {
+		if strings.HasPrefix(name, "TcpExt:TCPAbortOn") {
+			aborts += value
+		}
+	}
+	return aborts
 }
 
 // udpRequestBackend sends a UDP request from a fixed source port of the client
@@ -192,14 +299,18 @@ type healthCheckSuite struct {
 	annotations       map[string]string
 }
 
-// createBackends creates the health check backend pods and returns their IPs by pod name.
-func (s *healthCheckSuite) createBackends(names []string) map[string]string {
+// createBackends creates the health check backend pods and returns their IPs
+// by pod name. With netAdmin, the backends can drop their incoming traffic.
+func (s *healthCheckSuite) createBackends(names []string, netAdmin bool) map[string]string {
 	ginkgo.GinkgoHelper()
 
 	backendIPs := make(map[string]string, len(names))
 	for _, name := range names {
 		ginkgo.By("Creating backend pod " + name)
 		pod := framework.MakePod(s.namespace, name, nil, s.annotations, framework.AgnhostImage, healthCheckBackendCommand, nil)
+		if netAdmin {
+			pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"NET_ADMIN"}}}
+		}
 		pod = s.podClient.CreateSync(pod)
 		backendIPs[name] = pod.Status.PodIP
 		ginkgo.DeferCleanup(s.podClient.DeleteSync, name)
@@ -251,7 +362,7 @@ func (s *healthCheckSuite) testStickyClientFailover() {
 	backendNames := []string{"backend-a-" + s.suffix, "backend-b-" + s.suffix}
 	const slrPort, backendPort int32 = 8090, 80
 
-	backendIPs := s.createBackends(backendNames)
+	backendIPs := s.createBackends(backendNames, false)
 	s.createClient(clientName)
 	vip := createVip(s.serviceClient, "vip-"+s.suffix, backendPort)
 
@@ -296,7 +407,7 @@ func (s *healthCheckSuite) testUDPFlowFailover(affinity corev1.ServiceAffinity) 
 	backendNames := []string{"backend-a-" + s.suffix, "backend-b-" + s.suffix}
 	const slrPort, backendPort, sourcePort int32 = 8090, 80, 40053
 
-	backendIPs := s.createBackends(backendNames)
+	backendIPs := s.createBackends(backendNames, false)
 	s.createClient(clientName)
 	slrPorts := []kubeovnv1.SwitchLBRulePort{{Name: "dns", Port: slrPort, TargetPort: backendPort, Protocol: "UDP"}}
 	s.createUDPProbeRules(clientName, backendNames, backendIPs, slrPorts, sourcePort)
@@ -317,6 +428,79 @@ func (s *healthCheckSuite) testUDPFlowFailover(affinity corev1.ServiceAffinity) 
 	setBackendServing(s.namespace, current, false)
 	_ = waitForUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, healthy, backendIPs, 2*time.Minute)
 	expectStableUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, healthy, 10*time.Second)
+}
+
+// testEstablishedTCPFailover checks that an established TCP connection leaves
+// a backend that stops responding and fails its health check, although the
+// conntrack entry of the connection outlives the health check. Once the
+// conntrack entries of the backend are flushed, the next retransmission is
+// load balanced to the healthy backend, which resets the connection. Without
+// the flush, the client would wait for the TCP retransmissions or the
+// conntrack entry to time out. New connections go to the healthy backend.
+func (s *healthCheckSuite) testEstablishedTCPFailover(affinity corev1.ServiceAffinity) {
+	ginkgo.GinkgoHelper()
+
+	slrName := "slr-hc-tcp-" + s.suffix
+	clientName := "client-" + s.suffix
+	backendNames := []string{"backend-a-" + s.suffix, "backend-b-" + s.suffix}
+	const slrPort, backendPort int32 = 8090, 80
+
+	backendIPs := s.createBackends(backendNames, true)
+	s.createClient(clientName)
+	vip := createVip(s.serviceClient, "vip-tcp-"+s.suffix, backendPort)
+
+	ginkgo.By(fmt.Sprintf("Creating SwitchLBRule %s with session affinity %s", slrName, affinity))
+	slrPorts := []kubeovnv1.SwitchLBRulePort{{Name: "http", Port: slrPort, TargetPort: backendPort, Protocol: "TCP"}}
+	endpoints := []string{backendIPs[backendNames[0]], backendIPs[backendNames[1]]}
+	s.createSwitchLBRule(slrName, vip, affinity, endpoints, slrPorts)
+	_ = waitForPinnedBackend(s.namespace, clientName, vip, slrPort, backendIPs)
+
+	startPersistentTCPClient(s.namespace, clientName, vip, slrPort)
+	var current string
+	ginkgo.By("Waiting for requests of the persistent TCP connection to be served")
+	framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
+		served, closed := persistentTCPClientState(s.namespace, clientName, backendNames)
+		if closed || len(served) > 1 {
+			return false, fmt.Errorf("persistent TCP connection closed or served by several backends: %v", served)
+		}
+		for backend := range served {
+			current = backend
+		}
+		return served[current] >= 3, nil
+	}, "the persistent TCP connection serves requests")
+	healthy := otherBackend(backendNames, current)
+
+	// The backend drops the packets of the connection, so it neither answers
+	// nor resets it. Linux retransmits at most every two minutes, and the
+	// conntrack entry of a connection with unacknowledged data expires after
+	// five minutes: within four minutes, only the conntrack flush of the
+	// offline backend lets a retransmission reach the healthy backend, which
+	// resets the connection.
+	counters := tcpCounters(s.namespace, clientName)
+	blackholeBackend(s.namespace, current)
+	// Wait for the response to a request that reached the backend just before
+	// the drop. Later requests cannot reach it.
+	time.Sleep(2 * time.Second)
+	before, closed := persistentTCPClientState(s.namespace, clientName, backendNames)
+	framework.ExpectFalse(closed, "the persistent TCP connection closed before the backend dropped its traffic")
+	ginkgo.By("Waiting for the persistent TCP connection to " + current + " to be reset")
+	framework.WaitUntil(2*time.Second, 4*time.Minute, func(_ context.Context) (bool, error) {
+		_, closed := persistentTCPClientState(s.namespace, clientName, backendNames)
+		return closed, nil
+	}, "the persistent TCP connection is closed")
+	after, _ := persistentTCPClientState(s.namespace, clientName, backendNames)
+	// Only the failed backend served the connection, and no request was
+	// served after it dropped its traffic.
+	framework.ExpectConsistOf(slices.Collect(maps.Keys(after)), []string{current})
+	framework.ExpectEqual(after, before)
+	// EstabResets counts connections closed straight from ESTABLISHED. With no
+	// new local abort, the connection was reset by the peer.
+	final := tcpCounters(s.namespace, clientName)
+	framework.ExpectEqual(final["Tcp:EstabResets"], counters["Tcp:EstabResets"]+1, "the persistent TCP connection is reset")
+	framework.ExpectEqual(tcpLocalAborts(final), tcpLocalAborts(counters), "the persistent TCP connection is not aborted locally")
+
+	waitForBackend(s.namespace, clientName, vip, slrPort, healthy, 2*time.Minute)
+	expectStableBackend(s.namespace, clientName, vip, slrPort, healthy, 10*time.Second)
 }
 
 var _ = framework.Describe("[group:slr-health-check]", func() {
@@ -374,6 +558,9 @@ var _ = framework.Describe("[group:slr-health-check]", func() {
 	for _, affinity := range []corev1.ServiceAffinity{corev1.ServiceAffinityNone, corev1.ServiceAffinityClientIP} {
 		ginkgo.It(fmt.Sprintf("should move a fixed source port UDP flow away from a backend that fails its health check with session affinity %s", affinity), func() {
 			suite.testUDPFlowFailover(affinity)
+		})
+		ginkgo.It(fmt.Sprintf("should move an established TCP connection away from a backend that fails its health check with session affinity %s", affinity), func() {
+			suite.testEstablishedTCPFailover(affinity)
 		})
 	}
 })

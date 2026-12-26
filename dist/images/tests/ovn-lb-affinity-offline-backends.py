@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that northd omits LB affinity flows of offline health-checked backends."""
+"""Check that northd omits LB affinity flows of backends left out of the LB action."""
 
 import os
 import re
@@ -211,6 +211,34 @@ def checkAffinity(nb, sb):
             raise AssertionError("Flows of the load balancers without health check changed")
         print(f"PASS: {offlinePort} {status}: LB flows of switch and router pipelines are "
               "updated, other load balancers unchanged", flush=True)
+
+    # A backend of a health checked VIP without "ip_port_mappings" entry is
+    # not health checked itself, so northd leaves it out of the LB action,
+    # and of the affinity flows, although its Service_Monitor, which the
+    # noaff4 load balancer shares, is online.
+    unmappedPort, unmapped, _ = BACKENDS["b2"]
+    wantedUnmapped = {dp: offlineFlows(online[dp], (unmapped,)) for dp in datapaths}
+    for mapped in (False, True):
+        if mapped:
+            source = unmapped.rsplit(".", 1)[0] + ".254"
+            nb("set", "Load_Balancer", "hc4", f'ip_port_mappings:{unmapped}="{unmappedPort}:{source}"')
+        else:
+            nb("remove", "Load_Balancer", "hc4", "ip_port_mappings", unmapped)
+        wanted = online if mapped else wantedUnmapped
+
+        def expectedMapping():
+            flows = snapshot(hcVips)
+            for dp in datapaths:
+                if flows[dp] != wanted[dp]:
+                    return f"{dp} affinity LB:\n" + diff(flows[dp], wanted[dp])
+            return True
+
+        state = "mapped again" if mapped else "unmapped"
+        waitFor(f"LB flows with backend {unmapped} {state}", expectedMapping)
+        if snapshot(noaffVips) != noaff or snapshot(plainVips) != plain:
+            raise AssertionError("Flows of the other load balancers changed")
+        print(f"PASS: {unmappedPort} {state}: LB and affinity flows of switch and router "
+              "pipelines are updated, other load balancers unchanged", flush=True)
 
 
 def runTest(directory):

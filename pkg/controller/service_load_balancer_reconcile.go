@@ -258,9 +258,10 @@ func (c *Controller) commitServiceLoadBalancers(ctx *endpointSliceReconcileConte
 	return nil
 }
 
-// setServiceLBCTFlushOffline moves existing flows off backends that fail their
-// health check. Only SwitchLBRule and RouterLBRule load balancers have health
-// checks; the option is removed from every load balancer without one.
+// setServiceLBCTFlushOffline sets the ct_flush_offline option on SwitchLBRule
+// and RouterLBRule load balancers that have health checks, so that existing
+// flows leave backends that fail their health check. It removes the option
+// from every other load balancer.
 func setServiceLBCTFlushOffline(svc *v1.Service, lb *ovs.LoadBalancerDesiredState) {
 	kind := serviceScopedLBOwner(svc).kind
 	if (kind == switchLBRuleLBOwnerKind || kind == routerLBRuleLBOwnerKind) && len(lb.HealthChecks) != 0 {
