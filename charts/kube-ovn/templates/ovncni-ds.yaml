@@ -36,6 +36,9 @@ spec:
       hostNetwork: true
       hostPID: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         {{- if .Values.func.ENABLE_TPROXY }}
         fsGroup: 65534
         {{- end }}
