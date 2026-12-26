@@ -28,3 +28,32 @@ tests:
           value:
             type: spc_t
             level: s0
+
+  - it: keeps the default SELinux confinement for HCP ovn-central without hostPath volumes
+    template: central/central-deployment.yaml
+    set:
+      central.hcp.enabled: true
+      central.hcp.nbAddress: tcp:ovn-nb.example.com:6641
+      central.hcp.sbAddress: tcp:ovn-sb.example.com:6642
+    asserts:
+      - isKind:
+          of: StatefulSet
+      - notExists:
+          path: spec.template.spec.securityContext.seLinuxOptions
+      - equal:
+          path: spec.template.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+
+  - it: runs non-HCP ovn-central as spc_t for its hostPath volumes
+    template: central/central-deployment.yaml
+    set:
+      masterNodes:
+        - 10.0.0.1
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: spec.template.spec.securityContext.seLinuxOptions
+          value:
+            type: spc_t
+            level: s0
