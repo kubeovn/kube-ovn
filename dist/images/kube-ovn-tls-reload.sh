@@ -62,6 +62,21 @@ function write_tls_hash {
 }
 
 function reload_ovs_tls {
+  (
+  # During a surge update, a newer Pod may already own the controller on
+  # the shared host socket. Leave its TLS configuration to its own watcher.
+  if [[ "${KUBE_OVN_SPLIT_OVS:-false}" == true || -d /run/kube-ovn-ovs-startup ]]; then
+    exec 9>/var/run/ovn/ovn-controller.kube-ovn.lock
+    flock --timeout 20 9 || return 1
+    if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+      return 1
+    fi
+    local pid
+    pid=$(cat /var/run/ovn/ovn-controller.pid) || return 1
+    if [ "$(cat "/proc/$pid/cgroup" 2>/dev/null)" != "$(cat /proc/self/cgroup 2>/dev/null)" ]; then
+      return 1
+    fi
+  fi
   echo "kube-ovn TLS files changed, restarting ovn-controller"
   local ovn_controller_ssl_groups=()
   local ssl_groups
@@ -75,7 +90,8 @@ function reload_ovs_tls {
     --ovn-controller-ssl-ca-cert="${TLS_DIR}/cacert" \
     "${ovn_controller_ssl_groups[@]}" \
     --ovn-controller-wrapper="${DEBUG_WRAPPER:-}" \
-    restart_controller
+    restart_controller 9>&-
+  )
 }
 
 function ovn_central_conn_addr {
@@ -230,7 +246,16 @@ if [[ "$MODE" == "once" ]]; then
   exit $?
 fi
 
+if [[ "$MODE" == "baseline" ]]; then
+  current_hash=$(tls_files_hash) || exit 1
+  write_tls_hash "$current_hash"
+  exit 0
+fi
+
 while true; do
+  if [[ "$COMPONENT" == ovs && -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+    exit 0
+  fi
   check_tls_once || true
   sleep "$TLS_RELOAD_INTERVAL"
 done

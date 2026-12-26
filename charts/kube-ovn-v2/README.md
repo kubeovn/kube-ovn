@@ -226,6 +226,10 @@ Use the orphan strategy: delete only the DaemonSet object while keeping the exis
 then relabel the pods so the new DaemonSet adopts them.
 
 ```bash
+# Update the existing ovn-ovs binding before split components start
+kubectl apply -f <(helm template kube-ovn ./charts/kube-ovn-v2 -f your-values.yaml \
+  -s templates/rbac/ovn-CR.yaml)
+
 # Delete the DaemonSet but keep its pods alive
 kubectl delete daemonset ovs-ovn -n kube-system --cascade=orphan
 
@@ -3147,7 +3151,7 @@ false
 }
 </pre>
 </td>
-			<td>ovs-ovn resource limits & requests. ref: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</td>
+			<td>Resource limits & requests for the ovs-vswitchd container. ref: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</td>
 		</tr>
 		<tr>
 			<td>ovsOvn.updateStrategy</td>

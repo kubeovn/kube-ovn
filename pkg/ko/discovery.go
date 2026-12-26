@@ -29,7 +29,7 @@ func podTarget(pod *corev1.Pod, container string, ready bool) (Target, bool) {
 	return Target{}, false
 }
 
-func (c *Client) targets(ctx context.Context, selector, node, container string, ready bool) ([]Target, error) {
+func (c *Client) targets(ctx context.Context, selector, node, container string, ready bool, fallback ...string) ([]Target, error) {
 	options := metav1.ListOptions{LabelSelector: selector}
 	if node != "" {
 		options.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", node).String()
@@ -43,21 +43,31 @@ func (c *Client) targets(ctx context.Context, selector, node, container string, 
 		if node != "" && pods.Items[i].Spec.NodeName != node {
 			continue
 		}
-		if target, ok := podTarget(&pods.Items[i], container, ready); ok {
-			result = append(result, target)
+		pod := &pods.Items[i]
+		candidates := append([]string{container}, fallback...)
+		for _, name := range candidates {
+			if name != container && !slices.ContainsFunc(pod.Spec.Containers, func(candidate corev1.Container) bool {
+				return candidate.Name == name
+			}) {
+				continue
+			}
+			if target, ok := podTarget(pod, name, ready); ok {
+				result = append(result, target)
+				break
+			}
 		}
 	}
 	slices.SortFunc(result, func(a, b Target) int { return strings.Compare(a.Pod, b.Pod) })
 	return result, nil
 }
 
-func (c *Client) uniqueTarget(ctx context.Context, selector, node, container string) (Target, error) {
+func (c *Client) waitForUniqueTarget(ctx context.Context, description string, find func(context.Context) ([]Target, error)) (Target, error) {
 	var result Target
 	var candidates []Target
 	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, c.DiscoveryTimeout, true,
 		func(ctx context.Context) (bool, error) {
 			var err error
-			candidates, err = c.targets(ctx, selector, node, container, true)
+			candidates, err = find(ctx)
 			if err != nil {
 				return false, err
 			}
@@ -68,9 +78,27 @@ func (c *Client) uniqueTarget(ctx context.Context, selector, node, container str
 			return true, nil
 		})
 	if err != nil {
-		return Target{}, fmt.Errorf("resolve %s on node %q: expected one ready container %q, found %d: %w", selector, node, container, len(candidates), err)
+		return Target{}, fmt.Errorf("%s: found %d: %w", description, len(candidates), err)
 	}
 	return result, nil
+}
+
+func (c *Client) uniqueTarget(ctx context.Context, selector, node, container string) (Target, error) {
+	description := fmt.Sprintf("resolve %s on node %q: expected one ready container %q", selector, node, container)
+	return c.waitForUniqueTarget(ctx, description, func(ctx context.Context) ([]Target, error) {
+		return c.targets(ctx, selector, node, container, true)
+	})
+}
+
+func (c *Client) uniqueNodeTarget(ctx context.Context, selector, node, preferred, fallback string) (Target, error) {
+	description := fmt.Sprintf("resolve %s on node %q: expected one ready %q container (legacy %q fallback)", selector, node, preferred, fallback)
+	return c.waitForUniqueTarget(ctx, description, func(ctx context.Context) ([]Target, error) {
+		candidates, err := c.targets(ctx, selector, node, preferred, true)
+		if err != nil || len(candidates) != 0 {
+			return candidates, err
+		}
+		return c.targets(ctx, selector, node, fallback, true)
+	})
 }
 
 func (c *Client) leaderPod(ctx context.Context, role string) (Target, error) {
@@ -96,11 +124,10 @@ func (c *Client) nodeTarget(ctx context.Context, node, component string) (Target
 	if c.ComponentFree {
 		return c.agentTarget(ctx, node)
 	}
-	container := "openvswitch"
 	if component == "kube-ovn-cni" {
-		container = "cni-server"
+		return c.uniqueTarget(ctx, "app="+component, node, "cni-server")
 	}
-	return c.uniqueTarget(ctx, "app="+component, node, container)
+	return c.uniqueNodeTarget(ctx, "app="+component, node, "ovs-vswitchd", "openvswitch")
 }
 
 func (c *Client) agentTarget(ctx context.Context, node string) (Target, error) {

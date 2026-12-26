@@ -179,7 +179,7 @@ ovs-appctl -T 2 -t /var/run/ovn/ovnnb_db.ctl vlog/list
         (directory / f"nb-vlog-{pod}.json").write_text(json.dumps(result, indent=2))
         failed |= result.get("returncode") != 0
     for pod in podNames("app=ovs"):
-        result = capture(kubectl("exec", "-n", "kube-system", pod, "-c", "openvswitch", "--", "sh", "-ec", '''
+        result = capture(kubectl("exec", "-n", "kube-system", pod, "--", "sh", "-ec", '''
 for socket in /var/run/ovn/ovn-controller*.ctl; do
   levels=$(ovs-appctl -T 2 -t "$socket" vlog/list)
   echo "=== $socket before ==="
@@ -301,7 +301,7 @@ def collectSnapshot(directory, full=False, cancel=None):
     for pod in podNames("app=ovs", cancel):
         # Cookie zero includes learned affinity flows; full snapshots also record ACL flows.
         flowFilter = "" if full else "cookie=0x0/-1"
-        jobs[f"ovs-{pod}"] = kubectl("exec", "-n", "kube-system", pod, "-c", "openvswitch",
+        jobs[f"ovs-{pod}"] = kubectl("exec", "-n", "kube-system", pod,
             "--", "sh", "-c", '''
 date -u
 id
@@ -514,7 +514,7 @@ fi
                 "sh", "-ec", "ovs-appctl -T 2 -t /var/run/ovn/ovnnb_db.ctl vlog/set file:dbg")
         for pod in podNames("app=ovs", self.stop):
             commands[f"ovn-controller-vlog-{pod}"] = kubectl(
-                "exec", "-n", "kube-system", pod, "-c", "openvswitch", "--", "sh", "-ec", '''
+                "exec", "-n", "kube-system", pod, "--", "sh", "-ec", '''
 for socket in /var/run/ovn/ovn-controller*.ctl; do
   for module in binding lflow ofctrl reconnect; do
     ovs-appctl -T 2 -t "$socket" vlog/set "$module:file:dbg" || true
@@ -536,7 +536,7 @@ done
             targets.append((f"db-packet-headers-{pod}", prefix + ["tcpdump", "-i", "any", "-p", "-nn", "-tttt", "-S", "-l",
                 "tcp port 6641 or tcp port 6642 or tcp port 6643 or tcp port 6644"]))
         for pod in podNames("app=ovs", self.stop):
-            prefix = ["kubectl", "--request-timeout=0", "exec", "-n", "kube-system", pod, "-c", "openvswitch", "--"]
+            prefix = ["kubectl", "--request-timeout=0", "exec", "-n", "kube-system", pod, "--"]
             targets.append((f"ovn-controller-file-{pod}", prefix + ["tail", "-n", "100", "-F", "/var/log/ovn/ovn-controller.log"]))
             targets.append((f"service-packet-headers-{pod}", prefix + ["tcpdump", "-i", "any", "-p", "-nn", "-tttt", "-S", "-l",
                 "tcp port 80 or tcp port 81 or tcp port 9376 or tcp port 8083 or udp port 90 or udp port 8081"]))

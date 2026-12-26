@@ -8289,6 +8289,7 @@ rules:
       - pods
     verbs:
       - get
+      - list
       - patch
   - apiGroups:
       - ""
@@ -8305,6 +8306,7 @@ rules:
   - apiGroups:
       - apps
     resources:
+      - daemonsets
       - controllerrevisions
     verbs:
       - get
@@ -9310,9 +9312,91 @@ spec:
             - -xec
             - |
               chmod +t /usr/local/sbin
+              chown nobody: /run/kube-ovn-ovs-startup
               chown -R nobody: /var/run/ovn /var/log/ovn /etc/openvswitch /var/run/openvswitch /var/log/openvswitch
               chown 0:${RUN_AS_USER} /run/kube-ovn-ipsec-protection
               chmod 0750 /run/kube-ovn-ipsec-protection
+              cat <<'OVS_PROBE_EOF' > /run/kube-ovn-ovs-startup/ovs-probe.sh
+              #!/bin/bash
+              set -euo pipefail
+
+              mode=\${1:-readiness}
+              case "\$mode" in
+                startup|readiness|liveness) ;;
+                *) exit 2 ;;
+              esac
+
+              if [[ -e /run/kube-ovn-ovs-startup/uninstalling ]]; then
+                if [[ "\$mode" == startup || "\$mode" == readiness ]]; then
+                  exit 1
+                fi
+                exit 0
+              fi
+
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                if [[ "\$mode" == liveness ]]; then
+                  exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd"
+                fi
+                exec /kube-ovn/ovs-healthcheck.sh "ovs-vswitchd" "\$mode"
+              fi
+
+              /kube-ovn/ovs-healthcheck.sh || exit 1
+
+              function revision_status {
+                local meta hash ds_name ds_uid rows current latest
+                meta=\$(kubectl --request-timeout=2s -n "\$POD_NAMESPACE" get pod "\$POD_NAME" \
+                  -o jsonpath='{.metadata.labels.controller-revision-hash}{"|"}{.metadata.ownerReferences[0].name}{"|"}{.metadata.ownerReferences[0].uid}') || return 2
+                IFS='|' read -r hash ds_name ds_uid <<< "\$meta"
+                [ -n "\$hash" ] && [ -n "\$ds_name" ] && [ -n "\$ds_uid" ] || return 2
+                rows=\$(kubectl --request-timeout=2s -n "\$POD_NAMESPACE" get controllerrevision \
+                  -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.ownerReferences[0].uid}{"|"}{.revision}{"\n"}{end}') || return 2
+                current_latest=\$(awk -F'|' -v uid="\$ds_uid" -v expected="\${ds_name}-\${hash}" '
+                  \$2 == uid {
+                    if (\$1 == expected) current = \$3
+                    if (\$3 + 0 > max) max = \$3 + 0
+                  }
+                  END {
+                    if (current == "" || max == 0) exit 1
+                    print current " " max
+                  }
+                ' <<< "\$rows") || return 2
+                current=\${current_latest%% *}
+                latest=\${current_latest##* }
+                [ "\$current" = "\$latest" ]
+              }
+
+              self_instance=\$(readlink /proc/self/ns/mnt) || exit 1
+              self_cgroup=\$(cat /proc/self/cgroup) || exit 1
+              all_owned=true
+              for pid_file in \
+                /var/run/openvswitch/ovsdb-server.pid \
+                /var/run/openvswitch/ovs-vswitchd.pid \
+                /var/run/ovn/ovn-controller.pid; do
+                if ! pid=\$(cat "\$pid_file") || ! daemon_cgroup=\$(cat "/proc/\$pid/cgroup" 2>/dev/null); then
+                  all_owned=false
+                  break
+                fi
+                [ "\$self_cgroup" = "\$daemon_cgroup" ] || all_owned=false
+              done
+              marker=/run/kube-ovn-ovs-startup/legacy-owner-ready
+
+              if [ "\$mode" = liveness ]; then
+                [ "\$all_owned" = true ] && exit 0
+                if [ -f "\$marker" ] && [ "\$(cat "\$marker")" = "\$self_instance" ]; then
+                  status=0
+                  revision_status || status=\$?
+                  [ "\$status" -eq 0 ] && exit 1
+                fi
+                exit 0
+              fi
+
+              if [ "\$all_owned" = true ]; then
+                printf '%s' "\$self_instance" > "\$marker" || exit 1
+                exit 0
+              fi
+              exit 1
+              OVS_PROBE_EOF
+              chmod 0644 /run/kube-ovn-ovs-startup/ovs-probe.sh
               iptables -V
               /usr/share/openvswitch/scripts/ovs-ctl load-kmod
           securityContext:
@@ -9323,6 +9407,8 @@ spec:
             privileged: true
             runAsUser: 0
           volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
             - mountPath: /lib/modules
               name: host-modules
               readOnly: true
@@ -9341,11 +9427,28 @@ spec:
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
       containers:
-        - name: openvswitch
+        - name: ovs-vswitchd
           image: "$REGISTRY/kube-ovn:$VERSION"
           imagePullPolicy: $IMAGE_PULL_POLICY
           command:
-          - /kube-ovn/start-ovs.sh
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "ovs-vswitchd"
+              fi
+              ovs-vsctl() {
+                case " \$* " in
+                  *" set "*|*" add "*|*" remove "*)
+                    command ovs-vsctl --timeout=5 --no-wait set Open_vSwitch . \\
+                      external_ids:kube-ovn-ovs-config-owner="legacy-\${POD_NAME}" \\
+                      external_ids:kube-ovn-ovn-controller-config-owner="legacy-\${POD_NAME}" \\
+                      >/dev/null 2>&1 || true ;;
+                esac
+                command ovs-vsctl "\$@"
+              }
+              export -f ovs-vsctl
+              exec /kube-ovn/start-ovs.sh
           securityContext:
             runAsUser: ${RUN_AS_USER}
             runAsGroup: ${RUN_AS_USER}
@@ -9357,16 +9460,6 @@ spec:
                 - NET_RAW
                 - SYS_NICE
           env:
-            - name: ENABLE_OVN_IPSEC
-              value: "$ENABLE_OVN_IPSEC"
-            - name: ENABLE_SSL
-              value: "$ENABLE_SSL"
-            - name: TLS_CURVE_PREFERENCES
-              value: "$TLS_CURVE_PREFERENCES"
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -9375,23 +9468,40 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+            - name: ENABLE_OVN_IPSEC
+              value: "$ENABLE_OVN_IPSEC"
             - name: HW_OFFLOAD
               value: "$HW_OFFLOAD"
             - name: TUNNEL_TYPE
               value: "$TUNNEL_TYPE"
+            - name: ENABLE_SSL
+              value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
             - name: OVN_DB_IPS
               value: "$addresses"
-            - name: DEBUG_WRAPPER
-              value: "$DEBUG_WRAPPER"
             - name: OVN_REMOTE_PROBE_INTERVAL
               value: "10000"
             - name: OVN_REMOTE_OPENFLOW_INTERVAL
               value: "180"
           volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
             - mountPath: /usr/local/sbin
               name: usr-local-sbin
             - mountPath: /lib/modules
@@ -9400,41 +9510,36 @@ spec:
             - mountPath: /run/kube-ovn-ipsec-protection
               name: ipsec-protection
               readOnly: true
-            - mountPath: /var/run/openvswitch
-              name: host-run-ovs
-            - mountPath: /var/run/ovn
-              name: host-run-ovn
-            - mountPath: /etc/openvswitch
-              name: host-config-openvswitch
             - mountPath: /var/log/openvswitch
               name: host-log-ovs
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
             - mountPath: /var/log/ovn
               name: host-log-ovn
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
-            - mountPath: /var/run/tls
-              name: kube-ovn-tls
             - mountPath: /var/run/containerd
               name: cruntime
               readOnly: true
+            - mountPath: /etc/openvswitch
+              name: host-config-openvswitch
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
+          startupProbe:
+            exec:
+              command: ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", "startup"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
           readinessProbe:
             exec:
-              command:
-                - bash
-                - /kube-ovn/ovs-healthcheck.sh
-            initialDelaySeconds: 10
+              command: ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", "readiness"]
             periodSeconds: 5
-            timeoutSeconds: 45
+            timeoutSeconds: 10
           livenessProbe:
             exec:
-              command:
-                - bash
-                - /kube-ovn/ovs-healthcheck.sh
-            initialDelaySeconds: 60
+              command: ["/bin/bash", "/run/kube-ovn-ovs-startup/ovs-probe.sh", "liveness"]
             periodSeconds: 5
+            timeoutSeconds: 10
             failureThreshold: 5
-            timeoutSeconds: 45
           resources:
             requests:
               cpu: 200m
@@ -9443,9 +9548,161 @@ spec:
               cpu: "2"
               memory: 1000Mi
               ephemeral-storage: 1Gi
+        - name: ovsdb-server
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command:
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "ovsdb-server"
+              fi
+              exec sleep infinity
+          securityContext:
+            runAsUser: ${RUN_AS_USER}
+            runAsGroup: ${RUN_AS_USER}
+            privileged: false
+            capabilities:
+              add:
+                # ovs-ctl reads ovs-vswitchd --version when initializing OVSDB.
+                - NET_ADMIN
+                # Cleanup may use any running component as the fallback executor.
+                - NET_RAW
+                - NET_BIND_SERVICE
+                - SYS_NICE
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+          volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            - mountPath: /etc/openvswitch
+              name: host-config-openvswitch
+            - mountPath: /var/log/openvswitch
+              name: host-log-ovs
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
+          startupProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server", "startup"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server", "readiness"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovsdb-server"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 5
+        - name: ovn-controller
+          image: "$REGISTRY/kube-ovn:$VERSION"
+          imagePullPolicy: $IMAGE_PULL_POLICY
+          command:
+            - bash
+            - -c
+            - |
+              if [[ -f /kube-ovn/start-ovs-legacy.sh ]]; then
+                exec /kube-ovn/start-ovs.sh "ovn-controller"
+              fi
+              exec sleep infinity
+          securityContext:
+            runAsUser: ${RUN_AS_USER}
+            runAsGroup: ${RUN_AS_USER}
+            privileged: false
+            capabilities:
+              add:
+                - NET_ADMIN
+                - NET_BIND_SERVICE
+                - NET_RAW
+                - SYS_NICE
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DEBUG_WRAPPER
+              value: "$DEBUG_WRAPPER"
+            - name: ENABLE_SSL
+              value: "$ENABLE_SSL"
+            - name: TLS_CURVE_PREFERENCES
+              value: "$TLS_CURVE_PREFERENCES"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: TUNNEL_TYPE
+              value: "$TUNNEL_TYPE"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: OVN_DB_IPS
+              value: "$addresses"
+            - name: OVN_REMOTE_PROBE_INTERVAL
+              value: "10000"
+            - name: OVN_REMOTE_OPENFLOW_INTERVAL
+              value: "180"
+          volumeMounts:
+            - mountPath: /run/kube-ovn-ovs-startup
+              name: ovs-startup
+            - mountPath: /var/run/openvswitch
+              name: host-run-ovs
+            - mountPath: /etc/localtime
+              name: localtime
+              readOnly: true
+            - mountPath: /var/run/ovn
+              name: host-run-ovn
+            - mountPath: /var/log/ovn
+              name: host-log-ovn
+            - mountPath: /var/run/tls
+              name: kube-ovn-tls
+          startupProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller", "startup"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 120
+          readinessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller", "readiness"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/kube-ovn/ovs-healthcheck.sh", "ovn-controller"]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 5
       nodeSelector:
         kubernetes.io/os: "linux"
       volumes:
+        - name: ovs-startup
+          emptyDir: {}
         - name: ipsec-protection
           hostPath:
             path: /run/kube-ovn-ipsec-protection

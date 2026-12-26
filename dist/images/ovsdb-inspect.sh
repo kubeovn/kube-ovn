@@ -6,6 +6,18 @@ function ovs-exec {
   kubectl -n kube-system exec -i $1 -- $2
 }
 
+function ovs-controller-env {
+  local pod=$1
+  local variable=$2
+  local containers
+  containers=$(kubectl -n kube-system get pod "${pod}" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}')
+  if grep -Fxq ovn-controller <<< "${containers}"; then
+    kubectl -n kube-system exec -i "${pod}" -c ovn-controller -- printenv "${variable}"
+  else
+    kubectl -n kube-system exec -i "${pod}" -- printenv "${variable}"
+  fi
+}
+
 # for the crictl initial for containerd in ovs-ovn ds
 function init-ovs-ctr() {
   for i in $(kubectl -n kube-system get pods -o wide | grep ovs-ovn | awk '{print $1}');
@@ -41,8 +53,8 @@ init-ovs-ctr
 
 for i in $(kubectl -n kube-system get pods -o wide | grep ovs-ovn | awk '{print $1}');
   do
-    NODE=$(ovs-exec $i "printenv NODE_NAME")
-    NODEIP=$(ovs-exec $i "printenv OVN_DB_IPS")
+    NODE=$(ovs-controller-env "$i" NODE_NAME)
+    NODEIP=$(ovs-controller-env "$i" OVN_DB_IPS)
     NSNAME=$(kubectl get pods -o wide -A | grep $NODE | grep -v $NODEIP | awk '{print $2 "." $1}')
     for j in $NSNAME;
     do

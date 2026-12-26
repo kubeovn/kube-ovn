@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	utilexec "k8s.io/utils/exec"
 )
 
 func TestLogsCollectAndPreserveValgrindFiles(t *testing.T) {
@@ -184,6 +185,202 @@ func TestAgentCollectionPreservesComponentStdout(t *testing.T) {
 	logsMutex.Lock()
 	defer logsMutex.Unlock()
 	require.Equal(t, []string{"/api/v1/namespaces/ovn-system/pods/ovs-a/log", "/api/v1/namespaces/ovn-system/pods/central-a/log"}, logs)
+}
+
+func TestSplitOVSCollectionIncludesDatabaseStdout(t *testing.T) {
+	pod := readyPod("ovs-a", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ovsdb-server"})
+	database := readyPod("unused", "worker", "ovsdb-server", nil)
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, database.Status.ContainerStatuses[0])
+	app, _, _, _ := testApplication(t, pod)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	require.Len(t, tasks, 3)
+	require.Equal(t, "openvswitch files", tasks[0].Name)
+	require.True(t, strings.HasSuffix(filepath.ToSlash(tasks[0].Path), "/worker/openvswitch"))
+	require.Equal(t, "ovs-vswitchd", tasks[1].Target.Container)
+	require.True(t, strings.HasSuffix(tasks[1].Path, "ovs-a.stdout.log"))
+	require.Equal(t, "ovsdb-server", tasks[2].Target.Container)
+	require.True(t, strings.HasSuffix(tasks[2].Path, "ovs-a.ovsdb-server.stdout.log"))
+}
+
+func TestOVSCollectionUsesDatabaseStdoutOnlyForSplitPods(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		legacy := readyPod("ovs-legacy", "worker-a", "openvswitch", map[string]string{"app": "ovs"})
+		app, _, _, _ := testApplication(t, legacy)
+		client, err := app.newClient()
+		require.NoError(t, err)
+
+		tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+		require.NoError(t, err)
+		require.Len(t, tasks, 2)
+		for _, task := range tasks {
+			require.NotContains(t, task.Path, "ovsdb-server.stdout.log")
+		}
+	})
+
+	t.Run("mixed", func(t *testing.T) {
+		legacy := readyPod("ovs-legacy", "worker", "openvswitch", map[string]string{"app": "ovs"})
+		split := readyPod("ovs-split", "worker", "ovs-vswitchd", map[string]string{"app": "ovs"})
+		split.Spec.Containers = append(split.Spec.Containers, corev1.Container{Name: "ovsdb-server"})
+		database := readyPod("unused", "worker", "ovsdb-server", nil)
+		split.Status.ContainerStatuses = append(split.Status.ContainerStatuses, database.Status.ContainerStatuses[0])
+		app, _, _, _ := testApplication(t, legacy, split)
+		client, err := app.newClient()
+		require.NoError(t, err)
+
+		tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+		require.NoError(t, err)
+		require.Len(t, tasks, 4)
+		databaseStdout := 0
+		fileTasks := 0
+		for _, task := range tasks {
+			if task.Name == "openvswitch files" {
+				fileTasks++
+			}
+			if strings.HasSuffix(task.Path, "ovsdb-server.stdout.log") {
+				databaseStdout++
+				require.Equal(t, "ovs-split", task.Target.Pod)
+				require.Equal(t, "ovsdb-server", task.Target.Container)
+			}
+		}
+		require.Equal(t, 1, databaseStdout)
+		require.Equal(t, 1, fileTasks)
+	})
+}
+
+func TestOVSCollectionUsesDatabaseContainerWhenSwitchIsUnavailable(t *testing.T) {
+	legacy := readyPod("ovs-legacy", "worker-a", "openvswitch", map[string]string{"app": "ovs"})
+	split := readyPod("ovs-split", "worker-b", "ovsdb-server", map[string]string{"app": "ovs"})
+	split.Spec.Containers = append(split.Spec.Containers, corev1.Container{Name: "ovs-vswitchd"})
+	split.Status.ContainerStatuses = append(split.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name: "ovs-vswitchd", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	})
+	app, _, _, _ := testApplication(t, legacy, split)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovs", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	var databaseFiles *collectionTask
+	for i := range tasks {
+		if strings.HasSuffix(filepath.ToSlash(tasks[i].Path), "/worker-b/openvswitch") {
+			databaseFiles = &tasks[i]
+		}
+	}
+	require.NotNil(t, databaseFiles, "shared OVS files must remain collectable when vswitchd is down")
+	require.Equal(t, "ovsdb-server", databaseFiles.Target.Container)
+}
+
+func TestOVNCollectionUsesSwitchContainerForFilesWhenControllerIsDown(t *testing.T) {
+	down := readyPod("ovs-down", "worker-a", "ovs-vswitchd", map[string]string{"app": "ovs"})
+	down.Spec.Containers = append(down.Spec.Containers, corev1.Container{Name: "ovn-controller"})
+	down.Status.ContainerStatuses = append(down.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name: "ovn-controller", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+	})
+	healthy := readyPod("ovs-healthy", "worker-b", "ovn-controller", map[string]string{"app": "ovs"})
+	central := readyPod("ovn-central", "worker-c", "ovn-central", map[string]string{"app": "ovn-central"})
+	app, _, _, _ := testApplication(t, down, healthy, central)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	var downFiles, healthyStdout *collectionTask
+	for i := range tasks {
+		task := &tasks[i]
+		switch {
+		case strings.HasSuffix(filepath.ToSlash(task.Path), "/worker-a/ovn"):
+			downFiles = task
+		case strings.HasSuffix(task.Path, "ovs-healthy.stdout.log"):
+			healthyStdout = task
+		}
+	}
+	require.NotNil(t, downFiles, "shared OVN files must remain collectable when the controller is down")
+	require.Equal(t, "ovs-vswitchd", downFiles.Target.Container)
+	require.NotNil(t, healthyStdout)
+	for _, task := range tasks {
+		if task.Name == "container stdout" && task.Target.Pod == "ovs-down" {
+			t.Fatal("switch container stdout must not be collected as ovn-controller stdout")
+		}
+	}
+}
+
+func TestOVNCollectionUsesDatabaseContainerWhenControllerAndSwitchAreDown(t *testing.T) {
+	pod := readyPod("ovs-db-only", "worker-a", "ovsdb-server", map[string]string{"app": "ovs"})
+	pod.Spec.Containers = append(pod.Spec.Containers,
+		corev1.Container{Name: "ovn-controller"},
+		corev1.Container{Name: "ovs-vswitchd"},
+	)
+	for _, name := range []string{"ovn-controller", "ovs-vswitchd"} {
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name: name, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		})
+	}
+	central := readyPod("ovn-central", "worker-c", "ovn-central", map[string]string{"app": "ovn-central"})
+	app, _, _, _ := testApplication(t, pod, central)
+	client, err := app.newClient()
+	require.NoError(t, err)
+
+	tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+	require.NoError(t, err)
+	var databaseFiles *collectionTask
+	for i := range tasks {
+		task := &tasks[i]
+		if strings.HasSuffix(filepath.ToSlash(task.Path), "/worker-a/ovn") {
+			databaseFiles = task
+		}
+		if task.Name == "container stdout" && task.Target.Pod == pod.Name {
+			t.Fatal("database container stdout must not be collected as ovn-controller stdout")
+		}
+	}
+	require.NotNil(t, databaseFiles, "shared OVN files must remain collectable when controller and switch are down")
+	require.Equal(t, "ovsdb-server", databaseFiles.Target.Container)
+}
+
+func TestOVNCollectionSelectsCompatibilitySupervisorStdout(t *testing.T) {
+	for _, legacyImage := range []bool{false, true} {
+		name := "split image"
+		if legacyImage {
+			name = "compatibility image"
+		}
+		t.Run(name, func(t *testing.T) {
+			pod := readyPod("ovs-split", "worker-a", "ovn-controller", map[string]string{"app": "ovs"})
+			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ovs-vswitchd"})
+			switchStatus := readyPod("unused", "worker-a", "ovs-vswitchd", nil).Status.ContainerStatuses[0]
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, switchStatus)
+			central := readyPod("ovn-central", "worker-c", "ovn-central", map[string]string{"app": "ovn-central"})
+			app, executor, _, _ := testApplication(t, pod, central)
+			client, err := app.newClient()
+			require.NoError(t, err)
+			executor.run = func(_ context.Context, target Target, argv []string, _ Streams) error {
+				if len(argv) == 3 && argv[0] == "test" && argv[1] == "-f" && target.Container == "ovn-controller" {
+					if legacyImage {
+						return utilexec.CodeExitError{Err: errors.New("file not found"), Code: 1}
+					}
+					return nil
+				}
+				return nil
+			}
+
+			tasks, err := client.collectionTasks(t.Context(), "ovn", collectionOptions{output: t.TempDir(), maxBytes: 1024})
+			require.NoError(t, err)
+			var stdoutTarget string
+			for i := range tasks {
+				if tasks[i].Name == "container stdout" && tasks[i].Target.Pod == pod.Name {
+					stdoutTarget = tasks[i].Target.Container
+				}
+			}
+			want := "ovn-controller"
+			if legacyImage {
+				want = "ovs-vswitchd"
+			}
+			require.Equal(t, want, stdoutTarget)
+		})
+	}
 }
 
 func TestLogsWritesManifestAndRetainsPartialFailures(t *testing.T) {
