@@ -28,6 +28,10 @@ type serviceLoadBalancerReconciliation struct {
 
 const serviceLBTemplateRevisionOption = "kube-ovn-template-revision"
 
+// serviceLBCTFlushOfflineOption makes the Kube-OVN patched ovn-controller flush
+// the conntrack entries of a backend when its health check reports it offline.
+const serviceLBCTFlushOfflineOption = "ct_flush_offline"
+
 func newServiceLoadBalancerReconciliation(svc *v1.Service) *serviceLoadBalancerReconciliation {
 	owner := serviceScopedLBOwner(svc)
 	return &serviceLoadBalancerReconciliation{
@@ -248,6 +252,7 @@ func (plan *serviceLoadBalancerReconciliation) addTemplateState(prefix string, m
 func (c *Controller) commitServiceLoadBalancers(ctx *endpointSliceReconcileContext) error {
 	plan := ctx.lbReconciliation
 	for _, name := range slices.Sorted(maps.Keys(plan.desired)) {
+		setServiceLBCTFlushOffline(ctx.service, plan.desired[name])
 		plan.batch.LoadBalancers = append(plan.batch.LoadBalancers, *plan.desired[name])
 	}
 	regular, session, err := c.legacyVpcLoadBalancerNames(ctx.vpc)
@@ -261,6 +266,18 @@ func (c *Controller) commitServiceLoadBalancers(ctx *endpointSliceReconcileConte
 		return fmt.Errorf("reconcile load balancers for service %s/%s: %w", ctx.service.Namespace, ctx.service.Name, err)
 	}
 	return nil
+}
+
+// setServiceLBCTFlushOffline moves existing flows off backends that fail their
+// health check. Only SwitchLBRule and RouterLBRule load balancers have health
+// checks; the option is removed from every load balancer without one.
+func setServiceLBCTFlushOffline(svc *v1.Service, lb *ovs.LoadBalancerDesiredState) {
+	kind := serviceScopedLBOwner(svc).kind
+	if (kind == switchLBRuleLBOwnerKind || kind == routerLBRuleLBOwnerKind) && len(lb.HealthChecks) != 0 {
+		lb.Config.Options[serviceLBCTFlushOfflineOption] = "true"
+		return
+	}
+	lb.Config.DeleteOptions = append(lb.Config.DeleteOptions, serviceLBCTFlushOfflineOption)
 }
 
 func (c *Controller) deleteServiceLoadBalancerState(service *vpcService, services []*v1.Service) error {
