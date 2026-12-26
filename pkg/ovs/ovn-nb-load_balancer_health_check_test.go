@@ -11,7 +11,29 @@ import (
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestLoadBalancerHealthCheckOptions(t *testing.T) {
+	require.Equal(t, map[string]string{
+		"timeout":       "2",
+		"interval":      "5",
+		"success_count": "1",
+		"failure_count": "3",
+	}, loadBalancerHealthCheckOptions(util.ProtocolUDP))
+	require.Equal(t, map[string]string{
+		"timeout":       "2",
+		"interval":      "5",
+		"success_count": "1",
+		"failure_count": "3",
+	}, loadBalancerHealthCheckOptions("UDP"))
+	require.Equal(t, map[string]string{
+		"timeout":       "20",
+		"interval":      "5",
+		"success_count": "3",
+		"failure_count": "3",
+	}, loadBalancerHealthCheckOptions(util.ProtocolTCP))
+}
 
 func (suite *OvnClientTestSuite) testAddLoadBalancerHealthCheck() {
 	t := suite.T()

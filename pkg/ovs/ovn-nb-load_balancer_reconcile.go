@@ -83,7 +83,7 @@ func (c *OVNNbClient) resourceLoadBalancerOps(reconciliation LoadBalancerReconci
 	var ops []ovsdb.Operation
 	for _, desired := range reconciliation.LoadBalancers {
 		row := rows[desired.Config.Name]
-		healthOps, err := c.resourceLoadBalancerHealthCheckOps(row, desired.HealthChecks)
+		healthOps, err := c.resourceLoadBalancerHealthCheckOps(row, desired.Config.Protocol, desired.HealthChecks)
 		if err != nil {
 			return nil, err
 		}
@@ -297,7 +297,7 @@ func (c *OVNNbClient) pruneResourceLoadBalancerMappings(row *loadBalancerReconci
 	})
 }
 
-func (c *OVNNbClient) resourceLoadBalancerHealthCheckOps(row *loadBalancerReconcileRow, desired map[string]map[string]string) ([]ovsdb.Operation, error) {
+func (c *OVNNbClient) resourceLoadBalancerHealthCheckOps(row *loadBalancerReconcileRow, protocol string, desired map[string]map[string]string) ([]ovsdb.Operation, error) {
 	existing := make(map[string]string)
 	if row.original != nil {
 		for _, uuid := range row.original.HealthCheck {
@@ -320,7 +320,7 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckOps(row *loadBalancerReconc
 			}
 			updated := *hc
 			updated.ExternalIDs = maps.Clone(desired[vip])
-			updated.Options = loadBalancerHealthCheckOptions()
+			updated.Options = loadBalancerHealthCheckOptions(protocol)
 			if !maps.Equal(hc.ExternalIDs, updated.ExternalIDs) || !maps.Equal(hc.Options, updated.Options) {
 				waitOps, err := c.Where(hc).Wait(ovsdb.WaitConditionEqual, new(0), hc, &hc.Vip, &hc.ExternalIDs, &hc.Options)
 				if err != nil {
@@ -343,7 +343,7 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckOps(row *loadBalancerReconc
 		}
 		hc := &ovnnb.LoadBalancerHealthCheck{
 			UUID: ovsclient.NamedUUID(), Vip: vip, ExternalIDs: maps.Clone(desired[vip]),
-			Options: loadBalancerHealthCheckOptions(),
+			Options: loadBalancerHealthCheckOptions(protocol),
 		}
 		createOps, err := c.Create(hc)
 		if err != nil {
@@ -365,10 +365,6 @@ func (c *OVNNbClient) resourceLoadBalancerHealthCheckOps(row *loadBalancerReconc
 		}
 	}
 	return ops, nil
-}
-
-func loadBalancerHealthCheckOptions() map[string]string {
-	return map[string]string{"timeout": "20", "interval": "5", "success_count": "3", "failure_count": "3"}
 }
 
 func (c *OVNNbClient) resourceLoadBalancerHealthCheckDeleteOps(rows map[string]*loadBalancerReconcileRow, explicitUUIDs []string) ([]ovsdb.Operation, error) {

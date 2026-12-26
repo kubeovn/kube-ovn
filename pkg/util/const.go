@@ -169,6 +169,15 @@ const (
 	ServiceExternalIPFromSubnetAnnotation = "ovn.kubernetes.io/service_external_ip_from_subnet"
 	ServiceHealthCheck                    = "ovn.kubernetes.io/service_health_check"
 
+	DefaultLBHealthCheckInterval     = 5
+	DefaultLBHealthCheckTimeout      = 20
+	DefaultLBHealthCheckSuccessCount = 3
+	DefaultLBHealthCheckFailureCount = 3
+	// UDP health checks need a short timeout and one success because OVN only
+	// counts a probe as successful after the timeout expires without ICMP error.
+	DefaultLBHealthCheckUDPTimeout      = 2
+	DefaultLBHealthCheckUDPSuccessCount = 1
+
 	ProtocolTCP  = "tcp"
 	ProtocolUDP  = "udp"
 	ProtocolSCTP = "sctp"
