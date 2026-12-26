@@ -1,6 +1,7 @@
 package ovs
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -13,7 +14,13 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-const LoadBalancerIngressGuardExternalID = "kube-ovn.io/lb-ingress-guard"
+const (
+	LoadBalancerIngressGuardExternalID = "kube-ovn.io/lb-ingress-guard"
+
+	LoadBalancerIngressGuardDropPriority = 32700
+	// LoadBalancerIngressGuardPassPriority lets a pass guard skip only the drop guards.
+	LoadBalancerIngressGuardPassPriority = LoadBalancerIngressGuardDropPriority + 1
+)
 
 func (c *OVNNbClient) resourceLoadBalancerIngressGuardOps(plan LoadBalancerReconciliation) ([]ovsdb.Operation, error) {
 	owner := maps.Clone(plan.OwnerExternalIDs)
@@ -43,7 +50,8 @@ func (c *OVNNbClient) resourceLoadBalancerIngressGuardOps(plan LoadBalancerRecon
 			}
 			acl := &ovnnb.ACL{
 				UUID: ovsclient.NamedUUID(), Direction: ovnnb.ACLDirectionFromLport,
-				Priority: 32700, Match: guard.Match, Action: ovnnb.ACLActionDrop,
+				Priority: cmp.Or(guard.Priority, LoadBalancerIngressGuardDropPriority), Match: guard.Match,
+				Action:  cmp.Or(guard.Action, ovnnb.ACLActionDrop),
 				Options: map[string]string{"apply-after-lb": "false"}, ExternalIDs: maps.Clone(owner),
 			}
 			acl.ExternalIDs["vendor"] = util.CniTypeName

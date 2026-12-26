@@ -902,6 +902,9 @@ func (c *Controller) gcLoadBalancersDisabled(vpcLbs, dnatOwnerKeys set.Set[strin
 	if err := c.gcServiceNodePortIngressGuards(nil); err != nil {
 		return err
 	}
+	if err := c.gcRouterLBRuleIngressGuards(); err != nil {
+		return err
+	}
 	if err := c.gcServiceTrafficDistributionVariables(nil); err != nil {
 		return err
 	}
@@ -916,6 +919,9 @@ func (c *Controller) gcLoadBalancersEnabled(vpcLbs, dnatOwnerKeys set.Set[string
 		return err
 	}
 	if err := c.gcServiceNodePortIngressGuards(svcs); err != nil {
+		return err
+	}
+	if err := c.gcRouterLBRuleIngressGuards(); err != nil {
 		return err
 	}
 	if err := c.gcServiceTrafficDistributionVariables(svcs); err != nil {

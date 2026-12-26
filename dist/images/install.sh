@@ -2879,6 +2879,13 @@ spec:
                 type: array
               sessionAffinity:
                 type: string
+              sourceRanges:
+                description: CIDRs allowed to reach the VIP through the external subnet.
+                  Empty allows every source.
+                items:
+                  type: string
+                maxItems: 256
+                type: array
               vpc:
                 type: string
             type: object

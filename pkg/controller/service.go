@@ -147,7 +147,7 @@ func serviceLBAnnotationsChanged(oldSvc, newSvc *v1.Service) bool {
 			return true
 		}
 	}
-	return serviceHealthCheckOptionsChanged(oldSvc, newSvc)
+	return serviceHealthCheckOptionsChanged(oldSvc, newSvc) || routerLBRuleSourceFilterChanged(oldSvc, newSvc)
 }
 
 func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
