@@ -67,6 +67,10 @@ func ObjectMatchesLabelSelector(obj metav1.Object, selector *metav1.LabelSelecto
 }
 
 func DialTCP(host string, timeout time.Duration, verbose bool) error {
+	return dialTCP(host, timeout, verbose, nil)
+}
+
+func dialTCP(host string, timeout time.Duration, verbose bool, tlsConfig *tls.Config) error {
 	u, err := url.Parse(host)
 	if err != nil {
 		klog.Error(err)
@@ -79,7 +83,10 @@ func DialTCP(host string, timeout time.Duration, verbose bool) error {
 	case "tcp", "http":
 		conn, err = net.DialTimeout("tcp", address, timeout)
 	case "tls", "https":
-		config := &tls.Config{InsecureSkipVerify: true} // #nosec G402
+		config := &tls.Config{}
+		if tlsConfig != nil {
+			config = tlsConfig.Clone()
+		}
 		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", address, config)
 	default:
 		return fmt.Errorf("unsupported scheme %q", u.Scheme)
@@ -97,9 +104,13 @@ func DialTCP(host string, timeout time.Duration, verbose bool) error {
 }
 
 func DialAPIServer(host string, interval time.Duration, retry int) error {
+	return dialAPIServer(host, interval, retry, nil)
+}
+
+func dialAPIServer(host string, interval time.Duration, retry int, tlsConfig *tls.Config) error {
 	timer := time.NewTimer(interval)
 	for range retry {
-		err := DialTCP(host, interval, true)
+		err := dialTCP(host, interval, true, tlsConfig)
 		if err == nil {
 			return nil
 		}

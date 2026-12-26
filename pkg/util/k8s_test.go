@@ -1,6 +1,7 @@
 package util
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -88,24 +89,26 @@ func TestObjectMatchesLabelSelector(t *testing.T) {
 
 func TestDialTCP(t *testing.T) {
 	tests := []struct {
-		name     string
-		host     string
-		timeout  time.Duration
-		verbose  bool
-		expected error
+		name      string
+		host      string
+		timeout   time.Duration
+		verbose   bool
+		tlsConfig *tls.Config
+		expected  error
 	}{
-		{"Valid HTTP Host", "http://localhost:8080", 1 * time.Second, false, nil},
-		{"Valid HTTP Host", "http://localhost:8080", 1 * time.Second, true, nil},
-		{"Valid HTTPS Host", "https://localhost:8443", 1 * time.Second, false, nil},
-		{"Valid TCP Host", "tcp://localhost:8081", 1 * time.Second, false, nil},
-		{"Invalid Host", "https://localhost%:8443", 1 * time.Second, false, errors.New(`invalid URL escape`)},
-		{"Unsupported Scheme", "ftp://localhost:8080", 1 * time.Second, false, errors.New(`unsupported scheme "ftp"`)},
-		{"Timeout", "http://localhost:23456", 1 * time.Second, false, errors.New(`timed out dialing host`)},
+		{"Valid HTTP Host", "http://localhost:8080", 1 * time.Second, false, nil, nil},
+		{"Valid HTTP Host", "http://localhost:8080", 1 * time.Second, true, nil, nil},
+		{"Valid HTTPS Host", "https://localhost:8443", 1 * time.Second, false, nil, nil},
+		{"Valid TCP Host", "tcp://localhost:8081", 1 * time.Second, false, nil, nil},
+		{"Invalid Host", "https://localhost%:8443", 1 * time.Second, false, nil, errors.New(`invalid URL escape`)},
+		{"Unsupported Scheme", "ftp://localhost:8080", 1 * time.Second, false, nil, errors.New(`unsupported scheme "ftp"`)},
+		{"Timeout", "http://localhost:23456", 1 * time.Second, false, nil, errors.New(`timed out dialing host`)},
 	}
 
-	httpServer := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-	httpServer.StartTLS()
+	httpServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
 	defer httpServer.Close()
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+	defer tlsServer.Close()
 
 	tcpListener, err := net.Listen("tcp", "localhost:8081")
 	if err != nil {
@@ -123,16 +126,20 @@ func TestDialTCP(t *testing.T) {
 		}
 	}()
 
-	// Update tests with dynamic URLs
+	// Update tests with dynamic URLs and trust the httptest TLS certificate.
 	for i, tc := range tests {
-		if tc.host == "http://localhost:8080" || tc.host == "https://localhost:8443" {
+		switch tc.host {
+		case "http://localhost:8080":
 			tests[i].host = httpServer.URL
+		case "https://localhost:8443":
+			tests[i].host = tlsServer.URL
+			tests[i].tlsConfig = tlsServer.Client().Transport.(*http.Transport).TLSClientConfig
 		}
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := DialTCP(tt.host, tt.timeout, tt.verbose)
+			err := dialTCP(tt.host, tt.timeout, tt.verbose, tt.tlsConfig)
 
 			// Dynamically generate expected message for timeout
 			if tt.expected != nil && strings.Contains(tt.expected.Error(), "timed out dialing host") {
@@ -153,29 +160,29 @@ func TestDialTCP(t *testing.T) {
 func TestDialAPIServer(t *testing.T) {
 	tests := []struct {
 		name     string
-		setup    func() (string, func())
+		setup    func() (string, func(), *tls.Config)
 		expected error
 	}{
 		{
 			name: "Successful Dial",
-			setup: func() (string, func()) {
+			setup: func() (string, func(), *tls.Config) {
 				server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-				return server.URL, server.Close
+				return server.URL, server.Close, nil
 			},
 			expected: nil,
 		},
 		{
 			name: "Successful TLS Dial",
-			setup: func() (string, func()) {
+			setup: func() (string, func(), *tls.Config) {
 				server := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-				return server.URL, server.Close
+				return server.URL, server.Close, server.Client().Transport.(*http.Transport).TLSClientConfig
 			},
 			expected: nil,
 		},
 		{
 			name: "Failed Dial",
-			setup: func() (string, func()) {
-				return "http://localhost:12345", func() {}
+			setup: func() (string, func(), *tls.Config) {
+				return "http://localhost:12345", func() {}, nil
 			},
 			expected: errors.New("timed out dialing apiserver"),
 		},
@@ -183,10 +190,10 @@ func TestDialAPIServer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			host, cleanup := tt.setup()
+			host, cleanup, tlsConfig := tt.setup()
 			defer cleanup()
 
-			err := DialAPIServer(host, 1*time.Second, 1)
+			err := dialAPIServer(host, 1*time.Second, 1, tlsConfig)
 
 			if tt.expected == nil && err != nil {
 				t.Errorf("expected no error, got %v", err)
