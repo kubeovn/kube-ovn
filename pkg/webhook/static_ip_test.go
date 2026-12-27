@@ -3,6 +3,11 @@ package webhook
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	ovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func TestCheckIPAddressFamilyUniqueness(t *testing.T) {
@@ -81,6 +86,58 @@ func TestCheckIPAddressFamilyUniqueness(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
 			}
+		})
+	}
+}
+
+func TestValidateIPPoolAnnotation(t *testing.T) {
+	ipList := []ovnv1.IP{{
+		Spec: ovnv1.IPSpec{
+			PodName:   "other",
+			Subnet:    util.DefaultSubnet,
+			IPAddress: "10.16.0.20,fd00:10:16::14",
+		},
+	}}
+
+	tests := []struct {
+		name    string
+		ipPool  string
+		wantErr string
+	}{
+		{
+			name:   "comma separated IPv4 pool",
+			ipPool: "10.16.0.15,10.16.0.16",
+		},
+		{
+			name:   "semicolon separated IPv4 pool",
+			ipPool: "10.16.0.15;10.16.0.16",
+		},
+		{
+			name:   "semicolon separated dual-stack pool",
+			ipPool: "10.16.0.15,fd00:10:16::000E;10.16.0.16,fd00:10:16::000F",
+		},
+		{
+			name:    "conflict in semicolon separated dual-stack pool",
+			ipPool:  "10.16.0.15,fd00:10:16::000E;10.16.0.16,fd00:10:16::0014",
+			wantErr: "annotation static-ip fd00:10:16::14 is conflict with ip crd",
+		},
+		{
+			name:    "invalid address in semicolon separated pool",
+			ipPool:  "10.16.0.15,fd00:10:16::000E;10.16.0.16,invalid",
+			wantErr: "invalid static ip/ippool annotation value: 10.16.0.15,fd00:10:16::000E;10.16.0.16,invalid",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &ValidatingHook{cache: &mockCache{}}
+			annotations := map[string]string{util.IPPoolAnnotation: tc.ipPool}
+			err := v.validateIPConflict(t.Context(), annotations, "web", ipList)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }

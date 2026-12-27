@@ -2399,7 +2399,8 @@ func (c *Controller) podCanUseExcludeIPs(pod *v1.Pod, subnet *kubeovnv1.Subnet) 
 func (c *Controller) checkIPsInExcludeList(ips string, excludeIPs []string, cidr string) bool {
 	expandedExcludeIPs := util.ExpandExcludeIPs(excludeIPs, cidr)
 
-	for ipAddr := range strings.SplitSeq(strings.TrimSpace(ips), ",") {
+	// dual-stack entries in the ip_pool annotation are separated by semicolons
+	for ipAddr := range strings.SplitSeq(strings.ReplaceAll(ips, ";", ","), ",") {
 		ipAddr = strings.TrimSpace(ipAddr)
 		if ipAddr == "" {
 			continue
