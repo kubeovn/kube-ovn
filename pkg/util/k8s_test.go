@@ -160,29 +160,29 @@ func TestDialTCP(t *testing.T) {
 func TestDialAPIServer(t *testing.T) {
 	tests := []struct {
 		name     string
-		setup    func() (string, func(), *tls.Config)
+		setup    func() (string, func())
 		expected error
 	}{
 		{
 			name: "Successful Dial",
-			setup: func() (string, func(), *tls.Config) {
+			setup: func() (string, func()) {
 				server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-				return server.URL, server.Close, nil
+				return server.URL, server.Close
 			},
 			expected: nil,
 		},
 		{
 			name: "Successful TLS Dial",
-			setup: func() (string, func(), *tls.Config) {
+			setup: func() (string, func()) {
 				server := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-				return server.URL, server.Close, server.Client().Transport.(*http.Transport).TLSClientConfig
+				return server.URL, server.Close
 			},
 			expected: nil,
 		},
 		{
 			name: "Failed Dial",
-			setup: func() (string, func(), *tls.Config) {
-				return "http://localhost:12345", func() {}, nil
+			setup: func() (string, func()) {
+				return "http://localhost:12345", func() {}
 			},
 			expected: errors.New("timed out dialing apiserver"),
 		},
@@ -190,10 +190,10 @@ func TestDialAPIServer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			host, cleanup, tlsConfig := tt.setup()
+			host, cleanup := tt.setup()
 			defer cleanup()
 
-			err := dialAPIServer(host, 1*time.Second, 1, tlsConfig)
+			err := dialAPIServer(host, 1*time.Second, 1)
 
 			if tt.expected == nil && err != nil {
 				t.Errorf("expected no error, got %v", err)
@@ -205,6 +205,15 @@ func TestDialAPIServer(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDialAPIServerAcceptsClusterCertificate(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+	defer server.Close()
+
+	if err := DialAPIServer(server.URL, time.Second, 1); err != nil {
+		t.Fatalf("expected reachability probe to succeed, got %v", err)
 	}
 }
 
