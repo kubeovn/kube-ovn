@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/assert"
@@ -14,6 +15,12 @@ import (
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
+
+func TestNewEndpointSliceRateLimiterMinimumDelay(t *testing.T) {
+	rateLimiter := newEndpointSliceRateLimiter(time.Second)
+	require.NotNil(t, rateLimiter)
+	require.GreaterOrEqual(t, rateLimiter.When("default/service"), time.Second)
+}
 
 func TestFindServiceKey(t *testing.T) {
 	tests := []struct {
