@@ -8948,11 +8948,59 @@ subjects:
     namespace: kube-system
 EOF
 
+cat <<EOF > vpc-dns-sa.yaml
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vpc-dns
+  namespace: kube-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  annotations:
+    rbac.authorization.k8s.io/system-only: "true"
+  name: system:vpc-dns
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - services
+      - namespaces
+      - pods
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vpc-dns
+roleRef:
+  name: system:vpc-dns
+  kind: ClusterRole
+  apiGroup: rbac.authorization.k8s.io
+subjects:
+  - kind: ServiceAccount
+    name: vpc-dns
+    namespace: kube-system
+EOF
+
 kubectl apply -f kube-ovn-crd.yaml
 kubectl apply -f ovn-ovs-sa.yaml
 kubectl apply -f kube-ovn-sa.yaml
 kubectl apply -f kube-ovn-cni-sa.yaml
 kubectl apply -f kube-ovn-app-sa.yaml
+kubectl apply -f vpc-dns-sa.yaml
 
 ovn_central_component_containers() {
   local component name probes resources
