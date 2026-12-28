@@ -12,8 +12,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
+	"github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -651,6 +654,77 @@ func TestHandleDeletingVipSyncsArpProxyBeforeRemovingFinalizer(t *testing.T) {
 	got, err := ctrl.config.KubeOvnClient.KubeovnV1().Vips().Get(t.Context(), vip.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Empty(t, got.Finalizers)
+}
+
+func TestHandleDeletingVipKeepsAddressUntilCleanupSucceeds(t *testing.T) {
+	const (
+		subnetName = "foo-subnet"
+		vipIP      = "10.0.1.2"
+		vipMac     = "00:00:00:00:00:01"
+		routerPort = "foo-subnet-foo-router"
+	)
+	// the vip holds the only allocatable address, so any other allocation fails until it is released
+	subnet := &kubeovnv1.Subnet{
+		Name: subnetName,
+		Spec: kubeovnv1.SubnetSpec{
+			CIDRBlock:  "10.0.1.0/30",
+			Gateway:    "10.0.1.1",
+			ExcludeIps: []string{"10.0.1.1"},
+			Provider:   util.OvnProvider,
+			Vpc:        "foo-vpc",
+		},
+	}
+	vip := switchLBVip("a", subnetName, vipIP, "")
+	vip.Spec.AttachSubnets = []string{"attached-subnet"}
+	vip.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	vip.Finalizers = []string{util.KubeOVNControllerFinalizer}
+	fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{subnet},
+		Vips:    []*kubeovnv1.Vip{vip},
+		Vpcs: []*kubeovnv1.Vpc{{
+			Name:   subnet.Spec.Vpc,
+			Status: kubeovnv1.VpcStatus{Router: "foo-router", TCPLoadBalancer: "foo-tcp-lb"},
+		}},
+	})
+	require.NoError(t, err)
+	ctrl := fakeController.fakeController
+	ctrl.updateSubnetStatusQueue = newTypedRateLimitingQueue[string]("UpdateSubnetStatus", nil)
+	defer ctrl.updateSubnetStatusQueue.ShutDown()
+	require.NoError(t, ctrl.ipam.AddOrUpdateSubnet(subnetName, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps))
+	mac := vipMac
+	portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, subnet.Spec.Provider)
+	_, _, _, err = ctrl.ipam.GetStaticAddress(vip.Name, portName, vipIP, &mac, subnetName, true)
+	require.NoError(t, err)
+
+	mockOvnClient := fakeController.mockOvnClient
+	mockOvnClient.EXPECT().DeleteLogicalSwitchPort(gomock.Any()).Return(nil).AnyTimes()
+	mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	detach := func(err error) *gomock.Call {
+		return mockOvnClient.EXPECT().
+			LogicalSwitchUpdateLoadBalancers("attached-subnet", ovsdb.MutateOperationDelete, "foo-tcp-lb").
+			Return(err)
+	}
+	clearProxy := func(err error) *gomock.Call {
+		return mockOvnClient.EXPECT().SetLogicalSwitchPortArpProxy(routerPort, []string(nil)).Return(err)
+	}
+	mockOvnClient.EXPECT().LogicalSwitchPortExists(routerPort).Return(true, nil).Times(2)
+	errDetach, errProxy := errors.New("detach failed"), errors.New("arp proxy failed")
+	gomock.InOrder(
+		detach(errDetach),
+		detach(nil), clearProxy(errProxy),
+		detach(nil), clearProxy(nil),
+	)
+
+	for _, cleanupErr := range []error{errDetach, errProxy} {
+		require.ErrorIs(t, ctrl.handleDeletingVip(vip.Name, vip), cleanupErr)
+		_, _, _, err = ctrl.ipam.GetRandomAddress("other", "other", nil, subnetName, "", nil, true)
+		require.ErrorIs(t, err, ipam.ErrNoAvailable, "address of the vip must stay allocated after: %v", cleanupErr)
+	}
+
+	require.NoError(t, ctrl.handleDeletingVip(vip.Name, vip))
+	v4ip, _, _, err := ctrl.ipam.GetRandomAddress("other", "other", nil, subnetName, "", nil, true)
+	require.NoError(t, err)
+	require.Equal(t, vipIP, v4ip)
 }
 
 func TestSyncSwitchLBVipArpProxyKeepsVipsMissingFromStaleLister(t *testing.T) {
