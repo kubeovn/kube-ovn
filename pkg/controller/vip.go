@@ -312,8 +312,6 @@ func (c *Controller) handleDeletingVip(key string, vip *kubeovnv1.Vip) error {
 	if err := c.deleteVirtualVipPorts(vip); err != nil {
 		return err
 	}
-	// Release IP from IPAM before removing finalizer
-	c.ipam.ReleaseAddressByPod(vip.Name, vip.Spec.Subnet)
 	if vip.Spec.Type == util.SwitchLBRuleVip || vip.Status.Type == util.SwitchLBRuleVip {
 		if err := c.detachAllVipAttachSubnets(vip); err != nil {
 			return err
@@ -325,6 +323,9 @@ func (c *Controller) handleDeletingVip(key string, vip *kubeovnv1.Vip) error {
 		}
 	}
 
+	// Release IP from IPAM before removing finalizer, but only once the cleanup above succeeded:
+	// a failed cleanup is retried and the address must not be reallocated in the meantime.
+	c.ipam.ReleaseAddressByPod(vip.Name, vip.Spec.Subnet)
 	// Now remove finalizer, which will trigger subnet status update
 	if err := c.handleDelVipFinalizer(key); err != nil {
 		klog.Errorf("failed to handle vip finalizer %v", err)
