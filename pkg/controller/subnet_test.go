@@ -26,6 +26,7 @@ import (
 	"github.com/kubeovn/kube-ovn/pkg/internal"
 	ovnipam "github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -255,6 +256,9 @@ func TestCustomVpcSubnetFallbackUpdatesNamedTableGateway(t *testing.T) {
 	require.Len(t, routes, 1)
 	require.Equal(t, oldGateway, routes[0].Nexthop)
 
+	duplicate := *routes[0]
+	duplicate.UUID = ovsclient.NamedUUID()
+	require.NoError(t, nb.CreateLogicalRouterStaticRoutes(subnet.Spec.Vpc, &duplicate))
 	updated := subnet.DeepCopy()
 	updated.Spec.Gateway = newGateway
 	require.NoError(t, nb.CreateLogicalSwitch(updated.Name, updated.Spec.Vpc, cidr, newGateway, "", true, false))
@@ -263,6 +267,20 @@ func TestCustomVpcSubnetFallbackUpdatesNamedTableGateway(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, routes, 1)
 	require.Equal(t, newGateway, routes[0].Nexthop)
+
+	// An independent source route supersedes our fallback for this prefix.
+	const nextHop = "198.19.246.51"
+	require.NoError(t, nb.CreateLogicalRouterStaticRoutes(subnet.Spec.Vpc, &ovnnb.LogicalRouterStaticRoute{
+		UUID: ovsclient.NamedUUID(), Policy: &policy, IPPrefix: cidr, RouteTable: table, Nexthop: nextHop,
+	}))
+	independent, err := nb.GetLogicalRouterStaticRoute(subnet.Spec.Vpc, table, policy, cidr, nextHop, false)
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), updated))
+		routes, err = nb.ListLogicalRouterStaticRoutes(subnet.Spec.Vpc, &table, &policy, cidr, nil)
+		require.NoError(t, err)
+		require.Equal(t, []*ovnnb.LogicalRouterStaticRoute{independent}, routes)
+	}
 }
 
 func newCustomVpcSubnetFallbackTestController(t *testing.T, subnet *kubeovnv1.Subnet) (*Controller, *ovs.OVNNbClient) {

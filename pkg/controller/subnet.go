@@ -3309,6 +3309,9 @@ func (c *Controller) addCustomVPCStaticRouteForSubnet(ctx context.Context, subne
 }
 
 func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *string, desired []*kubeovnv1.StaticRoute, checkWrite func() error) error {
+	if checkWrite == nil {
+		checkWrite = func() error { return nil }
+	}
 	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
 	existingRoutes, err := c.OVNNbClient.ListLogicalRouterStaticRoutes(vpcName, table, &policy, "", nil)
 	if err != nil {
@@ -3324,6 +3327,8 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 	for _, route := range desired {
 		prefix := newSourceRoutePrefix(route.RouteTable, route.CIDR)
 		existing, seen := routesByPrefix[prefix]
+		// A repeated desired prefix must not add a second fallback.
+		routesByPrefix[prefix] = nil
 		if !seen {
 			missing = append(missing, &ovnnb.LogicalRouterStaticRoute{
 				UUID:        ovsclient.NamedUUID(),
@@ -3333,11 +3338,31 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 				RouteTable:  route.RouteTable,
 				ExternalIDs: map[string]string{"vendor": util.CniTypeName, namedSourceRouteOwner: namedSourceRouteSubnet},
 			})
-		} else if len(existing) == 1 && isNamedTableSubnetFallback(existing[0]) && existing[0].Nexthop != route.NextHopIP {
-			if checkWrite != nil {
+			continue
+		}
+		if len(existing) > 1 {
+			// Prefer independent routes. If all rows are our fallbacks,
+			// keep one so duplicate cleanup never leaves a routing gap.
+			owned := slices.DeleteFunc(existing, func(row *ovnnb.LogicalRouterStaticRoute) bool {
+				return row.ExternalIDs[namedSourceRouteOwner] != namedSourceRouteSubnet || !isNamedTableSubnetFallback(row)
+			})
+			if len(owned) == len(existing) {
+				existing, owned = owned[:1], owned[1:]
+			} else {
+				existing = nil
+			}
+			for _, row := range owned {
 				if err := checkWrite(); err != nil {
 					return err
 				}
+				if err := c.OVNNbClient.DeleteLogicalRouterStaticRouteByUUID(vpcName, row.UUID); err != nil {
+					return err
+				}
+			}
+		}
+		if len(existing) == 1 && isNamedTableSubnetFallback(existing[0]) && existing[0].Nexthop != route.NextHopIP {
+			if err := checkWrite(); err != nil {
+				return err
 			}
 			updated := *existing[0]
 			updated.Nexthop = route.NextHopIP
@@ -3345,16 +3370,12 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 				return err
 			}
 		}
-		// A repeated desired prefix must not add a second fallback.
-		routesByPrefix[prefix] = nil
 	}
 	if len(missing) == 0 {
 		return nil
 	}
-	if checkWrite != nil {
-		if err := checkWrite(); err != nil {
-			return err
-		}
+	if err := checkWrite(); err != nil {
+		return err
 	}
 	return c.OVNNbClient.CreateLogicalRouterStaticRoutes(vpcName, missing...)
 }
@@ -3366,9 +3387,8 @@ func isNamedTableSubnetFallback(route *ovnnb.LogicalRouterStaticRoute) bool {
 	if route.ExternalIDs[namedSourceRouteOwner] == namedSourceRouteSubnet {
 		return true
 	}
-	// Before fallbacks had an owner, the controller created a plain
-	// vendor-only row with no output port, ECMP options or selection fields.
-	return len(route.ExternalIDs) == 1 && route.OutputPort == nil && len(route.Options) == 0 && len(route.SelectionFields) == 0
+	// A legacy gateway must have belonged to the subnet.
+	return isLegacyVpcSourceRoute(route) && util.CIDRContainIP(route.IPPrefix, route.Nexthop)
 }
 
 func (c *Controller) deleteStaticRouteForU2OInterconn(subnet *kubeovnv1.Subnet) error {

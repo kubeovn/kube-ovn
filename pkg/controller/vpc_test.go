@@ -547,7 +547,7 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 			}
 			if tc.existingOnly {
 				otherNexthop = "fd01::53"
-				require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, tc.routeTable, srcPolicy, otherCIDR, nil, nil, otherNexthop))
+				require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, tc.routeTable, srcPolicy, otherCIDR, nil, vendor, otherNexthop))
 			}
 			require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, tc.routeTable, dstPolicy, bfdCIDR, nil, vendor, ordinaryNexthop))
 			vpc.Spec.StaticRoutes = append(vpc.Spec.StaticRoutes, &kubeovnv1.StaticRoute{
@@ -626,30 +626,34 @@ func TestCustomVpcNamedTableRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
 		name             string
 		existingRoute    bool
 		independentRoute bool
+		keepSecondHop    bool
 	}{
 		{name: "controller creates the route"},
 		{name: "legacy route matching the VPC spec", existingRoute: true},
 		{name: "independent route shares the next hop", independentRoute: true},
+		{name: "remove one ECMP next hop with a matching independent route", independentRoute: true, keepSecondHop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nb := newInMemoryOVNNbClient(t)
 			require.NoError(t, nb.CreateLogicalRouter(vpcName))
 			require.NoError(t, nb.CreateLogicalRouterPort(vpcName, externalPort, "02:00:00:00:00:01", []string{"198.19.246.2/24"}))
-			bfd, err := nb.CreateBFD(externalPort, bfdNexthop, 100, 100, 3, nil)
-			require.NoError(t, err)
-			if tc.existingRoute {
-				require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, routeTable, ovnnb.LogicalRouterStaticRoutePolicySrcIP, cidr, &bfd.UUID, map[string]string{"vendor": util.CniTypeName}, bfdNexthop))
+			vpc := &kubeovnv1.Vpc{Name: vpcName, Spec: kubeovnv1.VpcSpec{EnableExternal: true, EnableBfd: true}}
+			hops := []string{bfdNexthop}
+			if tc.keepSecondHop {
+				hops = append(hops, "198.19.246.52")
 			}
-			vpc := &kubeovnv1.Vpc{
-				Name: vpcName,
-				Spec: kubeovnv1.VpcSpec{
-					EnableExternal: true,
-					EnableBfd:      true,
-					StaticRoutes: []*kubeovnv1.StaticRoute{{
-						Policy: kubeovnv1.PolicySrc, CIDR: cidr, NextHopIP: bfdNexthop,
-						ECMPMode: util.StaticRouteBfdEcmp, BfdID: bfd.UUID, RouteTable: routeTable,
-					}},
-				},
+			sessions := make(map[string]string)
+			for _, hop := range hops {
+				bfd, err := nb.CreateBFD(externalPort, hop, 100, 100, 3, nil)
+				require.NoError(t, err)
+				sessions[hop] = bfd.UUID
+				if tc.existingRoute {
+					require.NoError(t, nb.AddLogicalRouterStaticRoute(vpcName, routeTable, ovnnb.LogicalRouterStaticRoutePolicySrcIP, cidr, &bfd.UUID, map[string]string{"vendor": util.CniTypeName}, hop))
+				}
+				vpc.Spec.StaticRoutes = append(vpc.Spec.StaticRoutes, &kubeovnv1.StaticRoute{
+					Policy: kubeovnv1.PolicySrc, CIDR: cidr, NextHopIP: hop,
+					ECMPMode: util.StaticRouteBfdEcmp, BfdID: bfd.UUID, RouteTable: routeTable,
+				})
 			}
 			subnet := &kubeovnv1.Subnet{
 				Name: "test-subnet",
@@ -659,38 +663,138 @@ func TestCustomVpcNamedTableRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
 			}
 			ctrl := newCustomVpcSubnetRouteTestController(t, nb, vpc, subnet, externalSubnet)
 			require.NoError(t, ctrl.handleAddOrUpdateVpc(vpcName))
-			assertCustomVpcSubnetBFDRoutes(t, nb, vpcName, routeTable, cidr, map[string]string{bfdNexthop: bfd.UUID})
+			assertCustomVpcSubnetBFDRoutes(t, nb, vpcName, routeTable, cidr, sessions)
 
+			var retained []*ovnnb.LogicalRouterStaticRoute
 			if tc.independentRoute {
 				require.NoError(t, nb.CreateLogicalRouterStaticRoutes(vpcName, &ovnnb.LogicalRouterStaticRoute{
 					UUID: ovsclient.NamedUUID(), Policy: new(ovnnb.LogicalRouterStaticRoutePolicySrcIP), IPPrefix: cidr,
-					Nexthop: bfdNexthop, RouteTable: routeTable, BFD: &bfd.UUID,
+					Nexthop: bfdNexthop, RouteTable: routeTable, BFD: new(sessions[bfdNexthop]),
 					ExternalIDs: map[string]string{"vendor": util.CniTypeName},
 				}))
-				// A matching live VPC declaration must not claim the second row.
+				before := listCustomVpcSourceRoutes(t, nb, vpcName, routeTable, cidr)
+				require.Len(t, before, len(hops)+1)
+				for _, route := range before {
+					if route.Nexthop != bfdNexthop || route.ExternalIDs[namedSourceRouteOwner] != namedSourceRouteVpc {
+						retained = append(retained, route)
+					}
+				}
+				require.Len(t, retained, len(hops))
 				require.NoError(t, ctrl.handleAddOrUpdateVpc(vpcName))
+				require.ElementsMatch(t, before, listCustomVpcSourceRoutes(t, nb, vpcName, routeTable, cidr))
 			}
 
 			// Start a new controller to check that route ownership survives a restart.
 			updatedVpc := vpc.DeepCopy()
-			updatedVpc.Spec.StaticRoutes = nil
+			updatedVpc.Spec.StaticRoutes = updatedVpc.Spec.StaticRoutes[1:]
 			ctrl = newCustomVpcSubnetRouteTestController(t, nb, updatedVpc, subnet, externalSubnet)
-			require.NoError(t, ctrl.handleAddOrUpdateVpc(vpcName))
+			for range 2 {
+				require.NoError(t, ctrl.handleAddOrUpdateVpc(vpcName))
+				if tc.independentRoute {
+					// Include UUID, BFD and ownership, even for identical next hops.
+					require.ElementsMatch(t, retained, listCustomVpcSourceRoutes(t, nb, vpcName, routeTable, cidr))
+				} else {
+					assertCustomVpcSubnetFallbackRoute(t, nb, vpcName, routeTable, cidr, gateway)
+				}
+			}
 			if tc.independentRoute {
-				assertCustomVpcSubnetBFDRoutes(t, nb, vpcName, routeTable, cidr, map[string]string{bfdNexthop: bfd.UUID})
-			} else {
-				assertCustomVpcSubnetFallbackRoute(t, nb, vpcName, routeTable, cidr, gateway)
+				// Re-adding this hop must not adopt the independent row as a legacy route.
+				restored := newCustomVpcSubnetRouteTestController(t, nb, vpc, subnet, externalSubnet)
+				require.NoError(t, restored.handleAddOrUpdateVpc(vpcName))
+				require.ElementsMatch(t, retained, listCustomVpcSourceRoutes(t, nb, vpcName, routeTable, cidr))
+				require.NoError(t, ctrl.handleAddOrUpdateVpc(vpcName))
+				require.ElementsMatch(t, retained, listCustomVpcSourceRoutes(t, nb, vpcName, routeTable, cidr))
 			}
 		})
 	}
 }
 
-func assertCustomVpcSubnetFallbackRoute(t *testing.T, nb ovs.NbClient, vpc, table, cidr, nexthop string) {
+func TestCustomVpcNamedTableRouteChanges(t *testing.T) {
+	t.Parallel()
+
+	const (
+		name  = "test-vpc"
+		port  = name + "-external"
+		cidr  = "198.19.247.0/24"
+		table = "tenant"
+		hop   = "198.19.246.51"
+	)
+	for _, tc := range []struct {
+		name       string
+		disableBFD bool
+	}{
+		{name: "enable BFD on the same hop"},
+		{name: "replace BFD with an ordinary route", disableBFD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nb := newInMemoryOVNNbClient(t)
+			require.NoError(t, nb.CreateLogicalRouter(name))
+			require.NoError(t, nb.CreateLogicalRouterPort(name, port, "02:00:00:00:00:01", []string{"198.19.246.2/24"}))
+			bfd, err := nb.CreateBFD(port, hop, 100, 100, 3, nil)
+			require.NoError(t, err)
+			subnet := &kubeovnv1.Subnet{Name: "test-subnet", Spec: kubeovnv1.SubnetSpec{
+				Vpc: name, CIDRBlock: cidr, Gateway: "198.19.247.1", EnableEcmp: true, RouteTable: table,
+			}}
+			ordinary := &kubeovnv1.StaticRoute{Policy: kubeovnv1.PolicySrc, RouteTable: table, CIDR: cidr, NextHopIP: hop}
+			withBFD := ordinary.DeepCopy()
+			withBFD.BfdID, withBFD.ECMPMode = bfd.UUID, util.StaticRouteBfdEcmp
+			initial, desired := ordinary, withBFD
+			if tc.disableBFD {
+				initial, desired = withBFD, ordinary
+				desired.NextHopIP = "198.19.246.53"
+			}
+			reconcile := func(route *kubeovnv1.StaticRoute) {
+				t.Helper()
+				vpc := &kubeovnv1.Vpc{Name: name, Spec: kubeovnv1.VpcSpec{
+					EnableExternal: true, EnableBfd: true, StaticRoutes: []*kubeovnv1.StaticRoute{route},
+				}}
+				ctrl := newCustomVpcSubnetRouteTestController(t, nb, vpc, subnet, "external")
+				require.NoError(t, ctrl.handleAddOrUpdateVpc(name))
+			}
+			reconcile(initial)
+			// A separate NB writer adds a route without kube-ovn's vendor label.
+			policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+			require.NoError(t, nb.CreateLogicalRouterStaticRoutes(name, &ovnnb.LogicalRouterStaticRoute{
+				UUID: ovsclient.NamedUUID(), Policy: &policy, IPPrefix: cidr, RouteTable: table,
+				Nexthop: "198.19.246.52",
+			}))
+			independent, err := nb.GetLogicalRouterStaticRoute(name, table, policy, cidr, "198.19.246.52", false)
+			require.NoError(t, err)
+			for range 2 {
+				reconcile(desired)
+				routes := listCustomVpcSourceRoutes(t, nb, name, table, cidr)
+				require.Len(t, routes, 2)
+				require.Contains(t, routes, independent)
+				owned, err := nb.GetLogicalRouterStaticRoute(name, table, policy, cidr, desired.NextHopIP, false)
+				require.NoError(t, err)
+				require.Equal(t, namedSourceRouteVpc, owned.ExternalIDs[namedSourceRouteOwner])
+				if desired.BfdID == "" {
+					require.Nil(t, owned.BFD)
+				} else {
+					require.Equal(t, &bfd.UUID, owned.BFD)
+					require.Equal(t, "true", owned.Options[util.StaticRouteBfdEcmp])
+				}
+			}
+			// Declaring the independent route should neither duplicate nor adopt it.
+			reconcile(&kubeovnv1.StaticRoute{Policy: kubeovnv1.PolicySrc, CIDR: cidr, RouteTable: table, NextHopIP: independent.Nexthop})
+			require.Equal(t, []*ovnnb.LogicalRouterStaticRoute{independent}, listCustomVpcSourceRoutes(t, nb, name, table, cidr))
+		})
+	}
+}
+
+func listCustomVpcSourceRoutes(t *testing.T, nb ovs.NbClient, vpc, table, cidr string) []*ovnnb.LogicalRouterStaticRoute {
 	t.Helper()
 
 	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
 	routes, err := nb.ListLogicalRouterStaticRoutes(vpc, &table, &policy, cidr, nil)
 	require.NoError(t, err)
+	return routes
+}
+
+func assertCustomVpcSubnetFallbackRoute(t *testing.T, nb ovs.NbClient, vpc, table, cidr, nexthop string) {
+	t.Helper()
+
+	routes := listCustomVpcSourceRoutes(t, nb, vpc, table, cidr)
 	require.Len(t, routes, 1)
 	require.Equal(t, nexthop, routes[0].Nexthop)
 	require.Nil(t, routes[0].BFD)
@@ -732,9 +836,7 @@ func newCustomVpcSubnetRouteTestController(t *testing.T, nb ovs.NbClient, vpc *k
 func assertCustomVpcSubnetBFDRoutes(t *testing.T, nb ovs.NbClient, vpc, table, cidr string, expected map[string]string) {
 	t.Helper()
 
-	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
-	routes, err := nb.ListLogicalRouterStaticRoutes(vpc, &table, &policy, cidr, nil)
-	require.NoError(t, err)
+	routes := listCustomVpcSourceRoutes(t, nb, vpc, table, cidr)
 	require.Len(t, routes, len(expected))
 	actual := make(map[string]string, len(routes))
 	for _, route := range routes {
