@@ -21,9 +21,34 @@ const (
 	KubeOVNTLSCommonName = "ovn"
 )
 
+// KubeOVNTLSServiceDNSNames returns the stable service identities for Kube-OVN
+// metrics, OVN database services, and their in-cluster DNS names. The short
+// names retain compatibility with clients that run in the same namespace.
+func KubeOVNTLSServiceDNSNames(namespace, centralNamespace, clusterDomain string) []string {
+	if centralNamespace == "" {
+		centralNamespace = namespace
+	}
+	if clusterDomain == "" {
+		clusterDomain = "cluster.local"
+	}
+	names := []string{KubeOVNTLSCommonName}
+	addServices := func(namespace string, services ...string) {
+		for _, service := range services {
+			names = append(names, service)
+			if namespace != "" {
+				qualified := service + "." + namespace
+				names = append(names, qualified, qualified+".svc", qualified+".svc."+clusterDomain)
+			}
+		}
+	}
+	addServices(centralNamespace, "ovn-central", "ovn-nb", "ovn-sb", "ovn-northd")
+	addServices(namespace, "kube-ovn-controller", "kube-ovn-monitor", "kube-ovn-cni", "kube-ovn-pinger")
+	return names
+}
+
 // GenerateKubeOVNTLSSecretData returns the legacy cacert/cert/key Secret data
 // used by OVN components.
-func GenerateKubeOVNTLSSecretData(now time.Time, caDuration, certDuration time.Duration, commonName string) (map[string][]byte, error) {
+func GenerateKubeOVNTLSSecretData(now time.Time, caDuration, certDuration time.Duration, commonName string, dnsNames ...string) (map[string][]byte, error) {
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, fmt.Errorf("generate kube-ovn-tls CA key: %w", err)
@@ -57,6 +82,19 @@ func GenerateKubeOVNTLSSecretData(now time.Time, caDuration, certDuration time.D
 	if err != nil {
 		return nil, err
 	}
+	sanNames := make([]string, 0, 1+len(dnsNames))
+	seen := map[string]struct{}{}
+	for _, name := range append([]string{commonName}, dnsNames...) {
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		sanNames = append(sanNames, name)
+	}
+
 	template := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
@@ -67,7 +105,7 @@ func GenerateKubeOVNTLSSecretData(now time.Time, caDuration, certDuration time.D
 		NotAfter:              now.Add(certDuration),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		DNSNames:              []string{commonName},
+		DNSNames:              sanNames,
 		BasicConstraintsValid: true,
 	}
 	cert, err := createCertificate(template, caCert, &key.PublicKey, caKey)

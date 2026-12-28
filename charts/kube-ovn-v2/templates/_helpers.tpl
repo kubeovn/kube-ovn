@@ -82,6 +82,99 @@ a dry-run/template call and return nothing.
 {{- end -}}
 {{- end -}}
 
+{{- define "kubeovn.metricsTLSMount" -}}
+- name: metrics-serving-tls
+  mountPath: /var/run/kube-ovn-metrics-tls
+  readOnly: true
+{{- end -}}
+
+{{- define "kubeovn.metricsTLSVolume" -}}
+- name: metrics-serving-tls
+  secret:
+    secretName: {{ .Values.networking.metricsTLSSecretName | default "kube-ovn-metrics-tls" | quote }}
+    items:
+      - key: tls.crt
+        path: tls.crt
+      - key: tls.key
+        path: tls.key
+{{- end -}}
+
+{{- define "kubeovn.metricsTLSEnv" -}}
+- name: KUBE_OVN_METRICS_TLS_CERT_DIR
+  value: /var/run/kube-ovn-metrics-tls
+{{- end -}}
+
+{{- define "kubeovn.validateServiceMonitorTLS" -}}
+{{- if or (empty .tlsConfig) .tlsConfig.insecureSkipVerify (empty .tlsConfig.serverName) (and (empty .tlsConfig.ca) (empty .tlsConfig.caFile)) -}}
+{{- fail (printf "%s.serviceMonitor.tlsConfig with certificate verification is required when secure serving is enabled" .component) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kubeovn.serviceMonitorAuthorization" -}}
+{{- with .config.authorization -}}
+{{- if not $.secureMetrics -}}
+{{- fail (printf "%s.serviceMonitor.authorization requires secure metrics serving" $.component) -}}
+{{- end -}}
+authorization:
+  {{- toYaml . | nindent 2 }}
+{{- else -}}
+bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+{{- end -}}
+{{- end -}}
+
+{{- define "kubeovn.validateTLSPolicy" -}}
+{{- $ovnTLS := .Values.networking.enableSsl -}}
+{{- $metricsTLS := and .Values.networking.enableMetrics .Values.features.enableSecureServing -}}
+{{- if or $ovnTLS $metricsTLS -}}
+{{- $order := dict "TLS10" 10 "TLS 1.0" 10 "1.0" 10 "TLS11" 11 "TLS 1.1" 11 "1.1" 11 "TLS12" 12 "TLS 1.2" 12 "1.2" 12 "TLS13" 13 "TLS 1.3" 13 "1.3" 13 -}}
+{{- $min := .Values.networking.tlsMinVersion | default "TLS12" | toString -}}
+{{- $max := .Values.networking.tlsMaxVersion | default "TLS13" | toString -}}
+{{- if not $ovnTLS -}}
+  {{- if has $min (list "auto" "default") }}{{ $min = "TLS12" }}{{ end -}}
+  {{- if has $max (list "auto" "default") }}{{ $max = "TLS13" }}{{ end -}}
+{{- end -}}
+{{- if not (hasKey $order $min) }}{{ fail (printf "unsupported TLS minimum version %q" $min) }}{{ end -}}
+{{- if not (hasKey $order $max) }}{{ fail (printf "unsupported TLS maximum version %q" $max) }}{{ end -}}
+{{- if gt (index $order $min) (index $order $max) }}{{ fail (printf "TLS minimum version %s is greater than maximum version %s" $min $max) }}{{ end -}}
+{{- $supportedGroups := list "CurveP256" "P-256" "prime256v1" "secp256r1" "CurveP384" "P-384" "secp384r1" "CurveP521" "P-521" "secp521r1" "X25519" "X25519MLKEM768" "SecP256r1MLKEM768" "SecP384r1MLKEM1024" "MLKEM1024" -}}
+{{- $groups := list -}}
+{{- range $group := .Values.networking.tlsCurvePreferences -}}
+  {{- $name := trim $group -}}
+  {{- if not (has $name $supportedGroups) }}{{ fail (printf "unsupported TLS key exchange group %q" $group) }}{{ end -}}
+  {{- $groups = append $groups $name -}}
+{{- end -}}
+{{- $supportedCiphers := list "TLS_AES_128_GCM_SHA256" "TLS_AES_256_GCM_SHA384" "TLS_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" -}}
+{{- range $cipher := .Values.networking.tlsCipherSuites }}{{ if not (has $cipher $supportedCiphers) }}{{ fail (printf "unsupported TLS cipher suite %q" $cipher) }}{{ end }}{{ end -}}
+{{- include "kubeovn.validateTLSCompatibility" (dict "minimum" (index $order $min) "maximum" (index $order $max)
+    "groups" $groups "ciphers" .Values.networking.tlsCipherSuites
+    "metricsTLS" $metricsTLS "ovnTLS" $ovnTLS) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kubeovn.validateTLSCompatibility" -}}
+{{- if and .ovnTLS (lt .minimum 12) -}}
+  {{- fail "OVN database TLS requires a minimum version of TLS 1.2 or newer" -}}
+{{- end -}}
+{{- if and (lt .maximum 13) .groups (empty (without .groups "X25519MLKEM768" "SecP256r1MLKEM768" "SecP384r1MLKEM1024" "MLKEM1024")) -}}
+  {{- fail "the configured TLS key exchange groups require TLS 1.3" -}}
+{{- end -}}
+{{- $compatible := empty .ciphers -}}
+{{- $compatibleRSA := empty .ciphers -}}
+{{- range $cipher := .ciphers -}}
+  {{- if not (hasPrefix "TLS_ECDHE_" $cipher) -}}
+    {{- if $.metricsTLS }}{{ fail (printf "Go secure metrics serving cannot configure TLS 1.3 cipher suite %s" $cipher) }}{{ end -}}
+    {{- if eq $.maximum 13 }}{{ $compatible = true }}{{ end -}}
+  {{- else if and (le $.minimum 12) (or (ge $.maximum 12) (contains "_CBC_" $cipher)) -}}
+    {{- $compatible = true -}}
+    {{- if hasPrefix "TLS_ECDHE_RSA_" $cipher }}{{ $compatibleRSA = true }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+{{- if not $compatible }}{{ fail "no configured TLS cipher suite supports the enabled versions" }}{{ end -}}
+{{- if and (or .metricsTLS .ovnTLS) (lt .maximum 13) (not $compatibleRSA) -}}
+  {{- fail "TLS requires a cipher suite compatible with the RSA serving certificate" -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Build hardcodedRequired list for kube-ovn.affinities.nodeAffinity from masterNodesLabels.
 Each label gets its own nodeSelectorTerm so multiple labels use OR semantics

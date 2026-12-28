@@ -1,20 +1,22 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
 	"github.com/kubeovn/kube-ovn/pkg/util"
@@ -25,8 +27,20 @@ const (
 	kubeOVNTLSDefaultRotationInterval = 365 * 24 * time.Hour
 	kubeOVNTLSCADuration              = 10 * 365 * 24 * time.Hour
 	kubeOVNTLSCertDuration            = 10 * 365 * 24 * time.Hour
+	kubeOVNTLSStageReconcileInterval  = 30 * time.Second
 
-	kubeOVNTLSCertHashAnnotation = "kube-ovn.io/kube-ovn-tls-cert-hash"
+	kubeOVNTLSCertHashAnnotation      = "kube-ovn.io/kube-ovn-tls-cert-hash"
+	kubeOVNTLSRotationPhaseAnnotation = "kube-ovn.io/kube-ovn-tls-rotation-phase"
+	kubeOVNTLSRotationAckAnnotation   = "kube-ovn.io/kube-ovn-tls-rotation-ack"
+	kubeOVNTLSRotationReadyAnnotation = "kube-ovn.io/kube-ovn-tls-rotation-ready-at"
+
+	kubeOVNTLSPhaseTrustPending = "trust-pending"
+	kubeOVNTLSPhaseTrustLoaded  = "trust-loaded"
+	kubeOVNTLSPhaseLeafLoaded   = "leaf-loaded"
+
+	kubeOVNTLSNextCAKey   = "next-cacert"
+	kubeOVNTLSNextCertKey = "next-cert"
+	kubeOVNTLSNextKeyKey  = "next-key"
 )
 
 func (c *Controller) startKubeOVNTLSManager(ctx context.Context) {
@@ -41,12 +55,28 @@ func (c *Controller) startKubeOVNTLSManager(ctx context.Context) {
 	if interval <= 0 {
 		return
 	}
+	go c.runKubeOVNTLSManager(ctx, interval, min(interval, kubeOVNTLSStageReconcileInterval))
+}
 
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		if err := c.reconcileKubeOVNTLS(ctx); err != nil {
-			klog.Errorf("failed to reconcile kube-ovn TLS secret: %v", err)
+func (c *Controller) runKubeOVNTLSManager(ctx context.Context, interval, stageInterval time.Duration) {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			active, err := c.reconcileKubeOVNTLSAt(ctx, time.Now())
+			if err != nil {
+				klog.Errorf("failed to reconcile kube-ovn TLS secret: %v", err)
+			}
+			delay := interval
+			if err != nil || active {
+				delay = stageInterval
+			}
+			timer.Reset(delay)
 		}
-	}, interval)
+	}
 }
 
 func kubeOVNTLSRotationInterval() (time.Duration, error) {
@@ -61,12 +91,12 @@ func kubeOVNTLSRotationInterval() (time.Duration, error) {
 	return interval, nil
 }
 
-func (c *Controller) reconcileKubeOVNTLS(ctx context.Context) error {
+func (c *Controller) reconcileKubeOVNTLSAt(ctx context.Context, now time.Time) (bool, error) {
 	secret, err := c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace).Get(ctx, kubeOVNTLSSecretName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		data, hash, genErr := generateKubeOVNTLSData(time.Now(), kubeOVNTLSCADuration, kubeOVNTLSCertDuration)
+		data, hash, genErr := generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration, c.config.PodNamespace)
 		if genErr != nil {
-			return genErr
+			return false, genErr
 		}
 		secret = &corev1.Secret{
 			Name:      kubeOVNTLSSecretName,
@@ -77,52 +107,146 @@ func (c *Controller) reconcileKubeOVNTLS(ctx context.Context) error {
 			Data: data,
 		}
 		if _, err = c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	// kube-ovn-tls keeps the legacy cacert/cert/key schema. The manager only
-	// adds metadata on first adoption so upgrades do not restart OVN workloads.
 	hash, err := kubeOVNTLSHash(secret.Data)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if secret.Annotations[kubeOVNTLSCertHashAnnotation] != hash {
-		if err = c.setKubeOVNTLSHash(ctx, hash); err != nil {
-			return err
-		}
-		return nil
+		// An external replacement supersedes the staged material.
+		clearKubeOVNTLSRotation(secret)
+		return false, c.updateKubeOVNTLSSecret(ctx, secret)
 	}
 
-	renew, err := kubeOVNTLSNeedsRenewal(time.Now(), secret.Data)
+	if phase := secret.Annotations[kubeOVNTLSRotationPhaseAnnotation]; phase != "" {
+		if len(secret.Data[kubeOVNTLSNextCAKey]) == 0 && len(secret.Data[kubeOVNTLSNextCertKey]) == 0 && len(secret.Data[kubeOVNTLSNextKeyKey]) == 0 {
+			clearKubeOVNTLSRotation(secret)
+			return false, c.updateKubeOVNTLSSecret(ctx, secret)
+		}
+		err = c.advanceKubeOVNTLSRotation(ctx, now, secret, phase, hash)
+		return secret.Annotations[kubeOVNTLSRotationPhaseAnnotation] != "", err
+	}
+
+	renew, err := kubeOVNTLSNeedsRenewal(now, secret.Data, c.config.PodNamespace)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if renew {
-		data, newHash, genErr := generateKubeOVNTLSData(time.Now(), kubeOVNTLSCADuration, kubeOVNTLSCertDuration)
+		data, _, genErr := generateKubeOVNTLSData(now, kubeOVNTLSCADuration, kubeOVNTLSCertDuration, c.config.PodNamespace)
 		if genErr != nil {
-			return genErr
+			return false, genErr
 		}
-		if err = c.updateKubeOVNTLSSecretData(ctx, data, newHash); err != nil {
-			return err
-		}
+		secret.Data[kubeOVNTLSNextCAKey] = data["cacert"]
+		secret.Data[kubeOVNTLSNextCertKey] = data["cert"]
+		secret.Data[kubeOVNTLSNextKeyKey] = data["key"]
+		err = c.advanceKubeOVNTLSRotation(ctx, now, secret, kubeOVNTLSPhaseTrustPending, hash)
+		return err == nil, err
 	}
 
+	return false, nil
+}
+
+func (c *Controller) advanceKubeOVNTLSRotation(ctx context.Context, now time.Time, secret *corev1.Secret, phase, hash string) error {
+	// A mounted Secret and a successful reload are separate events. Bind the
+	// operator's confirmation to the phase and exact published material.
+	if phase != kubeOVNTLSPhaseTrustPending && secret.Annotations[kubeOVNTLSRotationAckAnnotation] != phase+":"+hash {
+		return nil
+	}
+	if err := validateStagedKubeOVNTLSData(now, secret.Data); err != nil {
+		return err
+	}
+	if phase != kubeOVNTLSPhaseTrustPending && !bytes.Contains(secret.Data["cacert"], bytes.TrimSpace(secret.Data[kubeOVNTLSNextCAKey])) {
+		return errors.New("staged kube-ovn TLS CA is missing from the active trust bundle")
+	}
+
+	switch phase {
+	case kubeOVNTLSPhaseTrustPending:
+		secret.Data["cacert"] = appendPEMCertificates(secret.Data["cacert"], secret.Data[kubeOVNTLSNextCAKey])
+		setKubeOVNTLSAnnotation(secret, kubeOVNTLSRotationPhaseAnnotation, kubeOVNTLSPhaseTrustLoaded)
+	case kubeOVNTLSPhaseTrustLoaded:
+		secret.Data["cert"] = secret.Data[kubeOVNTLSNextCertKey]
+		secret.Data["key"] = secret.Data[kubeOVNTLSNextKeyKey]
+		setKubeOVNTLSAnnotation(secret, kubeOVNTLSRotationPhaseAnnotation, kubeOVNTLSPhaseLeafLoaded)
+	case kubeOVNTLSPhaseLeafLoaded:
+		if !bytes.Equal(secret.Data["cert"], secret.Data[kubeOVNTLSNextCertKey]) || !bytes.Equal(secret.Data["key"], secret.Data[kubeOVNTLSNextKeyKey]) {
+			return errors.New("staged kube-ovn TLS key pair does not match the active key pair")
+		}
+		secret.Data["cacert"] = secret.Data[kubeOVNTLSNextCAKey]
+		clearKubeOVNTLSRotation(secret)
+	default:
+		return fmt.Errorf("unsupported kube-ovn TLS rotation phase %q", phase)
+	}
+	delete(secret.Annotations, kubeOVNTLSRotationAckAnnotation)
+	delete(secret.Annotations, kubeOVNTLSRotationReadyAnnotation)
+	return c.updateKubeOVNTLSSecret(ctx, secret)
+}
+
+func clearKubeOVNTLSRotation(secret *corev1.Secret) {
+	delete(secret.Data, kubeOVNTLSNextCAKey)
+	delete(secret.Data, kubeOVNTLSNextCertKey)
+	delete(secret.Data, kubeOVNTLSNextKeyKey)
+	delete(secret.Annotations, kubeOVNTLSRotationPhaseAnnotation)
+	delete(secret.Annotations, kubeOVNTLSRotationReadyAnnotation)
+	delete(secret.Annotations, kubeOVNTLSRotationAckAnnotation)
+}
+
+func appendPEMCertificates(first, second []byte) []byte {
+	bundle := bytes.TrimSpace(first)
+	bundle = append(bundle, '\n')
+	bundle = append(bundle, bytes.TrimSpace(second)...)
+	bundle = append(bundle, '\n')
+	return bundle
+}
+
+func validateStagedKubeOVNTLSData(now time.Time, data map[string][]byte) error {
+	for _, key := range []string{kubeOVNTLSNextCAKey, kubeOVNTLSNextCertKey, kubeOVNTLSNextKeyKey} {
+		if len(data[key]) == 0 {
+			return fmt.Errorf("staged kube-ovn TLS data %s is missing", key)
+		}
+	}
+	ca, err := decodeCertificate(data[kubeOVNTLSNextCAKey])
+	if err != nil {
+		return fmt.Errorf("parse staged kube-ovn TLS CA: %w", err)
+	}
+	if !ca.IsCA {
+		return errors.New("staged kube-ovn TLS trust certificate is not a CA")
+	}
+	pair, err := tls.X509KeyPair(data[kubeOVNTLSNextCertKey], data[kubeOVNTLSNextKeyKey])
+	if err != nil {
+		return fmt.Errorf("parse staged kube-ovn TLS key pair: %w", err)
+	}
+	if err = pair.Leaf.CheckSignatureFrom(ca); err != nil {
+		return fmt.Errorf("verify staged kube-ovn TLS certificate: %w", err)
+	}
+	if now.Before(ca.NotBefore) || !now.Before(ca.NotAfter) || now.Before(pair.Leaf.NotBefore) || !now.Before(pair.Leaf.NotAfter) {
+		return errors.New("staged kube-ovn TLS material is outside its validity period")
+	}
 	return nil
 }
 
-func kubeOVNTLSNeedsRenewal(now time.Time, data map[string][]byte) (bool, error) {
+func kubeOVNTLSNeedsRenewal(now time.Time, data map[string][]byte, namespace string) (bool, error) {
 	cert, err := parseKubeOVNTLSCert(data)
 	if err != nil {
 		return false, err
 	}
 	refreshTime := cert.NotBefore.Add(cert.NotAfter.Sub(cert.NotBefore) / 2)
-	return !now.Before(refreshTime), nil
+	if !now.Before(refreshTime) {
+		return true, nil
+	}
+	for _, name := range kubeOVNTLSServiceDNSNames(namespace) {
+		if !slices.Contains(cert.DNSNames, name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func parseKubeOVNTLSCert(data map[string][]byte) (*x509.Certificate, error) {
@@ -133,8 +257,12 @@ func parseKubeOVNTLSCert(data map[string][]byte) (*x509.Certificate, error) {
 	return cert, nil
 }
 
-func generateKubeOVNTLSData(now time.Time, caDuration, certDuration time.Duration) (map[string][]byte, string, error) {
-	data, err := util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName)
+func generateKubeOVNTLSData(now time.Time, caDuration, certDuration time.Duration, namespaces ...string) (map[string][]byte, string, error) {
+	var dnsNames []string
+	for _, namespace := range namespaces {
+		dnsNames = append(dnsNames, kubeOVNTLSServiceDNSNames(namespace)...)
+	}
+	data, err := util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName, dnsNames...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -143,6 +271,10 @@ func generateKubeOVNTLSData(now time.Time, caDuration, certDuration time.Duratio
 		return nil, "", err
 	}
 	return data, hash, nil
+}
+
+func kubeOVNTLSServiceDNSNames(namespace string) []string {
+	return util.KubeOVNTLSServiceDNSNames(namespace, os.Getenv(util.EnvKubeOVNTLSCentralNamespace), os.Getenv(util.EnvKubeOVNTLSClusterDomain))
 }
 
 func kubeOVNTLSHash(data map[string][]byte) (string, error) {
@@ -161,33 +293,16 @@ func kubeOVNTLSHash(data map[string][]byte) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (c *Controller) updateKubeOVNTLSSecretData(ctx context.Context, data map[string][]byte, hash string) error {
-	secrets := c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		secret, err := secrets.Get(ctx, kubeOVNTLSSecretName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		secret = secret.DeepCopy()
-		secret.Data = data
-		setKubeOVNTLSAnnotation(secret, kubeOVNTLSCertHashAnnotation, hash)
-		_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
+func (c *Controller) updateKubeOVNTLSSecret(ctx context.Context, secret *corev1.Secret) error {
+	hash, err := kubeOVNTLSHash(secret.Data)
+	if err != nil {
 		return err
-	})
-}
-
-func (c *Controller) setKubeOVNTLSHash(ctx context.Context, hash string) error {
-	secrets := c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		secret, err := secrets.Get(ctx, kubeOVNTLSSecretName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		secret = secret.DeepCopy()
-		setKubeOVNTLSAnnotation(secret, kubeOVNTLSCertHashAnnotation, hash)
-		_, err = secrets.Update(ctx, secret, metav1.UpdateOptions{})
-		return err
-	})
+	}
+	setKubeOVNTLSAnnotation(secret, kubeOVNTLSCertHashAnnotation, hash)
+	// Update uses the resource version validated by this reconcile. On conflict
+	// the next reconcile reads and validates the replacement before any write.
+	_, err = c.config.KubeClient.CoreV1().Secrets(c.config.PodNamespace).Update(ctx, secret, metav1.UpdateOptions{})
+	return err
 }
 
 func setKubeOVNTLSAnnotation(secret *corev1.Secret, key, value string) {

@@ -144,6 +144,14 @@ helm template kube-ovn ./charts/kube-ovn-v2 -f your-values.yaml > v2-manifests.y
 
 ### Migration order
 
+When migrating with secure ServiceMonitors enabled, create a serving TLS
+Secret in the Kube-OVN namespace before recreating workloads. Set
+`networking.metricsTLSSecretName` in `your-values.yaml` to its name. Include
+the RSA serving chain (`tls.crt`) and key (`tls.key`), and configure the
+ServiceMonitors with the CA and Service DNS names covered by the certificate.
+Use the same Secret and values for the final Helm upgrade and for template-based
+GitOps so that workload recreation does not replace the serving CA.
+
 Migrate components in the order below — least critical first, data-plane last — and **wait for each
 component to become healthy before proceeding** to the next.
 

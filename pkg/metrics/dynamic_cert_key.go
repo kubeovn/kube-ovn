@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -54,7 +55,22 @@ func init() {
 
 const caCommonName = "self-signed-ca"
 
-func tlsGetConfigForClient(config *tls.Config) (func(*tls.ClientHelloInfo) (*tls.Config, error), error) {
+func tlsGetConfigForClient(ctx context.Context, config *tls.Config) (func(*tls.ClientHelloInfo) (*tls.Config, error), error) {
+	if dir := os.Getenv(util.EnvMetricsTLSCertDir); dir != "" {
+		content, err := dynamiccertificates.NewDynamicServingContentFromFiles("metrics", filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+		if err != nil {
+			return nil, err
+		}
+		controller := dynamiccertificates.NewDynamicServingCertificateController(config, nil, content, nil, nil)
+		content.AddListener(controller)
+		if err = controller.RunOnce(); err != nil {
+			return nil, err
+		}
+		go content.Run(ctx, 1)
+		go controller.Run(1, ctx.Done())
+		return controller.GetConfigForClient, nil
+	}
+
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate CA key: %w", err)
@@ -80,18 +96,6 @@ func tlsGetConfigForClient(config *tls.Config) (func(*tls.ClientHelloInfo) (*tls
 	caProvider.AddListener(controller)
 	certKeyProvider.AddListener(controller)
 
-	// generate a context from stopCh. This is to avoid modifying files which are relying on apiserver
-	// TODO: See if we can pass ctx to the current method
-	stopCh := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // cancel is invoked when stopCh closes
-	go func() {
-		select {
-		case <-stopCh:
-			cancel() // stopCh closed, so cancel our context
-		case <-ctx.Done():
-		}
-	}()
-
 	if controller, ok := certKeyProvider.(dynamiccertificates.ControllerRunner); ok {
 		if err = controller.RunOnce(ctx); err != nil {
 			err = fmt.Errorf("failed to run initial serving certificate population: %w", err)
@@ -104,7 +108,7 @@ func tlsGetConfigForClient(config *tls.Config) (func(*tls.ClientHelloInfo) (*tls
 	if err = controller.RunOnce(); err != nil {
 		return nil, fmt.Errorf("failed to run initial serving certificate population: %w", err)
 	}
-	go controller.Run(1, stopCh)
+	go controller.Run(1, ctx.Done())
 
 	return controller.GetConfigForClient, nil
 }

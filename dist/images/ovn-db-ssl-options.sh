@@ -2,10 +2,8 @@
 
 function ovn_db_tls_version_index {
   case "$1" in
-    1.0 | "TLS 1.0" | TLS10) echo 0 ;;
-    1.1 | "TLS 1.1" | TLS11) echo 1 ;;
-    1.2 | "TLS 1.2" | TLS12) echo 2 ;;
-    1.3 | "TLS 1.3" | TLS13) echo 3 ;;
+    1.2 | "TLS 1.2" | TLS12) echo 0 ;;
+    1.3 | "TLS 1.3" | TLS13) echo 1 ;;
     *) echo "unsupported TLS version: $1" >&2; return 1 ;;
   esac
 }
@@ -15,9 +13,9 @@ function ovn_db_ssl_protocols {
     return 0
   fi
 
-  local protocols=(TLSv1 TLSv1.1 TLSv1.2 TLSv1.3)
+  local protocols=(TLSv1.2 TLSv1.3)
   local min=0
-  local max=3
+  local max=1
   if [[ -n "${TLS_MIN_VERSION:-}" ]]; then
     min=$(ovn_db_tls_version_index "$TLS_MIN_VERSION") || return 1
   fi

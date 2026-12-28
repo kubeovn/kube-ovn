@@ -297,7 +297,8 @@ func generateUpdatedKubeOVNTLSSecretData() (map[string][]byte, error) {
 }
 
 func generateKubeOVNTLSSecretDataAt(now time.Time, caDuration, certDuration time.Duration) (map[string][]byte, error) {
-	return util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName)
+	names := util.KubeOVNTLSServiceDNSNames(framework.KubeOvnNamespace, "", "")
+	return util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName, names...)
 }
 
 func deploymentContainerRestartCounts(cs kubernetes.Interface, deploy *appsv1.Deployment, containerName string) map[string]int32 {

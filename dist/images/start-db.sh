@@ -59,6 +59,7 @@ fi
 
 SSL_OPTIONS=
 if [ "$ENABLE_SSL" != "false" ]; then
+    ovn_db_ssl_protocols >/dev/null || exit 1
     ssl_group_option=$(ovn_db_ssl_group_option) || exit 1
     SSL_OPTIONS="-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert"
     if [[ -n "$ssl_group_option" ]]; then
