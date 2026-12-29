@@ -31,10 +31,10 @@ func buildLogicalSwitchPort(lspName, lsName, ip, mac, podName, namespace string,
 	addresses = append(addresses, mac)
 	addresses = append(addresses, ipList...)
 
-	// MAC-only case (underlay subnet without CIDR / external DHCP): only set the MAC,
-	// no IP address and no port security
+	// MAC-only case (underlay subnet without CIDR / external DHCP): include unknown
+	// so OVN floods ARP and other unknown traffic to the port, without port security.
 	if ip == "" {
-		lsp.Addresses = []string{mac}
+		lsp.Addresses = []string{mac, "unknown"}
 	} else {
 		// addresses is the first element of addresses
 		lsp.Addresses = []string{strings.TrimSpace(strings.Join(addresses, " "))}
