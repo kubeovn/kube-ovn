@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run diagnostics tests
-        run: python3 -m unittest hack/test_network_e2e_diagnostics.py
+        run: python3 -m unittest hack/test_network_e2e_diagnostics.py hack/test_collect_pinger_diagnostics.py
 
   prepare-kind-node-images:
     name: Prepare private Kind node image (${{ matrix.k8s-version }})
@@ -2557,6 +2557,16 @@ jobs:
       - name: Verify IPPool allocation, statistics, restart, and deletion
         if: matrix.mode == 'ippool'
         run: bash hack/controller-runtime-ippool-smoke.sh
+
+      - name: Collect pinger diagnostics when pinger is unready
+        if: failure()
+        continue-on-error: true
+        run: |
+          if kubectl -n kube-system get daemonset kube-ovn-pinger > /dev/null 2>&1 \
+              && ! kubectl wait --for=condition=Ready pod -l app=kube-ovn-pinger \
+              -n kube-system --timeout=1s > /dev/null 2>&1; then
+            bash .github/scripts/collect-pinger-diagnostics.sh controller-runtime-smoke-logs/pinger-diagnostics
+          fi
 
       - name: Collect Kind logs
         if: failure()
