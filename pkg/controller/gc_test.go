@@ -160,6 +160,52 @@ func TestGcVPCDNSWhenOvnLBDisabledDeletesGeneratedResources(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// The workers already run when the startup gc does, so they can delete an object between the list and
+// the delete of the gc. The gc must go on: its errors stop the controller.
+func TestGcToleratesObjectsDeletedMeanwhile(t *testing.T) {
+	dnsLabels := map[string]string{util.VpcDNSNameLabel: "true"}
+	natGwLabels := map[string]string{util.VpcNatGatewayLabel: "true"}
+	opts := &FakeControllerOptions{}
+	for _, name := range []string{"a", "b"} {
+		opts.Deployments = append(opts.Deployments, &appsv1.Deployment{Name: genVpcDNSDpName(name), Namespace: metav1.NamespaceSystem, Labels: dnsLabels})
+		opts.SwitchLBRules = append(opts.SwitchLBRules, &kubeovnv1.SwitchLBRule{Name: genVpcDNSDpName(name), Labels: dnsLabels})
+		opts.VpcNatGateways = append(opts.VpcNatGateways, &kubeovnv1.VpcNatGateway{Name: name, Spec: kubeovnv1.VpcNatGatewaySpec{Vpc: "deleted"}})
+		opts.StatefulSets = append(opts.StatefulSets, &appsv1.StatefulSet{Name: util.GenNatGwName("orphan-" + name), Namespace: metav1.NamespaceSystem, Labels: natGwLabels})
+	}
+
+	for _, tt := range []struct {
+		resource string
+		gc       func(*Controller) error
+	}{
+		{"deployments", (*Controller).gcVPCDNS},
+		{"switch-lb-rules", (*Controller).gcVPCDNS},
+		{"vpc-nat-gateways", (*Controller).gcVpcNatGateway},
+		{"statefulsets", (*Controller).gcVpcNatGateway},
+	} {
+		t.Run(tt.resource, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, opts)
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.config.PodNamespace = metav1.NamespaceSystem
+
+			var deleted []string
+			notFound := func(action k8stesting.Action) (bool, runtime.Object, error) {
+				name := action.(k8stesting.DeleteAction).GetName()
+				deleted = append(deleted, name)
+				return true, nil, k8serrors.NewNotFound(action.GetResource().GroupResource(), name)
+			}
+			for _, client := range []any{c.config.KubeClient, c.config.KubeOvnClient} {
+				client.(interface {
+					PrependReactor(verb, resource string, reaction k8stesting.ReactionFunc)
+				}).PrependReactor("delete", tt.resource, notFound)
+			}
+
+			require.NoError(t, tt.gc(c))
+			require.Len(t, deleted, 2, "the gc must go on after the first object")
+		})
+	}
+}
+
 func TestGcRouterLBRulesWhenOvnLBDisabledDeletesGeneratedServices(t *testing.T) {
 	const name = "rlr1"
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
