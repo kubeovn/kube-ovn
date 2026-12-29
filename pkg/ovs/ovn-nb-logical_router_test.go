@@ -1,10 +1,13 @@
 package ovs
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -14,6 +17,7 @@ import (
 
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
@@ -802,4 +806,100 @@ func (suite *OvnClientTestSuite) testLogicalRouterOp() {
 			},
 		},
 	}, ops[0].Mutations)
+}
+
+// The cache does not monitor Logical_Router.
+func newNbClientWithoutRouterCache(t *testing.T, addr string) *OVNNbClient {
+	t.Helper()
+	dbModel, err := ovnnb.FullDatabaseModel()
+	require.NoError(t, err)
+	backend, err := ovsclient.NewOvsDbClient(ovnnb.DatabaseName, addr, dbModel,
+		[]table.MonitorOption{table.WithTable(&ovnnb.NBGlobal{})}, 5, 0)
+	require.NoError(t, err)
+	c := &OVNNbClient{Database: table.NewDatabase(backend, 5*time.Second, table.RetryPolicy{}, table.WithDatabaseName("ovn-nb"))}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func TestLogicalRouterGoneFromDatabase(t *testing.T) {
+	dbModel, err := ovnnb.FullDatabaseModel()
+	require.NoError(t, err)
+	_, socket := newOVSDBServer(t, "lr-gone", dbModel, ovnnb.Schema())
+	writer, err := newOvnNbClient(t, "unix:"+socket, 5)
+	require.NoError(t, err)
+	t.Cleanup(writer.Close)
+	stale := newNbClientWithoutRouterCache(t, "unix:"+socket)
+
+	const name = "restored-router"
+	require.NoError(t, writer.CreateLogicalRouter(name))
+	require.NoError(t, writer.CreateLogicalRouter("another-router"))
+
+	exists, err := stale.LogicalRouterExists(name)
+	require.NoError(t, err)
+	require.False(t, exists, "precondition: the cache must not hold the router")
+	// The database still has the router.
+	gone, err := stale.LogicalRouterGoneFromDatabase(name)
+	require.NoError(t, err)
+	require.False(t, gone, "a router in the database is not gone, whatever the cache holds")
+
+	gone, err = writer.LogicalRouterGoneFromDatabase(name)
+	require.NoError(t, err)
+	require.False(t, gone)
+
+	require.NoError(t, writer.DeleteLogicalRouter(name))
+	for _, c := range []*OVNNbClient{stale, writer} {
+		gone, err = c.LogicalRouterGoneFromDatabase(name)
+		require.NoError(t, err)
+		require.True(t, gone, "confirmed absent once deleted")
+		gone, err = c.LogicalRouterGoneFromDatabase("another-router")
+		require.NoError(t, err)
+		require.False(t, gone, "the query is by name")
+	}
+
+	_, err = writer.LogicalRouterGoneFromDatabase("")
+	require.Error(t, err)
+}
+
+type routerSelectBackend struct {
+	table.Backend
+	results []ovsdb.OperationResult
+	err     error
+	ops     []ovsdb.Operation
+}
+
+func (b *routerSelectBackend) Transact(_ context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	b.ops = ops
+	return b.results, b.err
+}
+
+func TestLogicalRouterGoneFromDatabaseResults(t *testing.T) {
+	uuid := ovsdb.UUID{GoUUID: "00000000-0000-0000-0000-000000000001"}
+	for _, test := range []struct {
+		name     string
+		backend  *routerSelectBackend
+		wantGone bool
+		wantErr  bool
+	}{
+		{name: "no row", backend: &routerSelectBackend{results: []ovsdb.OperationResult{{Rows: []ovsdb.Row{}}}}, wantGone: true},
+		{name: "one row", backend: &routerSelectBackend{results: []ovsdb.OperationResult{{Rows: []ovsdb.Row{{"_uuid": uuid}}}}}},
+		{name: "duplicate rows", backend: &routerSelectBackend{results: []ovsdb.OperationResult{{Rows: []ovsdb.Row{{"_uuid": uuid}, {"_uuid": uuid}}}}}},
+		{name: "database unreachable", backend: &routerSelectBackend{err: errors.New("not connected")}, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := &OVNNbClient{Database: table.NewDatabase(test.backend, 200*time.Millisecond, table.RetryPolicy{})}
+			gone, err := c.LogicalRouterGoneFromDatabase("some-router")
+			if test.wantErr {
+				require.Error(t, err)
+				require.False(t, gone, "a failed query never reports gone")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.wantGone, gone)
+			require.Len(t, test.backend.ops, 1)
+			require.Equal(t, ovsdb.OperationSelect, test.backend.ops[0].Op)
+			require.Equal(t, ovnnb.LogicalRouterTable, test.backend.ops[0].Table)
+			require.Equal(t, []string{"_uuid"}, test.backend.ops[0].Columns)
+			require.Equal(t, []ovsdb.Condition{{Column: "name", Function: ovsdb.ConditionEqual, Value: "some-router"}}, test.backend.ops[0].Where)
+		})
+	}
 }

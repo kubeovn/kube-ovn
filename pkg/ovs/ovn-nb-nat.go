@@ -1,6 +1,7 @@
 package ovs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -206,6 +207,72 @@ func (c *OVNNbClient) DeleteNat(lrName, natType, externalIP, logicalIP string) e
 		return nil
 	}
 	return c.detachRouterUUIDs(lrName, []string{nat.UUID}, "lr-nat-del", "nat", c.LogicalRouterUpdateNatOp)
+}
+
+// DeleteNatForFinalization deletes the NAT and confirms in the NB database
+// that the router no longer references it, so the EIP is not released while
+// the NAT is still installed.
+func (c *OVNNbClient) DeleteNatForFinalization(lrName, natType, externalIP, logicalIP string) error {
+	if err := c.DeleteNat(lrName, natType, externalIP, logicalIP); err != nil {
+		return logErr(fmt.Errorf("delete %s NAT %s -> %s on logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
+	}
+	routerWhere := []ovsdb.Condition{ovsdb.NewCondition("name", ovsdb.ConditionEqual, lrName)}
+	results, err := c.TransactResults(context.Background(), ovsdb.Operation{
+		Op: ovsdb.OperationSelect, Table: ovnnb.LogicalRouterTable, Where: routerWhere, Columns: []string{"nat"},
+	})
+	if err != nil {
+		return logErr(fmt.Errorf("read NAT references of logical router %s: %w", lrName, err))
+	}
+	if len(results[0].Rows) == 0 {
+		return nil
+	}
+	if len(results[0].Rows) > 1 {
+		return logErr(fmt.Errorf("more than one logical router named %s", lrName))
+	}
+
+	// OVSDB permits a singleton set of UUIDs to be encoded as a bare atom.
+	var refs []any
+	switch v := results[0].Rows[0]["nat"].(type) {
+	case ovsdb.UUID:
+		refs = []any{v}
+	case ovsdb.OvsSet:
+		refs = v.GoSet
+	default:
+		return logErr(fmt.Errorf("unexpected NAT reference set on logical router %s", lrName))
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+
+	// Look up only the referenced rows by _uuid, and fail the transaction if
+	// the router's references changed since they were read.
+	ops := make([]ovsdb.Operation, 0, len(refs)+1)
+	ops = append(ops, ovsdb.Operation{
+		Op: ovsdb.OperationWait, Table: ovnnb.LogicalRouterTable, Where: routerWhere, Columns: []string{"nat"},
+		Rows: []ovsdb.Row{{"nat": ovsdb.OvsSet{GoSet: refs}}}, Until: string(ovsdb.WaitConditionEqual), Timeout: new(0),
+	})
+	for _, ref := range refs {
+		id, ok := ref.(ovsdb.UUID)
+		if !ok {
+			return logErr(fmt.Errorf("unexpected NAT reference on logical router %s", lrName))
+		}
+		ops = append(ops, ovsdb.Operation{
+			Op: ovsdb.OperationSelect, Table: ovnnb.NATTable, Where: []ovsdb.Condition{ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, id)},
+			Columns: []string{"type", "external_ip", "logical_ip"},
+		})
+	}
+	results, err = c.TransactResults(context.Background(), ops...)
+	if err != nil {
+		return logErr(fmt.Errorf("verify %s NAT %s -> %s removal from logical router %s: %w", natType, externalIP, logicalIP, lrName, err))
+	}
+	for _, result := range results[1:] {
+		for _, row := range result.Rows {
+			if row["type"] == natType && row["external_ip"] == externalIP && (logicalIP == "" || row["logical_ip"] == logicalIP) {
+				return logErr(fmt.Errorf("logical router %s still references %s NAT %s -> %s", lrName, natType, externalIP, logicalIP))
+			}
+		}
+	}
+	return nil
 }
 
 func (c *OVNNbClient) GetNATByUUID(uuid string) (*ovnnb.NAT, error) {

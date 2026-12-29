@@ -263,15 +263,20 @@ func (c *Controller) handleAddOvnFip(key string) error {
 }
 
 func (c *Controller) deleteNatIgnoreNotFound(lrName, natType, externalIP, logicalIP string) error {
-	exists, err := c.OVNNbClient.NatExists(lrName, natType, externalIP, logicalIP)
+	err := c.OVNNbClient.DeleteNatForFinalization(lrName, natType, externalIP, logicalIP)
 	if err != nil {
+		// NAT rows are garbage-collected with their router. Confirm absence
+		// in the database because the monitored cache alone cannot prove it.
+		if gone, goneErr := c.OVNNbClient.LogicalRouterGoneFromDatabase(lrName); goneErr != nil {
+			klog.Errorf("cannot confirm that logical router %s is gone: %v", lrName, goneErr)
+		} else if gone {
+			klog.Infof("logical router %s no longer exists; %s NAT %s -> %s was removed with it", lrName, natType, externalIP, logicalIP)
+			return nil
+		}
 		klog.Error(err)
 		return err
 	}
-	if !exists {
-		return nil
-	}
-	return c.OVNNbClient.DeleteNat(lrName, natType, externalIP, logicalIP)
+	return nil
 }
 
 func (c *Controller) handleUpdateOvnFip(key string) error {
