@@ -1,92 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Bogdan Christescu <bogdan.christescu@swisscom.com>
-Date: Thu, 17 Dec 2026 00:00:00 +0000
-Subject: [PATCH] ovn-controller: flush ct of offline lb backends
-
-When a health check marks a load balancer backend offline, new
-connections avoid it, but existing conntrack entries still DNAT to it.
-UDP flows with a fixed source port stay black-holed, and established TCP
-connections hang until the client gives up.
-
-Add the "ct_flush_offline" load balancer option (default false).  For
-such load balancers, northd publishes the backends that the LB action
-leaves out (offline, not health checked or not distributed) in the
-Southbound Load_Balancer "offline_backends" option, in the same
-transaction as the logical flows that leave them out.  When an
-update adds a backend to that list, ovn-controller flushes the conntrack
-entries of its (VIP, backend, protocol) 5-tuples in the same
-ofctrl_put() as the new flows.  Once the new flows are in effect, the
-next packet is load balanced to a healthy backend, if there is one, and
-a TCP peer typically gets a reset.
-
-Until the OVS revalidators process the new flows, a stale datapath flow
-can recreate an entry right after the flush.  That window can last
-almost two revalidation rounds, longer when ovs-vswitchd lacks CPU, and
-nothing signals its end.  The 5-tuples are therefore flushed again about
-2, 4, 8, 16, 32, 64 and 96 seconds after the switch acknowledged the
-flow update, each delay counted from the previous flush's barrier reply.
-The schedule is bounded because each flush makes ovs-vswitchd dump the
-whole conntrack table.
-
-Details:
-
-- Reconnection: the schedule waits for the reinstalled flows to be
-  acknowledged and resumes at its current step, restarting its delay; a
-  step that was sent but not acknowledged is sent again.
-- Deduplication: a 5-tuple is flushed once per send, also when it is
-  listed twice or queued by schedules that are due together.
-- Cancellation: queued flushes of a 5-tuple are cancelled before flows
-  that use it are installed again, if no local load balancer lists it as
-  offline and one uses it online (recovery, option removed, or another
-  load balancer uses it).  A load balancer without the option counts all
-  its backends as online.
-- Removal: a 5-tuple that no local load balancer uses anymore (backend
-  removed from the VIP, load balancer deleted or no longer local) keeps
-  its schedule.  Without "ct_flush", removal does not flush it.
-- Engine: due flushes are only sent after an engine run that processed
-  the current input and was not canceled, once the cancellation rule
-  above was applied.
-- No flush when a backend goes back online, when the chassis first sees
-  the load balancer, when either version lacks the option, or for a
-  backend that the previous version did not have, e.g. a new backend
-  that is not health checked yet: the load balancer did not send
-  traffic to it.
-- "ct_flush": offline flushes are queued apart from the removal flushes
-  of "ct_flush" load balancers, so these cannot cancel them.  A 5-tuple
-  queued for both is flushed once.  Both options on one load balancer is
-  not supported; Kube-OVN never sets both.
-
-Known limitations:
-
-- Schedule end: the schedule is bounded.  If the revalidators still have
-  not processed the new flows after the last step, e.g. because
-  ovs-vswitchd lacks CPU for minutes, a packet that hits a stale datapath
-  flow recreates the conntrack entry to the offline backend, and the flow
-  stays on that backend until the entry expires, which ongoing traffic
-  of the flow keeps postponing.
-- Scope: like "ct_flush", the flush matches the protocol, the VIP and
-  port, and the backend and port in all conntrack zones, so it can also
-  reset connections of another network on the same chassis with an
-  identical tuple, e.g. Kube-OVN VPCs with overlapping addresses.
-
-Signed-off-by: Bogdan Christescu <bogdan.christescu@swisscom.com>
----
- controller/lb.c             |  11 +-
- controller/lb.h             |   9 ++
- controller/ofctrl.c         | 287 +++++++++++++++++++++++++++++++++++-
- controller/ofctrl.h         |   6 +
- controller/ovn-controller.c | 203 ++++++++++++++++++++++++-
- lib/lb.c                    |  22 ++-
- lib/lb.h                    |   2 +
- 7 files changed, 528 insertions(+), 12 deletions(-)
-
 diff --git a/controller/lb.c b/controller/lb.c
 index 3efc83e..cc0b73b 100644
 --- a/controller/lb.c
 +++ b/controller/lb.c
 @@ -100,6 +100,14 @@ ovn_controller_lb_create(const struct sbrec_load_balancer *sbrec_lb,
      lb->n_vips = n_vips;
- 
+
      lb->ct_flush = smap_get_bool(&sbrec_lb->options, "ct_flush", false);
 +    lb->ct_flush_offline = smap_get_bool(&sbrec_lb->options,
 +                                         "ct_flush_offline", false);
@@ -122,13 +40,13 @@ index 1c2e976..160cde9 100644
 +++ b/controller/lb.h
 @@ -18,6 +18,8 @@
  #define OVN_CONTROLLER_LB_H 1
- 
+
  #include "lib/lb.h"
 +#include "sset.h"
 +#include "uuid.h"
- 
+
  struct sbrec_load_balancer;
- 
+
 @@ -31,6 +33,13 @@ struct ovn_controller_lb {
      struct ovn_lb_vip *vips;
      size_t n_vips;
@@ -140,16 +58,16 @@ index 1c2e976..160cde9 100644
 +                                   * LB action (offline, not health checked
 +                                   * or not distributed). */
 +    struct uuid uuid; /* Copy of 'slb' UUID, valid after 'slb' is gone. */
- 
+
      struct lport_addresses hairpin_snat_ips; /* IP (v4 and/or v6) to be used
                                                * as source for hairpinned
 diff --git a/controller/ofctrl.c b/controller/ofctrl.c
-index c90b200..a24538a 100644
+index e687cf9..c675467 100644
 --- a/controller/ofctrl.c
 +++ b/controller/ofctrl.c
 @@ -14,6 +14,8 @@
   */
- 
+
  #include <config.h>
 +#include <limits.h>
 +
@@ -157,9 +75,9 @@ index c90b200..a24538a 100644
  #include "byte-order.h"
  #include "coverage.h"
 @@ -397,6 +399,58 @@ struct meter_band_entry {
- 
+
  static struct shash meter_bands;
- 
+
 +/* Delays of the repeated flushes of an offline backend's conntrack entries:
 + * about 2, 4, 8, 16, 32, 64 and 96 seconds after the flow update that
 + * carried the first flush, each delay counted from the barrier reply that
@@ -214,7 +132,7 @@ index c90b200..a24538a 100644
 +
  static void ofctrl_meter_bands_destroy(void);
  static void ofctrl_meter_bands_clear(void);
- 
+
 @@ -767,6 +821,7 @@ recv_S_UPDATE_FLOWS(const struct ofp_header *oh, enum ofptype type,
      if (type == OFPTYPE_BARRIER_REPLY) {
          flow_updates_handle_barrier_reply(oh, pending_ct_zones);
@@ -223,36 +141,27 @@ index c90b200..a24538a 100644
      } else if (!acl_ids_handle_non_barrier_reply(oh, type, tracked_acl_ids)) {
          ofctrl_recv(oh, type);
      }
-@@ -798,6 +853,8 @@ ofctrl_run(const char *conn_target, int probe_interval,
+@@ -799,6 +854,8 @@ ofctrl_run(const char *conn_target, int probe_interval,
  {
      bool reconnected = false;
- 
+
 +    ct_flush_again_ready = false;
 +    ct_flush_again_checked = false;
      ovn_update_swconn_at(swconn, conn_target, probe_interval, "ofctrl");
      rconn_run(swconn);
- 
-@@ -818,6 +875,8 @@ ofctrl_run(const char *conn_target, int probe_interval,
-                 ctzpe->state = CT_ZONE_OF_QUEUED;
-             }
-         }
-+
-+        ct_flush_again_disarm();
-     }
- 
-     bool progress = true;
-@@ -869,6 +928,10 @@ ofctrl_run(const char *conn_target, int probe_interval,
+
+@@ -873,6 +930,10 @@ ofctrl_run(const char *conn_target, int probe_interval,
          poll_immediate_wake();
      }
- 
+
 +    /* Set after the receive loop, which detects a dropped connection. */
 +    ct_flush_again_ready = state == S_UPDATE_FLOWS
 +                           && rconn_is_connected(swconn);
 +
      return reconnected;
  }
- 
-@@ -877,6 +940,21 @@ ofctrl_wait(void)
+
+@@ -881,6 +942,21 @@ ofctrl_wait(void)
  {
      rconn_run_wait(swconn);
      rconn_recv_wait(swconn);
@@ -272,19 +181,19 @@ index c90b200..a24538a 100644
 +        }
 +    }
  }
- 
+
  void
-@@ -889,6 +967,7 @@ ofctrl_destroy(void)
+@@ -893,6 +969,7 @@ ofctrl_destroy(void)
      shash_destroy(&symtab);
      ofctrl_meter_bands_destroy();
      ecmp_nexthop_destroy();
 +    ct_flush_again_destroy();
  }
- 
+
  uint64_t
-@@ -2688,13 +2767,18 @@ update_installed_flows_by_track(struct ovn_desired_flow_table *flow_table,
+@@ -2692,13 +2769,18 @@ update_installed_flows_by_track(struct ovn_desired_flow_table *flow_table,
  }
- 
+
  static void
 -add_ct_flush_tuple(const struct ovn_lb_5tuple *tuple,
 +add_ct_flush_tuple(const struct ovn_lb_5tuple *tuple, size_t step,
@@ -292,7 +201,7 @@ index c90b200..a24538a 100644
  {
      if (VLOG_IS_DBG_ENABLED()) {
          struct ds ds = DS_EMPTY_INITIALIZER;
- 
+
 -        ds_put_cstr(&ds, "Flushing CT for 5-tuple: vip=");
 +        ds_put_cstr(&ds, "Flushing CT ");
 +        if (step) {
@@ -303,10 +212,10 @@ index c90b200..a24538a 100644
          ipv6_format_mapped(&tuple->vip_ip, &ds);
          ds_put_format(&ds, ":%"PRIu16", backend=", tuple->vip_port);
          ipv6_format_mapped(&tuple->backend_ip, &ds);
-@@ -2717,6 +2801,167 @@ add_ct_flush_tuple(const struct ovn_lb_5tuple *tuple,
+@@ -2721,6 +2803,167 @@ add_ct_flush_tuple(const struct ovn_lb_5tuple *tuple,
      ovs_list_push_back(msgs, &msg->list_node);
  }
- 
+
 +static void
 +ct_flush_again_remove(struct ct_flush_again *batch)
 +{
@@ -471,7 +380,7 @@ index c90b200..a24538a 100644
  bool
  ofctrl_has_backlog(void)
  {
-@@ -2751,6 +2996,11 @@ ofctrl_can_put(void)
+@@ -2755,6 +2998,11 @@ ofctrl_can_put(void)
   * is in the CT_ZONE_OF_QUEUED state and then moves the zone into the
   * CT_ZONE_OF_SENT state.
   *
@@ -483,7 +392,7 @@ index c90b200..a24538a 100644
   * This should be called after ofctrl_run() within the main loop. */
  void
  ofctrl_put(struct ovn_desired_flow_table *lflow_table,
-@@ -2758,6 +3008,7 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -2762,6 +3010,7 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
             struct shash *pending_ct_zones,
             struct shash *current_ct_zones,
             struct hmap *pending_lb_tuples,
@@ -491,9 +400,9 @@ index c90b200..a24538a 100644
             const struct hmap *local_datapaths,
             struct ovsdb_idl_index *sbrec_meter_by_name,
             const struct sbrec_ecmp_nexthop_table *enh_table,
-@@ -3016,9 +3267,31 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -3020,9 +3269,31 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
      ovn_extend_table_sync(meters);
- 
+
      if (ovs_feature_is_supported(OVS_CT_TUPLE_FLUSH_SUPPORT)) {
 +        struct ct_flush_again *batch = NULL;
          struct ovn_lb_5tuple *tuple;
@@ -524,10 +433,10 @@ index c90b200..a24538a 100644
              free(tuple);
          }
      }
-@@ -3048,6 +3321,14 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -3052,6 +3323,14 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
              }
          }
- 
+
 +        /* Batches without a barrier yet wait for this one. */
 +        struct ct_flush_again *batch;
 +        LIST_FOR_EACH (batch, list_node, &ct_flush_again_batches) {
@@ -540,18 +449,18 @@ index c90b200..a24538a 100644
          struct ofctrl_flow_update *fup;
          LIST_FOR_EACH_REVERSE_SAFE (fup, list_node, &flow_updates) {
 diff --git a/controller/ofctrl.h b/controller/ofctrl.h
-index 0f61843..34ce09d 100644
+index abd2ff1..f561c51 100644
 --- a/controller/ofctrl.h
 +++ b/controller/ofctrl.h
 @@ -25,6 +25,7 @@
  #include "lib/uuidset.h"
- 
+
  struct ovn_extend_table;
 +struct ovn_lb_5tuple;
  struct hmap;
  struct match;
  struct ofpbuf;
-@@ -62,6 +63,7 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -63,6 +64,7 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
                  struct shash *pending_ct_zones,
                  struct shash *current_ct_zones,
                  struct hmap *pending_lb_tuples,
@@ -559,7 +468,7 @@ index 0f61843..34ce09d 100644
                  const struct hmap *local_datapaths,
                  struct ovsdb_idl_index *sbrec_meter_by_name,
                  const struct sbrec_ecmp_nexthop_table *enh_table,
-@@ -71,6 +73,10 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+@@ -72,6 +74,10 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
                  struct tracked_acl_ids *tracked_acl_ids,
                  bool monitor_cond_complete);
  bool ofctrl_has_backlog(void);
@@ -571,10 +480,10 @@ index 0f61843..34ce09d 100644
  void ofctrl_destroy(void);
  uint64_t ofctrl_get_cur_cfg(void);
 diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
-index 2e109b2..78e4a52 100644
+index b18dec0..a1205d4 100644
 --- a/controller/ovn-controller.c
 +++ b/controller/ovn-controller.c
-@@ -2817,6 +2817,14 @@ struct ed_type_lb_data {
+@@ -2637,6 +2637,14 @@ struct ed_type_lb_data {
      struct hmap local_lbs;
      /* 'struct ovn_lb_five_tuple' removed during last run. */
      struct hmap removed_tuples;
@@ -589,10 +498,10 @@ index 2e109b2..78e4a52 100644
      /* Load balancer <-> resource cross reference */
      struct objdep_mgr deps_mgr;
      /* Objects processed in the current engine execution.
-@@ -2882,6 +2890,170 @@ lb_data_removed_five_tuples_remove(struct ed_type_lb_data *lb_data,
+@@ -2702,6 +2710,170 @@ lb_data_removed_five_tuples_remove(struct ed_type_lb_data *lb_data,
      }
  }
- 
+
 +/* Formats the "offline_backends" key of 'backend' of 'vip', as northd writes
 + * it, into 'key'. */
 +static const char *
@@ -760,17 +669,17 @@ index 2e109b2..78e4a52 100644
  static void
  lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
                       const struct sbrec_load_balancer *sbrec_lb,
-@@ -2902,13 +3074,17 @@ lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
- 
+@@ -2722,13 +2894,17 @@ lb_data_local_lb_add(struct ed_type_lb_data *lb_data,
+
      sset_destroy(&template_vars_ref);
- 
+
 +    lb_data->lbs_changed = true;
      lb_data_removed_five_tuples_remove(lb_data, lb);
- 
+
      if (!tracked) {
          return;
      }
- 
+
 -    if (ovn_controller_lb_find(&lb_data->old_lbs, uuid)) {
 +    const struct ovn_controller_lb *old_lb =
 +        ovn_controller_lb_find(&lb_data->old_lbs, uuid);
@@ -779,16 +688,16 @@ index 2e109b2..78e4a52 100644
          uuidset_insert(&lb_data->updated, uuid);
          uuidset_find_and_delete(&lb_data->deleted, uuid);
      } else {
-@@ -2924,6 +3100,7 @@ lb_data_local_lb_remove(struct ed_type_lb_data *lb_data,
- 
+@@ -2744,6 +2920,7 @@ lb_data_local_lb_remove(struct ed_type_lb_data *lb_data,
+
      objdep_mgr_remove_obj(&lb_data->deps_mgr, uuid);
      hmap_remove(&lb_data->local_lbs, &lb->hmap_node);
 +    lb_data->lbs_changed = true;
- 
+
      lb_data_removed_five_tuples_add(lb_data, lb);
- 
-@@ -2975,6 +3152,8 @@ en_lb_data_init(struct engine_node *node OVS_UNUSED,
- 
+
+@@ -2795,6 +2972,8 @@ en_lb_data_init(struct engine_node *node OVS_UNUSED,
+
      hmap_init(&lb_data->local_lbs);
      hmap_init(&lb_data->removed_tuples);
 +    hmap_init(&lb_data->offline_tuples);
@@ -796,12 +705,12 @@ index 2e109b2..78e4a52 100644
      objdep_mgr_init(&lb_data->deps_mgr);
      uuidset_init(&lb_data->objs_processed);
      lb_data->change_tracked = false;
-@@ -2998,12 +3177,16 @@ en_lb_data_run(struct engine_node *node, void *data)
+@@ -2818,12 +2997,16 @@ en_lb_data_run(struct engine_node *node, void *data)
          EN_OVSDB_GET(engine_get_input("SB_load_balancer", node));
- 
+
      objdep_mgr_clear(&lb_data->deps_mgr);
 +    lb_data->lbs_changed = true;
- 
+
 +    /* Keep the previous load balancers until the new ones are built, so
 +     * that backends that became offline meanwhile are still flushed. */
 +    struct hmap old_lbs = HMAP_INITIALIZER(&old_lbs);
@@ -812,12 +721,12 @@ index 2e109b2..78e4a52 100644
 -        ovn_controller_lb_destroy(lb);
 +        hmap_insert(&old_lbs, &lb->hmap_node, uuid_hash(&lb->uuid));
      }
- 
+
      const struct sbrec_load_balancer *sbrec_lb;
-@@ -3016,6 +3199,12 @@ en_lb_data_run(struct engine_node *node, void *data)
+@@ -2836,6 +3019,12 @@ en_lb_data_run(struct engine_node *node, void *data)
                               &tv_data->local_templates, false);
      }
- 
+
 +    HMAP_FOR_EACH (lb, hmap_node, &lb_data->local_lbs) {
 +        lb_data_offline_five_tuples_add(
 +            lb_data, ovn_controller_lb_find(&old_lbs, &lb->uuid), lb);
@@ -826,16 +735,16 @@ index 2e109b2..78e4a52 100644
 +
      return EN_UPDATED;
  }
- 
-@@ -3219,6 +3408,7 @@ en_lb_data_cleanup(void *data)
- 
+
+@@ -3039,6 +3228,7 @@ en_lb_data_cleanup(void *data)
+
      ovn_controller_lbs_destroy(&lb_data->local_lbs);
      ovn_lb_5tuples_destroy(&lb_data->removed_tuples);
 +    ovn_lb_5tuples_destroy(&lb_data->offline_tuples);
      objdep_mgr_destroy(&lb_data->deps_mgr);
      uuidset_destroy(&lb_data->objs_processed);
      ovn_controller_lbs_destroy(&lb_data->old_lbs);
-@@ -8612,6 +8802,7 @@ main(int argc, char *argv[])
+@@ -8179,6 +8369,7 @@ main(int argc, char *argv[])
                      lb_data = engine_get_data(&en_lb_data);
                      if (lflow_output_data && pflow_output_data &&
                          ct_zones_data && lb_data) {
@@ -843,7 +752,7 @@ index 2e109b2..78e4a52 100644
                          stopwatch_start(OFCTRL_PUT_STOPWATCH_NAME,
                                          time_msec());
                          ofctrl_put(&lflow_output_data->flow_table,
-@@ -8619,6 +8810,7 @@ main(int argc, char *argv[])
+@@ -8186,6 +8377,7 @@ main(int argc, char *argv[])
                                     &ct_zones_data->ctx.pending,
                                     &ct_zones_data->ctx.current,
                                     &lb_data->removed_tuples,
@@ -851,7 +760,7 @@ index 2e109b2..78e4a52 100644
                                     runtime_data ?
                                          &runtime_data->local_datapaths : NULL,
                                     sbrec_meter_by_name,
-@@ -8630,6 +8822,13 @@ main(int argc, char *argv[])
+@@ -8197,6 +8389,13 @@ main(int argc, char *argv[])
                                     tracked_acl_ids,
                                     !daemon_started_recently());
                          stopwatch_stop(OFCTRL_PUT_STOPWATCH_NAME, time_msec());
@@ -872,7 +781,7 @@ index cd234ad..a221b51 100644
 @@ -395,9 +395,9 @@ ovn_lb_5tuple_add(struct hmap *tuples, const struct ovn_lb_vip *vip,
      hmap_insert(tuples, &tuple->hmap_node, ovn_lb_5tuple_hash(tuple));
  }
- 
+
 -void
 -ovn_lb_5tuple_find_and_delete(struct hmap *tuples,
 -                              const struct ovn_lb_5tuple *tuple)
@@ -881,7 +790,7 @@ index cd234ad..a221b51 100644
 +                   const struct ovn_lb_5tuple *tuple)
  {
      uint32_t hash = ovn_lb_5tuple_hash(tuple);
- 
+
 @@ -408,11 +408,21 @@ ovn_lb_5tuple_find_and_delete(struct hmap *tuples,
              tuple->vip_port == node->vip_port &&
              tuple->backend_port == node->backend_port &&
@@ -905,7 +814,7 @@ index cd234ad..a221b51 100644
 +        free(node);
 +    }
  }
- 
+
  void
 diff --git a/lib/lb.h b/lib/lb.h
 index ce5ad35..71ce915 100644
@@ -920,3 +829,12 @@ index ce5ad35..71ce915 100644
  void ovn_lb_5tuple_find_and_delete(struct hmap *tuples,
                                     const struct ovn_lb_5tuple *tuple);
  void ovn_lb_5tuples_destroy(struct hmap *tuples);
+diff --git a/controller/ofctrl.c b/controller/ofctrl.c
+--- a/controller/ofctrl.c
++++ b/controller/ofctrl.c
+@@ -818,4 +818,5 @@ ofctrl_run(const char *conn_target, int probe_interval,
+             }
+         }
++        ct_flush_again_disarm();
+     }
+     const struct ovsrec_open_vswitch *cfg =
