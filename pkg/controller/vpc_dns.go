@@ -97,6 +97,8 @@ func (c *Controller) enqueueDeleteVPCDNS(obj any) {
 }
 
 func (c *Controller) handleAddOrUpdateVPCDNS(key string) (retErr error) {
+	c.vpcDNSKeyMutex.LockKey(key)
+	defer func() { _ = c.vpcDNSKeyMutex.UnlockKey(key) }()
 	klog.Infof("handle add or update vpc dns %s", key)
 	vpcDNS, err := c.vpcDNSLister.Get(key)
 	if err != nil {
@@ -196,7 +198,19 @@ func (c *Controller) handleAddOrUpdateVPCDNS(key string) (retErr error) {
 }
 
 func (c *Controller) handleDelVpcDNS(key string) (retErr error) {
+	// the add worker may still be creating the resources of this VpcDns: wait, or they are never deleted
+	c.vpcDNSKeyMutex.LockKey(key)
+	defer func() { _ = c.vpcDNSKeyMutex.UnlockKey(key) }()
 	klog.V(3).Infof("handleDelVpcDNS,%s", key)
+	// created again with the same name: the resources now belong to the new VpcDns, whose add updates them in place
+	if _, err := c.vpcDNSLister.Get(key); err == nil {
+		klog.Infof("vpc dns %s was created again, keep its resources", key)
+		return nil
+	} else if !k8serrors.IsNotFound(err) {
+		klog.Errorf("failed to get vpc dns %s: %v", key, err)
+		return err
+	}
+
 	vpcDNS := &kubeovnv1.VpcDns{Name: key}
 	defer func() {
 		if retErr != nil {
@@ -285,7 +299,8 @@ func (c *Controller) createOrUpdateVpcDNSDep(vpcDNS *kubeovnv1.VpcDns) error {
 
 func (c *Controller) createOrUpdateVpcDNSSlr(vpcDNS *kubeovnv1.VpcDns) error {
 	needToCreateSlr := false
-	oldSlr, err := c.switchLBRuleLister.Get(genVpcDNSDpName(vpcDNS.Name))
+	// not the lister: right after a delete, it can still have the rule that is gone
+	oldSlr, err := c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(context.Background(), genVpcDNSDpName(vpcDNS.Name), metav1.GetOptions{})
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			needToCreateSlr = true

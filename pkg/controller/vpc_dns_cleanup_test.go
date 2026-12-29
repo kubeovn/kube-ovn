@@ -13,6 +13,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
@@ -43,6 +44,7 @@ func newVpcDNSCleanupController(t *testing.T, names ...string) (*Controller, *ku
 		config:           &Configuration{PodNamespace: metav1.NamespaceSystem, KubeOvnClient: client},
 		configMapsLister: corelisters.NewConfigMapLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
 		vpcDNSLister:     kubeovnlister.NewVpcDnsLister(indexer),
+		vpcDNSKeyMutex:   keymutex.NewHashed(0),
 	}, client
 }
 

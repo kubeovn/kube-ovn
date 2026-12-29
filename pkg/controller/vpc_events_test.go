@@ -177,6 +177,7 @@ func TestHandleAddOrUpdateVpcDNSRecordsFailureAndInactiveStatus(t *testing.T) {
 		recorder:         recorder,
 		configMapsLister: corelisters.NewConfigMapLister(cmIndexer),
 		vpcDNSLister:     kubeovnlister.NewVpcDnsLister(indexer),
+		vpcDNSKeyMutex:   keymutex.NewHashed(0),
 	}
 
 	oldEnabled, oldImage, oldVersion, oldApplied, oldSynced := enableCoreDNS, corednsImage, cmVersion, appliedEnableCoreDNS, vpcDNSConfigSynced
