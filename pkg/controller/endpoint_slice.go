@@ -628,12 +628,13 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 
 func (c *Controller) reconcileServiceVIPHealthCheck(ctx *endpointSliceReconcileContext, state *serviceEndpointVIPState, candidates []serviceEndpointCandidate) error {
 	var err error
+	var hostNetworkBackends map[string]struct{}
 	switch {
 	case state.distributed:
 		state.mapping, err = c.getDistributedIPPortMapping(candidates, ctx.service)
 	case state.healthCheck:
 		var retryErr error
-		state.mapping, retryErr = c.getHealthCheckBackendMappings(ctx.service, candidates)
+		state.mapping, hostNetworkBackends, retryErr = c.getHealthCheckBackendMappings(ctx.service, candidates)
 		if ctx.healthCheckRetryErr == nil {
 			ctx.healthCheckRetryErr = retryErr
 		}
@@ -644,7 +645,7 @@ func (c *Controller) reconcileServiceVIPHealthCheck(ctx *endpointSliceReconcileC
 	if !state.healthCheck {
 		return nil
 	}
-	if !hasStaticEndpointSlices(ctx.endpointSlices) && !allBackendsMapped(candidates, state.mapping) {
+	if !allBackendsMapped(candidates, state.mapping) && !staticBackendsAllowPartialHealthCheck(candidates, state.mapping, hostNetworkBackends) {
 		// OVN excludes unmapped backends from forwarding when a VIP has a health check.
 		klog.V(3).Infof("skip health check for service %s/%s vip %s: incomplete OVN backend mapping", ctx.service.Namespace, ctx.service.Name, state.lbVip)
 		state.healthCheck = false
@@ -1214,6 +1215,7 @@ type serviceEndpointCandidate struct {
 	endpoint   discoveryv1.Endpoint
 	addresses  []string
 	targetPort int32
+	static     bool
 }
 
 type topologyBackend struct {
@@ -1288,7 +1290,12 @@ func filterServiceEndpointCandidates(endpointSlices []*discoveryv1.EndpointSlice
 			if len(addresses) == 0 {
 				continue
 			}
-			candidate := serviceEndpointCandidate{endpoint: endpoint, addresses: addresses, targetPort: targetPort}
+			candidate := serviceEndpointCandidate{
+				endpoint:   endpoint,
+				addresses:  addresses,
+				targetPort: targetPort,
+				static:     endpointSlice.Labels[discoveryv1.LabelManagedBy] == staticEndpointSliceManagedBy,
+			}
 			if endpointReady(endpoint) {
 				ready = append(ready, candidate)
 			} else if endpointServingAndTerminating(endpoint) {
@@ -1651,31 +1658,42 @@ func allBackendsMapped(candidates []serviceEndpointCandidate, mapping IPPortMapp
 	return true
 }
 
-func hasStaticEndpointSlices(endpointSlices []*discoveryv1.EndpointSlice) bool {
-	for _, endpointSlice := range endpointSlices {
-		if endpointSlice.Labels[discoveryv1.LabelManagedBy] == staticEndpointSliceManagedBy {
-			return true
+func staticBackendsAllowPartialHealthCheck(candidates []serviceEndpointCandidate, mapping IPPortMapping, hostNetworkBackends map[string]struct{}) bool {
+	for _, candidate := range candidates {
+		for _, address := range candidate.addresses {
+			key := backendMappingKey(address)
+			if _, found := mapping[key]; found {
+				continue
+			}
+			if !candidate.static {
+				return false
+			}
+			if _, found := hostNetworkBackends[key]; found {
+				return false
+			}
 		}
 	}
-	return false
+	return true
 }
 
-func (c *Controller) getHealthCheckBackendMappings(service *v1.Service, candidates []serviceEndpointCandidate) (IPPortMapping, error) {
+func (c *Controller) getHealthCheckBackendMappings(service *v1.Service, candidates []serviceEndpointCandidate) (IPPortMapping, map[string]struct{}, error) {
 	mapping := make(IPPortMapping)
+	hostNetworkBackends := make(map[string]struct{})
 	var retryErr error
 	if !serviceHasSelector(service) {
 		pods, err := c.podsLister.Pods(service.Namespace).List(labels.Everything())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, candidate := range candidates {
 			for _, pod := range pods {
+				addHostNetworkBackendAddresses(pod, candidate.addresses, hostNetworkBackends)
 				if err := c.addHealthCheckBackendMappings(pod, candidate.addresses, mapping, false); err != nil && retryErr == nil {
 					retryErr = err
 				}
 			}
 		}
-		return mapping, retryErr
+		return mapping, hostNetworkBackends, retryErr
 	}
 	for _, candidate := range candidates {
 		ref := candidate.endpoint.TargetRef
@@ -1696,11 +1714,24 @@ func (c *Controller) getHealthCheckBackendMappings(service *v1.Service, candidat
 			}
 			continue
 		}
+		addHostNetworkBackendAddresses(pod, candidate.addresses, hostNetworkBackends)
 		if err := c.addHealthCheckBackendMappings(pod, candidate.addresses, mapping, true); err != nil && retryErr == nil {
 			retryErr = err
 		}
 	}
-	return mapping, retryErr
+	return mapping, hostNetworkBackends, retryErr
+}
+
+func addHostNetworkBackendAddresses(pod *v1.Pod, addresses []string, backends map[string]struct{}) {
+	if !pod.DeletionTimestamp.IsZero() || !pod.Spec.HostNetwork || pod.Status.Phase != v1.PodRunning {
+		return
+	}
+	podIPs := util.PodIPs(*pod)
+	for _, address := range addresses {
+		if slices.Contains(podIPs, address) {
+			backends[backendMappingKey(address)] = struct{}{}
+		}
+	}
 }
 
 func (c *Controller) addHealthCheckBackendMappings(pod *v1.Pod, addresses []string, mapping IPPortMapping, targeted bool) error {

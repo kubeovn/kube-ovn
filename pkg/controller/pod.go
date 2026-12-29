@@ -222,12 +222,12 @@ func (c *Controller) enqueueAddPod(obj any) {
 	c.invalidatePolicySelectorCache()
 	p := obj.(*v1.Pod)
 	c.enqueueVMIMigrationForBoundLauncher(nil, p)
-	if p.Spec.HostNetwork {
-		return
-	}
 
 	// Pod might be targeted by manual endpoints and we need to recompute its port mappings
 	c.enqueueStaticEndpointUpdateInNamespace(p.Namespace)
+	if p.Spec.HostNetwork {
+		return
+	}
 
 	// TODO: we need to find a way to reduce duplicated np added to the queue
 	if (c.config.EnableNP || c.config.EnableANP) && c.namedPort != nil {
@@ -315,12 +315,11 @@ func (c *Controller) enqueueDeletePod(obj any) {
 		return
 	}
 
+	// Pod might be targeted by manual endpoints and we need to recompute its port mappings
+	c.enqueueStaticEndpointUpdateInNamespace(p.Namespace)
 	if p.Spec.HostNetwork {
 		return
 	}
-
-	// Pod might be targeted by manual endpoints and we need to recompute its port mappings
-	c.enqueueStaticEndpointUpdateInNamespace(p.Namespace)
 
 	if (c.config.EnableNP || c.config.EnableANP) && c.namedPort != nil {
 		c.namedPort.DeleteNamedPortByPod(p)

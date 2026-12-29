@@ -160,6 +160,48 @@ func TestEnqueueEndpointSliceServiceUsesLatestStateAfterSyncDelay(t *testing.T) 
 	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
 }
 
+func TestHostNetworkPodEventsEnqueueStaticEndpointSlices(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enqueue func(*Controller, any)
+	}{
+		{name: "add", enqueue: (*Controller).enqueueAddPod},
+		{name: "delete", enqueue: (*Controller).enqueueDeletePod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &corev1.Service{Namespace: "default", Name: "static"}
+			endpointSlice := &discoveryv1.EndpointSlice{
+				Namespace: "default",
+				Name:      "static-v4",
+				Labels:    staticEndpointSliceLabels(svc),
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Services:       []*corev1.Service{svc},
+				EndpointSlices: []*discoveryv1.EndpointSlice{endpointSlice},
+			})
+			require.NoError(t, err)
+
+			ctrl := fc.fakeController
+			ctrl.config.EnableOvnLB = true
+			queue := newTypedRateLimitingQueue[string]("test-host-network-static-endpoints", nil)
+			t.Cleanup(queue.ShutDown)
+			ctrl.addOrUpdateEndpointSliceQueue = queue
+
+			tc.enqueue(ctrl, &corev1.Pod{
+				Namespace: "default",
+				Name:      "host-network",
+				Spec:      corev1.PodSpec{HostNetwork: true},
+			})
+
+			require.Equal(t, 1, queue.Len())
+			key, shutdown := queue.Get()
+			require.False(t, shutdown)
+			require.Equal(t, "default/static", key)
+			queue.Done(key)
+		})
+	}
+}
+
 func TestEnqueueEndpointSliceServicePriorityIsNotSuppressedByRegularDelay(t *testing.T) {
 	regularClock := clocktesting.NewFakeClock(time.Now())
 	priorityClock := clocktesting.NewFakeClock(time.Now())
