@@ -1321,6 +1321,43 @@ func TestRuleServiceSkipsHealthCheckWithoutOVNBackendMapping(t *testing.T) {
 	require.True(t, backendFound)
 }
 
+func TestRuleServiceKeepsHealthCheckForStaticEndpointSlicesWithUnmappedBackends(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := routerLBRuleHealthCheckReconcileFixture(t, "10.0.0.20")
+	svc.Spec.Selector = nil
+	for _, endpointSlice := range endpoints {
+		endpointSlice.Labels = staticEndpointSliceLabels(svc)
+	}
+	endpoints[0].Endpoints = []discoveryv1.Endpoint{
+		{Addresses: []string{"10.0.0.2"}},
+		{Addresses: []string{"10.0.0.99"}},
+	}
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+
+	lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+	lb, check, err := nbClient.GetLoadBalancerHealthCheck(lbName, "10.0.0.20:80", false)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	require.Equal(t, map[string]string{"10.0.0.20:80": "10.0.0.2:8080,10.0.0.99:8080"}, lb.Vips)
+	portName := ovs.PodNameToPortName("backend", "default", util.OvnProvider)
+	require.Equal(t, map[string]string{"10.0.0.2": portName + ":10.0.0.254"}, lb.IPPortMappings)
+
+	terminatingPod, err := ctrl.podsLister.Pods("default").Get("backend")
+	require.NoError(t, err)
+	terminatingPod = terminatingPod.DeepCopy()
+	terminatingPod.DeletionTimestamp = new(metav1.Time)
+	*terminatingPod.DeletionTimestamp = metav1.Now()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(terminatingPod))
+	ctrl.podsLister = corelisters.NewPodLister(indexer)
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	lb, check, err = nbClient.GetLoadBalancerHealthCheck(lbName, "10.0.0.20:80", false)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	require.Empty(t, lb.IPPortMappings)
+}
+
 func TestRuleServiceSkipsHealthCheckForUnmappedEligibleBackend(t *testing.T) {
 	for _, backendReady := range []bool{false, true} {
 		t.Run(fmt.Sprintf("OVN backend ready=%t", backendReady), func(t *testing.T) {

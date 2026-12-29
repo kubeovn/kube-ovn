@@ -644,7 +644,7 @@ func (c *Controller) reconcileServiceVIPHealthCheck(ctx *endpointSliceReconcileC
 	if !state.healthCheck {
 		return nil
 	}
-	if !allBackendsMapped(candidates, state.mapping) {
+	if !hasStaticEndpointSlices(ctx.endpointSlices) && !allBackendsMapped(candidates, state.mapping) {
 		// OVN excludes unmapped backends from forwarding when a VIP has a health check.
 		klog.V(3).Infof("skip health check for service %s/%s vip %s: incomplete OVN backend mapping", ctx.service.Namespace, ctx.service.Name, state.lbVip)
 		state.healthCheck = false
@@ -1649,6 +1649,15 @@ func allBackendsMapped(candidates []serviceEndpointCandidate, mapping IPPortMapp
 		}
 	}
 	return true
+}
+
+func hasStaticEndpointSlices(endpointSlices []*discoveryv1.EndpointSlice) bool {
+	for _, endpointSlice := range endpointSlices {
+		if endpointSlice.Labels[discoveryv1.LabelManagedBy] == staticEndpointSliceManagedBy {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) getHealthCheckBackendMappings(service *v1.Service, candidates []serviceEndpointCandidate) (IPPortMapping, error) {
