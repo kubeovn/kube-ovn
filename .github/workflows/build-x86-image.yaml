@@ -1633,28 +1633,6 @@ jobs:
         id: install
         run: make kind-install-ovn-ic-${{ matrix.ip-family }}
 
-      - name: Collect pinger diagnostics when installation leaves pinger unready
-        if: failure() && steps.install.conclusion == 'failure'
-        run: |
-          set -euo pipefail
-          output_root="kube-ovn-ic-conformance-e2e-${{ matrix.ip-family }}-pinger-diagnostics"
-          mkdir -p "$output_root"
-          for cluster in $(kind get clusters); do
-            kubectl config use-context "kind-$cluster"
-            if kubectl wait --for=condition=Ready pod -l app=kube-ovn-pinger -n kube-system --timeout=1s; then
-              continue
-            fi
-            bash .github/scripts/collect-pinger-diagnostics.sh "$output_root/$cluster"
-          done
-          tar zcf "${output_root}.tar.gz" "$output_root"
-
-      - name: Upload pinger diagnostics
-        uses: actions/upload-artifact@v7
-        if: failure() && steps.install.conclusion == 'failure'
-        with:
-          name: kube-ovn-ic-conformance-e2e-${{ matrix.ip-family }}-pinger-diagnostics
-          path: kube-ovn-ic-conformance-e2e-${{ matrix.ip-family }}-pinger-diagnostics.tar.gz
-
       - name: Run E2E
         id: e2e
         working-directory: ${{ env.E2E_DIR }}
@@ -2561,6 +2539,16 @@ jobs:
       - name: Verify IPPool allocation, statistics, restart, and deletion
         if: matrix.mode == 'ippool'
         run: bash hack/controller-runtime-ippool-smoke.sh
+
+      - name: Collect pinger diagnostics when pinger is unready
+        if: failure()
+        continue-on-error: true
+        run: |
+          if kubectl -n kube-system get daemonset kube-ovn-pinger > /dev/null 2>&1 \
+              && ! kubectl wait --for=condition=Ready pod -l app=kube-ovn-pinger \
+              -n kube-system --timeout=1s > /dev/null 2>&1; then
+            bash .github/scripts/collect-pinger-diagnostics.sh controller-runtime-smoke-logs/pinger-diagnostics
+          fi
 
       - name: Collect Kind logs
         if: failure()

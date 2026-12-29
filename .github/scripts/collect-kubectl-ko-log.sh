@@ -12,6 +12,19 @@ fi
 
 mkdir -p kubectl-ko-log
 
+if command -v kubectl > /dev/null 2>&1 && kubectl -n "$KUBE_OVN_NS" get daemonset kube-ovn-pinger > /dev/null 2>&1; then
+  if ! kubectl wait --for=condition=Ready pod -l app=kube-ovn-pinger \
+      -n "$KUBE_OVN_NS" --timeout=1s > /dev/null 2>&1; then
+    pinger_script="$(dirname "$0")/collect-pinger-diagnostics.sh"
+    if [[ -x "$pinger_script" ]]; then
+      echo "Collecting kube-ovn-pinger diagnostics because pinger pods are not Ready"
+      bash "$pinger_script" "kubectl-ko-log/pinger-diagnostics"
+    else
+      echo "Warning: pinger diagnostics script $pinger_script was not found"
+    fi
+  fi
+fi
+
 if command -v docker > /dev/null 2>&1; then
   nodes=$(kubectl get pods -n "$KUBE_OVN_NS" -l app=kube-ovn-cni \
     -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' 2>/dev/null || true)
