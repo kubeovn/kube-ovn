@@ -1435,7 +1435,7 @@ func podMayUseLogicalSwitch(pod *v1.Pod, subnet string) bool {
 	return pending
 }
 
-func (c *Controller) syncPodPortGroupMembers(subnet, namespace, name string, groupsByPort map[string]set.Set[string]) error {
+func (c *Controller) syncPodPortGroupMembers(subnet, namespace, name string, groupsByPort map[string]sets.Set[string]) error {
 	// The pod list is a snapshot too. Serialize with the pod worker and reread the
 	// pod, or a pod rescheduled since the list puts its retained LSP back into the
 	// old node's port group.
