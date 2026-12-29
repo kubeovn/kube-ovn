@@ -3196,9 +3196,9 @@ func (c *Controller) deletePolicyRouteForU2OInterconn(subnet *kubeovnv1.Subnet) 
 }
 
 const (
-	namedSourceRouteOwner  = "source-route-owner"
-	namedSourceRouteVpc    = "vpc"
-	namedSourceRouteSubnet = "subnet"
+	sourceRouteOwner  = "source-route-owner"
+	sourceRouteVpc    = "vpc"
+	sourceRouteSubnet = "subnet"
 )
 
 type sourceRoutePrefix struct {
@@ -3213,7 +3213,7 @@ func newSourceRoutePrefix(table, cidr string) sourceRoutePrefix {
 func configuredSourceRoutePrefixes(routes []*kubeovnv1.StaticRoute) map[sourceRoutePrefix]struct{} {
 	prefixes := make(map[sourceRoutePrefix]struct{})
 	for _, route := range routes {
-		if route != nil && route.Policy == kubeovnv1.PolicySrc && (route.BfdID != "" || route.RouteTable != util.MainRouteTable) {
+		if route != nil && route.Policy == kubeovnv1.PolicySrc {
 			prefixes[newSourceRoutePrefix(route.RouteTable, route.CIDR)] = struct{}{}
 		}
 	}
@@ -3292,23 +3292,12 @@ func (c *Controller) addCustomVPCStaticRouteForSubnet(ctx context.Context, subne
 	if len(routes) == 0 {
 		return nil
 	}
-	if table != util.MainRouteTable {
-		return c.reconcileNamedTableSourceFallbacks(vpcName, &table, routes, func() error {
-			return c.checkSubnetRuntimeFence(ctx)
-		})
-	}
-	for _, route := range routes {
-		if err := c.checkSubnetRuntimeFence(ctx); err != nil {
-			return err
-		}
-		if err := c.addStaticRouteToVpc(vpcName, route); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.reconcileSourceFallbacks(vpcName, &table, routes, func() error {
+		return c.checkSubnetRuntimeFence(ctx)
+	})
 }
 
-func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *string, desired []*kubeovnv1.StaticRoute, checkWrite func() error) error {
+func (c *Controller) reconcileSourceFallbacks(vpcName string, table *string, desired []*kubeovnv1.StaticRoute, checkWrite func() error) error {
 	if checkWrite == nil {
 		checkWrite = func() error { return nil }
 	}
@@ -3336,7 +3325,7 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 				IPPrefix:    route.CIDR,
 				Nexthop:     route.NextHopIP,
 				RouteTable:  route.RouteTable,
-				ExternalIDs: map[string]string{"vendor": util.CniTypeName, namedSourceRouteOwner: namedSourceRouteSubnet},
+				ExternalIDs: map[string]string{"vendor": util.CniTypeName, sourceRouteOwner: sourceRouteSubnet},
 			})
 			continue
 		}
@@ -3344,7 +3333,7 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 			// Prefer independent routes. If all rows are our fallbacks,
 			// keep one so duplicate cleanup never leaves a routing gap.
 			owned := slices.DeleteFunc(existing, func(row *ovnnb.LogicalRouterStaticRoute) bool {
-				return row.ExternalIDs[namedSourceRouteOwner] != namedSourceRouteSubnet || !isNamedTableSubnetFallback(row)
+				return row.ExternalIDs[sourceRouteOwner] != sourceRouteSubnet || !isSubnetSourceFallback(row)
 			})
 			if len(owned) == len(existing) {
 				existing, owned = owned[:1], owned[1:]
@@ -3360,7 +3349,7 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 				}
 			}
 		}
-		if len(existing) == 1 && isNamedTableSubnetFallback(existing[0]) && existing[0].Nexthop != route.NextHopIP {
+		if len(existing) == 1 && isSubnetSourceFallback(existing[0]) && existing[0].Nexthop != route.NextHopIP {
 			if err := checkWrite(); err != nil {
 				return err
 			}
@@ -3380,11 +3369,11 @@ func (c *Controller) reconcileNamedTableSourceFallbacks(vpcName string, table *s
 	return c.OVNNbClient.CreateLogicalRouterStaticRoutes(vpcName, missing...)
 }
 
-func isNamedTableSubnetFallback(route *ovnnb.LogicalRouterStaticRoute) bool {
+func isSubnetSourceFallback(route *ovnnb.LogicalRouterStaticRoute) bool {
 	if route.ExternalIDs["vendor"] != util.CniTypeName || route.BFD != nil {
 		return false
 	}
-	if route.ExternalIDs[namedSourceRouteOwner] == namedSourceRouteSubnet {
+	if route.ExternalIDs[sourceRouteOwner] == sourceRouteSubnet {
 		return true
 	}
 	// A legacy gateway must have belonged to the subnet.

@@ -160,13 +160,19 @@ func TestCustomVpcSubnetStaticRoutesRecheckRuntimeFenceBeforeEachWrite(t *testin
 		}
 		return nil
 	}))
-	fixture.mockOvnClient.EXPECT().AddLogicalRouterStaticRoute(
-		vpcName, "", ovnnb.LogicalRouterStaticRoutePolicySrcIP, "198.19.247.0/24",
-		nil, map[string]string{"vendor": util.CniTypeName}, "198.19.247.1",
-	).DoAndReturn(func(_, _, _, _ string, _ *string, _ map[string]string, _ ...string) error {
-		lostOwnership = true
-		return nil
-	})
+	// Lose ownership after updating IPv4, before inserting IPv6.
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+	fixture.mockOvnClient.EXPECT().ListLogicalRouterStaticRoutes(vpcName, new(util.MainRouteTable), &policy, "", nil).
+		Return([]*ovnnb.LogicalRouterStaticRoute{{
+			Policy: &policy, IPPrefix: "198.19.247.0/24", Nexthop: "198.19.247.2",
+			ExternalIDs: map[string]string{"vendor": util.CniTypeName, sourceRouteOwner: sourceRouteSubnet},
+		}}, nil)
+	fixture.mockOvnClient.EXPECT().UpdateLogicalRouterStaticRoute(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(row *ovnnb.LogicalRouterStaticRoute, _ ...any) error {
+			require.Equal(t, "198.19.247.1", row.Nexthop)
+			lostOwnership = true
+			return nil
+		})
 
 	require.ErrorIs(t, ctrl.addCustomVPCStaticRouteForSubnet(t.Context(), subnet), fenceErr)
 }

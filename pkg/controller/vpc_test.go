@@ -508,9 +508,11 @@ func TestCustomVpcSubnetStaticRoutesWithBFD(t *testing.T) {
 	}{
 		{name: "VPC reconciliation after removing the client routes", reconcileVpc: true},
 		{name: "VPC reconciliation in a custom route table", routeTable: "tenant", reconcileVpc: true},
+		{name: "VPC reconciliation preserves existing main-table routes", reconcileVpc: true, existingOnly: true},
 		{name: "VPC reconciliation preserves existing named-table routes", routeTable: "tenant", reconcileVpc: true, existingOnly: true},
 		{name: "subnet reconciliation"},
 		{name: "subnet reconciliation in a custom route table", routeTable: "tenant"},
+		{name: "subnet reconciliation preserves existing main-table routes", existingOnly: true},
 		{name: "subnet reconciliation preserves existing named-table routes", routeTable: "tenant", existingOnly: true},
 		{name: "subnet reconciliation matches an expanded IPv6 BFD prefix", bfdSpecIPv6: "fd00:0:0:0::/64"},
 	} {
@@ -610,12 +612,18 @@ func TestCustomVpcNamedTableFallbackFollowsGatewayChange(t *testing.T) {
 	assertCustomVpcSubnetFallbackRoute(t, nb, vpcName, routeTable, cidr, newGateway)
 }
 
-func TestCustomVpcNamedTableRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
+func TestCustomVpcRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
 	t.Parallel()
+
+	t.Run("main table", func(t *testing.T) { testCustomVpcRemoveBFDRoute(t, util.MainRouteTable) })
+	t.Run("named table", func(t *testing.T) { testCustomVpcRemoveBFDRoute(t, "tenant") })
+}
+
+func testCustomVpcRemoveBFDRoute(t *testing.T, routeTable string) {
+	t.Helper()
 
 	const (
 		vpcName        = "test-vpc"
-		routeTable     = "tenant"
 		cidr           = "198.19.247.0/24"
 		gateway        = "198.19.247.1"
 		bfdNexthop     = "198.19.246.51"
@@ -667,6 +675,8 @@ func TestCustomVpcNamedTableRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
 
 			var retained []*ovnnb.LogicalRouterStaticRoute
 			if tc.independentRoute {
+				owned, err := nb.GetLogicalRouterStaticRoute(vpcName, routeTable, ovnnb.LogicalRouterStaticRoutePolicySrcIP, cidr, bfdNexthop, false)
+				require.NoError(t, err)
 				require.NoError(t, nb.CreateLogicalRouterStaticRoutes(vpcName, &ovnnb.LogicalRouterStaticRoute{
 					UUID: ovsclient.NamedUUID(), Policy: new(ovnnb.LogicalRouterStaticRoutePolicySrcIP), IPPrefix: cidr,
 					Nexthop: bfdNexthop, RouteTable: routeTable, BFD: new(sessions[bfdNexthop]),
@@ -675,7 +685,7 @@ func TestCustomVpcNamedTableRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
 				before := listCustomVpcSourceRoutes(t, nb, vpcName, routeTable, cidr)
 				require.Len(t, before, len(hops)+1)
 				for _, route := range before {
-					if route.Nexthop != bfdNexthop || route.ExternalIDs[namedSourceRouteOwner] != namedSourceRouteVpc {
+					if route.UUID != owned.UUID {
 						retained = append(retained, route)
 					}
 				}
@@ -709,22 +719,30 @@ func TestCustomVpcNamedTableRemovesPreviouslyConfiguredBFDRoute(t *testing.T) {
 	}
 }
 
-func TestCustomVpcNamedTableRouteChanges(t *testing.T) {
+func TestCustomVpcSourceRouteChanges(t *testing.T) {
 	t.Parallel()
 
+	t.Run("main table", func(t *testing.T) { testCustomVpcSourceRouteChanges(t, util.MainRouteTable) })
+	t.Run("named table", func(t *testing.T) { testCustomVpcSourceRouteChanges(t, "tenant") })
+}
+
+func testCustomVpcSourceRouteChanges(t *testing.T, table string) {
+	t.Helper()
+
 	const (
-		name  = "test-vpc"
-		port  = name + "-external"
-		cidr  = "198.19.247.0/24"
-		table = "tenant"
-		hop   = "198.19.246.51"
+		name = "test-vpc"
+		port = name + "-external"
+		cidr = "198.19.247.0/24"
+		hop  = "198.19.246.51"
 	)
 	for _, tc := range []struct {
 		name       string
 		disableBFD bool
+		replaceHop bool
 	}{
 		{name: "enable BFD on the same hop"},
-		{name: "replace BFD with an ordinary route", disableBFD: true},
+		{name: "disable BFD on the same hop", disableBFD: true},
+		{name: "replace BFD with an ordinary route", disableBFD: true, replaceHop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nb := newInMemoryOVNNbClient(t)
@@ -741,7 +759,9 @@ func TestCustomVpcNamedTableRouteChanges(t *testing.T) {
 			initial, desired := ordinary, withBFD
 			if tc.disableBFD {
 				initial, desired = withBFD, ordinary
-				desired.NextHopIP = "198.19.246.53"
+				if tc.replaceHop {
+					desired.NextHopIP = "198.19.246.53"
+				}
 			}
 			reconcile := func(route *kubeovnv1.StaticRoute) {
 				t.Helper()
@@ -767,7 +787,7 @@ func TestCustomVpcNamedTableRouteChanges(t *testing.T) {
 				require.Contains(t, routes, independent)
 				owned, err := nb.GetLogicalRouterStaticRoute(name, table, policy, cidr, desired.NextHopIP, false)
 				require.NoError(t, err)
-				require.Equal(t, namedSourceRouteVpc, owned.ExternalIDs[namedSourceRouteOwner])
+				require.Equal(t, sourceRouteVpc, owned.ExternalIDs[sourceRouteOwner])
 				if desired.BfdID == "" {
 					require.Nil(t, owned.BFD)
 				} else {
@@ -844,4 +864,42 @@ func assertCustomVpcSubnetBFDRoutes(t *testing.T, nb ovs.NbClient, vpc, table, c
 		actual[route.Nexthop] = *route.BFD
 	}
 	require.Equal(t, expected, actual)
+}
+
+func TestCustomVpcMainTableExplicitSourceRoute(t *testing.T) {
+	t.Parallel()
+
+	const (
+		name = "test-vpc"
+		cidr = "198.19.247.0/24"
+		hop  = "198.19.246.51"
+	)
+	for _, path := range []string{"VPC", "subnet"} {
+		t.Run(path, func(t *testing.T) {
+			nb := newInMemoryOVNNbClient(t)
+			require.NoError(t, nb.CreateLogicalRouter(name))
+			policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+			require.NoError(t, nb.AddLogicalRouterStaticRoute(name, util.MainRouteTable, policy, cidr, nil, map[string]string{"vendor": util.CniTypeName}, hop))
+			existing := listCustomVpcSourceRoutes(t, nb, name, util.MainRouteTable, cidr)
+			require.Len(t, existing, 1)
+			subnet := &kubeovnv1.Subnet{Name: "test-subnet", Spec: kubeovnv1.SubnetSpec{
+				Vpc: name, CIDRBlock: cidr, Gateway: "198.19.247.1",
+			}}
+			vpc := &kubeovnv1.Vpc{Name: name, Spec: kubeovnv1.VpcSpec{
+				StaticRoutes: []*kubeovnv1.StaticRoute{{Policy: kubeovnv1.PolicySrc, CIDR: cidr, NextHopIP: hop}},
+			}}
+			ctrl := newCustomVpcSubnetRouteTestController(t, nb, vpc, subnet, "external")
+			for range 2 {
+				if path == "VPC" {
+					require.NoError(t, ctrl.handleAddOrUpdateVpc(name))
+				} else {
+					require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), subnet))
+				}
+				routes := listCustomVpcSourceRoutes(t, nb, name, util.MainRouteTable, cidr)
+				require.Len(t, routes, 1)
+				require.Equal(t, hop, routes[0].Nexthop)
+				require.Equal(t, existing[0].UUID, routes[0].UUID)
+			}
+		})
+	}
 }
