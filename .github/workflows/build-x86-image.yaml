@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run diagnostics tests
-        run: python3 -m unittest hack/test_network_e2e_diagnostics.py
+        run: python3 -m unittest hack/test_network_e2e_diagnostics.py hack/test_collect_pinger_diagnostics.py
 
   prepare-kind-node-images:
     name: Prepare private Kind node image (${{ matrix.k8s-version }})
