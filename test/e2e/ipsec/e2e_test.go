@@ -135,6 +135,24 @@ func checkPodCACert(f *framework.Framework, pod corev1.Pod, expectedCACerts []st
 	return true, nil
 }
 
+func waitForIPsecAgentReady(f *framework.Framework, pods []corev1.Pod) {
+	ginkgo.GinkgoHelper()
+
+	for _, pod := range pods {
+		// The legacy cni-server path does not expose the dedicated IPsec
+		// readiness probe. Its existing XFRM checks remain the compatibility
+		// barrier for those branches.
+		if ipsecContainerName(pod) != "ipsec" {
+			continue
+		}
+
+		framework.WaitUntil(0, time.Second*120, func(_ context.Context) (bool, error) {
+			_, err := runIPsecCommand(f, pod, "/kube-ovn/kube-ovn-ipsec --check=readyz")
+			return err == nil, nil
+		}, "waiting for IPsec agent readiness")
+	}
+}
+
 func getPodCert(f *framework.Framework, pod corev1.Pod) (*x509.Certificate, error) {
 	ginkgo.GinkgoHelper()
 
@@ -301,6 +319,9 @@ var _ = framework.OrderedDescribe("[group:ipsec]", func() {
 		podList, err := daemonSetClient.GetPods(ds)
 		framework.ExpectNoError(err)
 		framework.ExpectHaveLen(podList.Items, len(nodeList.Items))
+
+		ginkgo.By("Waiting for kube-ovn-cni IPsec agents to be ready")
+		waitForIPsecAgentReady(f, podList.Items)
 
 		ginkgo.By("Getting kube-ovn-cni pod client certificates")
 		initialPodCerts := make(map[string]*x509.Certificate)
