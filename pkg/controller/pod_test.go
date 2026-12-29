@@ -979,6 +979,58 @@ func TestGetPodDefaultSubnetUsesNamedIPPoolSubnet(t *testing.T) {
 	}
 }
 
+func TestGetPodDefaultSubnetFullSubnetWithExcludedIPPool(t *testing.T) {
+	const (
+		namespaceName = "test-ns"
+		subnetName    = "full-subnet"
+	)
+
+	ctrl, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Namespaces: []*corev1.Namespace{{
+			Name: namespaceName,
+			Annotations: map[string]string{
+				util.LogicalSwitchAnnotation: subnetName,
+			},
+		}},
+		// no available IP is left in the subnet status
+		Subnets: []*kubeovnv1.Subnet{{
+			Name: subnetName,
+			Spec: kubeovnv1.SubnetSpec{
+				Protocol:   kubeovnv1.ProtocolIPv4,
+				CIDRBlock:  "10.16.0.0/24",
+				ExcludeIps: []string{"10.16.0.10..10.16.0.20"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		ipPool  string
+		wantErr error
+	}{
+		{name: "comma separated pool in excludeIps", ipPool: "10.16.0.10,10.16.0.11"},
+		{name: "semicolon separated pool in excludeIps", ipPool: "10.16.0.10;10.16.0.11"},
+		{name: "semicolon separated pool not in excludeIps", ipPool: "10.16.0.30;10.16.0.31", wantErr: ipam.ErrNoAvailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				Name:        "test-pod",
+				Namespace:   namespaceName,
+				Annotations: map[string]string{util.IPPoolAnnotation: tc.ipPool},
+			}
+			subnet, err := ctrl.fakeController.getPodDefaultSubnet(pod)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, subnetName, subnet.Name)
+		})
+	}
+}
+
 func TestDHCPOptionsForPodIPFamily(t *testing.T) {
 	dhcpOptions := &ovs.DHCPOptionsUUIDs{
 		DHCPv4OptionsUUID: "v4-uuid",

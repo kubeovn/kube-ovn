@@ -172,7 +172,7 @@ func (v *ValidatingHook) validateIPConflict(ctx context.Context, annotations map
 
 	ipPool := annotations[util.IPPoolAnnotation]
 	if ipPool != "" {
-		if !strings.ContainsRune(ipPool, ',') && net.ParseIP(ipPool) == nil {
+		if !strings.ContainsAny(ipPool, ",;") && net.ParseIP(ipPool) == nil {
 			pool := &ovnv1.IPPool{}
 			if err := v.cache.Get(ctx, client.ObjectKey{Name: ipPool}, pool); err != nil {
 				return fmt.Errorf("ippool %q not found", ipPool)
@@ -221,7 +221,8 @@ func checkIPAddressFamilyUniqueness(ipAddress string) error {
 
 func (v *ValidatingHook) checkIPConflict(ipAddress, annoSubnet, name string, ipList []ovnv1.IP) error {
 	var ipAddr net.IP
-	for ip := range strings.SplitSeq(ipAddress, ",") {
+	// dual-stack entries in the ip_pool annotation are separated by semicolons
+	for ip := range strings.SplitSeq(strings.ReplaceAll(ipAddress, ";", ","), ",") {
 		if strings.Contains(ip, "/") {
 			ipAddr, _, _ = net.ParseCIDR(ip)
 		} else {
