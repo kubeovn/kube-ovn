@@ -175,11 +175,15 @@ func tcpLocalAborts(counters map[string]int) int {
 	return aborts
 }
 
-// udpRequestBackend sends a UDP request from a fixed source port of the client
-// pod, so that all requests belong to the same conntrack entry, and returns the
-// hostname of the backend that answered it.
+// udpRequestBackend sends a UDP request from the client pod and returns the
+// hostname of the backend that answered it. A non-zero source port keeps
+// requests in the same conntrack entry; zero lets nc choose an ephemeral port.
 func udpRequestBackend(namespace, client, address string, port, sourcePort int32) (string, error) {
-	cmd := fmt.Sprintf("echo hostname | nc -u -w 1 -p %d %s %d", sourcePort, address, port)
+	sourcePortArg := ""
+	if sourcePort != 0 {
+		sourcePortArg = fmt.Sprintf("-p %d ", sourcePort)
+	}
+	cmd := fmt.Sprintf("echo hostname | nc -u -w 1 %s%s %d", sourcePortArg, address, port)
 	output, err := e2epodoutput.RunHostCmd(namespace, client, cmd)
 	return strings.TrimSpace(output), err
 }
@@ -191,10 +195,10 @@ func udpBackendMatches(backend, expected string, backends map[string]string) boo
 	return ok && cmp.Or(expected, backend) == backend
 }
 
-// tryUDPBackend sends one UDP request from the fixed source port of the client
-// pod and returns the backend that answered it, and whether that backend is
-// an acceptable one. Errors are expected while a backend is down, so the
-// caller retries instead of failing.
+// tryUDPBackend sends one UDP request from the client pod and returns the
+// backend that answered it, and whether that backend is an acceptable one.
+// Errors are expected while a backend is down, so the caller retries instead
+// of failing.
 func tryUDPBackend(namespace, client, address string, port, sourcePort int32, expected string, backends map[string]string) (string, bool) {
 	backend, err := udpRequestBackend(namespace, client, address, port, sourcePort)
 	if err != nil {
@@ -203,14 +207,18 @@ func tryUDPBackend(namespace, client, address string, port, sourcePort int32, ex
 	return backend, udpBackendMatches(backend, expected, backends)
 }
 
-// waitForUDPBackend waits until a UDP request from the fixed source port of the
-// client pod is answered by the expected backend, or by any backend of
-// backends if expected is empty, and returns that backend.
+// waitForUDPBackend waits until a UDP request from the client pod is answered
+// by the expected backend, or by any backend of backends if expected is empty,
+// and returns that backend.
 func waitForUDPBackend(namespace, client, address string, port, sourcePort int32, expected string, backends map[string]string, timeout time.Duration) string {
 	ginkgo.GinkgoHelper()
 
 	target := cmp.Or(expected, "any backend")
-	ginkgo.By(fmt.Sprintf("Waiting for UDP requests from %s:%d to %s to be answered by %s", client, sourcePort, util.JoinHostPort(address, port), target))
+	source := "ephemeral source ports"
+	if sourcePort != 0 {
+		source = fmt.Sprintf("source port %d", sourcePort)
+	}
+	ginkgo.By(fmt.Sprintf("Waiting for UDP requests from %s using %s to %s to be answered by %s", client, source, util.JoinHostPort(address, port), target))
 	var answered string
 	framework.WaitUntil(time.Second, timeout, func(_ context.Context) (bool, error) {
 		backend, ok := tryUDPBackend(namespace, client, address, port, sourcePort, expected, backends)
@@ -416,6 +424,14 @@ func (s *healthCheckSuite) testUDPFlowFailover(affinity corev1.ServiceAffinity) 
 	ginkgo.By(fmt.Sprintf("Creating SwitchLBRule %s with UDP port and session affinity %s", slrName, affinity))
 	endpoints := []string{backendIPs[backendNames[0]], backendIPs[backendNames[1]]}
 	s.createSwitchLBRule(slrName, vip, affinity, endpoints, slrPorts)
+
+	// Do not use the failover flow to wait for the new load balancer to become
+	// active. Retrying one source port during initial health-check convergence
+	// can create a conntrack entry that keeps that flow pinned before any
+	// backend is active. Fresh source ports validate the load balancer without
+	// changing the conntrack entry later tested for failover.
+	ginkgo.By("Waiting for the new SwitchLBRule to answer UDP requests from fresh source ports")
+	_ = waitForUDPBackend(s.namespace, clientName, vip, slrPort, 0, "", backendIPs, 3*time.Minute)
 
 	current := waitForUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, "", backendIPs, 3*time.Minute)
 	expectStableUDPBackend(s.namespace, clientName, vip, slrPort, sourcePort, current, 10*time.Second)
