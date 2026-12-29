@@ -64,6 +64,9 @@ ADD patches/ovn-controller-scope-virtual-port-neighbor-discovery.patch $SRC_DIR
 ADD patches/scope-ecmp-source-hashing-to-policy-routes.patch $SRC_DIR
 ADD patches/northd-bcast-arp-nd-req-flood-default-false.patch $SRC_DIR
 ADD patches/ovn-controller-propagate-ipsec-protection.patch $SRC_DIR
+ADD patches/ovn-northd-lb-affinity-skip-offline-backends.patch $SRC_DIR
+ADD patches/ovn-northd-lb-publish-offline-backends.patch $SRC_DIR
+ADD patches/ovn-controller-lb-ct-flush-offline-backends.patch $SRC_DIR
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -129,6 +132,12 @@ RUN cd /usr/src/ && git init ovn && cd ovn && \
     git apply --unidiff-zero $SRC_DIR/northd-bcast-arp-nd-req-flood-default-false.patch && \
     # retain marked IPsec output protection through IKE and SB transitions
     git apply $SRC_DIR/ovn-controller-propagate-ipsec-protection.patch && \
+    # northd: skip lb affinity flows for offline backends
+    git apply --unidiff-zero $SRC_DIR/ovn-northd-lb-affinity-skip-offline-backends.patch && \
+    # northd: publish offline lb backends for ct flush
+    git apply --unidiff-zero $SRC_DIR/ovn-northd-lb-publish-offline-backends.patch && \
+    # ovn-controller: flush ct of offline lb backends
+    git apply --unidiff-zero $SRC_DIR/ovn-controller-lb-ct-flush-offline-backends.patch && \
     # expose OpenSSL key exchange group selection through ovn-ctl
     git apply $SRC_DIR/ovn-support-tls-groups.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \

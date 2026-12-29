@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bogdan Christescu <bogdan.christescu@swisscom.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH] northd: skip lb affinity flows for offline backends
+
+The per-backend load balancer affinity flows (ls_in_lb/lr_in_dnat at
+priority 150) and affinity learn flows (ls_in_lb_aff_learn and
+lr_in_lb_aff_learn) are generated for all VIP backends, while the
+regular LB action leaves some out, e.g. backends that their health
+check reports as not available.  Clients pinned to such a backend keep
+being sent there until the (idle) affinity timeout expires, which never
+happens for a client that keeps retrying.
+
+Move the backend checks of build_lb_vip_actions() into
+lb_backend_is_active(), without changing the LB action, and skip both
+affinity flows for the backends that it rejects.
+
+Removing the affinity learn flow makes OVS purge the learned affinity
+entries of the backend (NX_LEARN_F_DELETE_LEARNED), so pinned clients
+fall through to regular load balancing and re-pin to another backend.
+The flows come back when the backend is part of the LB action again.
+The affinity check flow is unchanged, and so are VIPs whose LB action
+uses all their backends.
+
+Signed-off-by: Bogdan Christescu <bogdan.christescu@swisscom.com>
+---
+ northd/northd.c | 88 ++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 66 insertions(+), 22 deletions(-)
+
+diff --git a/northd/northd.c b/northd/northd.c
+index 5d3e805..d0e4cf6 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -3585,6 +3585,40 @@ backend_is_available(const struct ovn_northd_lb *lb,
+            false : true;
+ }
+ 
++/* Returns true if the backend at index 'idx' of 'lb_vip_nb' is part of the
++ * LB action that build_lb_vip_actions() builds for the VIP.  If the VIP has
++ * no health check and the load balancer is not distributed, the LB action
++ * uses all backends.  Otherwise it leaves a backend out if:
++ *
++ *   - the VIP is health checked but the backend is not, e.g. because it has
++ *     no valid "ip_port_mappings" entry,
++ *   - the load balancer is distributed but the backend is not, or
++ *   - the backend is health checked and its service monitor reports it as
++ *     not available.
++ *
++ * Flows that depend on the backends of the LB action must use this check,
++ * so that they agree with the LB action. */
++static bool
++lb_backend_is_active(const struct ovn_northd_lb *lb,
++                     const struct ovn_northd_lb_vip *lb_vip_nb,
++                     const struct ovn_lb_backend *backend, size_t idx,
++                     const struct svc_monitors_map_data *svc_mons_data)
++{
++    const struct ovn_northd_lb_backend *backend_nb =
++        &lb_vip_nb->backends_nb[idx];
++
++    if (lb_vip_nb->lb_health_check && !backend_nb->health_check) {
++        return false;
++    }
++
++    if (lb->is_distributed && !backend_nb->distributed_backend) {
++        return false;
++    }
++
++    return !backend_nb->health_check ||
++           backend_is_available(lb, backend, backend_nb, svc_mons_data);
++}
++
+ static bool
+ build_lb_vip_actions(const struct ovn_northd_lb *lb,
+                      const struct ovn_lb_vip *lb_vip,
+@@ -3620,25 +3654,10 @@ build_lb_vip_actions(const struct ovn_northd_lb *lb,
+         const struct ovn_lb_backend *backend;
+         VECTOR_FOR_EACH_PTR (&lb_vip->backends, backend) {
+             struct ovn_northd_lb_backend *backend_nb =
+-                &lb_vip_nb->backends_nb[i++];
++                &lb_vip_nb->backends_nb[i];
+             bool ipv6_backend = !IN6_IS_ADDR_V4MAPPED(&backend->ip);
+ 
+-            /* XXX: Remove these checks: by changing the iteration
+-             * only for selected backends. */
+-            if (lb_vip_nb->lb_health_check &&
+-                !backend_nb->health_check) {
+-                continue;
+-            }
+-
+-            if (lb->is_distributed &&
+-                !backend_nb->distributed_backend) {
+-                continue;
+-            }
+-
+-            if (backend_nb->health_check &&
+-                !backend_is_available(lb,
+-                                      backend,
+-                                      backend_nb,
++            if (!lb_backend_is_active(lb, lb_vip_nb, backend, i++,
+                                       svc_mons_data)) {
+                 continue;
+             }
+@@ -9248,9 +9267,12 @@ build_lb_rules_pre_stateful(struct lflow_table *lflows,
+ static void
+ build_lb_affinity_lr_flows(struct lflow_table *lflows,
+                            const struct ovn_northd_lb *lb,
+-                           struct ovn_lb_vip *lb_vip, char *new_lb_match,
++                           struct ovn_lb_vip *lb_vip,
++                           const struct ovn_northd_lb_vip *lb_vip_nb,
++                           char *new_lb_match,
+                            char *lb_action, const unsigned long *dp_bitmap,
+                            const struct ovn_datapaths *lr_datapaths,
++                           const struct svc_monitors_map_data *svc_mons_data,
+                            struct lflow_ref *lflow_ref)
+ {
+     if (!lb->affinity_timeout ||
+@@ -9323,8 +9345,17 @@ build_lb_affinity_lr_flows(struct lflow_table *lflows,
+     size_t aff_match_learn_len = aff_match_learn.length;
+ 
+ 
++    size_t idx = 0;
+     struct ovn_lb_backend *backend;
+     VECTOR_FOR_EACH_PTR (&lb_vip->backends, backend) {
++        /* Removing the affinity learn flow of a backend that left the LB
++         * action also purges the learned affinity entries that point to it
++         * (NX_LEARN_F_DELETE_LEARNED). */
++        if (!lb_backend_is_active(lb, lb_vip_nb, backend, idx++,
++                                  svc_mons_data)) {
++            continue;
++        }
++
+         ds_put_cstr(&aff_match_learn, backend->ip_str);
+         ds_put_cstr(&aff_match, backend->ip_str);
+ 
+@@ -9423,7 +9454,9 @@ static void
+ build_lb_affinity_ls_flows(struct lflow_table *lflows,
+                            struct ovn_lb_datapaths *lb_dps,
+                            struct ovn_lb_vip *lb_vip,
++                           const struct ovn_northd_lb_vip *lb_vip_nb,
+                            const struct ovn_datapaths *ls_datapaths,
++                           const struct svc_monitors_map_data *svc_mons_data,
+                            struct lflow_ref *lflow_ref)
+ {
+     if (!lb_dps->lb->affinity_timeout ||
+@@ -9500,8 +9533,17 @@ build_lb_affinity_ls_flows(struct lflow_table *lflows,
+     size_t aff_match_len = aff_match.length;
+     size_t aff_match_learn_len = aff_match_learn.length;
+ 
++    size_t idx = 0;
+     const struct ovn_lb_backend *backend;
+     VECTOR_FOR_EACH_PTR (&lb_vip->backends, backend) {
++        /* Removing the affinity learn flow of a backend that left the LB
++         * action also purges the learned affinity entries that point to it
++         * (NX_LEARN_F_DELETE_LEARNED). */
++        if (!lb_backend_is_active(lb, lb_vip_nb, backend, idx++,
++                                  svc_mons_data)) {
++            continue;
++        }
++
+         ds_put_cstr(&aff_match_learn, backend->ip_str);
+         ds_put_cstr(&aff_match, backend->ip_str);
+ 
+@@ -9783,7 +9825,8 @@ build_lb_rules(struct lflow_table *lflows, struct ovn_lb_datapaths *lb_dps,
+             priority = 120;
+         }
+ 
+-        build_lb_affinity_ls_flows(lflows, lb_dps, lb_vip, ls_datapaths,
++        build_lb_affinity_ls_flows(lflows, lb_dps, lb_vip, lb_vip_nb,
++                                   ls_datapaths, svc_mons_data,
+                                    lb_dps->lflow_ref);
+ 
+         unsigned long *dp_non_meter = NULL;
+@@ -14779,9 +14822,10 @@ build_lrouter_nat_flows_for_lb(
+         build_gw_lrouter_nat_flows_for_lb(&ctx, type, lr_datapaths,
+                                           gw_dp_bitmap[type],
+                                           lb_dps->lflow_ref);
+-        build_lb_affinity_lr_flows(lflows, lb, lb_vip, ds_cstr(match),
+-                                   aff_action[type], aff_dp_bitmap[type],
+-                                   lr_datapaths, lb_dps->lflow_ref);
++        build_lb_affinity_lr_flows(lflows, lb, lb_vip, vips_nb,
++                                   ds_cstr(match), aff_action[type],
++                                   aff_dp_bitmap[type], lr_datapaths,
++                                   svc_mons_data, lb_dps->lflow_ref);
+     }
+ 
+     ds_destroy(&unsnat_match);
