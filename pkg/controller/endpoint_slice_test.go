@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+	clocktesting "k8s.io/utils/clock/testing"
 
 	kubeovnlisters "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
 
@@ -122,6 +125,105 @@ func TestEnqueueEndpointSliceServicePriority(t *testing.T) {
 			priorityQueue.ShutDown()
 		})
 	}
+}
+
+func TestEnqueueEndpointSliceServiceUsesLatestStateAfterSyncDelay(t *testing.T) {
+	fakeClock := clocktesting.NewFakeClock(time.Now())
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-endpoint-slice-delay",
+			Clock: fakeClock,
+		},
+	)
+	defer queue.ShutDown()
+
+	c := &Controller{
+		config:                        &Configuration{EndpointSliceMinSyncPeriod: time.Second},
+		addOrUpdateEndpointSliceQueue: queue,
+	}
+
+	c.enqueueEndpointSliceService("default/service")
+	c.enqueueEndpointSliceService("default/service")
+	require.Eventually(t, func() bool { return fakeClock.Waiters() >= 2 }, time.Second, time.Millisecond)
+
+	fakeClock.Step(999 * time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+	fakeClock.Step(time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 1 }, time.Second, time.Millisecond)
+
+	key, shutdown := queue.Get()
+	require.False(t, shutdown)
+	require.Equal(t, "default/service", key)
+	queue.Done(key)
+	fakeClock.Step(2 * time.Second)
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+}
+
+func TestEnqueueEndpointSliceServicePriorityIsNotSuppressedByRegularDelay(t *testing.T) {
+	regularClock := clocktesting.NewFakeClock(time.Now())
+	priorityClock := clocktesting.NewFakeClock(time.Now())
+	regularQueue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-regular-endpoint-slice-delay",
+			Clock: regularClock,
+		},
+	)
+	priorityQueue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-priority-endpoint-slice-delay",
+			Clock: priorityClock,
+		},
+	)
+	defer regularQueue.ShutDown()
+	defer priorityQueue.ShutDown()
+
+	c := &Controller{
+		config:                        &Configuration{EndpointSliceMinSyncPeriod: time.Second},
+		addOrUpdateEndpointSliceQueue: regularQueue,
+		priorityEndpointSliceQueue:    priorityQueue,
+	}
+	regularService := &corev1.Service{}
+	priorityService := &corev1.Service{Spec: corev1.ServiceSpec{
+		Type:  corev1.ServiceTypeNodePort,
+		Ports: []corev1.ServicePort{{NodePort: 30080}},
+	}}
+
+	c.enqueueEndpointSliceService("default/service", regularService)
+	c.enqueueEndpointSliceService("default/service", priorityService)
+
+	require.Eventually(t, func() bool { return priorityClock.Waiters() >= 1 }, time.Second, time.Millisecond)
+	priorityClock.Step(time.Second)
+	require.Eventually(t, func() bool { return priorityQueue.Len() == 1 }, time.Second, time.Millisecond)
+}
+
+func TestEndpointSliceRetryHonorsMinimumSyncPeriod(t *testing.T) {
+	fakeClock := clocktesting.NewFakeClock(time.Now())
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig[string](
+		newEndpointSliceRateLimiter(time.Second),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name:  "test-endpoint-slice-retry-delay",
+			Clock: fakeClock,
+		},
+	)
+	defer queue.ShutDown()
+
+	queue.Add("default/service")
+	require.True(t, processNextWorkItem("endpoint slice", queue, func(string) error {
+		return errors.New("transient failure")
+	}, getWorkItemKey))
+	require.Eventually(t, func() bool { return fakeClock.Waiters() >= 2 }, time.Second, time.Millisecond)
+
+	fakeClock.Step(999 * time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 0 }, time.Second, time.Millisecond)
+	fakeClock.Step(time.Millisecond)
+	require.Eventually(t, func() bool { return queue.Len() == 1 }, time.Second, time.Millisecond)
+}
+
+func TestNewEndpointSliceRateLimiterWithoutMinimumDelay(t *testing.T) {
+	require.Nil(t, newEndpointSliceRateLimiter(0))
 }
 
 func TestNodePortNodeAddresses(t *testing.T) {

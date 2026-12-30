@@ -7,6 +7,17 @@ OVN_SB_ADDR=${OVN_SB_ADDR:-}
 KUBE_OVN_NB_PORT=${KUBE_OVN_NB_PORT:-6641}
 KUBE_OVN_SB_PORT=${KUBE_OVN_SB_PORT:-6642}
 
+. /kube-ovn/ovn-db-ssl-options.sh
+
+SSL_OPTIONS=()
+if [[ "$ENABLE_SSL" != "false" ]]; then
+  ssl_groups=$(ovn_db_ssl_groups) || exit 1
+  SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
+  if [[ -n "$ssl_groups" ]]; then
+    SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
+  fi
+fi
+
 function gen_conn_str {
   if [[ -z "${OVN_DB_IPS}" ]]; then
     if [[ "$1" == "$KUBE_OVN_NB_PORT" ]]; then
@@ -40,7 +51,7 @@ for ((i=0; i<3; i++)); do
   if [[ "$ENABLE_SSL" == "false" ]]; then
     OVN_NB_DAEMON=$(ovn-nbctl --db="$nb_addr" --pidfile --detach --overwrite-pidfile)
   else
-    OVN_NB_DAEMON=$(ovn-nbctl -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert --db="$nb_addr" --pidfile --detach --overwrite-pidfile)
+    OVN_NB_DAEMON=$(ovn-nbctl "${SSL_OPTIONS[@]}" --db="$nb_addr" --pidfile --detach --overwrite-pidfile)
   fi
   if echo -n "${OVN_NB_DAEMON}" | grep -qE '^/var/run/ovn/ovn-nbctl\.[0-9]+\.ctl$'; then
     export OVN_NB_DAEMON

@@ -118,6 +118,8 @@ Environment variables used by the OVN NB/SB database server TLS setup.
   value: {{ .Values.networking.TLS_MAX_VERSION | quote }}
 - name: TLS_CIPHER_SUITES
   value: {{ join "," .Values.networking.TLS_CIPHER_SUITES | quote }}
+- name: TLS_CURVE_PREFERENCES
+  value: {{ join "," .Values.networking.TLS_CURVE_PREFERENCES | quote }}
 {{- end -}}
 
 {{/*
@@ -134,6 +136,9 @@ TLS arguments for kube-ovn components that expose HTTPS endpoints.
 {{- range .Values.networking.TLS_CIPHER_SUITES }}
 - --tls-cipher-suites={{ . }}
 {{- end }}
+{{- end }}
+{{- if .Values.networking.TLS_CURVE_PREFERENCES }}
+- --tls-curve-preferences={{ join "," .Values.networking.TLS_CURVE_PREFERENCES }}
 {{- end }}
 {{- end -}}
 

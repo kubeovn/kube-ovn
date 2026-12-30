@@ -21,7 +21,7 @@ func TestControllerProviderSharedHealthCheckDetach(t *testing.T) {
 	for _, name := range []string{"owner-a", "owner-b"} {
 		require.NoError(t, nbClient.CreateLoadBalancer(name, "tcp"))
 	}
-	require.NoError(t, nbClient.LoadBalancerAddHealthCheck("owner-a", vip, false, nil, nil))
+	require.NoError(t, nbClient.LoadBalancerAddHealthCheck("owner-a", vip, false, nil, nil, nil))
 	_, check, err := nbClient.GetLoadBalancerHealthCheck("owner-a", vip, false)
 	require.NoError(t, err)
 	ops, err := nbClient.LoadBalancerUpdateHealthCheckOp("owner-b", []string{check.UUID}, ovsdb.MutateOperationInsert)
@@ -68,7 +68,7 @@ func seedProviderHealthCheckVIP(t *testing.T, nbClient *ovs.OVNNbClient, healthC
 	require.NoError(t, nbClient.LoadBalancerAddVip("vip-lb", "192.0.2.2:80", "10.0.0.2:9090"))
 	require.NoError(t, nbClient.LoadBalancerAddHealthCheck("vip-lb", vip, !healthCheck, map[string]string{
 		"10.0.0.1": "backend-a", "10.0.0.2": "backend-shared",
-	}, nil))
+	}, nil, nil))
 	lb, err := nbClient.GetLoadBalancer("vip-lb", false)
 	require.NoError(t, err)
 	require.NoError(t, nbClient.Table(lb).Mutate(t.Context(), "seed-vip-metadata", lb, model.Mutation{

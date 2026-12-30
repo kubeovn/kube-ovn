@@ -63,10 +63,17 @@ function write_tls_hash {
 
 function reload_ovs_tls {
   echo "kube-ovn TLS files changed, restarting ovn-controller"
+  local ovn_controller_ssl_groups=()
+  local ssl_groups
+  ssl_groups=$(ovn_db_ssl_groups) || return 1
+  if [[ -n "$ssl_groups" ]]; then
+    ovn_controller_ssl_groups+=(--ovn-controller-ssl-groups="$ssl_groups")
+  fi
   /usr/share/ovn/scripts/ovn-ctl \
     --ovn-controller-ssl-key="${TLS_DIR}/key" \
     --ovn-controller-ssl-cert="${TLS_DIR}/cert" \
     --ovn-controller-ssl-ca-cert="${TLS_DIR}/cacert" \
+    "${ovn_controller_ssl_groups[@]}" \
     --ovn-controller-wrapper="${DEBUG_WRAPPER:-}" \
     restart_controller
 }

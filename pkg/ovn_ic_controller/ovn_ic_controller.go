@@ -454,30 +454,44 @@ func (c *Controller) acquireLrpAddress(ts string) (string, error) {
 }
 
 func (c *Controller) startOVNIC(icHost, icNbPort, icSbPort string) error {
-	// #nosec G204
-	cmd := exec.Command("/usr/share/ovn/scripts/ovn-ctl",
-		"--ovn-ic-nb-db="+genHostAddress(icHost, icNbPort),
-		"--ovn-ic-sb-db="+genHostAddress(icHost, icSbPort),
-		"--ovn-northd-nb-db="+c.config.OvnNbAddr,
-		"--ovn-northd-sb-db="+c.config.OvnSbAddr,
-		"start_ic")
+	args := []string{
+		"--ovn-ic-nb-db=" + genHostAddress(icHost, icNbPort),
+		"--ovn-ic-sb-db=" + genHostAddress(icHost, icSbPort),
+		"--ovn-northd-nb-db=" + c.config.OvnNbAddr,
+		"--ovn-northd-sb-db=" + c.config.OvnSbAddr,
+	}
 	if os.Getenv(util.EnvSSLEnabled) == "true" {
-		// #nosec G204
-		cmd = exec.Command("/usr/share/ovn/scripts/ovn-ctl",
-			"--ovn-ic-nb-db="+genHostAddress(icHost, icNbPort),
-			"--ovn-ic-sb-db="+genHostAddress(icHost, icSbPort),
-			"--ovn-northd-nb-db="+c.config.OvnNbAddr,
-			"--ovn-northd-sb-db="+c.config.OvnSbAddr,
+		sslArgs, err := ovnICSSLArgs()
+		if err != nil {
+			return err
+		}
+		args = append(args,
 			"--ovn-ic-ssl-key=/var/run/tls/key",
 			"--ovn-ic-ssl-cert=/var/run/tls/cert",
 			"--ovn-ic-ssl-ca-cert=/var/run/tls/cacert",
-			"start_ic")
+		)
+		args = append(args, sslArgs...)
 	}
+	args = append(args, "start_ic")
+
+	// #nosec G204
+	cmd := exec.Command("/usr/share/ovn/scripts/ovn-ctl", args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("output: %s, err: %w", output, err)
 	}
 	return nil
+}
+
+func ovnICSSLArgs() ([]string, error) {
+	groups, err := util.NormalizeCurvePreferences(os.Getenv("TLS_CURVE_PREFERENCES"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid TLS_CURVE_PREFERENCES: %w", err)
+	}
+	if groups == "" {
+		return nil, nil
+	}
+	return []string{"--ovn-ic-ssl-groups=" + groups}, nil
 }
 
 func (c *Controller) stopOVNIC() error {

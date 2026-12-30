@@ -135,11 +135,15 @@ type Configuration struct {
 	ControllerRuntimeMode string
 	LeaderElection        LeaderElectionConfiguration
 
-	WorkerNum       int
-	PprofPort       int32
-	EnablePprof     bool
-	SecureServing   bool
-	NodePgProbeTime int
+	WorkerNum int
+	// EndpointSliceMinSyncPeriod bounds how frequently EndpointSlice changes are
+	// reconciled for the same Service. A zero value preserves immediate queueing
+	// for tests and callers that construct Controller directly.
+	EndpointSliceMinSyncPeriod time.Duration
+	PprofPort                  int32
+	EnablePprof                bool
+	SecureServing              bool
+	NodePgProbeTime            int
 
 	NetworkType             string
 	DefaultProviderName     string
@@ -198,9 +202,10 @@ type Configuration struct {
 	LogPerm string
 
 	// TLS configuration for secure serving
-	TLSMinVersion   string
-	TLSMaxVersion   string
-	TLSCipherSuites []string
+	TLSMinVersion       string
+	TLSMaxVersion       string
+	TLSCipherSuites     []string
+	TLSCurvePreferences []string
 
 	// Non Primary CNI flag
 	EnableNonPrimaryCNI bool
@@ -252,12 +257,13 @@ func ParseFlags() (*Configuration, error) {
 		argClusterUDPSessionLoadBalancer  = pflag.String("cluster-udp-session-loadbalancer", "cluster-udp-session-loadbalancer", "The name for cluster udp session loadbalancer")
 		argClusterSctpSessionLoadBalancer = pflag.String("cluster-sctp-session-loadbalancer", "cluster-sctp-session-loadbalancer", "The name for cluster sctp session loadbalancer")
 
-		argWorkerNum             = pflag.Int("worker-num", 3, "The parallelism of each worker")
-		argControllerRuntimeMode = pflag.String("controller-runtime-mode", ControllerRuntimeModeDisabled, "Controller-runtime migration mode: disabled, manager, vlan, ippool, subnet-shadow, or subnet-status")
-		argEnablePprof           = pflag.Bool("enable-pprof", false, "Enable pprof")
-		argPprofPort             = pflag.Int32("pprof-port", 10660, "The port to get profiling data")
-		argSecureServing         = pflag.Bool("secure-serving", false, "Enable secure serving")
-		argNodePgProbeTime       = pflag.Int("nodepg-probe-time", 1, "The probe interval for node port-group, the unit is minute")
+		argWorkerNum                  = pflag.Int("worker-num", 3, "The parallelism of each worker")
+		argEndpointSliceMinSyncPeriod = pflag.Duration("endpoint-slice-min-sync-period", time.Second, "The minimum interval between EndpointSlice reconciliations for the same Service")
+		argControllerRuntimeMode      = pflag.String("controller-runtime-mode", ControllerRuntimeModeDisabled, "Controller-runtime migration mode: disabled, manager, vlan, ippool, subnet-shadow, or subnet-status")
+		argEnablePprof                = pflag.Bool("enable-pprof", false, "Enable pprof")
+		argPprofPort                  = pflag.Int32("pprof-port", 10660, "The port to get profiling data")
+		argSecureServing              = pflag.Bool("secure-serving", false, "Enable secure serving")
+		argNodePgProbeTime            = pflag.Int("nodepg-probe-time", 1, "The probe interval for node port-group, the unit is minute")
 
 		argNetworkType                 = pflag.String("network-type", util.NetworkTypeGeneve, "The ovn network type")
 		argDefaultProviderName         = pflag.String("default-provider-name", "provider", "The vlan or vxlan type default provider interface name")
@@ -314,9 +320,10 @@ func ParseFlags() (*Configuration, error) {
 
 		argLogPerm = pflag.String("log-perm", "640", "The permission for the log file")
 
-		argTLSMinVersion   = pflag.String("tls-min-version", "", "The minimum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
-		argTLSMaxVersion   = pflag.String("tls-max-version", "", "The maximum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
-		argTLSCipherSuites = pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suite names to use for secure serving (e.g., 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384'). Names must match Go's crypto/tls package. See Go documentation for available suites. If not set, defaults are used. Users are responsible for selecting secure cipher suites.")
+		argTLSMinVersion       = pflag.String("tls-min-version", "", "The minimum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
+		argTLSMaxVersion       = pflag.String("tls-max-version", "", "The maximum TLS version to use for secure serving. Supported values: TLS10, TLS11, TLS12, TLS13. If not set, the default is used based on the Go version.")
+		argTLSCipherSuites     = pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suite names to use for secure serving (e.g., 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384'). Names must match Go's crypto/tls package. See Go documentation for available suites. If not set, defaults are used. Users are responsible for selecting secure cipher suites.")
+		argTLSCurvePreferences = pflag.StringSlice("tls-curve-preferences", nil, "Comma-separated list of TLS key exchange group names to use for secure serving (e.g., 'X25519MLKEM768'). If not set, defaults are used.")
 
 		argNonPrimaryCNI = pflag.Bool("non-primary-cni-mode", false, "Use Kube-OVN in non primary cni mode. When true, Kube-OVN will only manage the network for network attachment definitions")
 
@@ -370,6 +377,7 @@ func ParseFlags() (*Configuration, error) {
 		ClusterUDPSessionLoadBalancer:  *argClusterUDPSessionLoadBalancer,
 		ClusterSctpSessionLoadBalancer: *argClusterSctpSessionLoadBalancer,
 		WorkerNum:                      *argWorkerNum,
+		EndpointSliceMinSyncPeriod:     *argEndpointSliceMinSyncPeriod,
 		EnablePprof:                    *argEnablePprof,
 		PprofPort:                      *argPprofPort,
 		SecureServing:                  *argSecureServing,
@@ -430,12 +438,16 @@ func ParseFlags() (*Configuration, error) {
 		TLSMinVersion:               *argTLSMinVersion,
 		TLSMaxVersion:               *argTLSMaxVersion,
 		TLSCipherSuites:             *argTLSCipherSuites,
+		TLSCurvePreferences:         *argTLSCurvePreferences,
 		EnableNonPrimaryCNI:         *argNonPrimaryCNI,
 		NetworkPolicyEnforcement:    *argNPEnforcement,
 		SkipConntrackDstCidrs:       *argSkipConntrackDstCidrs,
 	}
 	if err := validateControllerRuntimeMode(config.ControllerRuntimeMode); err != nil {
 		return nil, err
+	}
+	if config.EndpointSliceMinSyncPeriod < 0 {
+		return nil, errors.New("--endpoint-slice-min-sync-period must not be negative")
 	}
 	if err := config.LeaderElection.validate(); err != nil {
 		return nil, err

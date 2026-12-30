@@ -49,7 +49,11 @@ func Query(address, database string, timeout int, operations ...ovsdb.Operation)
 
 	args := []string{"--timeout", strconv.Itoa(timeout), "query", address, string(query)}
 	if strings.HasPrefix(address, "ssl:") {
-		args = slices.Insert(args, 0, CmdSSLArgs()...)
+		sslArgs, err := CmdSSLArgs()
+		if err != nil {
+			return nil, err
+		}
+		args = slices.Insert(args, 0, sslArgs...)
 	}
 
 	output, err := exec.Command("ovsdb-client", args...).CombinedOutput() // #nosec G204

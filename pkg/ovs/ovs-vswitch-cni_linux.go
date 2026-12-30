@@ -2,6 +2,7 @@ package ovs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -66,7 +67,11 @@ func nameWhere(name string) []ovsdb.Condition {
 }
 
 func readVswitch[T any](c *VswitchClient, table string, where []ovsdb.Condition) ([]T, error) {
-	results, err := c.transactVswitchOperations([]ovsdb.Operation{selectVswitch(table, where)})
+	return readVswitchContext[T](context.Background(), c, table, where)
+}
+
+func readVswitchContext[T any](ctx context.Context, c *VswitchClient, table string, where []ovsdb.Condition) ([]T, error) {
+	results, err := c.TransactResults(ctx, selectVswitch(table, where))
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +117,7 @@ func (c *VswitchClient) AddCNIPort(iface *vswitch.Interface) error {
 		return err
 	}
 	var ops []ovsdb.Operation
+	createdInterface := false
 	if len(ports) == 0 {
 		iface.UUID = ovsclient.NamedUUID()
 		port := &vswitch.Port{UUID: ovsclient.NamedUUID(), Name: iface.Name, Interfaces: []string{iface.UUID}}
@@ -125,6 +131,7 @@ func (c *VswitchClient) AddCNIPort(iface *vswitch.Interface) error {
 		}
 		ops = append(ops, createPort...)
 		ops = append(ops, ovsdb.Operation{Op: ovsdb.OperationMutate, Table: vswitch.BridgeTable, Where: uuidWhere(bridges[0].UUID), Mutations: []ovsdb.Mutation{uuidSetMutation("ports", []string{port.UUID}, ovsdb.MutateOperationInsert)}})
+		createdInterface = true
 	} else {
 		if len(ports) != 1 || !slices.Contains(bridges[0].Ports, ports[0].UUID) {
 			return fmt.Errorf("port %s already exists outside br-int", iface.Name)
@@ -151,8 +158,17 @@ func (c *VswitchClient) AddCNIPort(iface *vswitch.Interface) error {
 			ops = append(ops, cniMapPatch(vswitch.InterfaceTable, iface.UUID, column, values, keys))
 		}
 	}
-	_, err = c.transactVswitchOperations(ops)
-	return err
+	results, err := c.transactVswitchOperations(ops)
+	if err != nil {
+		return err
+	}
+	if createdInterface {
+		if len(results) == 0 || results[0].UUID.GoUUID == "" {
+			return errors.New("OVSDB did not return the created interface UUID")
+		}
+		iface.UUID = results[0].UUID.GoUUID
+	}
+	return nil
 }
 
 func (c *VswitchClient) CleanDuplicateCNIPort(ifaceID, name string) error {
@@ -180,7 +196,11 @@ func (c *VswitchClient) cniInterfaces(ifaceID string) ([]vswitch.Interface, erro
 }
 
 func (c *VswitchClient) CNIInterface(name string) (*vswitch.Interface, error) {
-	ifaces, err := readVswitch[vswitch.Interface](c, vswitch.InterfaceTable, nameWhere(name))
+	return c.CNIInterfaceContext(context.Background(), name)
+}
+
+func (c *VswitchClient) CNIInterfaceContext(ctx context.Context, name string) (*vswitch.Interface, error) {
+	ifaces, err := c.CNIInterfacesContext(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +208,10 @@ func (c *VswitchClient) CNIInterface(name string) (*vswitch.Interface, error) {
 		return nil, nil
 	}
 	return &ifaces[0], nil
+}
+
+func (c *VswitchClient) CNIInterfacesContext(ctx context.Context, name string) ([]vswitch.Interface, error) {
+	return readVswitchContext[vswitch.Interface](ctx, c, vswitch.InterfaceTable, nameWhere(name))
 }
 
 func (c *VswitchClient) SetCNIInterfaceMTU(name string, mtu int) error {

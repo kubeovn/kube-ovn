@@ -982,3 +982,34 @@ func TestEnqueuePodLbServiceWithoutOvnLb(t *testing.T) {
 	c.enqueueAddService(svc)
 	require.Equal(t, 1, addQueue.Len(), "the forwarding Pod worker must be fed without the OVN LB gate")
 }
+
+func TestServiceLBAnnotationsChanged(t *testing.T) {
+	keys := []string{
+		util.VpcAnnotation,
+		util.LogicalRouterAnnotation,
+		util.LogicalSwitchAnnotation,
+		util.SwitchLBRuleVipsAnnotation,
+		util.RouterLBRuleVipsAnnotation,
+		util.VpcNatGatewayAnnotation,
+		util.EipAnnotation,
+		v1.AnnotationTopologyMode,
+		v1.DeprecatedAnnotationTopologyAwareHints,
+	}
+	newService := func(annotations map[string]string) *v1.Service {
+		return &v1.Service{Annotations: annotations}
+	}
+
+	require.False(t, serviceLBAnnotationsChanged(newService(nil), newService(nil)))
+	require.False(t, serviceLBAnnotationsChanged(
+		newService(map[string]string{"unrelated": "a"}), newService(map[string]string{"unrelated": "b"}),
+	))
+	for _, key := range keys {
+		t.Run(key, func(t *testing.T) {
+			require.True(t, serviceLBAnnotationsChanged(newService(nil), newService(map[string]string{key: "value"})))
+			require.True(t, serviceLBAnnotationsChanged(newService(map[string]string{key: "value"}), newService(nil)))
+			require.False(t, serviceLBAnnotationsChanged(
+				newService(map[string]string{key: "value"}), newService(map[string]string{key: "value"}),
+			))
+		})
+	}
+}

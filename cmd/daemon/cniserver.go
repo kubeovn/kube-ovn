@@ -151,7 +151,7 @@ func main() {
 	if config.EnableMetrics {
 		daemon.InitMetrics()
 	}
-	metrics.StartMetricsOrHealthServer(ctx, config.EnableMetrics, addrs, int(config.PprofPort), nil, config.SecureServing, servePprofInMetricsServer, config.TLSMinVersion, config.TLSMaxVersion, config.TLSCipherSuites)
+	metrics.StartMetricsOrHealthServer(ctx, config.EnableMetrics, addrs, int(config.PprofPort), nil, config.SecureServing, servePprofInMetricsServer, config.TLSMinVersion, config.TLSMaxVersion, config.TLSCipherSuites, config.TLSCurvePreferences)
 
 	klog.Info("start daemon controller")
 	go ctl.Run(stopCh)

@@ -1,6 +1,10 @@
 package request
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -11,6 +15,27 @@ import (
 // CniServerClient is the client to visit cniserver
 type CniServerClient struct {
 	*gorequest.SuperAgent
+	httpClient *http.Client
+}
+
+var (
+	ErrPodDeleted           = errors.New("pod was deleted or is terminating")
+	ErrCNIInterfaceRemoved  = errors.New("CNI interface was removed from OVN")
+	ErrLifecycleUnsupported = errors.New("CNI daemon does not support lifecycle watchers")
+)
+
+// PodWatchRequest identifies a Pod whose lifecycle must remain valid while a
+// prepared CNI plan is being executed.
+type PodWatchRequest struct {
+	PodName      string `json:"pod_name"`
+	PodNamespace string `json:"pod_namespace"`
+	PodUID       string `json:"pod_uid,omitempty"`
+}
+
+type InterfaceWatchRequest struct {
+	InterfaceName string `json:"interface_name"`
+	ContainerID   string `json:"container_id,omitempty"`
+	InterfaceUUID string `json:"interface_uuid,omitempty"`
 }
 
 // Route represents a requested route
@@ -32,6 +57,7 @@ type CniRequest struct {
 	CniType      string    `json:"cni_type"`
 	PodName      string    `json:"pod_name"`
 	PodNamespace string    `json:"pod_namespace"`
+	PodUID       string    `json:"pod_uid,omitempty"`
 	ContainerID  string    `json:"container_id"`
 	NetNs        string    `json:"net_ns"`
 	IfName       string    `json:"if_name"`
@@ -57,6 +83,7 @@ type CNIPlan struct {
 	CniType                    string    `json:"cni_type"`
 	PodName                    string    `json:"pod_name"`
 	PodNamespace               string    `json:"pod_namespace"`
+	PodUID                     string    `json:"pod_uid,omitempty"`
 	ContainerID                string    `json:"container_id"`
 	NetNs                      string    `json:"net_ns"`
 	IfName                     string    `json:"if_name"`
@@ -104,9 +131,11 @@ type CNIPlan struct {
 
 // CNIExecutionResult reports facts observed after privileged execution.
 type CNIExecutionResult struct {
-	Routes           []Route `json:"routes,omitempty"`
-	HostNicName      string  `json:"host_nic_name,omitempty"`
-	ContainerNicName string  `json:"container_nic_name,omitempty"`
+	Routes                []Route `json:"routes,omitempty"`
+	HostNicName           string  `json:"host_nic_name,omitempty"`
+	ContainerNicName      string  `json:"container_nic_name,omitempty"`
+	ShortSharedDirCreated bool    `json:"short_shared_dir_created,omitempty"`
+	InterfaceUUID         string  `json:"interface_uuid,omitempty"`
 }
 
 // CniResponse is the cniserver response format
@@ -167,6 +196,145 @@ func (csc CniServerClient) Commit(podRequest CniRequest) error {
 	}
 	if res.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("commit ip return %d %s", res.StatusCode, body)
+	}
+	return nil
+}
+
+// WatchPod blocks until the daemon observes the Pod being deleted or the
+// supplied context is canceled. It uses a regular HTTP client so cancellation
+// closes the Unix-socket request immediately.
+func (csc CniServerClient) WatchPod(ctx context.Context, podName, podNamespace string) error {
+	return csc.WatchPodWithUID(ctx, podName, podNamespace, "")
+}
+
+// WatchPodWithUID additionally binds the watch to the prepared Pod so a stale
+// informer event for an earlier same-name Pod cannot cancel a replacement.
+func (csc CniServerClient) WatchPodWithUID(ctx context.Context, podName, podNamespace, podUID string) error {
+	body, err := json.Marshal(PodWatchRequest{PodName: podName, PodNamespace: podNamespace, PodUID: podUID})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dummy/api/v1/watch", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("watch Pod %s/%s: %w", podNamespace, podName, ErrPodDeleted)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("watch Pod %s/%s returned status %d", podNamespace, podName, resp.StatusCode)
+	}
+	return nil
+}
+
+// WatchInterface blocks until the daemon observes the OVS interface losing
+// ovn-installed or disappearing from OVSDB.
+func (csc CniServerClient) WatchInterface(ctx context.Context, interfaceName string) error {
+	return csc.WatchInterfaceForContainer(ctx, interfaceName, "")
+}
+
+func (csc CniServerClient) WatchInterfaceForContainer(ctx context.Context, interfaceName, containerID string) error {
+	return csc.WatchInterfaceForExecution(ctx, interfaceName, containerID, "")
+}
+
+func (csc CniServerClient) WatchInterfaceForExecution(ctx context.Context, interfaceName, containerID, interfaceUUID string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID, InterfaceUUID: interfaceUUID})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dummy/api/v1/watch-interface", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("watch OVS interface %s: %w", interfaceName, ErrCNIInterfaceRemoved)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("watch OVS interface %s returned status %d", interfaceName, resp.StatusCode)
+	}
+	return nil
+}
+
+// WaitInterfaceInstalled blocks until the daemon observes ovn-installed on the
+// OVS interface in its monitored cache.
+func (csc CniServerClient) WaitInterfaceInstalled(ctx context.Context, interfaceName string) error {
+	return csc.WaitInterfaceInstalledForContainer(ctx, interfaceName, "")
+}
+
+func (csc CniServerClient) WaitInterfaceInstalledForContainer(ctx context.Context, interfaceName, containerID string) error {
+	return csc.WaitInterfaceInstalledForExecution(ctx, interfaceName, containerID, "")
+}
+
+func (csc CniServerClient) WaitInterfaceInstalledForExecution(ctx context.Context, interfaceName, containerID, interfaceUUID string) error {
+	body, err := json.Marshal(InterfaceWatchRequest{InterfaceName: interfaceName, ContainerID: containerID, InterfaceUUID: interfaceUUID})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dummy/api/v1/wait-interface-installed", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		return fmt.Errorf("wait for OVS interface %s to be installed: %w", interfaceName, ErrCNIInterfaceRemoved)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("wait for OVS interface %s to be installed returned status %d", interfaceName, resp.StatusCode)
+	}
+	return nil
+}
+
+// Health verifies that the daemon is still servicing requests on the CNI
+// socket. It is intentionally separate from WatchPod because a live HTTP
+// connection does not prove that the daemon is making progress.
+func (csc CniServerClient) Health(ctx context.Context) error {
+	client := csc.httpClient
+	if client == nil {
+		return errors.New("CNI server client has no HTTP transport")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://dummy/api/v1/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrLifecycleUnsupported
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("CNI daemon health check returned status %d", resp.StatusCode)
 	}
 	return nil
 }

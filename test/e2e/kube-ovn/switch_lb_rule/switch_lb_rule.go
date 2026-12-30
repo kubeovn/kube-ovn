@@ -8,6 +8,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -50,12 +51,37 @@ func isMultusInstalled(f *framework.Framework) bool {
 	return err == nil
 }
 
+func waitForServiceEndpointSlices(f *framework.Framework, serviceName string) []discoveryv1.EndpointSlice {
+	ginkgo.GinkgoHelper()
+	var endpointSlices []discoveryv1.EndpointSlice
+	framework.WaitUntil(time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+		list, err := f.ClientSet.DiscoveryV1().EndpointSlices(f.Namespace.Name).List(ctx, metav1.ListOptions{
+			LabelSelector: discoveryv1.LabelServiceName + "=" + serviceName,
+		})
+		if err != nil {
+			return false, err
+		}
+		if len(list.Items) == 0 {
+			return false, nil
+		}
+		endpointCount := 0
+		for _, endpointSlice := range list.Items {
+			endpointCount += len(endpointSlice.Endpoints)
+		}
+		if endpointCount == 0 {
+			return false, nil
+		}
+		endpointSlices = list.Items
+		return true, nil
+	}, fmt.Sprintf("EndpointSlices for service %s are created", serviceName))
+	return endpointSlices
+}
+
 var _ = framework.Describe("[group:slr]", func() {
 	f := framework.NewDefaultFramework("slr")
 
 	var (
 		switchLBRuleClient *framework.SwitchLBRuleClient
-		endpointsClient    *framework.EndpointsClient
 		serviceClient      *framework.ServiceClient
 		stsClient          *framework.StatefulSetClient
 		podClient          *framework.PodClient
@@ -76,7 +102,6 @@ var _ = framework.Describe("[group:slr]", func() {
 
 	ginkgo.BeforeEach(func() {
 		switchLBRuleClient = f.SwitchLBRuleClient()
-		endpointsClient = f.EndpointClient()
 		serviceClient = f.ServiceClient()
 		stsClient = f.StatefulSetClient()
 		podClient = f.PodClient()
@@ -177,7 +202,6 @@ var _ = framework.Describe("[group:slr]", func() {
 			clientPod             *corev1.Pod
 			err                   error
 			stsSvc, selSvc, epSvc *corev1.Service
-			selSlrEps, epSlrEps   *corev1.Endpoints
 		)
 		replicas := 1
 		labels := map[string]string{"app": label}
@@ -276,44 +300,39 @@ var _ = framework.Describe("[group:slr]", func() {
 		}, fmt.Sprintf("service %s is created", selSvcName))
 		framework.ExpectNotNil(selSvc)
 
-		ginkgo.By("Waiting for endpoints " + selSvcName + " to be ready")
-		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			selSlrEps, err = endpointsClient.EndpointsInterface.Get(context.TODO(), selSvcName, metav1.GetOptions{})
-			if err == nil {
-				return true, nil
-			}
-			if k8serrors.IsNotFound(err) {
-				return false, nil
-			}
-			return false, err
-		}, fmt.Sprintf("endpoints %s is created", selSvcName))
-		framework.ExpectNotNil(selSlrEps)
+		ginkgo.By("Waiting for EndpointSlices " + selSvcName + " to be ready")
+		selSlrEps := waitForServiceEndpointSlices(f, selSvcName)
 
 		pods := stsClient.GetPods(sts)
 		framework.ExpectHaveLen(pods.Items, replicas)
 
-		for i, subset := range selSlrEps.Subsets {
-			var (
-				ips       []string
-				tps       []int32
-				protocols = make(map[int32]string)
-			)
-
+		var (
+			ips       []string
+			tps       []int32
+			protocols = make(map[int32]string)
+		)
+		for _, endpointSlice := range selSlrEps {
 			ginkgo.By("Checking endpoint address")
-			for _, address := range subset.Addresses {
-				ips = append(ips, address.IP)
+			for _, endpoint := range endpointSlice.Endpoints {
+				ips = append(ips, endpoint.Addresses...)
 			}
-			framework.ExpectContainElement(ips, pods.Items[i].Status.PodIP)
-
 			ginkgo.By("Checking endpoint ports")
-			for _, port := range subset.Ports {
-				tps = append(tps, port.Port)
-				protocols[port.Port] = string(port.Protocol)
+			for _, port := range endpointSlice.Ports {
+				if port.Port == nil {
+					continue
+				}
+				protocol := corev1.ProtocolTCP
+				if port.Protocol != nil {
+					protocol = *port.Protocol
+				}
+				tps = append(tps, *port.Port)
+				protocols[*port.Port] = string(protocol)
 			}
-			for _, port := range slrPorts {
-				framework.ExpectContainElement(tps, port.TargetPort)
-				framework.ExpectHaveKeyWithValue(protocols, port.TargetPort, port.Protocol)
-			}
+		}
+		framework.ExpectContainElement(ips, pods.Items[0].Status.PodIP)
+		for _, port := range slrPorts {
+			framework.ExpectContainElement(tps, port.TargetPort)
+			framework.ExpectHaveKeyWithValue(protocols, port.TargetPort, port.Protocol)
 		}
 
 		ginkgo.By("Checking selector switch lb service " + selSvc.Name)
@@ -362,41 +381,33 @@ var _ = framework.Describe("[group:slr]", func() {
 		}, fmt.Sprintf("service %s is created", epSvcName))
 		framework.ExpectNotNil(epSvc)
 
-		ginkgo.By("Waiting for endpoints " + epSvcName + " to be ready")
-		framework.WaitUntil(time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			epSlrEps, err = endpointsClient.EndpointsInterface.Get(context.TODO(), epSvcName, metav1.GetOptions{})
-			if err == nil {
-				return true, nil
-			}
-			if k8serrors.IsNotFound(err) {
-				return false, nil
-			}
-			return false, err
-		}, fmt.Sprintf("endpoints %s is created", epSvcName))
-		framework.ExpectNotNil(epSlrEps)
-
-		for i, subset := range epSlrEps.Subsets {
-			var (
-				ips       []string
-				tps       []int32
-				protocols = make(map[int32]string)
-			)
-
+		ginkgo.By("Waiting for EndpointSlices " + epSvcName + " to be ready")
+		epSlrEps := waitForServiceEndpointSlices(f, epSvcName)
+		ips = nil
+		tps = nil
+		protocols = make(map[int32]string)
+		for _, endpointSlice := range epSlrEps {
 			ginkgo.By("Checking endpoint address")
-			for _, address := range subset.Addresses {
-				ips = append(ips, address.IP)
+			for _, endpoint := range endpointSlice.Endpoints {
+				ips = append(ips, endpoint.Addresses...)
 			}
-			framework.ExpectContainElement(ips, pods.Items[i].Status.PodIP)
-
 			ginkgo.By("Checking endpoint ports")
-			for _, port := range subset.Ports {
-				tps = append(tps, port.Port)
-				protocols[port.Port] = string(port.Protocol)
+			for _, port := range endpointSlice.Ports {
+				if port.Port == nil {
+					continue
+				}
+				protocol := corev1.ProtocolTCP
+				if port.Protocol != nil {
+					protocol = *port.Protocol
+				}
+				tps = append(tps, *port.Port)
+				protocols[*port.Port] = string(protocol)
 			}
-			for _, port := range epPorts {
-				framework.ExpectContainElement(tps, port.TargetPort)
-				framework.ExpectHaveKeyWithValue(protocols, port.TargetPort, port.Protocol)
-			}
+		}
+		framework.ExpectContainElement(ips, pods.Items[0].Status.PodIP)
+		for _, port := range epPorts {
+			framework.ExpectContainElement(tps, port.TargetPort)
+			framework.ExpectHaveKeyWithValue(protocols, port.TargetPort, port.Protocol)
 		}
 		ginkgo.By("Checking endpoint switch lb service " + epSvc.Name)
 		curlSvc(f, clientPodName, vip, epSlrFrontPort)

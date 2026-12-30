@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"os"
 	"os/exec"
 	"strings"
@@ -15,6 +16,35 @@ import (
 
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/vswitch"
 )
+
+func TestTLSCurvePreferencesFromEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    []tls.CurveID
+		wantErr bool
+	}{
+		{name: "unset"},
+		{name: "hybrid", value: "X25519MLKEM768", want: []tls.CurveID{tls.X25519MLKEM768}},
+		{name: "ordered list", value: "X25519, X25519MLKEM768", want: []tls.CurveID{tls.X25519, tls.X25519MLKEM768}},
+		{name: "OpenSSL NIST name", value: "P-256", want: []tls.CurveID{tls.CurveP256}},
+		{name: "empty item", value: "X25519,,X25519MLKEM768", wantErr: true},
+		{name: "unsupported", value: "not-a-group", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TLS_CURVE_PREFERENCES", tt.value)
+			got, err := tlsCurvePreferencesFromEnv()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
 
 func TestLibovsdbDebugVerbosity(t *testing.T) {
 	if os.Getenv("KUBE_OVN_LOGGER_TEST_CHILD") == "1" {

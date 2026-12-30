@@ -22,6 +22,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -80,10 +81,26 @@ func (c *Controller) enqueueEndpointSliceService(key string, services ...*v1.Ser
 		}
 	}
 	if priority && c.priorityEndpointSliceQueue != nil {
-		c.priorityEndpointSliceQueue.Add(key)
+		c.addEndpointSliceKey(c.priorityEndpointSliceQueue, key)
 		return
 	}
-	c.addOrUpdateEndpointSliceQueue.Add(key)
+	c.addEndpointSliceKey(c.addOrUpdateEndpointSliceQueue, key)
+}
+
+// addEndpointSliceKey mirrors kube-proxy's EndpointSlice sync behavior. The
+// informer cache always contains the latest object, so delaying the Service key
+// lets a burst of Slice updates collapse into one reconciliation of the latest
+// aggregate. The workqueue itself also deduplicates keys that are already dirty
+// or being processed.
+func (c *Controller) addEndpointSliceKey(queue workqueue.TypedRateLimitingInterface[string], key string) {
+	if queue == nil || key == "" {
+		return
+	}
+	if c.config == nil || c.config.EndpointSliceMinSyncPeriod <= 0 {
+		queue.Add(key)
+		return
+	}
+	queue.AddAfter(key, c.config.EndpointSliceMinSyncPeriod)
 }
 
 func (c *Controller) enqueueAddEndpointSlice(obj any) {
@@ -203,17 +220,18 @@ type endpointSliceReconcileContext struct {
 }
 
 type serviceEndpointVIPState struct {
-	port         v1.ServicePort
-	lbVip        string
-	lb           string
-	vip          string
-	backends     []string
-	mapping      IPPortMapping
-	externals    map[string]string
-	trafficClass serviceLBTrafficClass
-	distributed  bool
-	template     bool
-	healthCheck  bool
+	port               v1.ServicePort
+	lbVip              string
+	lb                 string
+	vip                string
+	backends           []string
+	mapping            IPPortMapping
+	externals          map[string]string
+	healthCheckOptions map[string]string
+	trafficClass       serviceLBTrafficClass
+	distributed        bool
+	template           bool
+	healthCheck        bool
 }
 
 func (c *Controller) handleUpdateEndpointSlice(key string) error {
@@ -575,6 +593,9 @@ func (c *Controller) reconcileServiceEndpointVIP(reconcileCtx *endpointSliceReco
 	state.distributed = profile.distributedLocal && !isExternalVIP
 	state.template = serviceUsesTemplateLB(svc) && !isExternalVIP
 	state.healthCheck = profile.healthCheckVIPs[lbVip]
+	if state.healthCheck {
+		state.healthCheckOptions = serviceHealthCheckOptions(svc, port.Protocol)
+	}
 	if isExternalVIP {
 		state.lb = serviceScopedExternalLBName(svc, port.Protocol, lbVip)
 	}
@@ -661,11 +682,11 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 		return err
 	}
 	if serviceLB, ok := c.OVNNbClient.(interface {
-		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals map[string]string) error
+		LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(lbName, vip string, backends []string, oldVIP string, oldLBNames []string, attachments []ovs.LoadBalancerAttachment, ipPortMappings map[string]string, ignoreHealthCheck bool, externals, healthCheckOptions map[string]string) error
 	}); ok {
 		if err := serviceLB.LoadBalancerMigrateVIPWithAttachmentsAndHealthCheck(
 			state.lb, state.vip, state.backends, state.vip, candidates, reconcileCtx.scopedLBAttachments,
-			state.mapping, !state.healthCheck, state.externals,
+			state.mapping, !state.healthCheck, state.externals, state.healthCheckOptions,
 		); err != nil {
 			return fmt.Errorf("reconcile vip %s: %w", state.vip, err)
 		}
@@ -679,7 +700,7 @@ func (c *Controller) addServiceEndpointVIP(reconcileCtx *endpointSliceReconcileC
 		); err != nil {
 			return fmt.Errorf("migrate vip %s: %w", state.vip, err)
 		}
-		if err := c.OVNNbClient.LoadBalancerAddHealthCheck(state.lb, state.vip, !state.healthCheck, state.mapping, state.externals); err != nil {
+		if err := c.OVNNbClient.LoadBalancerAddHealthCheck(state.lb, state.vip, !state.healthCheck, state.mapping, state.externals, state.healthCheckOptions); err != nil {
 			return fmt.Errorf("reconcile health check for vip %s on load balancer %s: %w", state.vip, state.lb, err)
 		}
 	}

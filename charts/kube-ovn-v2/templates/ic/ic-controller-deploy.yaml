@@ -40,6 +40,9 @@ spec:
       automountServiceAccountToken: true
       hostNetwork: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -84,6 +87,8 @@ spec:
           env:
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," .Values.networking.tlsCurvePreferences }}"
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

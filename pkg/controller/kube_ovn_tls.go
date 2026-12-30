@@ -25,7 +25,6 @@ const (
 	kubeOVNTLSDefaultRotationInterval = 365 * 24 * time.Hour
 	kubeOVNTLSCADuration              = 10 * 365 * 24 * time.Hour
 	kubeOVNTLSCertDuration            = 10 * 365 * 24 * time.Hour
-	kubeOVNTLSCommonName              = "ovn"
 
 	kubeOVNTLSCertHashAnnotation = "kube-ovn.io/kube-ovn-tls-cert-hash"
 )
@@ -135,7 +134,7 @@ func parseKubeOVNTLSCert(data map[string][]byte) (*x509.Certificate, error) {
 }
 
 func generateKubeOVNTLSData(now time.Time, caDuration, certDuration time.Duration) (map[string][]byte, string, error) {
-	data, err := util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, kubeOVNTLSCommonName)
+	data, err := util.GenerateKubeOVNTLSSecretData(now, caDuration, certDuration, util.KubeOVNTLSCommonName)
 	if err != nil {
 		return nil, "", err
 	}

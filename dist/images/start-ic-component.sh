@@ -17,13 +17,7 @@ ovn_ctl=/usr/share/ovn/scripts/ovn-ctl
 
 function component_ssl_args {
     if [[ "$ENABLE_SSL" == "true" ]]; then
-        printf '%s\n' \
-            "--ovn-ic-nb-db-ssl-key=/var/run/tls/key" \
-            "--ovn-ic-nb-db-ssl-cert=/var/run/tls/cert" \
-            "--ovn-ic-nb-db-ssl-ca-cert=/var/run/tls/cacert" \
-            "--ovn-ic-sb-db-ssl-key=/var/run/tls/key" \
-            "--ovn-ic-sb-db-ssl-cert=/var/run/tls/cert" \
-            "--ovn-ic-sb-db-ssl-ca-cert=/var/run/tls/cacert"
+        ovn_ic_db_ssl_args /var/run/tls
     fi
 }
 
@@ -38,8 +32,7 @@ function query_ic_leader {
     esac
     query='["_Server",{"table":"Database","where":[["name","==","'$db'"]],"columns":["leader"],"op":"select"}]'
     if [[ "$ENABLE_SSL" == "true" ]]; then
-        ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert \
-            query "$(gen_conn_addr "$address" "$port")" "$query"
+        ovsdb-client "${SSL_OPTIONS[@]}" query "$(gen_conn_addr "$address" "$port")" "$query"
     else
         ovsdb-client query "$(gen_conn_addr "$address" "$port")" "$query"
     fi

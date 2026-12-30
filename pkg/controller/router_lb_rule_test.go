@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -163,79 +164,6 @@ func Test_generateRlrHeadlessService(t *testing.T) {
 			}
 		})
 	}
-}
-
-func Test_generateRlrEndpoints(t *testing.T) {
-	ports := []kubeovnv1.RouterLBRulePort{
-		{Name: "http", Port: 80, TargetPort: 8080, Protocol: "TCP"},
-	}
-
-	t.Run("TargetRef.Namespace uses passed namespace not rlr.Namespace", func(t *testing.T) {
-		rlr := &kubeovnv1.RouterLBRule{
-			// Namespace is empty because RouterLBRule is cluster-scoped
-			Name: "rlr1",
-			Spec: kubeovnv1.RouterLBRuleSpec{
-				Endpoints: []string{"192.168.1.10", "192.168.1.11"},
-				Ports:     ports,
-			},
-		}
-		eps := generateRlrEndpoints(rlr, nil, "rlr-rlr1", "custom-ns")
-
-		require.Len(t, eps.Subsets, 1)
-		require.Len(t, eps.Subsets[0].Addresses, 2)
-		for _, addr := range eps.Subsets[0].Addresses {
-			require.NotNil(t, addr.TargetRef)
-			assert.Equal(t, "custom-ns", addr.TargetRef.Namespace,
-				"TargetRef.Namespace must be the resolved service namespace, not the empty cluster-scoped RLR namespace")
-		}
-	})
-
-	t.Run("endpoint port uses TargetPort not Port", func(t *testing.T) {
-		rlr := &kubeovnv1.RouterLBRule{
-			Name: "rlr1",
-			Spec: kubeovnv1.RouterLBRuleSpec{
-				Endpoints: []string{"10.0.0.1"},
-				Ports:     ports,
-			},
-		}
-		eps := generateRlrEndpoints(rlr, nil, "rlr-rlr1", "default")
-
-		require.Len(t, eps.Subsets[0].Ports, 1)
-		assert.Equal(t, int32(8080), eps.Subsets[0].Ports[0].Port,
-			"EndpointPort should use TargetPort (8080), not Port (80)")
-	})
-
-	t.Run("update reuses existing endpoint metadata", func(t *testing.T) {
-		rlr := &kubeovnv1.RouterLBRule{
-			Name: "rlr1",
-			Spec: kubeovnv1.RouterLBRuleSpec{
-				Endpoints: []string{"10.0.0.2"},
-				Ports:     ports,
-			},
-		}
-		oldEps := &corev1.Endpoints{
-			Name:            "rlr-rlr1",
-			Namespace:       "default",
-			ResourceVersion: "42",
-			Labels:          map[string]string{"existing": "label"},
-		}
-		eps := generateRlrEndpoints(rlr, oldEps, "rlr-rlr1", "default")
-
-		assert.Equal(t, "42", eps.ResourceVersion, "ResourceVersion must be preserved from oldEps")
-		assert.Equal(t, "label", eps.Labels["existing"])
-		assert.Equal(t, "10.0.0.2", eps.Subsets[0].Addresses[0].IP)
-	})
-
-	t.Run("no static endpoints produces empty addresses", func(t *testing.T) {
-		rlr := &kubeovnv1.RouterLBRule{
-			Name: "rlr1",
-			Spec: kubeovnv1.RouterLBRuleSpec{Ports: ports},
-		}
-		eps := generateRlrEndpoints(rlr, nil, "rlr-rlr1", "default")
-
-		require.Len(t, eps.Subsets, 1)
-		assert.Empty(t, eps.Subsets[0].Addresses)
-	})
 }
 
 func Test_newRouterLBRuleInfo(t *testing.T) {
@@ -723,6 +651,41 @@ func Test_handleAddOrUpdateRouterLBRule(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "default/rlr-rlr1", updated.Status.Service)
 		assert.Contains(t, updated.Status.Ports, "80/TCP")
+	})
+
+	t.Run("static endpoints are stored in EndpointSlices", func(t *testing.T) {
+		rlr := makeRlr("rlr1", "eip1", "vpc1", []kubeovnv1.RouterLBRulePort{
+			{Name: "http", Port: 80, TargetPort: 8080, Protocol: "TCP"},
+		})
+		rlr.Spec.Endpoints = []string{"10.0.0.2"}
+		rlr.Spec.Selector = []string{"app:stale"}
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+			RouterLBRules: []*kubeovnv1.RouterLBRule{rlr},
+			OvnEips: []*kubeovnv1.OvnEip{
+				makeEip("eip1", "192.168.1.100", util.OvnEipTypeNAT, "pubnet"),
+				makeLrpEip("vpc1", "pubnet"),
+			},
+			Vpcs: []*kubeovnv1.Vpc{makeVpc("vpc1", "vpc1-tcp-lb")},
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, fc.fakeController.handleAddOrUpdateRouterLBRule("rlr1"))
+		svc, err := fc.kubeClient.CoreV1().Services(metav1.NamespaceDefault).Get(context.Background(), "rlr-rlr1", metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Empty(t, svc.Spec.Selector)
+
+		endpointSlices, err := fc.kubeClient.DiscoveryV1().EndpointSlices(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
+		require.NoError(t, err)
+		var staticEndpointSlices []discoveryv1.EndpointSlice
+		for _, endpointSlice := range endpointSlices.Items {
+			if endpointSlice.Labels[discoveryv1.LabelServiceName] == svc.Name &&
+				endpointSlice.Labels[discoveryv1.LabelManagedBy] == staticEndpointSliceManagedBy {
+				staticEndpointSlices = append(staticEndpointSlices, endpointSlice)
+			}
+		}
+		require.Len(t, staticEndpointSlices, 1)
+		require.Equal(t, []string{"10.0.0.2"}, staticEndpointSlices[0].Endpoints[0].Addresses)
+		assert.Equal(t, int32(8080), *staticEndpointSlices[0].Ports[0].Port)
 	})
 }
 

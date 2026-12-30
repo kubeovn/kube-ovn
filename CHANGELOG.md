@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.17.5 (2026-12-19)
+
+ * [61d1b2968](https://github.com/kubeovn/kube-ovn/commit/61d1b29687bf570631abd4f56c48e12c34da23e9) release v1.17.5
+ * [433b7d4c8](https://github.com/kubeovn/kube-ovn/commit/433b7d4c8523e2a2c021c05a752d5fa98944f0d3) [release-1.17] fix(cni): cancel address checks when OVN port is removed (#8413)
+ * [b8081af28](https://github.com/kubeovn/kube-ovn/commit/b8081af28fef18f2459823f15af9caf0d4a2ada3) [release-1.17] fix(cni): handle long interface names safely (#8410)
+ * [401171270](https://github.com/kubeovn/kube-ovn/commit/401171270d7d2c48d2d035b808f3e972c10754b0) [release-1.17] feat: configure TLS key exchange groups (#8412)
+ * [49580f151](https://github.com/kubeovn/kube-ovn/commit/49580f1514bcbf5289eb9d4f375039360ca804e4) [release-1.17] fix(controller): synchronize IPAM subnet lookups (#8411)
+ * [affe11d4d](https://github.com/kubeovn/kube-ovn/commit/affe11d4d8fff07dc157cccb6764b5387bd3dabe) [release-1.17] fix(controller): avoid mutating cached namespace labels (#8403) (#8406)
+ * [e72360c74](https://github.com/kubeovn/kube-ovn/commit/e72360c74b263bce43b4d38d78ae617ea63a8d87) [release-1.17] fix: refresh OVN patch contexts (#8397)
+ * [a08d905d2](https://github.com/kubeovn/kube-ovn/commit/a08d905d2def2a753443ec89094f47129ed7f100) [release-1.17] fix(ipsec): give each owned IPsec connection its own reqid (#8389)
+ * [d67cbc6ea](https://github.com/kubeovn/kube-ovn/commit/d67cbc6eafe990de89fb4b41ee610a95cfd7d2e1) chore(deps): align base image tools with go.mod (#8377)
+ * [87fdc9505](https://github.com/kubeovn/kube-ovn/commit/87fdc9505ccc74ef61816cd29908663e5677f92a) chore(deps): update release-1.17 dependencies (#8371)
+ * [5b5bea13d](https://github.com/kubeovn/kube-ovn/commit/5b5bea13d76b18028f9a50cbe23eb52526b4cff9) [release-1.17] fix(controller): preserve terminating service backends (#8374)
+ * [84f9f7e95](https://github.com/kubeovn/kube-ovn/commit/84f9f7e95853149ae348e582eb0a1179512af15d) [release-1.17] fix(daemon): reconcile subnet NAT in non-primary CNI mode (#8373)
+ * [2bd9952bb](https://github.com/kubeovn/kube-ovn/commit/2bd9952bb1f69cf5ac2b495e6f600899db06074b) chore(deps): update module golang.org/x/crypto to v0.62.0 (release-1.17) (#8360)
+ * [c28e61556](https://github.com/kubeovn/kube-ovn/commit/c28e615566aeab86f7f5a6e494d329c0ded7b8c4) [release-1.17] fix(gateway): restore nftables Local NodePort for VLAN underlay (#8359)
+ * [5c4dc0d75](https://github.com/kubeovn/kube-ovn/commit/5c4dc0d75aa0367ec24a0eb1c1f03fa5683d9226) [release-1.17] fix(security-group): apply deny-all to external ports when external VPC is enabled (#8358)
+ * [eed83b7f8](https://github.com/kubeovn/kube-ovn/commit/eed83b7f85da1552bd942bf7a1798ef096259621) feat: make kubectl-ko node agent optional (#8350)
+ * [0ff6a05f5](https://github.com/kubeovn/kube-ovn/commit/0ff6a05f5c8bbb5561e74caac43b4327ac6600bf) [release-1.17] fix(crd): restore API server validations (#8339)
+ * [4af78aed5](https://github.com/kubeovn/kube-ovn/commit/4af78aed53dd0047f5a662ab58dc3f1cf0656215) prepare for next release
+
+### Contributors
+
+ * Zujian Zhang
+ * renovate[bot]
+ * zhangzujian
+ * 张祖建
+
 ## v1.17.4 (2026-12-11)
 
  * [271007ca2](https://github.com/kubeovn/kube-ovn/commit/271007ca2e38a2ea8d428468abf9ba86b93c5479) release v1.17.4

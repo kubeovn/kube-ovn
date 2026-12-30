@@ -12,7 +12,14 @@ import (
 	"time"
 )
 
-const kubeOVNTLSOrganization = "kube-ovn"
+const (
+	kubeOVNTLSOrganization = "kube-ovn"
+
+	// KubeOVNTLSCommonName is the OVN database certificate identity. New
+	// certificates carry it as a DNS SAN; the common name is retained for
+	// compatibility with existing certificates that have no SAN.
+	KubeOVNTLSCommonName = "ovn"
+)
 
 // GenerateKubeOVNTLSSecretData returns the legacy cacert/cert/key Secret data
 // used by OVN components.

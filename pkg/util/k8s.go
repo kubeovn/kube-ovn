@@ -67,6 +67,10 @@ func ObjectMatchesLabelSelector(obj metav1.Object, selector *metav1.LabelSelecto
 }
 
 func DialTCP(host string, timeout time.Duration, verbose bool) error {
+	return dialTCP(host, timeout, verbose, nil)
+}
+
+func dialTCP(host string, timeout time.Duration, verbose bool, tlsConfig *tls.Config) error {
 	u, err := url.Parse(host)
 	if err != nil {
 		klog.Error(err)
@@ -79,7 +83,10 @@ func DialTCP(host string, timeout time.Duration, verbose bool) error {
 	case "tcp", "http":
 		conn, err = net.DialTimeout("tcp", address, timeout)
 	case "tls", "https":
-		config := &tls.Config{InsecureSkipVerify: true} // #nosec G402
+		config := &tls.Config{}
+		if tlsConfig != nil {
+			config = tlsConfig.Clone()
+		}
 		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", address, config)
 	default:
 		return fmt.Errorf("unsupported scheme %q", u.Scheme)
@@ -97,9 +104,13 @@ func DialTCP(host string, timeout time.Duration, verbose bool) error {
 }
 
 func DialAPIServer(host string, interval time.Duration, retry int) error {
+	return dialAPIServer(host, interval, retry)
+}
+
+func dialAPIServer(host string, interval time.Duration, retry int) error {
 	timer := time.NewTimer(interval)
 	for range retry {
-		err := DialTCP(host, interval, true)
+		err := dialTCPPort(host, interval)
 		if err == nil {
 			return nil
 		}
@@ -109,6 +120,23 @@ func DialAPIServer(host string, interval time.Duration, retry int) error {
 	}
 
 	return fmt.Errorf("timed out dialing apiserver %q", host)
+}
+
+func dialTCPPort(host string, timeout time.Duration) error {
+	u, err := url.Parse(host)
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("failed to parse host %q: %w", host, err)
+	}
+
+	address := net.JoinHostPort(u.Hostname(), u.Port())
+	conn, err := net.DialTimeout("tcp", address, timeout)
+	if err == nil {
+		_ = conn.Close()
+		return nil
+	}
+
+	return fmt.Errorf("timed out dialing host %q", host)
 }
 
 // GetNodeInternalIP returns the first InternalIP of each address family.

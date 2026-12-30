@@ -93,6 +93,37 @@ class DatabaseModeTest(unittest.TestCase):
                         shutdown = f"/ovn_ic_{component}_db.ctl exit"
                         self.assertLess(commands.index(shutdown), commands.index(f"start_ic_{component}_ovsdb"))
 
+    def test_clustered_startup_queries_use_all_tls_options(self):
+        result, commands, _ = self.run_start(
+            "192.0.2.2,192.0.2.3", ssl=True, component="nb", pod_ip="192.0.2.1",
+            previous_socket_ready=True,
+            extra_env={"TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768"},
+        )
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertIn(
+            "ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert "
+            "--ssl-groups=X25519:X25519MLKEM768 query ssl:[192.0.2.2]:6641",
+            commands,
+        )
+
+    def test_ic_database_startup_uses_all_tls_options(self):
+        result, commands, _ = self.run_start(
+            "192.0.2.2,192.0.2.3", ssl=True, component="nb", pod_ip="192.0.2.1",
+            previous_socket_ready=True, ic=True,
+            extra_env={
+                "TLS_MIN_VERSION": "TLS12",
+                "TLS_MAX_VERSION": "TLS13",
+                "TLS_CIPHER_SUITES": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_AES_128_GCM_SHA256",
+                "TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768",
+            },
+        )
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertIn("--ovn-ic-nb-db-ssl-protocols=TLSv1.2,TLSv1.3", commands)
+        self.assertIn("--ovn-ic-sb-db-ssl-protocols=TLSv1.2,TLSv1.3", commands)
+        self.assertIn("--ovn-ic-nb-db-ssl-ciphers=ECDHE-RSA-AES128-GCM-SHA256", commands)
+        self.assertIn("--ovn-ic-sb-db-ssl-ciphersuites=TLS_AES_128_GCM_SHA256", commands)
+        self.assertIn("--ovn-ic-nb-db-ssl-groups=X25519:X25519MLKEM768", commands)
+
     def test_ic_manager_waits_for_the_nb_socket(self):
         for socket_ready in (False, True):
             with self.subTest(socket_ready=socket_ready):
@@ -168,7 +199,8 @@ esac
             return result, log.read_text()
 
     def run_start(self, addresses, ssl=False, databases=None, component="all", peer="", leader=False,
-                  previous_socket_ready=None, ic=False, pod_ip=None, previous_exit_fails=False):
+                  previous_socket_ready=None, ic=False, pod_ip=None, previous_exit_fails=False,
+                  extra_env=None):
         with tempfile.TemporaryDirectory(prefix="ovn-db-mode-") as tmp:
             root = Path(tmp)
             db_dir = root / "db"
@@ -214,6 +246,7 @@ esac
                        PREVIOUS_EXIT_FAILS=str(previous_exit_fails).lower(), ENABLE_BIND_LOCAL_IP=str(ic).lower(),
                        TS_NAME="ts", PROTOCOL="ipv4", TS_CIDR="",
                        STOP_BEFORE_RECOVERY=str(any(v in ("clustered", "raft-header") for v in (databases or {}).values())).lower())
+            env.update(extra_env or {})
             with socket.socket(socket.AF_UNIX) as control:
                 if previous_socket_ready is not None and component in ("nb", "sb"):
                     (run_dir / f"{db_file_prefix}{component}_db.pid").write_text("303\n")
@@ -222,6 +255,31 @@ esac
                                         capture_output=True, text=True, timeout=10)
             after = {p.name: p.read_text() for p in db_dir.iterdir()}
             return result, log.read_text(), after
+
+    def test_tls_groups_are_forwarded_to_servers_and_clients(self):
+        result, commands, _ = self.run_start("", ssl=True,
+                                             extra_env={"TLS_CURVE_PREFERENCES": "X25519, X25519MLKEM768"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--ovn-nb-db-ssl-groups=X25519:X25519MLKEM768", commands)
+        self.assertIn("--ovn-sb-db-ssl-groups=X25519:X25519MLKEM768", commands)
+        self.assertIn("--ovn-northd-ssl-groups=X25519:X25519MLKEM768", commands)
+        self.assertIn("--ssl-groups=X25519:X25519MLKEM768", commands)
+
+    def test_tls_groups_reject_trailing_empty_item(self):
+        result, _, _ = self.run_start("", ssl=True, extra_env={"TLS_CURVE_PREFERENCES": "X25519,"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TLS_CURVE_PREFERENCES contains an empty value", result.stderr)
+
+    def test_nist_curve_names_are_normalized_for_openssl(self):
+        for input_value in ("CurveP256", "P-256", "secp256r1"):
+            with self.subTest(input_value=input_value):
+                result, commands, _ = self.run_start("", ssl=True,
+                                                     extra_env={"TLS_CURVE_PREFERENCES": input_value})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("--ovn-nb-db-ssl-groups=P-256", commands)
+                self.assertIn("--ovn-sb-db-ssl-groups=P-256", commands)
+                self.assertIn("--ovn-northd-ssl-groups=P-256", commands)
+                self.assertIn("--ssl-groups=P-256", commands)
 
     def test_new_single_instance_uses_standalone(self):
         for address in ("", "192.0.2.1", "fd00::1", "ovn-central-0.ovn-central.hcp.svc"):

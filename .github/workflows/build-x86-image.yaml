@@ -31,7 +31,7 @@ env:
   # renovate: datasource=github-releases depName=helm packageName=helm/helm
   HELM_VERSION: v4.3.3
   # renovate: datasource=github-releases depName=talos packageName=siderolabs/talos
-  TALOS_VERSION: v1.14.8
+  TALOS_VERSION: v1.15.0
 
 jobs:
   network-e2e-diagnostics-validation:
@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run diagnostics tests
-        run: python3 -m unittest hack/test_network_e2e_diagnostics.py
+        run: python3 -m unittest hack/test_network_e2e_diagnostics.py hack/test_collect_pinger_diagnostics.py
 
   prepare-kind-node-images:
     name: Prepare private Kind node image (${{ matrix.k8s-version }})
@@ -147,6 +147,24 @@ jobs:
             --entrypoint python3 \
             "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
             -B /ovn-router-arp-nd.py
+
+      - name: Test OVN LB affinity with offline backends
+        if: steps.check.outputs.build-base == 1 && hashFiles('dist/images/tests/ovn-lb-affinity-offline-backends.py') != ''
+        run: |
+          docker run --rm --network=none --read-only --tmpfs /tmp \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovn-lb-affinity-offline-backends.py,target=/ovn-lb-affinity-offline-backends.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
+            -B /ovn-lb-affinity-offline-backends.py
+
+      - name: Test OVN LB conntrack flush of offline backends
+        if: steps.check.outputs.build-base == 1 && hashFiles('dist/images/tests/ovn-lb-ct-flush-offline-backends.py') != ''
+        run: |
+          docker run --rm --network=none --read-only --tmpfs /tmp --cap-add NET_ADMIN \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovn-lb-ct-flush-offline-backends.py,target=/ovn-lb-ct-flush-offline-backends.py,readonly" \
+            --entrypoint python3 \
+            "kubeovn/kube-ovn-base:$(cat VERSION)-amd64" \
+            -B /ovn-lb-ct-flush-offline-backends.py
 
       - name: Upload base images to artifact
         if: steps.check.outputs.build-base == 1
@@ -270,6 +288,7 @@ jobs:
           python3 hack/test-ipsec-container.py
           bash dist/images/install-cni-security_test.sh
           bash dist/images/install-mac-learning_test.sh
+          bash dist/images/install-vpc-dns-rbac_test.sh
           bash -n dist/images/install.sh
           git diff --check
 
@@ -2539,6 +2558,16 @@ jobs:
         if: matrix.mode == 'ippool'
         run: bash hack/controller-runtime-ippool-smoke.sh
 
+      - name: Collect pinger diagnostics when pinger is unready
+        if: failure()
+        continue-on-error: true
+        run: |
+          if kubectl -n kube-system get daemonset kube-ovn-pinger > /dev/null 2>&1 \
+              && ! kubectl wait --for=condition=Ready pod -l app=kube-ovn-pinger \
+              -n kube-system --timeout=1s > /dev/null 2>&1; then
+            bash .github/scripts/collect-pinger-diagnostics.sh controller-runtime-smoke-logs/pinger-diagnostics
+          fi
+
       - name: Collect Kind logs
         if: failure()
         run: kind export logs --name kube-ovn controller-runtime-smoke-logs
@@ -3897,9 +3926,10 @@ jobs:
           NET_STACK: "${{ matrix.ip-family }}"
           ENABLE_SSL: "${{ matrix.ssl }}"
           ENABLE_BIND_LOCAL_IP: "${{ matrix.bind-local }}"
-          TLS_MIN_VERSION: "${{ matrix.ssl == 'true' && 'TLS12' || '' }}"
+          TLS_MIN_VERSION: "${{ matrix.ssl == 'true' && 'TLS13' || '' }}"
           TLS_MAX_VERSION: "${{ matrix.ssl == 'true' && 'TLS13' || '' }}"
-          TLS_CIPHER_SUITES: "${{ matrix.ssl == 'true' && 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_AES_256_GCM_SHA384' || '' }}"
+          TLS_CIPHER_SUITES: "${{ matrix.ssl == 'true' && 'TLS_AES_256_GCM_SHA384' || '' }}"
+          TLS_CURVE_PREFERENCES: "${{ matrix.ssl == 'true' && 'X25519MLKEM768' || '' }}"
         run: make kind-install-chart
 
       - name: Run E2E

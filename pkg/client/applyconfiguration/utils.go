@@ -96,6 +96,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kubeovnv1.IptablesSnatRuleSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("IptablesSnatRuleStatus"):
 		return &kubeovnv1.IptablesSnatRuleStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("LBRuleHealthCheck"):
+		return &kubeovnv1.LBRuleHealthCheckApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NatOutGoingPolicyMatch"):
 		return &kubeovnv1.NatOutGoingPolicyMatchApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NatOutgoingPolicyRule"):

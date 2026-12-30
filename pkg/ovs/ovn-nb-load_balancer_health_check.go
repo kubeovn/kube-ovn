@@ -2,7 +2,9 @@ package ovs
 
 import (
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -11,53 +13,114 @@ import (
 	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
+	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
-func (c *OVNNbClient) AddLoadBalancerHealthCheck(lbName, vipEndpoint string, externals map[string]string) error {
-	lbhc, err := c.newLoadBalancerHealthCheck(lbName, vipEndpoint, externals)
+// OVN Load_Balancer_Health_Check option names
+const (
+	LoadBalancerHealthCheckOptionInterval     = "interval"
+	LoadBalancerHealthCheckOptionTimeout      = "timeout"
+	LoadBalancerHealthCheckOptionSuccessCount = "success_count"
+	LoadBalancerHealthCheckOptionFailureCount = "failure_count"
+)
+
+// DefaultLoadBalancerHealthCheckOptions returns the default options of OVN load balancer health checks
+func DefaultLoadBalancerHealthCheckOptions() map[string]string {
+	return map[string]string{
+		LoadBalancerHealthCheckOptionInterval:     strconv.Itoa(util.DefaultLBHealthCheckInterval),
+		LoadBalancerHealthCheckOptionTimeout:      strconv.Itoa(util.DefaultLBHealthCheckTimeout),
+		LoadBalancerHealthCheckOptionSuccessCount: strconv.Itoa(util.DefaultLBHealthCheckSuccessCount),
+		LoadBalancerHealthCheckOptionFailureCount: strconv.Itoa(util.DefaultLBHealthCheckFailureCount),
+	}
+}
+
+// loadBalancerHealthCheckOptions returns a copy of options, or the default options when options is empty
+func loadBalancerHealthCheckOptions(options map[string]string) map[string]string {
+	if len(options) == 0 {
+		return DefaultLoadBalancerHealthCheckOptions()
+	}
+	return maps.Clone(options)
+}
+
+// AddLoadBalancerHealthCheck creates the health check of the vip endpoint,
+// or updates the options of the existing one in place. Empty options select the defaults.
+func (c *OVNNbClient) AddLoadBalancerHealthCheck(lbName, vipEndpoint string, externals, options map[string]string) error {
+	lbhc, exists, err := c.newLoadBalancerHealthCheck(lbName, vipEndpoint, externals, options)
 	if err != nil {
 		return logFmt("failed to new lb health check: %w", err)
 	}
+	if !exists {
+		return c.CreateLoadBalancerHealthCheck(lbName, vipEndpoint, lbhc)
+	}
 
-	return c.CreateLoadBalancerHealthCheck(lbName, vipEndpoint, lbhc)
+	desired := loadBalancerHealthCheckOptions(options)
+	if maps.Equal(lbhc.Options, desired) {
+		return nil
+	}
+	klog.Infof("update options of health check with vip %s for lb %s to %v", vipEndpoint, lbName, desired)
+	updated := *lbhc
+	updated.Options = desired
+	return c.UpdateLoadBalancerHealthCheck(&updated, &updated.Options)
 }
 
-// newLoadBalancerHealthCheck return hc with basic information
-func (c *OVNNbClient) newLoadBalancerHealthCheck(lbName, vipEndpoint string, externals map[string]string) (*ovnnb.LoadBalancerHealthCheck, error) {
-	var (
-		exists bool
-		err    error
-	)
-
-	if err := requireName(lbName, "the lb name is required"); err != nil {
+// loadBalancerHealthCheckOps returns operations which create the health check of the vip endpoint,
+// or update the options of the existing one in place. Empty options select the defaults.
+func (c *OVNNbClient) loadBalancerHealthCheckOps(lbName, vipEndpoint string, externals, options map[string]string) ([]ovsdb.Operation, error) {
+	lbhc, exists, err := c.newLoadBalancerHealthCheck(lbName, vipEndpoint, externals, options)
+	if err != nil {
 		return nil, err
+	}
+	if exists {
+		desired := loadBalancerHealthCheckOptions(options)
+		if maps.Equal(lbhc.Options, desired) {
+			return nil, nil
+		}
+		updated := *lbhc
+		updated.Options = desired
+		updateOps, err := c.Where(lbhc).Update(&updated, &updated.Options)
+		if err != nil {
+			return nil, fmt.Errorf("generate operations for updating health check options for vip %s: %w", vipEndpoint, err)
+		}
+		return updateOps, nil
+	}
+
+	createOps, err := c.Create(lbhc)
+	if err != nil {
+		return nil, fmt.Errorf("generate operations for creating health check for vip %s: %w", vipEndpoint, err)
+	}
+	attachOps, err := c.LoadBalancerUpdateHealthCheckOp(lbName, []string{lbhc.UUID}, ovsdb.MutateOperationInsert)
+	if err != nil {
+		return nil, fmt.Errorf("generate operations for adding health check for vip %s: %w", vipEndpoint, err)
+	}
+	return append(createOps, attachOps...), nil
+}
+
+// newLoadBalancerHealthCheck returns the existing hc of the vip endpoint with exists set,
+// or a new hc with basic information
+func (c *OVNNbClient) newLoadBalancerHealthCheck(lbName, vipEndpoint string, externals, options map[string]string) (*ovnnb.LoadBalancerHealthCheck, bool, error) {
+	if err := requireName(lbName, "the lb name is required"); err != nil {
+		return nil, false, err
 	}
 	if err := requireName(vipEndpoint, "the vip endpoint is required"); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	if exists, err = c.LoadBalancerHealthCheckExists(lbName, vipEndpoint); err != nil {
-		return nil, logFmt("get lb health check %s: %w", vipEndpoint, err)
+	_, lbhc, err := c.GetLoadBalancerHealthCheck(lbName, vipEndpoint, true)
+	if err != nil {
+		return nil, false, logFmt("get lb health check %s: %w", vipEndpoint, err)
 	}
-
-	// found, ignore
-	if exists {
-		klog.Infof("already exists health check with vip %s for lb %s", vipEndpoint, lbName)
-		return nil, nil
+	if lbhc != nil {
+		klog.V(3).Infof("already exists health check with vip %s for lb %s", vipEndpoint, lbName)
+		return lbhc, true, nil
 	}
 	klog.Infof("create health check for vip endpoint %s in lb %s", vipEndpoint, lbName)
 
 	return &ovnnb.LoadBalancerHealthCheck{
 		UUID:        ovsclient.NamedUUID(),
 		ExternalIDs: externals,
-		Options: map[string]string{
-			"timeout":       "20",
-			"interval":      "5",
-			"success_count": "3",
-			"failure_count": "3",
-		},
-		Vip: vipEndpoint,
-	}, nil
+		Options:     loadBalancerHealthCheckOptions(options),
+		Vip:         vipEndpoint,
+	}, false, nil
 }
 
 // CreateLoadBalancerHealthCheck create lb health check
@@ -162,15 +225,6 @@ func (c *OVNNbClient) ListLoadBalancerHealthChecks(filter func(lbhc *ovnnb.LoadB
 	}, func(err error) error {
 		return fmt.Errorf("list lb health check: %w", err)
 	})
-}
-
-func (c *OVNNbClient) LoadBalancerHealthCheckExists(lbName, vipEndpoint string) (bool, error) {
-	_, lbhc, err := c.GetLoadBalancerHealthCheck(lbName, vipEndpoint, true)
-	if err != nil {
-		klog.Errorf("failed to get lb %s health check by vip endpoint %s: %v", lbName, vipEndpoint, err)
-		return false, err
-	}
-	return lbhc != nil, err
 }
 
 // DeleteLoadBalancerHealthCheckOp delete operation which delete lb health check

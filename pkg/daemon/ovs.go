@@ -40,13 +40,6 @@ func pingGateway(gw, src string, verbose bool, maxRetry int, done chan struct{})
 	}
 
 	if done != nil {
-		defer func() {
-			select {
-			case done <- struct{}{}:
-			default:
-			}
-		}()
-
 		finish := make(chan struct{}, 1)
 		pinger.OnFinish = func(_ *goping.Statistics) {
 			finish <- struct{}{}

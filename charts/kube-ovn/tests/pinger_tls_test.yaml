@@ -1,0 +1,13 @@
+suite: Kube-OVN pinger TLS configuration
+templates:
+  - pinger-ds.yaml
+tests:
+  - it: renders OVN DB client TLS groups
+    set:
+      MASTER_NODES: "10.0.0.1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TLS_CURVE_PREFERENCES
+            value: X25519MLKEM768

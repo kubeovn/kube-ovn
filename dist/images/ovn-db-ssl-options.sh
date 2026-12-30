@@ -104,12 +104,67 @@ function ovn_db_cipher_suite_args {
   fi
 }
 
+function ovn_db_ssl_groups {
+  if [[ -z "${TLS_CURVE_PREFERENCES:-}" ]]; then
+    return 0
+  fi
+
+  local curves=()
+  local preference
+  local remaining=$TLS_CURVE_PREFERENCES
+  local last=false
+  while [[ "$last" == "false" ]]; do
+    if [[ "$remaining" == *,* ]]; then
+      preference=${remaining%%,*}
+      remaining=${remaining#*,}
+    else
+      preference=$remaining
+      last=true
+    fi
+    preference="${preference#"${preference%%[![:space:]]*}"}"
+    preference="${preference%"${preference##*[![:space:]]}"}"
+    if [[ -z "$preference" ]]; then
+      echo "TLS_CURVE_PREFERENCES contains an empty value" >&2
+      return 1
+    fi
+    case "$preference" in
+      CurveP256 | P-256 | prime256v1 | secp256r1) preference=P-256 ;;
+      CurveP384 | P-384 | secp384r1) preference=P-384 ;;
+      CurveP521 | P-521 | secp521r1) preference=P-521 ;;
+    esac
+    curves+=("$preference")
+  done
+
+  local IFS=:
+  echo "${curves[*]}"
+}
+
+function ovn_db_ssl_group_option {
+  local groups
+  groups=$(ovn_db_ssl_groups) || return 1
+  if [[ -n "$groups" ]]; then
+    echo "--ssl-groups=$groups"
+  fi
+}
+
+function ovn_db_curve_preference_args {
+  local groups
+  groups=$(ovn_db_ssl_groups) || return 1
+  if [[ -n "$groups" ]]; then
+    echo "--ovn-nb-db-ssl-groups=$groups"
+    echo "--ovn-sb-db-ssl-groups=$groups"
+    echo "--ovn-northd-ssl-groups=$groups"
+  fi
+}
+
 function ovn_db_ssl_args {
   local tls_dir=${1:-/var/run/tls}
   local protocols
   protocols=$(ovn_db_ssl_protocols) || return 1
   local cipher_args
   cipher_args=$(ovn_db_cipher_suite_args) || return 1
+  local curve_args
+  curve_args=$(ovn_db_curve_preference_args) || return 1
 
   printf "%s\n" \
     "--ovn-nb-db-ssl-key=${tls_dir}/key" \
@@ -128,5 +183,43 @@ function ovn_db_ssl_args {
   fi
   if [[ -n "$cipher_args" ]]; then
     echo "$cipher_args"
+  fi
+  if [[ -n "$curve_args" ]]; then
+    echo "$curve_args"
+  fi
+}
+
+function ovn_ic_db_ssl_args {
+  local tls_dir=${1:-/var/run/tls}
+  local protocols
+  protocols=$(ovn_db_ssl_protocols) || return 1
+  local cipher_args
+  cipher_args=$(ovn_db_cipher_suite_args) || return 1
+  local groups
+  groups=$(ovn_db_ssl_groups) || return 1
+
+  printf "%s\n" \
+    "--ovn-ic-nb-db-ssl-key=${tls_dir}/key" \
+    "--ovn-ic-nb-db-ssl-cert=${tls_dir}/cert" \
+    "--ovn-ic-nb-db-ssl-ca-cert=${tls_dir}/cacert" \
+    "--ovn-ic-sb-db-ssl-key=${tls_dir}/key" \
+    "--ovn-ic-sb-db-ssl-cert=${tls_dir}/cert" \
+    "--ovn-ic-sb-db-ssl-ca-cert=${tls_dir}/cacert"
+
+  if [[ -n "$protocols" ]]; then
+    echo "--ovn-ic-nb-db-ssl-protocols=$protocols"
+    echo "--ovn-ic-sb-db-ssl-protocols=$protocols"
+  fi
+  if [[ -n "$cipher_args" ]]; then
+    while IFS= read -r arg; do
+      case "$arg" in
+        --ovn-nb-db-*) echo "--ovn-ic-nb-db-${arg#--ovn-nb-db-}" ;;
+        --ovn-sb-db-*) echo "--ovn-ic-sb-db-${arg#--ovn-sb-db-}" ;;
+      esac
+    done <<< "$cipher_args"
+  fi
+  if [[ -n "$groups" ]]; then
+    echo "--ovn-ic-nb-db-ssl-groups=$groups"
+    echo "--ovn-ic-sb-db-ssl-groups=$groups"
   fi
 }

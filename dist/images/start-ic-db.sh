@@ -4,6 +4,20 @@ set -eo pipefail
 LOCAL_IP=${LOCAL_IP:-$POD_IP}
 ENABLE_BIND_LOCAL_IP=${ENABLE_BIND_LOCAL_IP:-true}
 ENABLE_OVN_LEADER_CHECK=${ENABLE_OVN_LEADER_CHECK:-true}
+
+. /kube-ovn/ovn-db-ssl-options.sh
+
+IC_DB_SSL_ARGS=()
+SSL_OPTIONS=()
+if [[ "${ENABLE_SSL:-false}" != "false" ]]; then
+    ic_ssl_args=$(ovn_ic_db_ssl_args /var/run/tls) || exit 1
+    readarray -t IC_DB_SSL_ARGS <<< "$ic_ssl_args"
+    ssl_groups=$(ovn_db_ssl_groups) || exit 1
+    SSL_OPTIONS=(-p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert)
+    if [[ -n "$ssl_groups" ]]; then
+        SSL_OPTIONS+=(--ssl-groups="$ssl_groups")
+    fi
+fi
 readonly UUID_RE='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
 DB_ADDR=::
@@ -48,7 +62,7 @@ function ovndb_query_leader {
     if [[ "$ENABLE_SSL" == "false" ]]; then
         timeout 10 ovsdb-client query $(gen_conn_addr $i $port) "$query"
     else
-        timeout 10 ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert query $(gen_conn_addr $i $port) "$query"
+        timeout 10 ovsdb-client "${SSL_OPTIONS[@]}" query $(gen_conn_addr $i $port) "$query"
     fi
 }
 
@@ -64,7 +78,7 @@ function ovndb_query_cluster_id {
     if [[ "$ENABLE_SSL" == "false" ]]; then
         timeout 10 ovsdb-client query "$(gen_conn_addr "$2" "$port")" "$query"
     else
-        timeout 10 ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert query "$(gen_conn_addr "$2" "$port")" "$query"
+        timeout 10 ovsdb-client "${SSL_OPTIONS[@]}" query "$(gen_conn_addr "$2" "$port")" "$query"
     fi
 }
 
@@ -290,7 +304,7 @@ function is_clustered {
     x=$(for i in ${t}; do echo -n "ssl:[${i}]:6645,"; done| sed 's/,/ /g')
     for i in ${x};
     do
-      nb_leader=$(timeout 10 ovsdb-client -p /var/run/tls/key -c /var/run/tls/cert -C /var/run/tls/cacert query ${i} "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_IC_Northbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
+      nb_leader=$(timeout 10 ovsdb-client "${SSL_OPTIONS[@]}" query ${i} "[\"_Server\",{\"table\":\"Database\",\"where\":[[\"name\",\"==\", \"OVN_IC_Northbound\"]],\"columns\": [\"leader\"],\"op\":\"select\"}]")
       if [[ $nb_leader =~ "true" ]]
       then
         return 0
@@ -325,6 +339,7 @@ else
         --db-ic-nb-cluster-local-addr="[${LOCAL_IP}]" \
         --ovn-ic-nb-db="$(gen_conn_str 6647)" \
         --ovn-ic-sb-db="$(gen_conn_str 6648)" \
+        "${IC_DB_SSL_ARGS[@]}" \
         --db-ic-nb-addr=[$DB_ADDR] \
         --db-ic-sb-addr=[$DB_ADDR] \
         start_ic_ovsdb
@@ -363,6 +378,7 @@ else
         --db-ic-sb-cluster-remote-addr="[${ic_sb_leader_addr}]" \
         --ovn-ic-nb-db="$(gen_conn_str 6647)" \
         --ovn-ic-sb-db="$(gen_conn_str 6648)" \
+        "${IC_DB_SSL_ARGS[@]}" \
         --db-ic-nb-addr=[$DB_ADDR] \
         --db-ic-sb-addr=[$DB_ADDR] \
         start_ic_ovsdb

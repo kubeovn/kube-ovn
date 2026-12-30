@@ -55,6 +55,7 @@ func addTestCNIPort(t *testing.T, c *VswitchClient, name, ifaceID string) *vswit
 	got, err := c.CNIInterface(name)
 	require.NoError(t, err)
 	require.NotNil(t, got)
+	require.Equal(t, got.UUID, iface.UUID)
 	return got
 }
 

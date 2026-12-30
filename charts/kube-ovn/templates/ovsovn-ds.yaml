@@ -42,6 +42,9 @@ spec:
       hostNetwork: true
       hostPID: true
       securityContext:
+        seLinuxOptions:
+          type: spc_t
+          level: s0
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -109,6 +112,8 @@ spec:
               value: "{{ .Values.func.ENABLE_OVN_IPSEC }}"
             - name: ENABLE_SSL
               value: "{{ .Values.networking.ENABLE_SSL }}"
+            - name: TLS_CURVE_PREFERENCES
+              value: "{{ join "," .Values.networking.TLS_CURVE_PREFERENCES }}"
             - name: POD_IP
               valueFrom:
                 fieldRef:

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -20,12 +21,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnfake "github.com/kubeovn/kube-ovn/pkg/client/clientset/versioned/fake"
 	"github.com/kubeovn/kube-ovn/pkg/internal"
 	ovnipam "github.com/kubeovn/kube-ovn/pkg/ipam"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
+	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -68,6 +71,246 @@ func TestSubnetRuntimeHelpersHonorCanceledContext(t *testing.T) {
 	fenced := &Controller{subnetRuntimeFence: func(context.Context) error { return fenceErr }}
 	err = fenced.reconcileOvnDefaultVpcRouteWithContext(context.Background(), subnet)
 	require.ErrorIs(t, err, fenceErr)
+}
+
+type observedVpcKeyMutex struct {
+	keymutex.KeyMutex
+	waiting chan<- struct{}
+}
+
+func (m observedVpcKeyMutex) LockKey(key string) {
+	close(m.waiting)
+	m.KeyMutex.LockKey(key)
+}
+
+func TestCustomVpcSubnetStaticRoutesRecheckRuntimeFenceAfterLock(t *testing.T) {
+	t.Parallel()
+
+	fenceErr := errors.New("subnet fence lost")
+	for _, wantErr := range []error{context.Canceled, fenceErr} {
+		t.Run(wantErr.Error(), func(t *testing.T) {
+			const vpcName = "test-vpc"
+			// A missing VPC lets us verify the post-lock check runs before
+			// even looking up the VPC.
+			ctrl := newFakeController(t).fakeController
+			subnet := &kubeovnv1.Subnet{
+				Name: "test-subnet",
+				Spec: kubeovnv1.SubnetSpec{
+					Vpc:       vpcName,
+					CIDRBlock: "198.19.247.0/24",
+					Gateway:   "198.19.247.1",
+				},
+			}
+			var lostOwnership atomic.Bool
+			require.NoError(t, ctrl.SetSubnetRuntimeFence(func(context.Context) error {
+				if lostOwnership.Load() {
+					return fenceErr
+				}
+				return nil
+			}))
+
+			mutex := ctrl.vpcKeyMutex
+			mutex.LockKey(vpcName)
+			waiting := make(chan struct{})
+			ctrl.vpcKeyMutex = observedVpcKeyMutex{KeyMutex: mutex, waiting: waiting}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				result <- ctrl.reconcileCustomVpcStaticRoute(ctx, subnet)
+			}()
+
+			select {
+			case <-waiting:
+			case err := <-result:
+				require.NoError(t, mutex.UnlockKey(vpcName))
+				t.Fatalf("route reconciliation returned before waiting for the VPC lock: %v", err)
+			}
+			if errors.Is(wantErr, context.Canceled) {
+				cancel()
+			} else {
+				lostOwnership.Store(true)
+			}
+			require.NoError(t, mutex.UnlockKey(vpcName))
+			require.ErrorIs(t, <-result, wantErr)
+		})
+	}
+}
+
+func TestCustomVpcSubnetStaticRoutesRecheckRuntimeFenceBeforeEachWrite(t *testing.T) {
+	t.Parallel()
+
+	const vpcName = "test-vpc"
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{{Name: vpcName}},
+	})
+	require.NoError(t, err)
+	ctrl := fixture.fakeController
+	subnet := &kubeovnv1.Subnet{
+		Name: "test-subnet",
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:       vpcName,
+			CIDRBlock: "198.19.247.0/24,fd00::/64",
+			Gateway:   "198.19.247.1,fd00::1",
+		},
+	}
+	fenceErr := errors.New("subnet fence lost")
+	lostOwnership := false
+	require.NoError(t, ctrl.SetSubnetRuntimeFence(func(context.Context) error {
+		if lostOwnership {
+			return fenceErr
+		}
+		return nil
+	}))
+	// Lose ownership after updating IPv4, before inserting IPv6.
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+	fixture.mockOvnClient.EXPECT().ListLogicalRouterStaticRoutes(vpcName, new(util.MainRouteTable), &policy, "", nil).
+		Return([]*ovnnb.LogicalRouterStaticRoute{{
+			Policy: &policy, IPPrefix: "198.19.247.0/24", Nexthop: "198.19.247.2",
+			ExternalIDs: map[string]string{"vendor": util.CniTypeName, sourceRouteOwner: sourceRouteSubnet},
+		}}, nil)
+	fixture.mockOvnClient.EXPECT().UpdateLogicalRouterStaticRoute(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(row *ovnnb.LogicalRouterStaticRoute, _ ...any) error {
+			require.Equal(t, "198.19.247.1", row.Nexthop)
+			lostOwnership = true
+			return nil
+		})
+
+	require.ErrorIs(t, ctrl.addCustomVPCStaticRouteForSubnet(t.Context(), subnet), fenceErr)
+}
+
+func TestCustomVpcSubnetFallbackForVlanLogicalGateway(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cidr       = "198.19.247.0/24"
+		gateway    = "198.19.247.1"
+		namedTable = "tenant"
+	)
+	subnet := &kubeovnv1.Subnet{
+		Name: "test-subnet",
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:            "test-vpc",
+			CIDRBlock:      cidr,
+			Gateway:        gateway,
+			RouteTable:     namedTable,
+			Vlan:           "test-vlan",
+			LogicalGateway: true,
+		},
+	}
+	ctrl, nb := newCustomVpcSubnetFallbackTestController(t, subnet)
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+
+	// Start with the named-table route left by VPC reconciliation.
+	require.NoError(t, nb.AddLogicalRouterStaticRoute(subnet.Spec.Vpc, namedTable, policy, cidr, nil,
+		map[string]string{"vendor": util.CniTypeName}, gateway))
+	require.NoError(t, ctrl.reconcileRouteTableForSubnet(subnet))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), subnet))
+
+	port, err := nb.GetLogicalRouterPort(ovs.LogicalRouterPortName(subnet.Spec.Vpc, subnet.Name), false)
+	require.NoError(t, err)
+	table := port.Options["route_table"]
+	require.Equal(t, util.MainRouteTable, table)
+	routes, err := nb.ListLogicalRouterStaticRoutes(subnet.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, gateway, routes[0].Nexthop)
+
+	// A port can retain a named table from an earlier Subnet configuration.
+	// Clearing the Spec should not send its fallback to the main table.
+	require.NoError(t, nb.UpdateLogicalRouterPortOptions(port.Name, map[string]string{"route_table": namedTable}))
+	require.NoError(t, nb.DeleteLogicalRouterStaticRoute(subnet.Spec.Vpc, new(namedTable), &policy, cidr, gateway))
+	updated := subnet.DeepCopy()
+	updated.Spec.RouteTable = util.MainRouteTable
+	require.NoError(t, ctrl.reconcileRouteTableForSubnet(updated))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), updated))
+
+	port, err = nb.GetLogicalRouterPort(port.Name, false)
+	require.NoError(t, err)
+	table = port.Options["route_table"]
+	require.Equal(t, namedTable, table)
+	routes, err = nb.ListLogicalRouterStaticRoutes(updated.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, gateway, routes[0].Nexthop)
+}
+
+func TestCustomVpcSubnetFallbackUpdatesNamedTableGateway(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cidr       = "198.19.247.0/24"
+		oldGateway = "198.19.247.1"
+		newGateway = "198.19.247.2"
+	)
+	table := "tenant"
+	subnet := &kubeovnv1.Subnet{
+		Name: "test-subnet",
+		Spec: kubeovnv1.SubnetSpec{
+			Vpc:        "test-vpc",
+			CIDRBlock:  cidr,
+			Gateway:    oldGateway,
+			RouteTable: table,
+		},
+	}
+	subnet.UID = "test-subnet-uid"
+	ctrl, nb := newCustomVpcSubnetFallbackTestController(t, subnet)
+	policy := ovnnb.LogicalRouterStaticRoutePolicySrcIP
+
+	require.NoError(t, ctrl.reconcileRouteTableForSubnet(subnet))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), subnet))
+	routes, err := nb.ListLogicalRouterStaticRoutes(subnet.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, oldGateway, routes[0].Nexthop)
+
+	duplicate := *routes[0]
+	duplicate.UUID = ovsclient.NamedUUID()
+	require.NoError(t, nb.CreateLogicalRouterStaticRoutes(subnet.Spec.Vpc, &duplicate))
+	updated := subnet.DeepCopy()
+	updated.Spec.Gateway = newGateway
+	require.NoError(t, nb.CreateLogicalSwitch(updated.Name, updated.Spec.Vpc, cidr, newGateway, "", true, false))
+	require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), updated))
+	routes, err = nb.ListLogicalRouterStaticRoutes(updated.Spec.Vpc, &table, &policy, cidr, nil)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	require.Equal(t, newGateway, routes[0].Nexthop)
+
+	// An independent source route supersedes our fallback for this prefix.
+	const nextHop = "198.19.246.51"
+	require.NoError(t, nb.CreateLogicalRouterStaticRoutes(subnet.Spec.Vpc, &ovnnb.LogicalRouterStaticRoute{
+		UUID: ovsclient.NamedUUID(), Policy: &policy, IPPrefix: cidr, RouteTable: table, Nexthop: nextHop,
+	}))
+	independent, err := nb.GetLogicalRouterStaticRoute(subnet.Spec.Vpc, table, policy, cidr, nextHop, false)
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, ctrl.reconcileCustomVpcStaticRoute(t.Context(), updated))
+		routes, err = nb.ListLogicalRouterStaticRoutes(subnet.Spec.Vpc, &table, &policy, cidr, nil)
+		require.NoError(t, err)
+		require.Equal(t, []*ovnnb.LogicalRouterStaticRoute{independent}, routes)
+	}
+}
+
+func newCustomVpcSubnetFallbackTestController(t *testing.T, subnet *kubeovnv1.Subnet) (*Controller, *ovs.OVNNbClient) {
+	t.Helper()
+
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{{
+			Name: subnet.Spec.Vpc,
+			Status: kubeovnv1.VpcStatus{
+				Router:  subnet.Spec.Vpc,
+				Subnets: []string{subnet.Name},
+			},
+		}},
+		Subnets: []*kubeovnv1.Subnet{subnet},
+	})
+	require.NoError(t, err)
+	ctrl := fixture.fakeController
+	nb := newInMemoryOVNNbClient(t)
+	ctrl.OVNNbClient = nb
+	require.NoError(t, nb.CreateLogicalRouter(subnet.Spec.Vpc))
+	require.NoError(t, nb.CreateLogicalSwitch(subnet.Name, subnet.Spec.Vpc, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, "", true, false))
+	return ctrl, nb
 }
 
 func TestEnqueueDeleteSubnetRuntimeWriterOwnership(t *testing.T) {
@@ -1568,6 +1811,153 @@ func TestSyncDistributedSubnetPortGroupMembersRereadsPod(t *testing.T) {
 	require.NoError(t, fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet))
 	require.Equal(t, newGroup, members[moved])
 	require.Len(t, members, 2)
+}
+
+// lockSignalMutex reports every LockKey call before it blocks, so a test can
+// wait until the code under test has reached the lock.
+type lockSignalMutex struct {
+	keymutex.KeyMutex
+	attempts chan string
+}
+
+func (m lockSignalMutex) LockKey(key string) {
+	m.attempts <- key
+	m.KeyMutex.LockKey(key)
+}
+
+// holdPodLock takes the pod lock and returns a channel that receives the key of
+// each later attempt to lock a pod.
+func holdPodLock(c *Controller, key string) <-chan string {
+	c.podKeyMutex.LockKey(key)
+	attempts := make(chan string, 1)
+	c.podKeyMutex = lockSignalMutex{c.podKeyMutex, attempts}
+	return attempts
+}
+
+// The sync must wait for the pod lock and read the pod only after it gets the
+// lock, so a pod worker that holds the lock while the pod is rescheduled is
+// never overwritten with the old node.
+func TestSyncDistributedSubnetPortGroupMembersWaitsForPodLock(t *testing.T) {
+	const subnet, key = "test-subnet", "default/sts-0"
+	newPod := func(node string) *corev1.Pod {
+		return &corev1.Pod{
+			Name: "sts-0", Namespace: "default",
+			Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet, util.IPAddressAnnotation: "10.0.0.2"},
+			Spec:        corev1.PodSpec{NodeName: node},
+		}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    []*corev1.Pod{newPod("node-a")},
+	})
+	require.NoError(t, err)
+
+	oldGroup := getOverlaySubnetsPortGroupName(subnet, "node-a")
+	newGroup := getOverlaySubnetsPortGroupName(subnet, "node-b")
+	port := ovs.PodNameToPortName("sts-0", "default", util.OvnProvider)
+	var released atomic.Bool
+	nb := fc.mockOvnClient.EXPECT()
+	nb.ListPortGroups(gomock.Any()).Return([]ovnnb.PortGroup{{Name: oldGroup, Ports: []string{port + "-uuid"}}, {Name: newGroup}}, nil)
+	nb.GetLogicalSwitchPort(port, true).DoAndReturn(func(string, bool) (*ovnnb.LogicalSwitchPort, error) {
+		assert.True(t, released.Load(), "pod synced while the pod lock was held")
+		return &ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil
+	})
+	nb.PortGroupRemovePorts(oldGroup, port).Return(nil)
+	nb.PortGroupAddPorts(newGroup, port).Return(nil)
+
+	attempts := holdPodLock(fc.fakeController, key)
+	done := make(chan error, 1)
+	go func() {
+		// gomock ends this goroutine on an unexpected call; do not leave the test waiting
+		defer close(done)
+		done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet)
+	}()
+	select {
+	case <-attempts:
+	case err := <-done:
+		t.Fatalf("sync finished without taking the pod lock: %v", err)
+	}
+	require.NoError(t, fc.fakeInformers.podInformer.Informer().GetIndexer().Update(newPod("node-b")))
+	released.Store(true)
+	require.NoError(t, fc.fakeController.podKeyMutex.UnlockKey(key))
+	require.NoError(t, <-done)
+}
+
+// A scheduled pod without a logical switch annotation may be in the middle of
+// allocation by a pod worker that read the subnet before it became distributed.
+// The sync must wait for that worker and add the port the worker left out.
+func TestSyncDistributedSubnetPortGroupMembersWaitsForAllocatingPod(t *testing.T) {
+	const subnet, key = "test-subnet", "default/pod-0"
+	pod := &corev1.Pod{Spec: corev1.PodSpec{NodeName: "node-a"}}
+	pod.Name, pod.Namespace = "pod-0", "default"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    []*corev1.Pod{pod},
+	})
+	require.NoError(t, err)
+
+	group := getOverlaySubnetsPortGroupName(subnet, "node-a")
+	port := ovs.PodNameToPortName("pod-0", "default", util.OvnProvider)
+	nb := fc.mockOvnClient.EXPECT()
+	nb.ListPortGroups(gomock.Any()).Return([]ovnnb.PortGroup{{Name: group}}, nil)
+	nb.GetLogicalSwitchPort(port, true).Return(&ovnnb.LogicalSwitchPort{UUID: port + "-uuid"}, nil)
+	nb.PortGroupAddPorts(group, port).Return(nil)
+
+	attempts := holdPodLock(fc.fakeController, key)
+	done := make(chan error, 1)
+	go func() {
+		// gomock ends this goroutine on an unexpected call; do not leave the test waiting
+		defer close(done)
+		done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet)
+	}()
+	select {
+	case <-attempts:
+	case err := <-done:
+		t.Fatalf("sync finished without taking the pod lock: %v", err)
+	}
+	allocated := pod.DeepCopy()
+	allocated.Annotations = map[string]string{util.LogicalSwitchAnnotation: subnet, util.IPAddressAnnotation: "10.0.0.2"}
+	require.NoError(t, fc.fakeInformers.podInformer.Informer().GetIndexer().Update(allocated))
+	require.NoError(t, fc.fakeController.podKeyMutex.UnlockKey(key))
+	require.NoError(t, <-done)
+}
+
+// Pods the listed snapshot rules out are skipped without taking their lock, so
+// the sync does not queue behind pod workers of unrelated pods.
+func TestSyncDistributedSubnetPortGroupMembersSkipsUnrelatedPodsWithoutLock(t *testing.T) {
+	const subnet = "test-subnet"
+	pods := []*corev1.Pod{
+		{Name: "other-subnet", Annotations: map[string]string{util.LogicalSwitchAnnotation: "other"}, Spec: corev1.PodSpec{NodeName: "node-a"}},
+		{Name: "host-network", Spec: corev1.PodSpec{NodeName: "node-a", HostNetwork: true}},
+		{Name: "unscheduled", Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet}},
+		{
+			Name: "finished", Annotations: map[string]string{util.LogicalSwitchAnnotation: subnet},
+			Spec:   corev1.PodSpec{NodeName: "node-a", RestartPolicy: corev1.RestartPolicyNever},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+	}
+	for _, pod := range pods {
+		pod.Namespace = "default"
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*kubeovnv1.Subnet{{Name: subnet, Spec: kubeovnv1.SubnetSpec{Vpc: util.DefaultVpc}}},
+		Pods:    pods,
+	})
+	require.NoError(t, err)
+	fc.mockOvnClient.EXPECT().ListPortGroups(gomock.Any()).Return(nil, nil)
+
+	// one bucket: every pod key shares the lock held here
+	fc.fakeController.podKeyMutex = keymutex.NewHashed(1)
+	fc.fakeController.podKeyMutex.LockKey("held")
+	defer func() { _ = fc.fakeController.podKeyMutex.UnlockKey("held") }()
+	done := make(chan error, 1)
+	go func() { done <- fc.fakeController.syncDistributedSubnetPortGroupMembers(subnet) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync took the pod lock of a pod it should skip")
+	}
 }
 
 func Test_isOvnSubnet(t *testing.T) {

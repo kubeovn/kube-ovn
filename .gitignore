@@ -60,6 +60,7 @@ kube-ovn-cni-sa.yaml
 kube-ovn-sa.yaml
 kube-ovn-pinger.yaml
 ovn-ovs-sa.yaml
+vpc-dns-sa.yaml
 ovs-ovn-ds.yaml
 cakey.pem
 cacert.pem

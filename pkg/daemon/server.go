@@ -66,6 +66,25 @@ func createHandler(csh *cniServerHandler) http.Handler {
 			To(csh.handleCommit).
 			Reads(request.CniRequest{}),
 	)
+	ws.Route(
+		ws.POST("/watch").
+			To(csh.handleWatch).
+			Reads(request.PodWatchRequest{}),
+	)
+	ws.Route(
+		ws.POST("/wait-interface-installed").
+			To(csh.handleWaitInterfaceInstalled).
+			Reads(request.InterfaceWatchRequest{}),
+	)
+	ws.Route(
+		ws.POST("/watch-interface").
+			To(csh.handleWatchInterface).
+			Reads(request.InterfaceWatchRequest{}),
+	)
+	ws.Route(
+		ws.GET("/health").
+			To(csh.handleHealth),
+	)
 
 	ws.Filter(requestAndResponseLogger)
 

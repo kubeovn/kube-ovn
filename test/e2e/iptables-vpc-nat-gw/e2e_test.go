@@ -4332,22 +4332,36 @@ var _ = framework.OrderedDescribe("[group:iptables-vpc-nat-gw]", func() {
 		}
 
 		ginkgo.By("3. Verifying the active replica holds the EIP and the standby BFD session is up")
-		var firstActive, standby string
+		var firstActive string
 		gomega.Eventually(func() error {
 			var err error
-			firstActive, standby, err = checkReplicas("")
+			firstActive, _, err = checkReplicas("")
 			return err
 		}, 4*time.Minute, 5*time.Second).Should(gomega.Succeed(), "The gateway should be ready for failover")
 
 		ginkgo.By("4. Deleting the active replica " + firstActive)
 		natGwPodClient.DeleteSync(firstActive)
 
-		ginkgo.By("5. Verifying the standby replica " + standby + " takes over and keeps the role")
+		ginkgo.By("5. Verifying a healthy replica takes over and keeps the role")
+		// A transient BFD failure can let the replacement win after the original standby was
+		// elected. Pin whichever replica wins once the full state converges, then require
+		// consecutive checks to keep observing the same active replica.
+		var failoverActive string
 		gomega.Eventually(func() error {
-			_, _, err := checkReplicas(standby)
-			return err
+			active, _, err := checkReplicas("")
+			if err != nil {
+				failoverActive = ""
+				return err
+			}
+			if failoverActive != "" && active != failoverActive {
+				err := fmt.Errorf("active replica changed from %s to %s during failover", failoverActive, active)
+				failoverActive = active
+				return err
+			}
+			failoverActive = active
+			return nil
 		}, 4*time.Minute, 5*time.Second).MustPassRepeatedly(2).Should(gomega.Succeed(),
-			"The original standby should keep the EIP and the active route once the replacement's BFD session is up")
+			"the active replica should keep the EIP and active route, with the standby BFD session up, across consecutive checks")
 	})
 
 	framework.ConformanceIt("[7] FIP/DNAT/SNAT spec update with iptables rule verification", func() {
