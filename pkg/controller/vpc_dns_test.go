@@ -312,6 +312,7 @@ func newVpcDNSHandlerTestController(t *testing.T) (*Controller, *kubeovnv1.VpcDn
 
 	vpcDNS := &kubeovnv1.VpcDns{
 		Name: "dns-a",
+		UID:  "original",
 		Spec: kubeovnv1.VpcDNSSpec{Vpc: "vpc-a", Subnet: "vpc-a1"},
 	}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
@@ -382,9 +383,31 @@ func TestVpcDNSDeleteHandledAfterRecreation(t *testing.T) {
 	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
 	requireVpcDNSResources(t, c, vpcDNS.Name, true)
 
-	// the lister still has a VpcDns of this name: the one that replaced the deleted one
+	// delete the VpcDns, and create another one with the same name before the delete is handled
+	vpcDNSes := c.config.KubeOvnClient.KubeovnV1().VpcDnses()
+	require.NoError(t, vpcDNSes.Delete(context.Background(), vpcDNS.Name, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := c.vpcDNSLister.Get(vpcDNS.Name)
+		return k8serrors.IsNotFound(err)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	replacement := &kubeovnv1.VpcDns{Name: vpcDNS.Name, UID: "replacement", Spec: vpcDNS.Spec}
+	replacement.Spec.Replicas = 3
+	_, err := vpcDNSes.Create(context.Background(), replacement, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		cached, err := c.vpcDNSLister.Get(vpcDNS.Name)
+		return err == nil && cached.UID == replacement.UID
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// the add of the replacement takes over the resources, then the old delete is handled
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
 	require.NoError(t, c.handleDelVpcDNS(vpcDNS.Name))
+
 	requireVpcDNSResources(t, c, vpcDNS.Name, true)
+	dep, err := c.config.KubeClient.AppsV1().Deployments(c.config.PodNamespace).Get(context.Background(), genVpcDNSDpName(vpcDNS.Name), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, replacement.Spec.Replicas, *dep.Spec.Replicas, "the deployment must be the one of the replacement")
 }
 
 // The add that follows a delete must create the SwitchLBRule, even when the informer still has the old one.
