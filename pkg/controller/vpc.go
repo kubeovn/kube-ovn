@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"reflect"
@@ -24,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
+	ovsclient "github.com/kubeovn/kube-ovn/pkg/ovsdb/client"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
@@ -346,11 +348,19 @@ func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
 		staticExistedRoutes []*ovnnb.LogicalRouterStaticRoute
 		staticTargetRoutes  []*kubeovnv1.StaticRoute
 		staticRouteMapping  map[string][]*kubeovnv1.StaticRoute
+		sourceFallbacks     []*kubeovnv1.StaticRoute
 		externalIDs         = map[string]string{"vendor": util.CniTypeName}
 	)
 
-	// only manage static routes which are kube-ovn managed, by filtering for vendor util.CniTypeName
-	staticExistedRoutes, err = c.OVNNbClient.ListLogicalRouterStaticRoutes(vpc.Name, nil, nil, "", externalIDs)
+	// An independent NB row can already satisfy a source route. Include
+	// those rows for matching, but only manage routes with our vendor label.
+	filter := externalIDs
+	if vpc.Name != c.config.ClusterRouter && slices.ContainsFunc(vpc.Spec.StaticRoutes, func(route *kubeovnv1.StaticRoute) bool {
+		return route.Policy == kubeovnv1.PolicySrc
+	}) {
+		filter = nil
+	}
+	staticExistedRoutes, err = c.OVNNbClient.ListLogicalRouterStaticRoutes(vpc.Name, nil, nil, "", filter)
 	if err != nil {
 		klog.Errorf("failed to get vpc %s static route list, %v", vpc.Name, err)
 		return err
@@ -483,29 +493,39 @@ func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
 			klog.Error(err)
 			return err
 		}
-		// Add static routes created by addCustomVPCStaticRouteForSubnet
+		configuredPrefixes := configuredSourceRoutePrefixes(vpc.Spec.StaticRoutes)
+		// A subnet prefix may be using an explicit route or an inactive VLAN
+		// table. Neither needs a fallback, but both can have independent rows.
+		keepFallback := make(sourceRouteFallbacks)
 		for _, subnet := range subnets {
-			if subnet.Spec.Vpc == key {
-				v4Gw, v6Gw := util.SplitStringIP(subnet.Spec.Gateway)
-				v4Cidr, v6Cidr := util.SplitStringIP(subnet.Spec.CIDRBlock)
-				if v4Gw != "" && v4Cidr != "" {
-					staticTargetRoutes = append(staticTargetRoutes, &kubeovnv1.StaticRoute{
-						Policy:     kubeovnv1.PolicySrc,
-						CIDR:       v4Cidr,
-						NextHopIP:  v4Gw,
-						RouteTable: subnet.Spec.RouteTable,
-					})
+			if subnet.Spec.Vpc != key {
+				continue
+			}
+			table, err := c.subnetFallbackRouteTable(subnet)
+			if err != nil {
+				return err
+			}
+			for _, route := range subnetSourceFallbackRoutes(subnet, table, nil) {
+				prefix := newSourceRoutePrefix(table, route.CIDR)
+				_, configured := configuredPrefixes[prefix]
+				keepFallback[prefix] = !configured
+				if !configured {
+					sourceFallbacks = append(sourceFallbacks, route)
 				}
-				if v6Gw != "" && v6Cidr != "" {
-					staticTargetRoutes = append(staticTargetRoutes, &kubeovnv1.StaticRoute{
-						Policy:     kubeovnv1.PolicySrc,
-						CIDR:       v6Cidr,
-						NextHopIP:  v6Gw,
-						RouteTable: subnet.Spec.RouteTable,
-					})
+			}
+			if table != subnet.Spec.RouteTable && subnet.Spec.RouteTable != util.MainRouteTable {
+				for _, route := range subnetSourceFallbackRoutes(subnet, subnet.Spec.RouteTable, nil) {
+					keepFallback[newSourceRoutePrefix(route.RouteTable, route.CIDR)] = false
 				}
 			}
 		}
+		if err := c.reconcileVpcSourceRoutes(vpc.Name, staticExistedRoutes, vpc.Spec.StaticRoutes, keepFallback); err != nil {
+			return err
+		}
+		staticExistedRoutes = slices.DeleteFunc(staticExistedRoutes, func(route *ovnnb.LogicalRouterStaticRoute) bool {
+			return route.ExternalIDs["vendor"] != util.CniTypeName || keepFallback.matchesRow(route)
+		})
+		staticTargetRoutes = slices.DeleteFunc(slices.Clone(staticTargetRoutes), keepFallback.matchesSpec)
 	}
 
 	routeNeedDel, routeNeedAdd := diffStaticRoute(staticExistedRoutes, staticTargetRoutes)
@@ -536,6 +556,12 @@ func (c *Controller) handleAddOrUpdateVpc(key string) (retErr error) {
 				klog.Errorf("failed to add normal static route to vpc %s , %v", vpc.Name, err)
 				return err
 			}
+		}
+	}
+
+	if len(sourceFallbacks) != 0 {
+		if err := c.reconcileSourceFallbacks(vpc.Name, nil, sourceFallbacks, nil); err != nil {
+			return err
 		}
 	}
 
@@ -955,28 +981,6 @@ func (c *Controller) batchDeletePolicyRouteFromVpc(name string, policies []*kube
 	return nil
 }
 
-func (c *Controller) addStaticRouteToVpc(name string, route *kubeovnv1.StaticRoute) error {
-	externalIDs := map[string]string{"vendor": util.CniTypeName}
-	if route.BfdID != "" {
-		klog.Infof("vpc %s add static ecmp route: %+v", name, route)
-		if err := c.OVNNbClient.AddLogicalRouterStaticRoute(
-			name, route.RouteTable, convertPolicy(route.Policy), route.CIDR, &route.BfdID, externalIDs, route.NextHopIP,
-		); err != nil {
-			klog.Errorf("failed to add bfd static route to vpc %s , %v", name, err)
-			return err
-		}
-	} else {
-		klog.Infof("vpc %s add static route: %+v", name, route)
-		if err := c.OVNNbClient.AddLogicalRouterStaticRoute(
-			name, route.RouteTable, convertPolicy(route.Policy), route.CIDR, nil, externalIDs, route.NextHopIP,
-		); err != nil {
-			klog.Errorf("failed to add normal static route to vpc %s , %v", name, err)
-			return err
-		}
-	}
-	return nil
-}
-
 func (c *Controller) deleteStaticRouteFromVpc(name, table, cidr, nextHop string, policy kubeovnv1.RoutePolicy) error {
 	var (
 		policyStr string
@@ -1114,6 +1118,130 @@ func normalizePolicyRouteNextHops(nextHopIP string) string {
 
 	slices.Sort(nextHops)
 	return strings.Join(nextHops, ",")
+}
+
+// The keys identify subnet source prefixes. Only prefixes without an
+// explicit route need a fallback.
+type sourceRouteFallbacks map[sourceRoutePrefix]bool
+
+func (prefixes sourceRouteFallbacks) manages(table, cidr string) bool {
+	if table != util.MainRouteTable {
+		return true
+	}
+	// Leave main-table routes outside subnet prefixes to the regular diff.
+	_, subnet := prefixes[newSourceRoutePrefix(table, cidr)]
+	return subnet
+}
+
+func (prefixes sourceRouteFallbacks) matchesRow(route *ovnnb.LogicalRouterStaticRoute) bool {
+	return route.Policy != nil && *route.Policy == ovnnb.LogicalRouterStaticRoutePolicySrcIP && prefixes.manages(route.RouteTable, route.IPPrefix)
+}
+
+func (prefixes sourceRouteFallbacks) matchesSpec(route *kubeovnv1.StaticRoute) bool {
+	return route.Policy == kubeovnv1.PolicySrc && prefixes.manages(route.RouteTable, route.CIDR)
+}
+
+// A vendor label alone doesn't establish ownership. Older controller-created
+// BFD rows also have the symmetric reply option.
+func isLegacyVpcSourceRoute(route *ovnnb.LogicalRouterStaticRoute) bool {
+	if len(route.ExternalIDs) != 1 || route.ExternalIDs["vendor"] != util.CniTypeName || route.OutputPort != nil || len(route.SelectionFields) != 0 {
+		return false
+	}
+	if route.BFD != nil {
+		return len(route.Options) == 1 && route.Options[util.StaticRouteBfdEcmp] == "true"
+	}
+	return len(route.Options) == 0
+}
+
+// Reconcile source routes by row. The generic route diff and the
+// replace-by-prefix writer cannot distinguish independent ECMP next hops.
+func (c *Controller) reconcileVpcSourceRoutes(name string, existing []*ovnnb.LogicalRouterStaticRoute, configured []*kubeovnv1.StaticRoute, keepFallback sourceRouteFallbacks) error {
+	type routeKey struct {
+		sourceRoutePrefix
+		nextHop string
+		bfd     string
+	}
+	desired := make(map[routeKey]*kubeovnv1.StaticRoute)
+	for _, route := range configured {
+		if keepFallback.matchesSpec(route) {
+			key := routeKey{newSourceRoutePrefix(route.RouteTable, route.CIDR), route.NextHopIP, route.BfdID}
+			desired[key] = route
+		}
+	}
+	byKey := make(map[routeKey][]*ovnnb.LogicalRouterStaticRoute)
+	for _, route := range existing {
+		if !keepFallback.matchesRow(route) {
+			continue
+		}
+		key := routeKey{sourceRoutePrefix: newSourceRoutePrefix(route.RouteTable, route.IPPrefix), nextHop: route.Nexthop}
+		if route.BFD != nil {
+			key.bfd = *route.BFD
+		}
+		byKey[key] = append(byKey[key], route)
+	}
+
+	for key, rows := range byKey {
+		if _, declared := desired[key]; declared {
+			delete(desired, key)
+			// Do not claim one of several indistinguishable matches.
+			if len(rows) == 1 {
+				if err := c.adoptVpcSourceRoute(rows[0]); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		fallback, subnet := keepFallback[key.sourceRoutePrefix]
+		for _, row := range rows {
+			if row.ExternalIDs["vendor"] != util.CniTypeName {
+				continue
+			}
+			if row.ExternalIDs[sourceRouteOwner] != sourceRouteVpc {
+				// A subnet may still have other declared next hops. Only
+				// retire its own fallback when the prefix no longer needs it.
+				if subnet && (fallback || !isSubnetSourceFallback(row)) {
+					continue
+				}
+				// Keep cleaning up old client routes outside subnet prefixes.
+				if !subnet && row.ExternalIDs[sourceRouteOwner] != sourceRouteSubnet && !isLegacyVpcSourceRoute(row) {
+					continue
+				}
+			}
+			if err := c.OVNNbClient.DeleteLogicalRouterStaticRouteByUUID(name, row.UUID); err != nil {
+				return err
+			}
+		}
+	}
+	if len(desired) == 0 {
+		return nil
+	}
+	missing := make([]*ovnnb.LogicalRouterStaticRoute, 0, len(desired))
+	for _, route := range desired {
+		row := &ovnnb.LogicalRouterStaticRoute{
+			UUID:        ovsclient.NamedUUID(),
+			Policy:      new(ovnnb.LogicalRouterStaticRoutePolicySrcIP),
+			IPPrefix:    route.CIDR,
+			Nexthop:     route.NextHopIP,
+			RouteTable:  route.RouteTable,
+			ExternalIDs: map[string]string{"vendor": util.CniTypeName, sourceRouteOwner: sourceRouteVpc},
+		}
+		if route.BfdID != "" {
+			row.BFD = &route.BfdID
+			row.Options = map[string]string{util.StaticRouteBfdEcmp: "true"}
+		}
+		missing = append(missing, row)
+	}
+	return c.OVNNbClient.CreateLogicalRouterStaticRoutes(name, missing...)
+}
+
+func (c *Controller) adoptVpcSourceRoute(row *ovnnb.LogicalRouterStaticRoute) error {
+	if row.ExternalIDs["vendor"] != util.CniTypeName || (row.ExternalIDs[sourceRouteOwner] != sourceRouteSubnet && !isLegacyVpcSourceRoute(row)) {
+		return nil
+	}
+	updated := *row
+	updated.ExternalIDs = maps.Clone(row.ExternalIDs)
+	updated.ExternalIDs[sourceRouteOwner] = sourceRouteVpc
+	return c.OVNNbClient.UpdateLogicalRouterStaticRoute(&updated, &updated.ExternalIDs)
 }
 
 func diffStaticRoute(exist []*ovnnb.LogicalRouterStaticRoute, target []*kubeovnv1.StaticRoute) (routeNeedDel, routeNeedAdd []*kubeovnv1.StaticRoute) {
