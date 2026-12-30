@@ -51,12 +51,24 @@ func (v *ValidatingHook) VipUpdateHook(ctx context.Context, req admission.Reques
 		case v.isLegacySwitchLBVipMacRepair(ctx, req, &vipOld, &vipNew):
 			// allow: the controller is renewing the mac of a switch_lb_rule vip created
 			// before the own-mac fix, whose mac was forced to the subnet gateway mac
+		case isSwitchLBVipAttachSubnetsUpdate(&vipOld, &vipNew):
+			// allow: attachSubnets is not part of IPAM allocation and can be updated after assignment
 		default:
 			err := errors.New("vip has been assigned, does not support change")
 			return ctrlwebhook.Errored(http.StatusBadRequest, err)
 		}
 	}
 	return ctrlwebhook.Allowed("bypass")
+}
+
+// isSwitchLBVipAttachSubnetsUpdate reports whether both Vips are switch_lb_vip and only attachSubnets changed.
+func isSwitchLBVipAttachSubnetsUpdate(vipOld, vipNew *ovnv1.Vip) bool {
+	if vipOld.Spec.Type != util.SwitchLBRuleVip || vipNew.Spec.Type != util.SwitchLBRuleVip {
+		return false
+	}
+	spec := vipOld.Spec.DeepCopy()
+	spec.AttachSubnets = vipNew.Spec.AttachSubnets
+	return reflect.DeepEqual(*spec, vipNew.Spec)
 }
 
 // isLegacySwitchLBVipMacRepair reports whether req is the kube-ovn controller performing

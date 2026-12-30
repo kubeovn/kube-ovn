@@ -154,3 +154,110 @@ func TestVipUpdateHookLegacyMacRepairRejectsWithoutGenuineCollision(t *testing.T
 		require.False(t, resp.Allowed)
 	})
 }
+
+func TestVipUpdateHookSwitchLBAttachSubnetsUpdateAllowed(t *testing.T) {
+	decoder := newRepairDecoder(t)
+	tests := []struct {
+		name      string
+		oldAttach []string
+		newAttach []string
+		user      string
+	}{
+		{
+			name:      "add subnets",
+			newAttach: []string{"attach-subnet"},
+			user:      "system:serviceaccount:default:tenant",
+		},
+		{
+			name:      "replace subnets",
+			oldAttach: []string{"old-subnet"},
+			newAttach: []string{"new-subnet"},
+			user:      testControllerUserName,
+		},
+		{
+			name:      "clear subnets",
+			oldAttach: []string{"old-subnet"},
+			user:      "system:serviceaccount:default:tenant",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vipOld := newRepairTestVip(func(spec *ovnv1.VipSpec) { spec.AttachSubnets = tt.oldAttach })
+			vipNew := newRepairTestVip(func(spec *ovnv1.VipSpec) { spec.AttachSubnets = tt.newAttach })
+
+			v := &ValidatingHook{decoder: decoder, cache: cacheWithGatewayMAC(testGatewayMAC), controllerUserName: testControllerUserName}
+			resp := v.VipUpdateHook(context.Background(), newVipUpdateRequest(t, tt.user, vipOld, vipNew))
+			require.True(t, resp.Allowed, "expected allowed, got: %+v", resp.Result)
+		})
+	}
+}
+
+func TestVipUpdateHookSwitchLBAttachSubnetsUpdateRejectsOtherSpecChanges(t *testing.T) {
+	decoder := newRepairDecoder(t)
+	tests := []struct {
+		name   string
+		mutate func(spec *ovnv1.VipSpec)
+	}{
+		{
+			name:   "namespace changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.Namespace = "other-ns" },
+		},
+		{
+			name:   "subnet changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.Subnet = "other-subnet" },
+		},
+		{
+			name:   "type changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.Type = "" },
+		},
+		{
+			name:   "v4ip changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.V4ip = "10.0.0.20" },
+		},
+		{
+			name:   "v6ip changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.V6ip = "fd00::20" },
+		},
+		{
+			name:   "macAddress changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.MacAddress = "00:00:00:aa:bb:cc" },
+		},
+		{
+			name:   "selector changed",
+			mutate: func(spec *ovnv1.VipSpec) { spec.Selector = []string{"app:nginx"} },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vipOld := newRepairTestVip(func(spec *ovnv1.VipSpec) { spec.AttachSubnets = []string{"old-subnet"} })
+			vipNew := newRepairTestVip(func(spec *ovnv1.VipSpec) {
+				spec.AttachSubnets = []string{"new-subnet"}
+				tt.mutate(spec)
+			})
+
+			v := &ValidatingHook{decoder: decoder, cache: cacheWithGatewayMAC(testGatewayMAC), controllerUserName: testControllerUserName}
+			resp := v.VipUpdateHook(context.Background(), newVipUpdateRequest(t, "system:serviceaccount:default:tenant", vipOld, vipNew))
+			require.False(t, resp.Allowed)
+			require.Contains(t, resp.Result.Message, "vip has been assigned, does not support change")
+		})
+	}
+}
+
+func TestVipUpdateHookRejectsAttachSubnetsUpdateForNonSwitchLBVip(t *testing.T) {
+	decoder := newRepairDecoder(t)
+	vipOld := newRepairTestVip(func(spec *ovnv1.VipSpec) {
+		spec.Type = ""
+		spec.AttachSubnets = []string{"old-subnet"}
+	})
+	vipNew := newRepairTestVip(func(spec *ovnv1.VipSpec) {
+		spec.Type = ""
+		spec.AttachSubnets = []string{"new-subnet"}
+	})
+
+	v := &ValidatingHook{decoder: decoder, cache: cacheWithGatewayMAC(testGatewayMAC), controllerUserName: testControllerUserName}
+	resp := v.VipUpdateHook(context.Background(), newVipUpdateRequest(t, "system:serviceaccount:default:tenant", vipOld, vipNew))
+	require.False(t, resp.Allowed)
+	require.Contains(t, resp.Result.Message, "vip has been assigned, does not support change")
+}
