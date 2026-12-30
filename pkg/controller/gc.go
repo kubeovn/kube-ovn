@@ -145,7 +145,11 @@ func (c *Controller) gcVpcNatGateway() error {
 				klog.Errorf("failed to get vpc, %v", err)
 				return err
 			}
-			if err = c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Delete(context.Background(), gw.Name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+			if err = c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Delete(context.Background(), gw.Name, metav1.DeleteOptions{}); err != nil {
+				if k8serrors.IsNotFound(err) {
+					// the gateway is already gone: do not keep its statefulset
+					continue
+				}
 				klog.Errorf("failed to delete vpc nat gateway, %v", err)
 				return err
 			}

@@ -206,6 +206,32 @@ func TestGcToleratesObjectsDeletedMeanwhile(t *testing.T) {
 	}
 }
 
+// A gateway whose delete returns NotFound no longer exists: its leftover StatefulSet must not be kept.
+func TestGcVpcNatGatewayDeletesStatefulSetOfGoneGateway(t *testing.T) {
+	const name = "gone"
+	stsName := util.GenNatGwName(name)
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		VpcNatGateways: []*kubeovnv1.VpcNatGateway{{Name: name, Spec: kubeovnv1.VpcNatGatewaySpec{Vpc: "deleted"}}},
+		StatefulSets: []*appsv1.StatefulSet{{
+			Name: stsName, Namespace: metav1.NamespaceSystem, Labels: map[string]string{util.VpcNatGatewayLabel: "true"},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.PodNamespace = metav1.NamespaceSystem
+
+	// delete the gateway from the API server only: the lister still has it
+	c.config.KubeOvnClient.(interface {
+		PrependReactor(verb, resource string, reaction k8stesting.ReactionFunc)
+	}).PrependReactor("delete", "vpc-nat-gateways", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewNotFound(action.GetResource().GroupResource(), name)
+	})
+
+	require.NoError(t, c.gcVpcNatGateway())
+	_, err = c.config.KubeClient.AppsV1().StatefulSets(metav1.NamespaceSystem).Get(context.Background(), stsName, metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err), "the StatefulSet of a gone gateway must be deleted, got: %v", err)
+}
+
 func TestGcRouterLBRulesWhenOvnLBDisabledDeletesGeneratedServices(t *testing.T) {
 	const name = "rlr1"
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
