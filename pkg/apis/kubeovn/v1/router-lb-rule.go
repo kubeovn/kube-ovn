@@ -45,6 +45,10 @@ type RouterLBRuleSpec struct {
 	// Health check options of the OVN load balancer health check created for the rule VIPs
 	// +optional
 	HealthCheck *LBRuleHealthCheck `json:"healthCheck,omitempty"`
+	// CIDRs allowed to reach the VIP through the external subnet. Empty allows every source.
+	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	SourceRanges []string `json:"sourceRanges,omitempty"`
 }
 
 type RouterLBRulePort struct {

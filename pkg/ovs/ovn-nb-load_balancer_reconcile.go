@@ -46,11 +46,15 @@ type LoadBalancerReconciliation struct {
 	IngressGuards            []LoadBalancerIngressGuard
 }
 
-// LoadBalancerIngressGuard rejects an unsupported ingress path before LB.
+// LoadBalancerIngressGuard filters an ingress path before LB.
 // Guards share the LB owner's lifecycle and are reconciled in its transaction.
 type LoadBalancerIngressGuard struct {
 	LogicalSwitch string
 	Match         string
+	// Action defaults to drop.
+	Action ovnnb.ACLAction
+	// Priority defaults to LoadBalancerIngressGuardDropPriority.
+	Priority int
 }
 
 type loadBalancerReconcileRow struct {

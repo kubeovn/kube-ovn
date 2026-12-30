@@ -73,6 +73,10 @@ const (
 
 	RouterLBRuleVipsAnnotation = "ovn.kubernetes.io/router_lb_vip"
 	SwitchLBRuleVipsAnnotation = "ovn.kubernetes.io/switch_lb_vip"
+
+	RouterLBRuleSourceRangesAnnotation   = "ovn.kubernetes.io/router_lb_source_ranges"
+	RouterLBRuleExternalSubnetAnnotation = "ovn.kubernetes.io/router_lb_external_subnet"
+
 	SwitchLBRuleVip            = "switch_lb_vip"
 	SwitchLBRuleSubnet         = "switch_lb_subnet"
 	VipAttachSubnetsAnnotation = "ovn.kubernetes.io/vip-last-attach-subnets"

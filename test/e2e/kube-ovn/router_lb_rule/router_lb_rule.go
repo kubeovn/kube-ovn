@@ -3,6 +3,7 @@ package router_lb_rule
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ const (
 	backendLabel      = "rlr-backend"
 	backendPort       = int32(80)
 	rlrFrontPort      = int32(8090)
+	rlrOpenPort       = int32(8091)
 )
 
 func makeProviderNetwork(providerNetworkName string, exchangeLinkName bool, linkMap map[string]*iproute.Link) *kubeovnv1.ProviderNetwork {
@@ -87,6 +89,7 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 	var serviceClient *framework.ServiceClient
 	var endpointsClient *framework.EndpointsClient
 	var rlrClient *framework.RouterLBRuleClient
+	var ovnSnatRuleClient *framework.OvnSnatRuleClient
 	var externalGatewayConfigCreated bool
 
 	var (
@@ -97,6 +100,8 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		eipName, lrpEipName, newEipName                string
 		stsName, stsSvcName, clientPodName             string
 		selRlrName                                     string
+		otherVpcName, otherSubnetName, otherEipName    string
+		otherSnatName, otherClientPodName, openRlrName string
 	)
 
 	ginkgo.BeforeEach(func() {
@@ -112,6 +117,7 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		serviceClient = f.ServiceClient()
 		endpointsClient = f.EndpointClient()
 		rlrClient = f.RouterLBRuleClient()
+		ovnSnatRuleClient = f.OvnSnatRuleClient()
 
 		namespaceName = f.Namespace.Name
 		suffix = framework.RandomSuffix()
@@ -128,6 +134,12 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		stsSvcName = stsName
 		clientPodName = "rlr-client-" + suffix
 		selRlrName = "sel-rlr-" + suffix
+		openRlrName = "open-rlr-" + suffix
+		otherVpcName = "vpc-other-" + suffix
+		otherSubnetName = "overlay-other-" + suffix
+		otherEipName = "rlr-eip-other-" + suffix
+		otherSnatName = "rlr-snat-other-" + suffix
+		otherClientPodName = "rlr-client-other-" + suffix
 
 		if skip {
 			ginkgo.Skip("RouterLBRule e2e only runs on Kind clusters")
@@ -217,21 +229,28 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 
 		ginkgo.By("Cleaning up RouterLBRule resources")
 		rlrClient.Delete(selRlrName)
+		rlrClient.Delete(openRlrName)
 		podClient.DeleteGracefully(clientPodName)
+		podClient.DeleteGracefully(otherClientPodName)
 		stsClient.Delete(stsName)
 		serviceClient.Delete(stsSvcName)
 
 		framework.ExpectNoError(rlrClient.WaitToDisappear(selRlrName, 0, 2*time.Minute))
+		framework.ExpectNoError(rlrClient.WaitToDisappear(openRlrName, 0, 2*time.Minute))
 		podClient.WaitForNotFound(clientPodName)
+		podClient.WaitForNotFound(otherClientPodName)
 		framework.ExpectNoError(stsClient.WaitToDisappear(stsName, 0, 2*time.Minute))
 
+		ovnSnatRuleClient.DeleteSync(otherSnatName)
 		ovnEipClient.DeleteSync(eipName)
 		ovnEipClient.DeleteSync(newEipName)
+		ovnEipClient.DeleteSync(otherEipName)
 
 		// Health-check VIP (named after the subnet) is created by the endpoint-slice
 		// controller for OVN LB health checks but not deleted by handleDelRouterLBRule.
 		vipClient.DeleteSync(overlaySubnetName)
 		subnetClient.DeleteSync(overlaySubnetName)
+		subnetClient.DeleteSync(otherSubnetName)
 
 		// Disable the external gateway before deleting its provider subnet. The
 		// default VPC's external EIP otherwise keeps the subnet finalizer alive.
@@ -256,6 +275,8 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		// after which the LRP EIP can be removed for good.
 		vpcClient.DeleteSync(vpcName)
 		ovnEipClient.DeleteSync(lrpEipName)
+		vpcClient.DeleteSync(otherVpcName)
+		ovnEipClient.DeleteSync(otherVpcName + "-" + externalSubnetName)
 
 		subnetClient.DeleteSync(externalSubnetName)
 	})
@@ -675,5 +696,92 @@ var _ = framework.SerialDescribe("[group:rlr]", func() {
 		for _, key := range util.ServiceHealthCheckOptionAnnotations {
 			framework.ExpectNotHaveKey(svc.Annotations, key)
 		}
+	})
+
+	framework.ConformanceIt("should filter external traffic by source ranges", func() {
+		f.SkipVersionPriorTo(1, 18, "RouterLBRule source ranges were introduced in v1.18")
+
+		// Created before the external subnet so that it excludes their addresses.
+		ginkgo.By("Creating external clients on docker network " + dockerNetworkName)
+		allowed := newExternalClient(f, "rlr-allowed-"+suffix)
+		denied := newExternalClient(f, "rlr-denied-"+suffix)
+
+		_, eipIPs, _ := setupRouterLBRuleBackends()
+
+		ginkgo.By("Creating VPC " + otherVpcName + " attached to the same external subnet")
+		_ = vpcClient.CreateSync(framework.MakeVpc(otherVpcName, "", true, false, nil))
+		otherCIDR := framework.RandomCIDR(f.ClusterIPFamily)
+		_ = subnetClient.CreateSync(framework.MakeSubnet(otherSubnetName, "", otherCIDR, "", otherVpcName, util.OvnProvider, nil, nil, nil))
+		otherEip := ovnEipClient.CreateSync(framework.MakeOvnEip(otherEipName, externalSubnetName, "", "", "", util.OvnEipTypeNAT))
+		_ = ovnSnatRuleClient.CreateSync(framework.MakeOvnSnatRule(otherSnatName, otherEipName, otherSubnetName, "", "", ""))
+		_ = podClient.CreateSync(framework.MakePod(namespaceName, otherClientPodName, nil,
+			map[string]string{util.LogicalSwitchAnnotation: otherSubnetName}, framework.AgnhostImage, nil, nil))
+
+		sameVpc := newPodClient(namespaceName, clientPodName)
+		otherVpc := newPodClient(namespaceName, otherClientPodName)
+		otherVpc.addresses = nonEmpty(otherEip.Status.V4Ip, otherEip.Status.V6Ip)
+
+		ginkgo.By("Creating a rule without source ranges for port " + strconv.Itoa(int(rlrFrontPort)))
+		makeRule := func(name string, port int32) *kubeovnv1.RouterLBRule {
+			return framework.MakeRouterLBRule(name, vpcName, eipName, namespaceName, "", []string{"app:" + backendLabel}, nil,
+				[]kubeovnv1.RouterLBRulePort{{Name: "http", Port: port, TargetPort: backendPort, Protocol: "TCP"}})
+		}
+		_ = rlrClient.CreateSync(makeRule(selRlrName, rlrFrontPort), framework.RouterLBRuleIsReady, "Status.Service is set")
+		_ = rlrClient.CreateSync(makeRule(openRlrName, rlrOpenPort), framework.RouterLBRuleIsReady, "Status.Service is set")
+		expectAccess(eipIPs, rlrFrontPort, []sourceClient{allowed, denied, otherVpc, sameVpc}, nil)
+		framework.ExpectEmpty(listSourceGuards(eipIPs, rlrFrontPort))
+
+		setRanges := func(ranges []string, status corev1.ConditionStatus) {
+			ginkgo.GinkgoHelper()
+			rule := rlrClient.Get(selRlrName)
+			modified := rule.DeepCopy()
+			modified.Spec.SourceRanges = ranges
+			generation := rlrClient.Patch(rule, modified).Generation
+			_ = rlrClient.WaitUntil(selRlrName, func(r *kubeovnv1.RouterLBRule) (bool, error) {
+				conditions := kubeovnv1.Conditions(r.Status.Conditions)
+				condition := conditions.GetCondition(kubeovnv1.Validated)
+				return condition != nil && condition.Status == status && condition.ObservedGeneration >= generation, nil
+			}, fmt.Sprintf("source ranges validated as %s", status), time.Second, time.Minute)
+		}
+
+		ginkgo.By("Allowing one external client only")
+		setRanges(allowed.hostCIDRs(), corev1.ConditionTrue)
+		expectAccess(eipIPs, rlrFrontPort, []sourceClient{allowed, sameVpc}, []sourceClient{denied, otherVpc})
+
+		ginkgo.By("Checking that another rule on the same EIP is not affected")
+		expectAccess(eipIPs, rlrOpenPort, []sourceClient{allowed, denied, otherVpc, sameVpc}, nil)
+
+		ginkgo.By("Allowing the other VPC without breaking the established connection of the allowed client")
+		connection := allowed.startLongConnection(eipIPs[0], rlrFrontPort)
+		setRanges(append(allowed.hostCIDRs(), otherVpc.hostCIDRs()...), corev1.ConditionTrue)
+		expectAccess(eipIPs, rlrFrontPort, []sourceClient{allowed, otherVpc, sameVpc}, []sourceClient{denied})
+		connection.expectUninterrupted()
+
+		if f.IsDual() {
+			ginkgo.By("Checking that a family without ranges is closed")
+			setRanges(allowed.hostCIDRs()[:1], corev1.ConditionTrue)
+			expectAccess(eipIPs[:1], rlrFrontPort, []sourceClient{allowed, sameVpc}, []sourceClient{denied, otherVpc})
+			expectAccess(eipIPs[1:], rlrFrontPort, []sourceClient{sameVpc}, []sourceClient{allowed, denied, otherVpc})
+		}
+
+		ginkgo.By("Checking that an invalid range keeps the last good state")
+		setRanges(allowed.hostCIDRs(), corev1.ConditionTrue)
+		expectAccess(eipIPs, rlrFrontPort, []sourceClient{allowed}, []sourceClient{denied, otherVpc})
+		guards := listSourceGuards(eipIPs, rlrFrontPort)
+		framework.ExpectHaveLen(guards, 2*len(eipIPs))
+		setRanges([]string{"0.0.0.0/0", "::/0", "not-a-cidr"}, corev1.ConditionFalse)
+		expectAccess(eipIPs, rlrFrontPort, []sourceClient{allowed}, []sourceClient{denied, otherVpc})
+		framework.ExpectConsistOf(listSourceGuards(eipIPs, rlrFrontPort), guards)
+
+		ginkgo.By("Clearing the source ranges")
+		setRanges(nil, corev1.ConditionTrue)
+		expectAccess(eipIPs, rlrFrontPort, []sourceClient{allowed, denied, otherVpc, sameVpc}, nil)
+		framework.ExpectEmpty(listSourceGuards(eipIPs, rlrFrontPort))
+
+		ginkgo.By("Checking that deleting a filtered rule leaves no ACL")
+		setRanges(allowed.hostCIDRs(), corev1.ConditionTrue)
+		waitSourceGuards(eipIPs, rlrFrontPort, 2*len(eipIPs))
+		rlrClient.DeleteSync(selRlrName)
+		waitSourceGuards(eipIPs, rlrFrontPort, 0)
 	})
 })

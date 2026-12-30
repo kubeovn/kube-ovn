@@ -313,6 +313,9 @@ func (c *Controller) reconcileServiceEndpointSlices(svc *v1.Service, endpointSli
 			return err
 		}
 	}
+	if err := c.reconcileRouterLBRuleSourceRanges(reconcileCtx); err != nil {
+		return err
+	}
 	if err := c.clearServiceExternalTrafficLocalMarkers(reconcileCtx); err != nil {
 		return err
 	}

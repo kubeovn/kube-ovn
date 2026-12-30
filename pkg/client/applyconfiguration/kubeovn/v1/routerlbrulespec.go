@@ -29,6 +29,8 @@ type RouterLBRuleSpecApplyConfiguration struct {
 	SessionAffinity *string                              `json:"sessionAffinity,omitempty"`
 	Ports           []RouterLBRulePortApplyConfiguration `json:"ports,omitempty"`
 	HealthCheck     *LBRuleHealthCheckApplyConfiguration `json:"healthCheck,omitempty"`
+	// CIDRs allowed to reach the VIP through the external subnet. Empty allows every source.
+	SourceRanges []string `json:"sourceRanges,omitempty"`
 }
 
 // RouterLBRuleSpecApplyConfiguration constructs a declarative configuration of the RouterLBRuleSpec type for use with
@@ -107,5 +109,15 @@ func (b *RouterLBRuleSpecApplyConfiguration) WithPorts(values ...*RouterLBRulePo
 // If called multiple times, the HealthCheck field is set to the value of the last call.
 func (b *RouterLBRuleSpecApplyConfiguration) WithHealthCheck(value *LBRuleHealthCheckApplyConfiguration) *RouterLBRuleSpecApplyConfiguration {
 	b.HealthCheck = value
+	return b
+}
+
+// WithSourceRanges adds the given value to the SourceRanges field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the SourceRanges field.
+func (b *RouterLBRuleSpecApplyConfiguration) WithSourceRanges(values ...string) *RouterLBRuleSpecApplyConfiguration {
+	for i := range values {
+		b.SourceRanges = append(b.SourceRanges, values[i])
+	}
 	return b
 }

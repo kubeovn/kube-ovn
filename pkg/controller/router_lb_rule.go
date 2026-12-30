@@ -238,6 +238,13 @@ func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
 		return err
 	}
 
+	sourceRanges, err := parseSourceRanges(rlr.Spec.SourceRanges)
+	if err != nil {
+		// Only a spec update can fix this, so keep the last good state and do not retry.
+		klog.Errorf("RouterLBRule %s has invalid sourceRanges: %v", key, err)
+		return c.rejectRouterLBRuleSourceRanges(rlr, err)
+	}
+
 	eip, err := c.GetOvnEip(rlr.Spec.OvnEip)
 	if err != nil {
 		klog.Errorf("failed to get OvnEip %s for RouterLBRule %s: %v", rlr.Spec.OvnEip, key, err)
@@ -315,6 +322,7 @@ func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
 	}
 
 	svc := generateRlrHeadlessService(rlrCopy, oldSvc, svcName, namespace, vip)
+	setRouterLBRuleSourceFilter(svc, sourceRanges, eip.Spec.ExternalSubnet)
 	if needToCreateSvc {
 		if svc, err = c.config.KubeClient.CoreV1().Services(namespace).Create(context.Background(), svc, metav1.CreateOptions{}); err != nil {
 			klog.Errorf("failed to create service %s: %v", svcName, err)
@@ -352,6 +360,7 @@ func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
 		formatPorts = fmt.Sprintf("%s,%d/%s", formatPorts, port.Port, protocol)
 	}
 	newRlr.Status.Ports = strings.TrimPrefix(formatPorts, ",")
+	setRouterLBRuleCondition(newRlr, corev1.ConditionTrue, reasonSourceRangesValid, "")
 
 	if _, err = c.config.KubeOvnClient.KubeovnV1().RouterLBRules().UpdateStatus(context.Background(), newRlr, metav1.UpdateOptions{}); err != nil {
 		err = fmt.Errorf("failed to update RouterLBRule status: %w", err)

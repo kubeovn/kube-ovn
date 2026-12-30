@@ -68,6 +68,7 @@ func TestGeneratedCRDValidationRules(t *testing.T) {
 		{name: "RouterLBRule static endpoints need target port", resource: "router-lb-rules", object: `{"spec":{"endpoints":["192.0.2.10"],"ports":[{"port":80}]}}`, wantError: "targetPort"},
 		{name: "RouterLBRule omitted port", resource: "router-lb-rules", object: `{"spec":{"ports":[{}]}}`, wantError: "port: Required value"},
 		{name: "RouterLBRule port out of range", resource: "router-lb-rules", object: `{"spec":{"ports":[{"port":65536}]}}`, wantError: "port"},
+		{name: "RouterLBRule source ranges", resource: "router-lb-rules", object: `{"spec":{"ports":[{"port":80}],"sourceRanges":["198.51.100.0/24","2001:db8::/64"]}}`},
 		{name: "RouterLBRule rejects invalid protocol", resource: "router-lb-rules", object: `{"spec":{"ports":[{"port":80,"protocol":"invalid"}]}}`, wantError: "protocol"},
 		{name: "BGP four-byte ASN", resource: "bgp-confs", object: `{"spec":{"localASN":4294967295,"peerASN":4200000000}}`},
 		{name: "BGP ASN out of range", resource: "bgp-confs", object: `{"spec":{"localASN":4294967296,"peerASN":4200000000}}`, wantError: "localASN"},

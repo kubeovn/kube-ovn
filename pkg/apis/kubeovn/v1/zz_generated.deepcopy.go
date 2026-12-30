@@ -1991,6 +1991,11 @@ func (in *RouterLBRuleSpec) DeepCopyInto(out *RouterLBRuleSpec) {
 		*out = new(LBRuleHealthCheck)
 		**out = **in
 	}
+	if in.SourceRanges != nil {
+		in, out := &in.SourceRanges, &out.SourceRanges
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	return
 }
 
