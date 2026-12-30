@@ -274,3 +274,41 @@ func TestGenVpcDNSDeploymentNonPrimaryCNI(t *testing.T) {
 		require.ErrorContains(t, err, "failed to get net-attach-def tenant/missing")
 	})
 }
+
+func TestVpcDNSSlrNetworkAnnotations(t *testing.T) {
+	saveVpcDNSGlobals(t)
+	corednsVip = "10.96.0.3"
+	vpcDNS := &kubeovnv1.VpcDns{
+		ObjectMeta: metav1.ObjectMeta{Name: "dns-a"},
+		Spec:       kubeovnv1.VpcDNSSpec{Vpc: "vpc-a", Subnet: "vpc-a1"},
+	}
+
+	slr, err := (&Controller{}).genVpcDNSSlr(vpcDNS, metav1.NamespaceSystem)
+	require.NoError(t, err)
+	require.Equal(t, "vpc-dns-dns-a", slr.Name)
+	require.Equal(t, "true", slr.Labels[util.VpcDNSNameLabel])
+	require.Equal(t, "vpc-a", slr.Annotations[util.LogicalRouterAnnotation])
+	require.Equal(t, "vpc-a1", slr.Annotations[util.LogicalSwitchAnnotation])
+	require.Equal(t, corednsVip, slr.Spec.Vip)
+
+	t.Run("updates existing SLR annotations while preserving unrelated annotations", func(t *testing.T) {
+		oldSlr := slr.DeepCopy()
+		oldSlr.Annotations = map[string]string{"custom": "keep"}
+		fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+			SwitchLBRules: []*kubeovnv1.SwitchLBRule{oldSlr},
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, fake.fakeController.createOrUpdateVpcDNSSlr(vpcDNS))
+
+		updated, err := fake.fakeController.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(
+			t.Context(), oldSlr.Name, metav1.GetOptions{},
+		)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{
+			"custom":                     "keep",
+			util.LogicalRouterAnnotation: "vpc-a",
+			util.LogicalSwitchAnnotation: "vpc-a1",
+		}, updated.Annotations)
+	})
+}
