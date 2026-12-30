@@ -573,7 +573,7 @@ func (c *Controller) InitIPAM() error {
 	}
 	for _, eip := range eips {
 		externalNetwork := util.GetExternalNetwork(eip.Spec.ExternalSubnet)
-		ip := allocatedIptablesEipIP(eip)
+		ip := util.AllocatedIptablesEipIP(eip)
 		if ip == "" {
 			continue
 		}
@@ -1123,7 +1123,7 @@ func (c *Controller) syncFinalizers() error {
 		klog.Errorf("failed to sync vip finalizer: %v", err)
 		return err
 	}
-	if err := c.syncIptablesEipFinalizer(cl); err != nil {
+	if err := c.syncIptablesEipFinalizer(); err != nil {
 		klog.Errorf("failed to sync iptables eip finalizer: %v", err)
 		return err
 	}

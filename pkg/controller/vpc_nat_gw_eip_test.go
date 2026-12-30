@@ -796,7 +796,7 @@ func TestDeleteIptablesEipDuringAllocation(t *testing.T) {
 					require.False(t, live.Status.Ready)
 					require.Empty(t, live.Status.IP)
 					require.Contains(t, live.Finalizers, util.KubeOVNControllerFinalizer)
-					require.Equal(t, ip, allocatedIptablesEipIP(live))
+					require.Equal(t, ip, util.AllocatedIptablesEipIP(live))
 					if live.UID != eip.UID {
 						return nil
 					}
@@ -881,4 +881,74 @@ func TestDeleteRejectedStaticIptablesEip(t *testing.T) {
 	live, err = client.Get(t.Context(), eip.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Empty(t, live.Finalizers)
+}
+
+func TestReadyIptablesEipFinalizer(t *testing.T) {
+	for _, path := range []string{"startup", "add"} {
+		t.Run(path, func(t *testing.T) {
+			eip := &kubeovnv1.IptablesEIP{
+				Name: "eip", Finalizers: []string{"example.com/other"},
+				Spec:   kubeovnv1.IptablesEIPSpec{V4ip: "192.0.2.10", NatGwDp: "gw", ExternalSubnet: "ext"},
+				Status: kubeovnv1.IptablesEIPStatus{Ready: true, IP: "192.0.2.10"},
+			}
+			c := newAllocatingEipController(t, eip)
+			client := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs()
+			if path == "startup" {
+				terminating := eip.DeepCopy()
+				terminating.Name = "terminating"
+				now := metav1.Now()
+				terminating.DeletionTimestamp = &now
+				_, err := client.Create(t.Context(), terminating, metav1.CreateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, c.syncIptablesEipFinalizer())
+				got, err := client.Get(t.Context(), terminating.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, terminating.Finalizers, got.Finalizers)
+			} else {
+				require.NoError(t, c.handleAddIptablesEip(eip.Name))
+			}
+			live, err := client.Get(t.Context(), eip.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"example.com/other", util.KubeOVNControllerFinalizer}, live.Finalizers)
+		})
+	}
+}
+
+func TestPendingIptablesEipKeepsAllocation(t *testing.T) {
+	const original, replacement = "192.0.2.10", "192.0.2.11"
+	eip := &kubeovnv1.IptablesEIP{
+		Name: "eip", UID: "first",
+		Spec: kubeovnv1.IptablesEIPSpec{NatGwDp: "gw", ExternalSubnet: "ext", V4ip: original},
+	}
+	c := newAllocatingEipController(t, eip)
+	client := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs()
+	var operations []string
+	c.natGwExecHook = func(_ *corev1.Pod, op string, rules []string) error {
+		operations = append(operations, op+" "+rules[0])
+		if len(operations) == 1 {
+			// Simulate an edit bypassing admission after eip-add but before Ready.
+			live, err := client.Get(t.Context(), eip.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			live.Spec.V4ip = replacement
+			_, err = client.Update(t.Context(), live, metav1.UpdateOptions{})
+			return err
+		}
+		return nil
+	}
+	require.ErrorContains(t, c.handleAddIptablesEip(eip.Name), "changed before allocation status")
+	require.ErrorContains(t, c.handleAddIptablesEip(eip.Name), "not support eip change ip")
+	require.ErrorContains(t, c.handleUpdateIptablesEip(eip.Name), "not support eip change ip")
+	require.True(t, c.ipam.ContainAddress(original))
+	require.False(t, c.ipam.ContainAddress(replacement))
+	live, err := client.Get(t.Context(), eip.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, live.Status.IP)
+	require.Equal(t, original, util.AllocatedIptablesEipIP(live))
+	now := metav1.Now()
+	live.DeletionTimestamp = &now
+	_, err = client.Update(t.Context(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, c.handleUpdateIptablesEip(eip.Name))
+	require.Equal(t, []string{natGwEipAdd + " " + original + "/24", natGwEipDel + " " + original + "/24"}, operations)
+	require.False(t, c.ipam.ContainAddress(original))
 }

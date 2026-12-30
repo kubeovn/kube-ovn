@@ -203,14 +203,6 @@ func (v *ValidatingHook) iptablesEIPUpdateHook(ctx context.Context, req admissio
 		return ctrlwebhook.Errored(http.StatusBadRequest, err)
 	}
 
-	// IptablesEIP is an internal resource of a NatGwDp. Once created and Ready,
-	// its Spec (including V4ip address) is immutable — the Ready check below blocks
-	// any Spec change. NatGwDp is additionally immutable once set (even before Ready),
-	// because migrating an EIP across gateways is not supported.
-	//
-	// This immutability is a key invariant for NAT rule controllers: they rely on
-	// EIP.Status.IP being stable for the lifetime of the EIP resource.
-
 	// NatGwDp is immutable once set: changing the gateway would require migrating
 	// all associated NAT rules (FIP/DNAT/SNAT) to a different gateway pod,
 	// which is not supported by the update handlers.
@@ -218,6 +210,16 @@ func (v *ValidatingHook) iptablesEIPUpdateHook(ctx context.Context, req admissio
 		err := fmt.Errorf("IptablesEIP %q: NatGwDp is immutable once set (old: %s, new: %s)",
 			eipNew.Name, eipOld.Spec.NatGwDp, eipNew.Spec.NatGwDp)
 		return ctrlwebhook.Errored(http.StatusBadRequest, err)
+	}
+
+	// Until the first status write, the allocation labels and these spec
+	// fields identify the address, IPAM subnet and gateway to clean up.
+	if eipOld.Status.IP == "" && eipOld.DeletionTimestamp.IsZero() {
+		ip := util.AllocatedIptablesEipIP(&eipOld)
+		if ip != "" && (eipNew.Spec.V4ip != ip || eipNew.Spec.ExternalSubnet != eipOld.Spec.ExternalSubnet ||
+			eipNew.Spec.Namespace != eipOld.Spec.Namespace || util.AllocatedIptablesEipIP(&eipNew) != ip) {
+			return ctrlwebhook.Denied(fmt.Sprintf("IptablesEIP %q: pending allocation %s is immutable", eipNew.Name, ip))
+		}
 	}
 
 	if eipOld.Spec != eipNew.Spec {

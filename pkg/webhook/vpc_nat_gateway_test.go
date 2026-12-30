@@ -1117,3 +1117,35 @@ func TestValidateIptablesSnatAcceptsBareHostAddress(t *testing.T) {
 	require.Error(t, v.ValidateIptablesSnat(context.Background(), snat("10.0.0.300")))
 	require.Error(t, v.ValidateIptablesSnat(context.Background(), snat("not-a-cidr")))
 }
+
+func TestPendingIptablesEipUpdate(t *testing.T) {
+	t.Parallel()
+	hook := newNatReferenceHook(t)
+	request := &ovnv1.IptablesEIP{
+		Name: "eip", Finalizers: []string{util.KubeOVNControllerFinalizer},
+		Spec: ovnv1.IptablesEIPSpec{NatGwDp: "healthy-gw", ExternalSubnet: "test-subnet"},
+	}
+	pending := request.DeepCopy()
+	pending.Spec.V4ip = "10.0.0.5"
+	pending.Spec.MacAddress = "02:00:00:00:00:01"
+	pending.Labels = map[string]string{
+		util.EipV4IpLabel: pending.Spec.V4ip, util.SubnetNameLabel: pending.Spec.ExternalSubnet,
+		util.VpcNatGatewayNameLabel: pending.Spec.NatGwDp,
+	}
+	update := func(oldEip, newEip *ovnv1.IptablesEIP) bool {
+		return hook.iptablesEIPUpdateHook(t.Context(), updateRequest(t, oldEip, newEip)).Allowed
+	}
+	require.True(t, update(request, pending))
+	withQoS := pending.DeepCopy()
+	withQoS.Spec.QoSPolicy = "healthy-qos"
+	require.True(t, update(pending, withQoS))
+	changed := pending.DeepCopy()
+	changed.Spec.V4ip = "10.0.0.6"
+	require.False(t, update(pending, changed))
+	moved := pending.DeepCopy()
+	moved.Spec.Namespace = "other"
+	require.False(t, update(pending, moved))
+	unlabeled := pending.DeepCopy()
+	delete(unlabeled.Labels, util.EipV4IpLabel)
+	require.False(t, update(pending, unlabeled))
+}

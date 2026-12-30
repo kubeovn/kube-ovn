@@ -117,8 +117,14 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 	}
 	klog.Infof("handle add iptables eip %s", key)
 
+	// A concurrent DELETE must either win the resourceVersion check or leave
+	// this generation available to the update worker for cleanup.
+	cachedEip, err = c.ensureIptablesEipFinalizer(cachedEip)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+
 	if cachedEip.Status.Ready && cachedEip.Status.IP != "" {
-		// already ok
 		return nil
 	}
 
@@ -129,18 +135,8 @@ func (c *Controller) handleAddIptablesEip(key string) error {
 		return err
 	}
 
-	// v6 ip address can not use upper case
-	if util.ContainsUppercase(cachedEip.Spec.V6ip) {
-		err := fmt.Errorf("eip %s v6 ip address %s can not contain upper case", cachedEip.Name, cachedEip.Spec.V6ip)
-		klog.Error(err)
+	if err := validateIptablesEipAddress(cachedEip); err != nil {
 		return err
-	}
-
-	// A concurrent DELETE must either win the resourceVersion check or leave
-	// this generation available to the update worker for cleanup.
-	cachedEip, err = c.ensureIptablesEipFinalizer(cachedEip)
-	if err != nil {
-		return client.IgnoreNotFound(err)
 	}
 
 	var v4ip, v6ip, mac string
@@ -232,6 +228,9 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 	if !cachedEip.DeletionTimestamp.IsZero() {
 		return c.releaseIptablesEip(cachedEip)
 	}
+	if err := validateIptablesEipAddress(cachedEip); err != nil {
+		return err
+	}
 	if cachedEip.Status.IP == "" {
 		// The add worker owns the initial install, including QoS.
 		return nil
@@ -240,33 +239,14 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 	subnetName := util.GetExternalNetwork(cachedEip.Spec.ExternalSubnet)
 	subnet, err := c.subnetsLister.Get(subnetName)
 	if err != nil {
-		klog.Errorf("failed to get subnet %s: %v", subnetName, err)
-		return err
+		return fmt.Errorf("failed to get subnet %s: %w", subnetName, err)
 	}
 	v4Cidr, _ := util.SplitStringIP(subnet.Spec.CIDRBlock)
 	if v4Cidr == "" {
-		err = fmt.Errorf("subnet %s does not support ipv4", subnet.Name)
-		klog.Error(err)
-		return err
+		return fmt.Errorf("subnet %s does not support ipv4", subnet.Name)
 	}
-	klog.Infof("handle update eip %s", key)
-	// v6 ip address can not use upper case
-	if util.ContainsUppercase(cachedEip.Spec.V6ip) {
-		err := fmt.Errorf("eip %s v6 ip address %s can not contain upper case", cachedEip.Name, cachedEip.Spec.V6ip)
-		klog.Error(err)
-		return err
-	}
-	// eip change ip
-	if c.eipChangeIP(cachedEip) {
-		err := fmt.Errorf("not support eip change ip, old ip '%s', new ip '%s'", cachedEip.Status.IP, cachedEip.Spec.V4ip)
-		klog.Error(err)
-		return err
-	}
-	// make sure vpc nat enabled
 	if vpcNatEnabled != "true" {
-		err := errors.New("iptables nat gw not enable")
-		klog.Error(err)
-		return err
+		return errors.New("iptables nat gw not enable")
 	}
 
 	// update qos
@@ -301,17 +281,13 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 		}
 	}
 
-	// redo
 	if eipNeedsReplay(cachedEip) {
 		addrV4, err := util.GetIPAddrWithMask(cachedEip.Status.IP, v4Cidr)
 		if err != nil {
-			err = fmt.Errorf("failed to get eip %s with mask by cidr %s: %w", cachedEip.Status.IP, v4Cidr, err)
-			klog.Error(err)
-			return err
+			return fmt.Errorf("failed to get eip %s with mask by cidr %s: %w", cachedEip.Status.IP, v4Cidr, err)
 		}
 		if err = c.createEipInPod(cachedEip.Spec.NatGwDp, addrV4, c.natEipNamespace(cachedEip)); err != nil {
-			klog.Errorf("failed to create eip, %v", err)
-			return err
+			return fmt.Errorf("failed to create eip %s: %w", key, err)
 		}
 
 		if cachedEip.Spec.QoSPolicy != "" {
@@ -337,19 +313,14 @@ func (c *Controller) handleUpdateIptablesEip(key string) error {
 	return client.IgnoreNotFound(err)
 }
 
-// A static request alone is not evidence of an allocation. Until status is
-// published, use the allocation written together with the MAC and labels.
-func allocatedIptablesEipIP(eip *kubeovnv1.IptablesEIP) string {
-	if eip.Status.IP != "" {
-		return eip.Status.IP
+func validateIptablesEipAddress(eip *kubeovnv1.IptablesEIP) error {
+	if util.ContainsUppercase(eip.Spec.V6ip) {
+		return fmt.Errorf("eip %s v6 ip address %s can not contain upper case", eip.Name, eip.Spec.V6ip)
 	}
-	if controllerutil.ContainsFinalizer(eip, util.KubeOVNControllerFinalizer) &&
-		eip.Spec.MacAddress != "" && eip.Labels[util.EipV4IpLabel] == eip.Spec.V4ip &&
-		eip.Labels[util.SubnetNameLabel] == util.GetExternalNetwork(eip.Spec.ExternalSubnet) &&
-		eip.Labels[util.VpcNatGatewayNameLabel] == eip.Spec.NatGwDp {
-		return eip.Spec.V4ip
+	if ip := util.AllocatedIptablesEipIP(eip); ip != "" && ip != eip.Spec.V4ip {
+		return fmt.Errorf("not support eip change ip, old ip '%s', new ip '%s'", ip, eip.Spec.V4ip)
 	}
-	return ""
+	return nil
 }
 
 func (c *Controller) releaseIptablesEip(eip *kubeovnv1.IptablesEIP) error {
@@ -380,7 +351,7 @@ func (c *Controller) releaseIptablesEip(eip *kubeovnv1.IptablesEIP) error {
 		return nil
 	}
 
-	ip := allocatedIptablesEipIP(eip)
+	ip := util.AllocatedIptablesEipIP(eip)
 	if ip != "" && eip.Status.IP == "" {
 		// Even a rejected static request may carry allocation labels copied by a client.
 		if _, other := c.ipam.IsIPAssignedToOtherPod(ip, subnetName, key); other {
@@ -813,17 +784,6 @@ func (c *Controller) acquireEip(name, _, nicName, externalSubnet string) (string
 	}
 }
 
-func (c *Controller) eipChangeIP(eip *kubeovnv1.IptablesEIP) bool {
-	if eip.Status.IP == "" {
-		// eip created but not ready
-		return false
-	}
-	if eip.Status.IP != eip.Spec.V4ip {
-		return true
-	}
-	return false
-}
-
 func (c *Controller) GetGwBySubnet(name string) (string, string, error) {
 	subnet, err := c.subnetsLister.Get(name)
 	if err != nil {
@@ -908,15 +868,26 @@ func (c *Controller) recordEipAllocation(expected *kubeovnv1.IptablesEIP, v4ip, 
 	return err
 }
 
-func (c *Controller) syncIptablesEipFinalizer(cl client.Client) error {
-	// migrate deprecated finalizer to new finalizer
-	eips := &kubeovnv1.IptablesEIPList{}
-	return migrateFinalizers(cl, eips, func(i int) (client.Object, client.Object) {
-		if i < 0 || i >= len(eips.Items) {
-			return nil, nil
+func (c *Controller) syncIptablesEipFinalizer() error {
+	eips, err := c.config.KubeOvnClient.KubeovnV1().IptablesEIPs().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	for i := range eips.Items {
+		eip := &eips.Items[i]
+		// Older controllers could publish Ready before adding the finalizer.
+		// Leave terminating EIPs to the cleanup worker.
+		if !eip.DeletionTimestamp.IsZero() {
+			continue
 		}
-		return eips.Items[i].DeepCopy(), eips.Items[i].DeepCopy()
-	})
+		if !eip.Status.Ready && !controllerutil.ContainsFinalizer(eip, util.DeprecatedFinalizerName) {
+			continue
+		}
+		if _, err := c.ensureIptablesEipFinalizer(eip); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Controller) ensureIptablesEipFinalizer(eip *kubeovnv1.IptablesEIP) (*kubeovnv1.IptablesEIP, error) {
