@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.17.6 (2026-12-31)
+
+ * [483d35c24](https://github.com/kubeovn/kube-ovn/commit/483d35c24cad2fab02b8c358a94de1137d0379d3) release v1.17.6
+ * [a8359d84f](https://github.com/kubeovn/kube-ovn/commit/a8359d84ff8fdb75973ba2ee5e5949d0ea233758) chore(deps): update Go dependencies (#8494)
+ * [3be736c71](https://github.com/kubeovn/kube-ovn/commit/3be736c71835c9210f46e7136405d368a78dcb1c) [release-1.17] fix(controller): stop retrying obsolete NAT gateway replays (#8479)
+ * [4bed88a27](https://github.com/kubeovn/kube-ovn/commit/4bed88a27979c8a6b278fcd7a4970882684976d5) [release-1.17] fix(controller): synchronize distributed subnet port groups safely (#8480)
+ * [f8872da1d](https://github.com/kubeovn/kube-ovn/commit/f8872da1d0807adaa006a2f89d96235669574639) [release-1.17] fix(controller): release vip address only after its cleanup succeeded (#8478)
+ * [4235b68e7](https://github.com/kubeovn/kube-ovn/commit/4235b68e7133e074667d414284c9707ce095409f) [release-1.17] fix(ovn): move traffic away from offline LB backends (#8477)
+ * [4e5385724](https://github.com/kubeovn/kube-ovn/commit/4e538572433cd6fffe62904aa3fced6eb9e165b9) [release-1.17] fix(rbac): create the vpc-dns ServiceAccount and RBAC (#8462) (#8476)
+ * [3f7f1198b](https://github.com/kubeovn/kube-ovn/commit/3f7f1198bf4d4d4fa3944e066422d77d906d0a60) [release-1.17] fix(webhook): accept semicolon separated ip_pool annotation (#8475)
+ * [0d24eb507](https://github.com/kubeovn/kube-ovn/commit/0d24eb507b28a48c4ed192144436503a4400ec8c) [release-1.17] fix(ovs): flood unknown traffic for MAC-only ports (#8483)
+ * [01c081c26](https://github.com/kubeovn/kube-ovn/commit/01c081c260bfc7a4136ce384693ad034a23e4ae4) [release-1.17] ci: collect diagnostics when pinger is unready (#8484)
+ * [69bccbda3](https://github.com/kubeovn/kube-ovn/commit/69bccbda3ed1bce4b79c70741c21f37025eac913) [release-1.17] fix: use UDP health check defaults (#8452)
+ * [a22c3bea5](https://github.com/kubeovn/kube-ovn/commit/a22c3bea55b491b42080a043963e5e042d42a60a) [release-1.17] fix(selinux): run non-privileged pods as spc_t on enforcing hosts (#8455)
+ * [84a10506a](https://github.com/kubeovn/kube-ovn/commit/84a10506aec394204a1875ac67e285841ddf59cb) [release-1.17] feat: coalesce EndpointSlice reconciliations (#8442)
+ * [ee5807f78](https://github.com/kubeovn/kube-ovn/commit/ee5807f78a7de2da50fccfddca461d6152313f1c) prepare for next release
+
+### Contributors
+
+ * Zujian Zhang
+ * 张祖建
+
 ## v1.17.5 (2026-12-19)
 
  * [61d1b2968](https://github.com/kubeovn/kube-ovn/commit/61d1b29687bf570631abd4f56c48e12c34da23e9) release v1.17.5
@@ -976,6 +998,24 @@
  * zhaoxuan
  * 张祖建
 
+## v1.16.24 (2026-12-31)
+
+ * [123b2df27](https://github.com/kubeovn/kube-ovn/commit/123b2df27cdca985dcb7723a90781176a4f6beb2) release v1.16.24
+ * [3a96c2a5c](https://github.com/kubeovn/kube-ovn/commit/3a96c2a5c0645b23936534d35f473964a06834af) fix(deps): update OpenTelemetry to v1.48.0 (#8500)
+ * [e1e6b5517](https://github.com/kubeovn/kube-ovn/commit/e1e6b5517af38e8320d4dd08cb3625a6581ac6be) [release-1.16] feat: coalesce EndpointSlice reconciliations (#8443)
+ * [923698395](https://github.com/kubeovn/kube-ovn/commit/923698395f116de512322d052c956869624b4ac1) chore(deps): update module golang.org/x/crypto to v0.62.0 (release-1.16) (#8361)
+ * [3f277f28d](https://github.com/kubeovn/kube-ovn/commit/3f277f28d79d6ca0ff6d9e06efd9b7a2f146d179) [release-1.16] fix(security-group): apply deny-all to external ports when external VPC is enabled (#8351)
+ * [16d7b0acf](https://github.com/kubeovn/kube-ovn/commit/16d7b0acffcb6877dd5658486ea74bb45078619c) [release-1.16] fix(crd): restore API server validations (#8340)
+ * [2b882002e](https://github.com/kubeovn/kube-ovn/commit/2b882002ecd8b19dc6f044f6f805890034c162f8) prepare for next release
+
+### Contributors
+
+ * Hariprasath
+ * Zujian Zhang
+ * renovate[bot]
+ * zhangzujian
+ * 张祖建
+
 ## v1.16.23 (2026-12-11)
 
  * [ec56c2215](https://github.com/kubeovn/kube-ovn/commit/ec56c2215f5f7f7fd6d78e207962186d887a56e3) release v1.16.23
@@ -1889,6 +1929,19 @@
  * jskrill
  * renovate[bot]
  * zbb88888
+ * zhangzujian
+ * 张祖建
+
+## v1.15.39 (2026-12-31)
+
+ * [4f1b2edb5](https://github.com/kubeovn/kube-ovn/commit/4f1b2edb5f1d528e598debebce2d4b8c3c19a139) release v1.15.39
+ * [fde5f71b6](https://github.com/kubeovn/kube-ovn/commit/fde5f71b6804d81b38cff2435fd0146fbba79e5e) fix(deps): update OpenTelemetry to v1.48.0 (#8499)
+ * [69916ab29](https://github.com/kubeovn/kube-ovn/commit/69916ab29f34173d2d35669de38d08379e83165b) [release-1.15] feat: coalesce EndpointSlice reconciliations (#8444)
+ * [b7d2c96ef](https://github.com/kubeovn/kube-ovn/commit/b7d2c96ef80eff3725a571cac1a0a6e95de1ee56) prepare for next release
+
+### Contributors
+
+ * Zujian Zhang
  * zhangzujian
  * 张祖建
 
@@ -3148,6 +3201,21 @@
  * renovate[bot]
  * xieyanker
  * zbb88888
+ * zhangzujian
+ * 张祖建
+
+## v1.14.49 (2026-12-31)
+
+ * [5d7f94072](https://github.com/kubeovn/kube-ovn/commit/5d7f9407259bf483cfe882ae063407b51e106882) release v1.14.49
+ * [2730234d1](https://github.com/kubeovn/kube-ovn/commit/2730234d1a2a41b276097f67bbbeebbaa72c3291) fix(deps): update OpenTelemetry to v1.48.0 (#8498)
+ * [4770985d1](https://github.com/kubeovn/kube-ovn/commit/4770985d1247e0c628264291b5e50389c0cfc22e) [release-1.14] fix(deps): update Go 1.26.12 and x/net CVEs (#8473)
+ * [c22a44c88](https://github.com/kubeovn/kube-ovn/commit/c22a44c886001e80c67c9a43c68a032173b8c220) [release-1.14] feat: coalesce EndpointSlice reconciliations (#8445)
+ * [a499a068a](https://github.com/kubeovn/kube-ovn/commit/a499a068ade664bb8a9ea6ddbb2275b9f27a547b) [release-1.14] ci: fix Talos KVM setup and registry mirroring (#8250)
+ * [465935a9a](https://github.com/kubeovn/kube-ovn/commit/465935a9a680c50856ad4c55fbcaede40eff7ae1) prepare for next release
+
+### Contributors
+
+ * Zujian Zhang
  * zhangzujian
  * 张祖建
 
