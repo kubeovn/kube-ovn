@@ -441,6 +441,30 @@ func TestRuleScopedLoadBalancerAttachments(t *testing.T) {
 		}
 	})
 
+	t.Run("switch rule attaches enabled VPC subnets", func(t *testing.T) {
+		fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{
+			{Name: "home", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc1", Provider: util.OvnProvider, EnableLb: new(true)}},
+			{Name: "enabled", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc1", Provider: util.OvnProvider, EnableLb: new(true)}},
+			{Name: "disabled", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc1", Provider: util.OvnProvider, EnableLb: new(false)}},
+			{Name: "other-vpc", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc2", Provider: util.OvnProvider, EnableLb: new(true)}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := &corev1.Service{
+			Name: "slr-slr1", Namespace: "ns1",
+			Annotations: map[string]string{util.LogicalSwitchAnnotation: "home"},
+		}
+		setServiceScopedLBOwner(svc, switchLBRuleLBOwnerKind, "slr1", "slr-uid")
+		fake.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("home", ovsdb.MutateOperationInsert, "slr-lb").Return(nil)
+		fake.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("enabled", ovsdb.MutateOperationInsert, "slr-lb").Return(nil)
+		fake.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("disabled", ovsdb.MutateOperationDelete, "slr-lb").Return(nil)
+		fake.mockOvnClient.EXPECT().LogicalSwitchUpdateLoadBalancers("other-vpc", ovsdb.MutateOperationDelete, "slr-lb").Return(nil)
+		if err := fake.fakeController.reconcileResourceScopedLoadBalancerAttachments(svc, "vpc1", "home", "slr-lb"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("router rule", func(t *testing.T) {
 		fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*kubeovnv1.Vpc{
 			{Name: "vpc1"},
@@ -512,6 +536,71 @@ func TestSubnetEnablesServiceLB(t *testing.T) {
 	if subnetEnablesServiceLB(&kubeovnv1.Subnet{Spec: kubeovnv1.SubnetSpec{EnableLb: new(false)}}, true) {
 		t.Fatal("explicit false should disable load balancers")
 	}
+}
+
+func TestServiceScopedLoadBalancerNamesForVPCIncludesSwitchLBRule(t *testing.T) {
+	withVPC := &corev1.Service{
+		Name: "slr-rule", Namespace: "default",
+		Annotations: map[string]string{
+			util.VpcAnnotation:              "vpc1",
+			util.SwitchLBRuleVipsAnnotation: "10.0.0.10",
+		},
+		Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP}}},
+	}
+	setServiceScopedLBOwner(withVPC, switchLBRuleLBOwnerKind, "rule", "rule-uid")
+	withoutVPC := &corev1.Service{
+		Name: "slr-no-vpc", Namespace: "default",
+		Annotations: map[string]string{util.SwitchLBRuleVipsAnnotation: "10.0.0.11"},
+		Spec:        corev1.ServiceSpec{Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP}}},
+	}
+	setServiceScopedLBOwner(withoutVPC, switchLBRuleLBOwnerKind, "no-vpc", "no-vpc-uid")
+
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{withVPC, withoutVPC}})
+	require.NoError(t, err)
+	names, err := fake.fakeController.serviceScopedLoadBalancerNamesForVPC("vpc1")
+	require.NoError(t, err)
+	require.Equal(t, []string{serviceScopedExternalLBName(withVPC, corev1.ProtocolTCP, "10.0.0.10")}, names)
+}
+
+func TestServiceLoadBalancerParentsSwitchLBRuleIncludesVPCSubnets(t *testing.T) {
+	svc := &corev1.Service{
+		Name: "slr-rule", Namespace: "default",
+		Annotations: map[string]string{
+			util.SwitchLBRuleVipsAnnotation: "10.0.0.10",
+			util.LogicalSwitchAnnotation:    "home",
+		},
+		Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP}}},
+	}
+	setServiceScopedLBOwner(svc, switchLBRuleLBOwnerKind, "rule", "rule-uid")
+	fake, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*kubeovnv1.Subnet{
+		{Name: "home", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc1", Provider: util.OvnProvider, EnableLb: new(true)}},
+		{Name: "enabled", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc1", Provider: util.OvnProvider, EnableLb: new(true)}},
+		{Name: "disabled", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc1", Provider: util.OvnProvider, EnableLb: new(false)}},
+		{Name: "attached", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc2", Provider: util.OvnProvider, EnableLb: new(false)}},
+		{Name: "other-vpc", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc2", Provider: util.OvnProvider, EnableLb: new(true)}},
+	}})
+	require.NoError(t, err)
+	vip := &kubeovnv1.Vip{
+		Name: "vip1",
+		Spec: kubeovnv1.VipSpec{
+			Type:          util.SwitchLBRuleVip,
+			Subnet:        "home",
+			V4ip:          "10.0.0.10",
+			AttachSubnets: []string{"attached"},
+		},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(vip))
+	fake.fakeController.virtualIpsLister = kubeovnlisters.NewVipLister(indexer)
+
+	switches, routers, err := fake.fakeController.serviceLoadBalancerParents(&endpointSliceReconcileContext{
+		service:    svc,
+		vpcName:    "vpc1",
+		subnetName: "home",
+	}, serviceLBExternalTraffic)
+	require.NoError(t, err)
+	require.Empty(t, routers)
+	require.Equal(t, []string{"attached", "enabled", "home"}, switches)
 }
 
 func TestServiceScopedLBNamesTrafficDistributionDualStack(t *testing.T) {
@@ -1606,6 +1695,7 @@ func TestUpdateSubnetLoadBalancersIncludesScopedLoadBalancers(t *testing.T) {
 		ovsdb.MutateOperationInsert,
 		serviceScopedLBNameForTrafficClass(routerRuleSvc, corev1.ProtocolTCP, serviceLBExternalTraffic),
 		serviceScopedLBName(svc, corev1.ProtocolTCP),
+		serviceScopedLBNameForTrafficClass(switchRuleSvc, corev1.ProtocolTCP, serviceLBExternalTraffic),
 	).Return(nil)
 	if err := fake.fakeController.updateSubnetLoadBalancers(subnet, vpc); err != nil {
 		t.Fatal(err)

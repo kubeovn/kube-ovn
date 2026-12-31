@@ -165,7 +165,11 @@ func (c *Controller) serviceLoadBalancerParents(ctx *endpointSliceReconcileConte
 			return nil, nil, fmt.Errorf("switch load balancer rule service %s/%s has no logical switch", svc.Namespace, svc.Name)
 		}
 		attached, err := c.serviceScopedVipAttachSubnets(svc, logicalSwitch)
-		return append(attached, logicalSwitch), nil, err
+		if err != nil {
+			return nil, nil, err
+		}
+		switches, err := c.switchLBRuleDesiredSwitches(ctx.vpcName, logicalSwitch, attached)
+		return switches, nil, err
 	}
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {

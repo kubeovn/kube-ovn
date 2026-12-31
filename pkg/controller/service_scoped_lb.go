@@ -594,11 +594,22 @@ func (c *Controller) serviceScopedLoadBalancerNamesForVPC(vpcName string) ([]str
 	}
 	names := make(set.Set[string])
 	for _, svc := range services {
-		ownerKind := serviceScopedLBOwner(svc).kind
-		if !serviceUsesScopedLB(svc) || serviceVPCName(svc, c.config.ClusterRouter) != vpcName {
+		if !serviceUsesScopedLB(svc) {
 			continue
 		}
-		if ownerKind != serviceLBOwnerKind && ownerKind != routerLBRuleLBOwnerKind {
+		ownerKind := serviceScopedLBOwner(svc).kind
+		if ownerKind != serviceLBOwnerKind && ownerKind != routerLBRuleLBOwnerKind && ownerKind != switchLBRuleLBOwnerKind {
+			continue
+		}
+		vpc := serviceVPCName(svc, c.config.ClusterRouter)
+		if ownerKind == switchLBRuleLBOwnerKind {
+			// SwitchLBRule services resolve their VPC from the rule; never default to the cluster VPC.
+			vpc = svc.Annotations[util.VpcAnnotation]
+			if vpc == "" {
+				vpc = svc.Annotations[util.LogicalRouterAnnotation]
+			}
+		}
+		if vpc != vpcName {
 			continue
 		}
 		for _, name := range serviceScopedLBNames(svc) {
@@ -651,13 +662,11 @@ func (c *Controller) detachServiceScopedLoadBalancersFromRouters(lbNames ...stri
 	return nil
 }
 
-func (c *Controller) reconcileServiceScopedLoadBalancerAttachments(vpcName string, lbNames ...string) error {
+func (c *Controller) serviceScopedSwitchNamesForVPC(vpcName string) (insertSwitches, deleteSwitches []string, err error) {
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
-		return fmt.Errorf("list subnets for service-scoped load balancers in vpc %s: %w", vpcName, err)
+		return nil, nil, fmt.Errorf("list subnets for service-scoped load balancers in vpc %s: %w", vpcName, err)
 	}
-	insertSwitches := make([]string, 0, len(subnets))
-	deleteSwitches := make([]string, 0, len(subnets))
 	for _, subnet := range subnets {
 		if subnet.Name == c.config.NodeSwitch || !isOvnSubnet(subnet) {
 			continue
@@ -670,6 +679,14 @@ func (c *Controller) reconcileServiceScopedLoadBalancerAttachments(vpcName strin
 	}
 	slices.Sort(insertSwitches)
 	slices.Sort(deleteSwitches)
+	return insertSwitches, deleteSwitches, nil
+}
+
+func (c *Controller) reconcileServiceScopedLoadBalancerAttachments(vpcName string, lbNames ...string) error {
+	insertSwitches, deleteSwitches, err := c.serviceScopedSwitchNamesForVPC(vpcName)
+	if err != nil {
+		return err
+	}
 	for _, logicalSwitch := range insertSwitches {
 		if err := c.updateServiceScopedSwitchLoadBalancers(logicalSwitch, ovsdb.MutateOperationInsert, lbNames...); err != nil {
 			return fmt.Errorf("attach service-scoped load balancers to subnet %s: %w", logicalSwitch, err)
@@ -698,6 +715,24 @@ func isMissingLogicalSwitchError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "not found logical switch")
 }
 
+func (c *Controller) switchLBRuleDesiredSwitches(vpcName, logicalSwitch string, attachSubnets []string) ([]string, error) {
+	desiredSwitches := sortedStringSet(append([]string{logicalSwitch}, attachSubnets...)...)
+	if vpcName != "" {
+		insertSwitches, _, err := c.serviceScopedSwitchNamesForVPC(vpcName)
+		if err != nil {
+			return nil, err
+		}
+		for _, switchName := range insertSwitches {
+			desiredSwitches.Insert(switchName)
+		}
+	}
+	switches := make([]string, 0)
+	for switchName := range desiredSwitches.All() {
+		switches = append(switches, switchName)
+	}
+	return switches, nil
+}
+
 func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Service, vpcName, subnetName string, lbNames ...string) error {
 	switch serviceScopedLBOwner(svc).kind {
 	case switchLBRuleLBOwnerKind:
@@ -712,7 +747,11 @@ func (c *Controller) reconcileResourceScopedLoadBalancerAttachments(svc *v1.Serv
 		if err != nil {
 			return err
 		}
-		desiredSwitches := sortedStringSet(append([]string{logicalSwitch}, attachSubnets...)...)
+		desiredSwitchNames, err := c.switchLBRuleDesiredSwitches(vpcName, logicalSwitch, attachSubnets)
+		if err != nil {
+			return err
+		}
+		desiredSwitches := sortedStringSet(desiredSwitchNames...)
 		for switchName := range desiredSwitches.All() {
 			if err := c.OVNNbClient.LogicalSwitchUpdateLoadBalancers(switchName, ovsdb.MutateOperationInsert, lbNames...); err != nil {
 				return fmt.Errorf("attach resource-scoped load balancers to logical switch %s: %w", switchName, err)

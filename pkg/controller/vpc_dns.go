@@ -295,7 +295,7 @@ func (c *Controller) createOrUpdateVpcDNSSlr(vpcDNS *kubeovnv1.VpcDns) error {
 		}
 	}
 
-	newSlr, err := c.genVpcDNSSlr(vpcDNS.Name, c.config.PodNamespace)
+	newSlr, err := c.genVpcDNSSlr(vpcDNS, c.config.PodNamespace)
 	if err != nil {
 		klog.Errorf("failed to generate vpc-dns switchLBRule, %v", err)
 		return err
@@ -308,7 +308,17 @@ func (c *Controller) createOrUpdateVpcDNSSlr(vpcDNS *kubeovnv1.VpcDns) error {
 			return err
 		}
 	} else {
-		if reflect.DeepEqual(oldSlr.Spec, newSlr.Spec) {
+		if oldSlr.Annotations != nil {
+			if newSlr.Annotations == nil {
+				newSlr.Annotations = make(map[string]string, len(oldSlr.Annotations))
+			}
+			for key, value := range oldSlr.Annotations {
+				if _, ok := newSlr.Annotations[key]; !ok {
+					newSlr.Annotations[key] = value
+				}
+			}
+		}
+		if reflect.DeepEqual(oldSlr.Spec, newSlr.Spec) && reflect.DeepEqual(oldSlr.Annotations, newSlr.Annotations) {
 			return nil
 		}
 
@@ -392,8 +402,8 @@ func (c *Controller) genVpcDNSDeployment(vpcDNS *kubeovnv1.VpcDns) (*v1.Deployme
 	return dep, nil
 }
 
-func (c *Controller) genVpcDNSSlr(vpcName, namespace string) (*kubeovnv1.SwitchLBRule, error) {
-	name := genVpcDNSDpName(vpcName)
+func (c *Controller) genVpcDNSSlr(vpcDNS *kubeovnv1.VpcDns, namespace string) (*kubeovnv1.SwitchLBRule, error) {
+	name := genVpcDNSDpName(vpcDNS.Name)
 	label := fmt.Sprintf("%s:%s", CorednsLabelKey, name)
 
 	ports := []kubeovnv1.SwitchLBRulePort{
@@ -406,6 +416,10 @@ func (c *Controller) genVpcDNSSlr(vpcName, namespace string) (*kubeovnv1.SwitchL
 		Name: name,
 		Labels: map[string]string{
 			util.VpcDNSNameLabel: "true",
+		},
+		Annotations: map[string]string{
+			util.LogicalRouterAnnotation: vpcDNS.Spec.Vpc,
+			util.LogicalSwitchAnnotation: vpcDNS.Spec.Subnet,
 		},
 		Spec: kubeovnv1.SwitchLBRuleSpec{
 			Vip:             corednsVip,
