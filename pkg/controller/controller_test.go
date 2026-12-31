@@ -474,6 +474,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		qosNatGwKeyMutex:              keymutex.NewHashed(1),
 		epKeyMutex:                    keymutex.NewHashed(0),
 		switchLBRuleKeyMutex:          keymutex.NewHashed(0),
+		vpcDNSKeyMutex:                keymutex.NewHashed(0),
 		svcKeyMutex:                   keymutex.NewHashed(0),
 		OVNNbClient:                   mockOvnClient,
 		OVNSbClient:                   mockOvnSbClient,

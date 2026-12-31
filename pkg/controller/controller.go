@@ -190,6 +190,7 @@ type Controller struct {
 	vpcDNSSynced           cache.InformerSynced
 	addOrUpdateVpcDNSQueue workqueue.TypedRateLimitingInterface[string]
 	delVpcDNSQueue         workqueue.TypedRateLimitingInterface[string]
+	vpcDNSKeyMutex         keymutex.KeyMutex
 
 	subnetsLister           kubeovnlister.SubnetLister
 	subnetSynced            cache.InformerSynced
@@ -762,6 +763,7 @@ func run(ctx context.Context, config *Configuration, startRuntime RuntimeStarter
 		priorityEndpointSliceQueue:    newTypedRateLimitingQueue("PriorityUpdateEndpointSlice", newEndpointSliceRateLimiter(config.EndpointSliceMinSyncPeriod)),
 		epKeyMutex:                    keymutex.NewHashed(numKeyLocks),
 		switchLBRuleKeyMutex:          keymutex.NewHashed(numKeyLocks),
+		vpcDNSKeyMutex:                keymutex.NewHashed(numKeyLocks),
 
 		deploymentsLister:  deploymentInformer.Lister(),
 		deploymentsSynced:  deploymentInformer.Informer().HasSynced,

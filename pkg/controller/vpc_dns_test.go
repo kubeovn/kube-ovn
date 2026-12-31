@@ -1,20 +1,25 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/keymutex"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	kubeovnlister "github.com/kubeovn/kube-ovn/pkg/client/listers/kubeovn/v1"
@@ -56,6 +61,7 @@ func newVpcDNSTestController(t *testing.T, kubeObjects []runtime.Object, configM
 		},
 		configMapsLister: corelisters.NewConfigMapLister(cmIndexer),
 		vpcDNSLister:     kubeovnlister.NewVpcDnsLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
+		vpcDNSKeyMutex:   keymutex.NewHashed(0),
 	}
 }
 
@@ -273,4 +279,162 @@ func TestGenVpcDNSDeploymentNonPrimaryCNI(t *testing.T) {
 		_, err := c.genVpcDNSDeployment(vpcDNS)
 		require.ErrorContains(t, err, "failed to get net-attach-def tenant/missing")
 	})
+}
+
+// hookedVpcLister runs onGet before each Get. handleAddOrUpdateVPCDNS reads the Vpc after the VpcDns
+// and before it creates the resources, so onGet runs in the middle of the handler.
+type hookedVpcLister struct {
+	kubeovnlister.VpcLister
+	onGet func()
+}
+
+func (l *hookedVpcLister) Get(name string) (*kubeovnv1.Vpc, error) {
+	l.onGet()
+	return l.VpcLister.Get(name)
+}
+
+// staleSwitchLBRuleLister still has a SwitchLBRule that is gone from the API server
+type staleSwitchLBRuleLister struct {
+	kubeovnlister.SwitchLBRuleLister
+	slr *kubeovnv1.SwitchLBRule
+}
+
+func (l *staleSwitchLBRuleLister) Get(string) (*kubeovnv1.SwitchLBRule, error) {
+	return l.slr, nil
+}
+
+func newVpcDNSHandlerTestController(t *testing.T) (*Controller, *kubeovnv1.VpcDns) {
+	t.Helper()
+	saveVpcDNSGlobals(t)
+	corednsImage, corednsVip, nadName, nadProvider, k8sServiceHost = "coredns:test", "10.96.0.3", "ovn-nad", "ovn-nad.default.ovn", "10.96.0.1"
+	// the vpc-dns-config below is already applied
+	enableCoreDNS, appliedEnableCoreDNS, vpcDNSConfigSynced, cmVersion = true, true, true, "1"
+
+	vpcDNS := &kubeovnv1.VpcDns{
+		Name: "dns-a",
+		UID:  "original",
+		Spec: kubeovnv1.VpcDNSSpec{Vpc: "vpc-a", Subnet: "vpc-a1"},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*kubeovnv1.Vpc{{Name: "vpc-a"}},
+		Subnets: []*kubeovnv1.Subnet{
+			{Name: util.DefaultSubnet, Spec: kubeovnv1.SubnetSpec{CIDRBlock: "10.54.0.0/16", Gateway: "10.54.0.1", Protocol: kubeovnv1.ProtocolIPv4}},
+			{Name: "vpc-a1", Spec: kubeovnv1.SubnetSpec{Vpc: "vpc-a", CIDRBlock: "10.211.1.0/24", Gateway: "10.211.1.1"}},
+		},
+		NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{{Name: "ovn-nad", Namespace: corev1.NamespaceDefault}},
+		ConfigMaps:         []*corev1.ConfigMap{{Name: util.VpcDNSConfig, Namespace: metav1.NamespaceSystem, ResourceVersion: "1"}},
+		VpcDNSs:            []*kubeovnv1.VpcDns{vpcDNS},
+	})
+	require.NoError(t, err)
+	fc.fakeController.config.PodNamespace = metav1.NamespaceSystem
+	return fc.fakeController, vpcDNS
+}
+
+func requireVpcDNSResources(t *testing.T, c *Controller, name string, exist bool) {
+	t.Helper()
+	_, depErr := c.config.KubeClient.AppsV1().Deployments(c.config.PodNamespace).Get(context.Background(), genVpcDNSDpName(name), metav1.GetOptions{})
+	_, slrErr := c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Get(context.Background(), genVpcDNSDpName(name), metav1.GetOptions{})
+	if exist {
+		require.NoError(t, depErr, "deployment")
+		require.NoError(t, slrErr, "switch lb rule")
+		return
+	}
+	require.True(t, k8serrors.IsNotFound(depErr), "the deployment is left behind: %v", depErr)
+	require.True(t, k8serrors.IsNotFound(slrErr), "the switch lb rule is left behind: %v", slrErr)
+}
+
+// A VpcDns deleted while its add is still being handled must not leave its resources behind.
+func TestVpcDNSDeletedDuringAdd(t *testing.T) {
+	c, vpcDNS := newVpcDNSHandlerTestController(t)
+
+	deleted := make(chan error, 1)
+	c.vpcsLister = &hookedVpcLister{
+		VpcLister: c.vpcsLister,
+		onGet: sync.OnceFunc(func() {
+			err := c.config.KubeOvnClient.KubeovnV1().VpcDnses().Delete(context.Background(), vpcDNS.Name, metav1.DeleteOptions{})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				_, err := c.vpcDNSLister.Get(vpcDNS.Name)
+				return k8serrors.IsNotFound(err)
+			}, 5*time.Second, 10*time.Millisecond)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				deleted <- c.handleDelVpcDNS(vpcDNS.Name)
+			}()
+			// let the delete worker finish first when nothing makes it wait
+			select {
+			case <-done:
+			case <-time.After(200 * time.Millisecond):
+			}
+		}),
+	}
+
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
+	require.NoError(t, <-deleted)
+	requireVpcDNSResources(t, c, vpcDNS.Name, false)
+}
+
+// A late delete must not remove the resources of a VpcDns created again with the same name.
+func TestVpcDNSDeleteHandledAfterRecreation(t *testing.T) {
+	c, vpcDNS := newVpcDNSHandlerTestController(t)
+
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
+	requireVpcDNSResources(t, c, vpcDNS.Name, true)
+
+	// delete the VpcDns, and create another one with the same name before the delete is handled
+	vpcDNSes := c.config.KubeOvnClient.KubeovnV1().VpcDnses()
+	require.NoError(t, vpcDNSes.Delete(context.Background(), vpcDNS.Name, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := c.vpcDNSLister.Get(vpcDNS.Name)
+		return k8serrors.IsNotFound(err)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	replacement := &kubeovnv1.VpcDns{Name: vpcDNS.Name, UID: "replacement", Spec: vpcDNS.Spec}
+	replacement.Spec.Replicas = 3
+	_, err := vpcDNSes.Create(context.Background(), replacement, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		cached, err := c.vpcDNSLister.Get(vpcDNS.Name)
+		return err == nil && cached.UID == replacement.UID
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// the add of the replacement takes over the resources, then the old delete is handled
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
+	require.NoError(t, c.handleDelVpcDNS(vpcDNS.Name))
+
+	requireVpcDNSResources(t, c, vpcDNS.Name, true)
+	dep, err := c.config.KubeClient.AppsV1().Deployments(c.config.PodNamespace).Get(context.Background(), genVpcDNSDpName(vpcDNS.Name), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, replacement.Spec.Replicas, *dep.Spec.Replicas, "the deployment must be the one of the replacement")
+}
+
+// The add that follows a delete must create the SwitchLBRule, even when the informer still has the old one.
+func TestVpcDNSAddRightAfterDelete(t *testing.T) {
+	c, vpcDNS := newVpcDNSHandlerTestController(t)
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
+	slrs := c.config.KubeOvnClient.KubeovnV1().SwitchLBRules()
+	slr, err := slrs.Get(context.Background(), genVpcDNSDpName(vpcDNS.Name), metav1.GetOptions{})
+	require.NoError(t, err)
+
+	// what handleDelVpcDNS did just before
+	require.NoError(t, slrs.Delete(context.Background(), slr.Name, metav1.DeleteOptions{}))
+	c.switchLBRuleLister = &staleSwitchLBRuleLister{SwitchLBRuleLister: c.switchLBRuleLister, slr: slr}
+
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
+	requireVpcDNSResources(t, c, vpcDNS.Name, true)
+}
+
+func TestHandleDelVpcDNS(t *testing.T) {
+	c, vpcDNS := newVpcDNSHandlerTestController(t)
+	require.NoError(t, c.handleAddOrUpdateVPCDNS(vpcDNS.Name))
+	require.NoError(t, c.config.KubeOvnClient.KubeovnV1().VpcDnses().Delete(context.Background(), vpcDNS.Name, metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool {
+		_, err := c.vpcDNSLister.Get(vpcDNS.Name)
+		return k8serrors.IsNotFound(err)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, c.handleDelVpcDNS(vpcDNS.Name))
+	requireVpcDNSResources(t, c, vpcDNS.Name, false)
 }
