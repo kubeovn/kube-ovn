@@ -347,7 +347,9 @@ func (s *healthCheckSuite) createSwitchLBRule(name, vip string, affinity corev1.
 // createUDPProbeRules creates, for each backend, a SwitchLBRule without
 // affinity whose only endpoint is that backend. It shares the backend's
 // health monitor, so it answers only while OVN considers the backend online.
-func (s *healthCheckSuite) createUDPProbeRules(clientName string, backendNames []string, backendIPs map[string]string, ports []kubeovnv1.SwitchLBRulePort, sourcePort int32) {
+// Use ephemeral source ports so retries during health-check convergence do
+// not keep reusing the same conntrack entry.
+func (s *healthCheckSuite) createUDPProbeRules(clientName string, backendNames []string, backendIPs map[string]string, ports []kubeovnv1.SwitchLBRulePort) {
 	ginkgo.GinkgoHelper()
 
 	for i, name := range backendNames {
@@ -355,7 +357,7 @@ func (s *healthCheckSuite) createUDPProbeRules(clientName string, backendNames [
 		probeVip := createVip(s.serviceClient, fmt.Sprintf("vip-udp-probe-%d-%s", i, s.suffix), ports[0].TargetPort)
 		ginkgo.By("Creating SwitchLBRule " + probeSlrName + " without session affinity for backend " + name)
 		s.createSwitchLBRule(probeSlrName, probeVip, corev1.ServiceAffinityNone, []string{backendIPs[name]}, ports)
-		_ = waitForUDPBackend(s.namespace, clientName, probeVip, ports[0].Port, sourcePort+int32(i)+1, name, backendIPs, 3*time.Minute)
+		_ = waitForUDPBackend(s.namespace, clientName, probeVip, ports[0].Port, 0, name, backendIPs, 3*time.Minute)
 	}
 }
 
@@ -418,7 +420,7 @@ func (s *healthCheckSuite) testUDPFlowFailover(affinity corev1.ServiceAffinity) 
 	backendIPs := s.createBackends(backendNames, false)
 	s.createClient(clientName)
 	slrPorts := []kubeovnv1.SwitchLBRulePort{{Name: "dns", Port: slrPort, TargetPort: backendPort, Protocol: "UDP"}}
-	s.createUDPProbeRules(clientName, backendNames, backendIPs, slrPorts, sourcePort)
+	s.createUDPProbeRules(clientName, backendNames, backendIPs, slrPorts)
 
 	vip := createVip(s.serviceClient, "vip-udp-"+s.suffix, backendPort)
 	ginkgo.By(fmt.Sprintf("Creating SwitchLBRule %s with UDP port and session affinity %s", slrName, affinity))
