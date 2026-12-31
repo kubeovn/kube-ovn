@@ -1568,6 +1568,29 @@ func Test_formatSubnet(t *testing.T) {
 				},
 			},
 		},
+		"dual-stack subnet with v6 gateway only": {
+			input: &kubeovnv1.Subnet{
+				Name: "dual-v6-gateway",
+				Spec: kubeovnv1.SubnetSpec{
+					CIDRBlock: "10.16.0.0/16,fd00:10:16::/112",
+					Protocol:  kubeovnv1.ProtocolDual,
+					Gateway:   "fd00:10:16::1",
+				},
+			},
+			output: &kubeovnv1.Subnet{
+				Name: "dual-v6-gateway",
+				Spec: kubeovnv1.SubnetSpec{
+					CIDRBlock:   "10.16.0.0/16,fd00:10:16::/112",
+					Protocol:    kubeovnv1.ProtocolDual,
+					Gateway:     "10.16.0.1,fd00:10:16::1",
+					Vpc:         ctrl.config.ClusterRouter,
+					ExcludeIps:  []string{"10.16.0.1", "fd00:10:16::1"},
+					Provider:    util.OvnProvider,
+					GatewayType: kubeovnv1.GWDistributedType,
+					EnableLb:    new(ctrl.config.EnableOvnLB),
+				},
+			},
+		},
 	}
 
 	for name, tc := range tests {

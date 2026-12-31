@@ -1,6 +1,7 @@
 package util
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -358,29 +359,35 @@ func GetGwByCidr(cidrStr string) (string, error) {
 }
 
 func AppendGwByCidr(gateway, cidrStr string) (string, error) {
-	var gws []string
-	for cidr := range strings.SplitSeq(cidrStr, ",") {
-		if CheckProtocol(gateway) == CheckProtocol(cidr) {
-			gws = append(gws, gateway)
-			continue
+	var v4Gw, v6Gw string
+	for gw := range strings.SplitSeq(gateway, ",") {
+		if !IsValidIP(gw) {
+			err := fmt.Errorf("%s is not a valid gateway", gw)
+			klog.Error(err)
+			return "", err
 		}
+		if CheckProtocol(gw) == kubeovnv1.ProtocolIPv4 {
+			v4Gw = cmp.Or(v4Gw, gw)
+		} else {
+			v6Gw = cmp.Or(v6Gw, gw)
+		}
+	}
+
+	// only fill in the address family which has no gateway yet
+	for cidr := range strings.SplitSeq(cidrStr, ",") {
 		gw, err := FirstIP(cidr)
 		if err != nil {
 			klog.Error(err)
 			return "", err
 		}
-		var gwArray [2]string
-		if CheckProtocol(gateway) == kubeovnv1.ProtocolIPv4 {
-			gwArray[0] = gateway
-			gwArray[1] = gw
+		if CheckProtocol(cidr) == kubeovnv1.ProtocolIPv4 {
+			v4Gw = cmp.Or(v4Gw, gw)
 		} else {
-			gwArray[0] = gw
-			gwArray[1] = gateway
+			v6Gw = cmp.Or(v6Gw, gw)
 		}
-		gws = gwArray[:]
 	}
 
-	return strings.Join(gws, ","), nil
+	return GetStringIP(v4Gw, v6Gw), nil
 }
 
 func SplitIpsByProtocol(excludeIps []string) ([]string, []string) {
