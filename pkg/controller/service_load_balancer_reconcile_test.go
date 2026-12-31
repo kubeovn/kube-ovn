@@ -1393,6 +1393,109 @@ func TestRuleServiceSkipsHealthCheckWithoutOVNBackendMapping(t *testing.T) {
 	require.True(t, backendFound)
 }
 
+func TestRuleServiceKeepsHealthCheckForStaticEndpointSlicesWithUnmappedBackends(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := routerLBRuleHealthCheckReconcileFixture(t, "10.0.0.20")
+	svc.Spec.Selector = nil
+	for _, endpointSlice := range endpoints {
+		endpointSlice.Labels = staticEndpointSliceLabels(svc)
+	}
+	endpoints[0].Endpoints = []discoveryv1.Endpoint{
+		{Addresses: []string{"10.0.0.2"}},
+		{Addresses: []string{"10.0.0.99"}},
+	}
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+
+	lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+	lb, check, err := nbClient.GetLoadBalancerHealthCheck(lbName, "10.0.0.20:80", false)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	require.Equal(t, map[string]string{"10.0.0.20:80": "10.0.0.2:8080,10.0.0.99:8080"}, lb.Vips)
+	portName := ovs.PodNameToPortName("backend", "default", util.OvnProvider)
+	require.Equal(t, map[string]string{"10.0.0.2": portName + ":10.0.0.254"}, lb.IPPortMappings)
+
+	terminatingPod, err := ctrl.podsLister.Pods("default").Get("backend")
+	require.NoError(t, err)
+	terminatingPod = terminatingPod.DeepCopy()
+	terminatingPod.DeletionTimestamp = new(metav1.Time)
+	*terminatingPod.DeletionTimestamp = metav1.Now()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(terminatingPod))
+	ctrl.podsLister = corelisters.NewPodLister(indexer)
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+	lb, check, err = nbClient.GetLoadBalancerHealthCheck(lbName, "10.0.0.20:80", false)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	require.Empty(t, lb.IPPortMappings)
+}
+
+func TestRuleServiceStaticHostNetworkBackendHealthCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		phase          corev1.PodPhase
+		healthCheckSet bool
+	}{
+		{name: "running", phase: corev1.PodRunning},
+		{name: "succeeded", phase: corev1.PodSucceeded, healthCheckSet: true},
+		{name: "failed", phase: corev1.PodFailed, healthCheckSet: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, nbClient, svc, endpoints := routerLBRuleHealthCheckReconcileFixture(t, "10.0.0.20")
+			svc.Spec.Selector = nil
+			for _, endpointSlice := range endpoints {
+				endpointSlice.Labels = staticEndpointSliceLabels(svc)
+				endpointSlice.Endpoints = []discoveryv1.Endpoint{{
+					Addresses: []string{"10.0.0.99"},
+				}}
+			}
+
+			pod, err := ctrl.podsLister.Pods("default").Get("backend")
+			require.NoError(t, err)
+			pod = pod.DeepCopy()
+			pod.Spec.HostNetwork = true
+			pod.Status.Phase = tc.phase
+			pod.Status.PodIP = "10.0.0.99"
+			pod.Status.PodIPs = []corev1.PodIP{{IP: pod.Status.PodIP}}
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, indexer.Add(pod))
+			ctrl.podsLister = corelisters.NewPodLister(indexer)
+
+			require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+
+			lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+			lb, err := nbClient.GetLoadBalancer(lbName, false)
+			require.NoError(t, err)
+			if tc.healthCheckSet {
+				require.NotEmpty(t, lb.HealthCheck)
+			} else {
+				require.Empty(t, lb.HealthCheck)
+			}
+			require.Equal(t, map[string]string{"10.0.0.20:80": "10.0.0.99:8080"}, lb.Vips)
+			require.Empty(t, lb.IPPortMappings)
+		})
+	}
+}
+
+func TestRuleServiceSkipsHealthCheckForUnmappedNonStaticBackendAlongsideStaticSlice(t *testing.T) {
+	ctrl, nbClient, svc, endpoints := routerLBRuleHealthCheckReconcileFixture(t, "10.0.0.20")
+	endpoints[0].Labels = staticEndpointSliceLabels(svc)
+	nonStatic := endpoints[0].DeepCopy()
+	nonStatic.Name = "selector"
+	nonStatic.Labels[discoveryv1.LabelManagedBy] = "endpointslice-controller.k8s.io"
+	nonStatic.Endpoints = []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.98"}}}
+	endpoints = append(endpoints, nonStatic)
+
+	require.NoError(t, ctrl.reconcileServiceEndpointSlices(svc, endpoints))
+
+	lbName := serviceScopedLBNameForTrafficClass(svc, corev1.ProtocolTCP, serviceLBExternalTraffic)
+	lb, err := nbClient.GetLoadBalancer(lbName, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"10.0.0.20:80": "10.0.0.2:8080,10.0.0.98:8080"}, lb.Vips)
+	require.Empty(t, lb.HealthCheck)
+	require.Empty(t, lb.IPPortMappings)
+}
+
 func TestRuleServiceSkipsHealthCheckForUnmappedEligibleBackend(t *testing.T) {
 	for _, backendReady := range []bool{false, true} {
 		t.Run(fmt.Sprintf("OVN backend ready=%t", backendReady), func(t *testing.T) {
