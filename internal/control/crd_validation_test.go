@@ -58,13 +58,13 @@ func TestCRDValidations(t *testing.T) {
 		check(t, fabric, "importRTs")
 		fabric.Spec.Peers[0].ImportRTs = nil
 		fabric.Spec.Peers[0].KeepaliveSeconds = 180
-		check(t, fabric, "keepaliveSeconds 必须小于")
+		check(t, fabric, "keepaliveSeconds must be less than holdSeconds (default 180 seconds)")
 		fabric.Spec.Peers[0] = peer
 		fabric.Spec.Overrides = []api.FabricProfileSpecOverride{{NodeName: "node-a", RouterID: "2001:db8::1"}}
-		check(t, fabric, "routerID 必须为 IPv4")
+		check(t, fabric, "BGP routerID must be a unicast IPv4 address")
 		fabric.Spec.Overrides[0].RouterID = "192.0.2.3"
 		fabric.Spec.Peers[0].SourceAddress = peer.Address
-		check(t, fabric, "BGP 源地址和对端")
+		check(t, fabric, "BGP source and peer addresses must be distinct and belong to the same address family")
 	})
 	t.Run("Network", func(t *testing.T) {
 		source := api.Source{Interface: "eth0", Address: "192.0.2.10", Family: "IPv4"}
@@ -78,20 +78,20 @@ func TestCRDValidations(t *testing.T) {
 		check(t, network, "boundary.transportRef")
 		network.Spec.Boundary.TransportRef = "vx"
 		network.Spec.Boundary.VNI = 100
-		check(t, network, "边界 VNI")
+		check(t, network, "The boundary VNI must differ from every transit VNI")
 		network.Spec.Boundary = nil
 		network.Spec.Transports[0].Source.Family = "IPv6"
-		check(t, network, "与 family")
+		check(t, network, "The source address or filter prefix must match family")
 		network.Spec.Transports[0].Source = source
 		network.Spec.Transports[0].Transit.SecondaryCIDR = "172.21.0.0/24"
-		check(t, network, "必须分属")
+		check(t, network, "secondaryCIDR and cidr must use different address families")
 		network.Spec.Transports = nil
 		network.Spec.RouteProfiles = []api.RouteProfile{{Name: "native", LinkPool: "172.16.0.0/30", Nodes: []api.RouteNode{{
 			Node: "node-a", LocalASN: 65001, Source: source, Peers: []api.Peer{{Address: "192.0.2.2", RemoteASN: 65002}},
 		}}}}
 		check(t, network, "")
 		network.Spec.RouteProfiles[0].LinkPool = "172.16.0.0/31"
-		check(t, network, "前缀长度不得超过")
+		check(t, network, "The prefix length must not exceed /30 for IPv4 or /126 for IPv6")
 	})
 	t.Run("Subnet", func(t *testing.T) {
 		sub := &api.Subnet{Spec: api.SubnetSpec{
@@ -104,24 +104,24 @@ func TestCRDValidations(t *testing.T) {
 		}}
 		check(t, sub, "")
 		sub.Spec.IPAM.Excluded = []string{"10.4.0.242-10.4.1.1"}
-		check(t, sub, "ipam.excluded 地址范围必须位于子网内")
+		check(t, sub, "All ipam.excluded entries must fall within the subnet")
 		sub.Spec.IPAM.Excluded = []string{"fd00::/63"}
-		check(t, sub, "ipam.excluded 地址范围必须位于子网内")
+		check(t, sub, "All ipam.excluded entries must fall within the subnet")
 		sub.Spec.IPAM.Excluded = nil
 		sub.Spec.SecondaryServiceRange = ""
-		check(t, sub, "Service 地址池")
+		check(t, sub, "Service address pools must cover every address family in the subnet")
 		sub.Spec.ServiceRange = ""
 		sub.Spec.Gateway.SecondaryAddress = "10.5.0.1"
-		check(t, sub, "外部网关 secondaryAddress")
+		check(t, sub, "The external gateway secondaryAddress must be within the subnet and differ from the network address")
 		sub.Spec.Gateway = nil
-		check(t, sub, "L2 原生 DHCPv4")
+		check(t, sub, "Native DHCPv4 on L2 requires an external IPv4 gateway or serverAddressRange")
 		sub.Spec.DHCP.IPv4.ServerAddressRange = "fd00::3"
-		check(t, sub, "DHCPv4 服务地址池")
+		check(t, sub, "The DHCPv4 server address pool must use IPv4")
 		sub.Spec.DHCP.IPv4.ServerAddressRange = "10.4.0.3"
 		sub.Spec.HostAccess = &api.SubnetSpecHostAccess{Enabled: true}
-		check(t, sub, "必须提供 range")
+		check(t, sub, "Specify range when host access is enabled")
 		sub.Spec.HostAccess.Range = "10.4.0.20-fd00::30"
-		check(t, sub, "地址池须为")
+		check(t, sub, "An address pool must be an IP, a network prefix, or an inclusive range of two IPs in the same family")
 		sub.Spec.HostAccess.Range = "10.4.0.20-10.4.0.30"
 		sub.Spec.Multicast = &api.SubnetSpecMulticast{Mode: "Snooping", QuerierAddress: "10.4.0.2"}
 		check(t, sub, "querierMAC")
@@ -129,10 +129,10 @@ func TestCRDValidations(t *testing.T) {
 		sub.Spec.Multicast.GroupCIDRs = []string{"239.0.0.0/8", "ff02::/16"}
 		check(t, sub, "")
 		sub.Spec.Multicast.GroupCIDRs = []string{"192.0.2.0/24"}
-		check(t, sub, "组播前缀")
+		check(t, sub, "Multicast prefixes must fall within the IPv4 or IPv6 multicast address space")
 		sub.Spec.Multicast = nil
 		sub.Spec.CIDRs[0] = "10.4.0.1/24"
-		check(t, sub, "主机位须为零")
+		check(t, sub, "CIDR must use the network address with all host bits set to zero")
 		sub.Spec = api.SubnetSpec{Type: "L2", AddressMode: "MACOnly", NetworkRef: "tenant", TransportRef: "vx", VNI: 10, AllowedEtherTypes: []string{"0x88b5"}}
 		check(t, sub, "")
 	})
@@ -147,10 +147,10 @@ func TestCRDValidations(t *testing.T) {
 		check(t, egress, "SNAT secondaryPool")
 		egress.Spec.SNAT.SecondaryPool = ""
 		egress.Spec.Uplink.SecondaryNextHop = ""
-		check(t, egress, "必须同时指定")
+		check(t, egress, "Specify secondaryCIDR and secondaryNextHop together")
 		egress.Spec.Uplink.SecondaryCIDR = ""
 		egress.Spec.Uplink.NextHop = "198.51.100.1"
-		check(t, egress, "nextHop 必须位于")
+		check(t, egress, "nextHop must be within cidr and differ from the network address")
 	})
 	t.Run("Attachments", func(t *testing.T) {
 		ns := metav1.ObjectMeta{Namespace: "research"}
@@ -164,19 +164,19 @@ func TestCRDValidations(t *testing.T) {
 		}}
 		check(t, binding, "")
 		binding.Spec.Attachments[1].InterfaceName = "lo"
-		check(t, binding, "回环接口名")
+		check(t, binding, "Pod interfaces cannot use the loopback interface name lo")
 		binding.Spec.Attachments[1].InterfaceName = "net1"
 		binding.Spec.WorkloadRef.Kind = "Job"
-		check(t, binding, "工作负载 kind")
+		check(t, binding, "The workload kind is unsupported or incompatible with apiVersion")
 		binding.Spec.WorkloadRef = nil
 		requests[1].Count = 31
-		check(t, binding, "合计最多请求 32")
+		check(t, binding, "All interfaces combined may request at most 32 devices")
 		requests[1] = api.AddressRequest{Family: "IPv6", Mode: "Static", Address: "fd00:0::a"}
-		check(t, binding, "静态 IP 不得重复")
+		check(t, binding, "Static IP addresses must be unique on each interface")
 		attachment := &api.PodAttachment{ObjectMeta: ns, Spec: api.PodAttachmentSpec{
 			NetworkUID: "net", SubnetUID: "sub", PodUID: "pod", ClaimUID: "claim", InterfaceName: "eth0", AddressMode: "Managed",
 		}}
-		check(t, attachment, "已解析的地址请求")
+		check(t, attachment, "Managed attachments require resolved address requests")
 		attachment.Spec.AddressMode = "MACOnly"
 		check(t, attachment, "")
 	})
@@ -188,9 +188,9 @@ func TestCRDValidations(t *testing.T) {
 		for _, policy := range []client.Object{tenant, cluster} {
 			check(t, policy, "")
 			routes[1].Dst = "fe80::/64"
-			check(t, policy, "链路本地路由")
+			check(t, policy, "Multicast and link-local routes cannot be modified")
 			routes[1].Dst = "0::/0"
-			check(t, policy, "目的网段必须唯一")
+			check(t, policy, "Destination prefixes must be unique within a policy")
 			routes[1].Dst = "2001:db8::/64"
 		}
 	})
@@ -198,9 +198,9 @@ func TestCRDValidations(t *testing.T) {
 		allocation := &api.FabricAllocation{Spec: api.FabricAllocationSpec{Domain: "Table", Key: "1000", Epoch: 1, OwnerUID: "net", Purpose: "vrf"}}
 		check(t, allocation, "")
 		allocation.Spec.Key = "254"
-		check(t, allocation, "路由表编号")
+		check(t, allocation, "Table requires a valid, non-reserved routing table ID")
 		block := &api.NodeSubnetBlock{Spec: api.NodeSubnetBlockSpec{NetworkUID: "net", SubnetUID: "sub", NodeUID: "node", Epoch: 1, CIDRs: []string{"10.4.0.0/30"}}}
-		check(t, block, "前缀长度不得超过")
+		check(t, block, "The prefix length must not exceed /29 for IPv4 or /125 for IPv6")
 		state := &api.NodeNetworkState{Spec: api.NodeNetworkStateSpec{
 			NetworkUID: "net", NodeUID: "node", Revision: 1, Roles: []string{"Access"}, Dependencies: []api.Revision{{UID: "net", Revision: 1}},
 			Subnets:    []api.NodeNetworkStateSpecSubnets{{SubnetUID: "sub", Roles: []string{"Access"}, HostAddresses: []string{"10.4.0.2", "fd00::2"}}},
@@ -208,7 +208,7 @@ func TestCRDValidations(t *testing.T) {
 		}}
 		check(t, state, "")
 		state.Spec.Subnets[0].HostAddresses[1] = "10.4.0.3"
-		check(t, state, "每个地址族最多")
+		check(t, state, "Record at most one address per address family")
 
 		lease := &api.AddressLease{Spec: api.AddressLeaseSpec{
 			NetworkUID: "net", SubnetUID: "sub", PodUID: "pod", ClaimUID: "claim", Namespace: "research", AttachmentUID: "nic", NodeUID: "node",
@@ -216,13 +216,13 @@ func TestCRDValidations(t *testing.T) {
 		}}
 		check(t, lease, "")
 		lease.Spec.Address = "224.0.0.1"
-		check(t, lease, "必须使用单播地址")
+		check(t, lease, "A unicast address is required")
 		mac := &api.MACLease{Spec: api.MACLeaseSpec{
 			NetworkUID: "net", SubnetUID: "sub", PodUID: "pod", ClaimUID: "claim", Namespace: "research", AttachmentUID: "nic", NodeUID: "node",
 			Epoch: 1, Pool: "pool", Device: "device", SlotEpoch: 1, BroadcastDomainUID: "sub", MAC: "02:00:00:00:00:07",
 		}}
 		check(t, mac, "")
 		mac.Spec.MAC = "00:00:00:00:00:00"
-		check(t, mac, "禁止全零 MAC")
+		check(t, mac, "The all-zero MAC address is prohibited")
 	})
 }

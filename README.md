@@ -1,6 +1,9 @@
 # KubeOVN Fabric CNI
 
-这是面向 Kubernetes 1.37 及以上版本的 Linux CNI 实现。API 组为 `kubeovn.io/v2alpha1`，插件声明 CNI 1.0.0 和 1.1.0。镜像内的两个 Go 程序分别承担容器运行时调用和集群常驻服务。
+KubeOVN Fabric is a Linux CNI for Kubernetes 1.37 and later. It uses the
+`kubeovn.io/v2alpha1` API and supports CNI 1.0.0 and 1.1.0. The image includes
+two Go binaries. The container runtime invokes `fabric-cni`, and `fabric` runs
+the cluster services.
 
 ```text
 API server -> admission -> Pod + gate
@@ -18,11 +21,26 @@ CRI -> fabric-cni -> netns + rtnetlink FDs -> agent -> veth -> br-int
                         +----------- main or tenant VRF -------+
 ```
 
-每台工作节点独立运行 OVSDB、OVN NB/SB、northd、ovs-vswitchd 和 ovn-controller。每套 SB 只注册当前 Node UID 对应的 Chassis。控制器使用 controller-runtime 选主、监听集群对象并通过 HTTPS 向节点返回配置。节点用绑定到 DaemonSet Pod 的令牌认证。宿主机上的 `fabric-cni` 在 ADD 和 CHECK 时打开目标网络命名空间及其中的 rtnetlink 套接字，经本地 Unix socket 一次传给 agent。agent 通过这两个描述符创建 veth、配置地址和路由。节点在磁盘记录准备、绑定和释放进度，支持重复调用和失败重试。
+Each worker runs its own OVSDB, OVN northbound (NB) and southbound (SB)
+databases, `ovn-northd`, `ovs-vswitchd`, and `ovn-controller`. Each SB database
+registers a single chassis identified by the local Node UID.
 
-## 构建和验证
+The controller uses controller-runtime for leader election and watches
+Kubernetes objects. It serves node configuration over HTTPS. Each node
+authenticates with a token bound to its DaemonSet Pod.
 
-`draft/v2` 的后续变更按全新部署设计。API、配置、节点状态格式和组件间协议可以直接调整，CRD、Chart、镜像和宿主机 CNI 插件使用同一版本。
+During ADD and CHECK, `fabric-cni` opens the target network namespace and an
+rtnetlink socket inside it. The plugin passes both file descriptors to the agent
+in a single message over a local Unix socket. The agent uses them to create the
+veth pair and configure addresses and routes. The node records progress on disk
+during preparation, binding, and release so it can handle repeated calls and
+retry failed operations.
+
+## Build and verify
+
+The `draft/v2` branch targets fresh installations. APIs, configuration, on-disk
+node state, and component protocols can change between revisions. Use the same
+revision for the CRDs, Helm chart, image, and host CNI plugin.
 
 ```bash
 make build
@@ -33,11 +51,19 @@ make image IMAGE=registry.example.net/network/fabric:v2alpha1
 docker push registry.example.net/network/fabric:v2alpha1
 ```
 
-构建使用 Go 1.27.5，镜像从 OVN 26.09.0 和它引用的 OVS 源码编译。将示例镜像名换成可访问的仓库。默认镜像名只作为 Helm 配置值。
+The build uses Go 1.27.5. The image builds OVN 26.09.0 and the OVS revision it
+references from source. Replace the example image name with a registry and
+repository you can access. The default image name is a Helm configuration value.
 
-升级 OVN 时，将对应源码中的 `ovs/vswitchd/vswitch.ovsschema`、`ovn-nb.ovsschema` 和 `ovn-sb.ovsschema` 复制到 `internal/db/`。在仓库根目录运行 `go generate ./internal/db`，由 go.mod 锁定的 libovsdb modelgen 重新生成 `ovs`、`nb` 和 `sb` 三个包。
+When upgrading OVN, copy `ovs/vswitchd/vswitch.ovsschema`, `ovn-nb.ovsschema`,
+and `ovn-sb.ovsschema` from the corresponding source tree into `internal/db/`.
+Run `go generate ./internal/db` from the repository root to regenerate the
+`ovs`, `nb`, and `sb` packages with the libovsdb model generator pinned in
+`go.mod`.
 
-镜像包含 `ovsdb-client`、`ovs-appctl`、`ovs-ofctl` 和三个数据库的调试工具。使用默认运行目录时，可在节点数据面容器中执行以下查询。
+The image includes `ovsdb-client`, `ovs-appctl`, `ovs-ofctl`, and debugging
+tools for all three databases. With the default runtime directory, run these
+queries in a node datapath container.
 
 ```bash
 ovs-vsctl --no-wait --db=unix:/run/kubeovn/ovs/ovs.sock show
@@ -45,47 +71,123 @@ ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock show
 ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
 ```
 
-### 隔离测试
+### Isolated tests
 
-- `make test-api` 需要 Linux 用户和网络命名空间、etcd、kube-apiserver、kube-scheduler、kubectl、Helm、OpenSSL、curl、jq 和 iproute2。将 Kubernetes 1.37 的二进制放入 PATH。脚本在隔离网络内创建临时 API、RBAC、准入 webhook 与调度器。测试创建两台 Node 对象，调用控制器方法模拟 kubelet 的准备和释放。另启动实际控制器，验证 HTTPS、TokenReview、绑定到节点代理 Pod 的令牌和节点身份校验。临时 API Server 设置 `--allow-privileged=false`，对数据面和控制面工作负载执行服务端校验。测试环境关闭了 ServiceAccount 准入插件。
-- `make test-nft` 在独立网络命名空间中验证双栈 nftables 事务、失败回滚、清理及 IPv4 SNAT 往返流量。需要支持 inet NAT、conntrack zone、FIB、路由下一跳及 veth 的 Linux 内核。
-- `make test-ovn` 需要在 PATH 中提供镜像内的 OVS/OVN 工具，并设置 `OVS_SCHEMA_DIR` 和 `OVN_SCHEMA_DIR` 指向对应 schema 目录。测试使用真实守护进程和 dummy datapath 验证三库初始化、网桥和端口、北向事务回滚、双栈 DHCP 和资源回收。节点包的 `TestSandboxLinks` 使用内存端口实现，在隔离网络中验证 veth、双栈、多地址和路由。
+- `make test-api` requires Linux user and network namespaces, etcd,
+  kube-apiserver, kube-scheduler, kubectl, Helm, OpenSSL, curl, jq, and
+  iproute2. Put the Kubernetes 1.37 binaries on `PATH`. The script starts a
+  temporary API server with RBAC, an admission webhook, and a scheduler in an
+  isolated network. It creates two Node objects and calls controller methods to
+  simulate kubelet preparation and release. It also starts the controller to
+  test HTTPS, TokenReview, agent Pod-bound tokens, and node identity checks. The
+  API server runs with `--allow-privileged=false` and validates both control
+  plane and datapath workloads. The test disables the ServiceAccount admission
+  plugin.
+- `make test-nft` checks dual-stack nftables transactions, rollback, cleanup,
+  and bidirectional IPv4 SNAT traffic in a separate network namespace. The Linux
+  kernel must support inet NAT, conntrack zones, FIB lookups, route next hops,
+  and veth pairs.
+- `make test-ovn` requires the OVS and OVN utilities from the image on `PATH`.
+  Set `OVS_SCHEMA_DIR` and `OVN_SCHEMA_DIR` to the corresponding schema
+  directories. The test runs real daemons with a dummy datapath to check
+  database initialization, bridges and ports, NB transaction rollback,
+  dual-stack DHCP, and cleanup. The node package also includes
+  `TestSandboxLinks`, which uses an in-memory port implementation to test veth
+  pairs, dual-stack networking, multiple addresses, and routes in an isolated
+  network.
 
-## 部署
+## Deployment
 
-先选取专用工作节点。内核需要 OVS、VXLAN、bridge、VRF、conntrack、nftables NAT，开启相应地址族的转发。运行时需要能为 Pod 创建网络命名空间，集群需允许 Chart 使用 `hostNetwork`、`hostPath` 和下表列出的 Linux capabilities。工作节点上的本地 OVS 和 `br-int` 由这套数据面独占。确认 kubelet 插件目录、CRI 使用的 CNI 路径和配置优先级，默认见 [values.yaml](charts/fabric/values.yaml)。开启 DRA 并使用支持 DRA 的调度器。准入和控制器通过 hostNetwork 直接连接 API 地址。
+Choose dedicated workers. The kernel must support OVS, VXLAN, bridges, VRFs,
+conntrack, and nftables NAT. Enable forwarding for each address family in use.
+The container runtime must support Pod network namespaces. Allow `hostNetwork`,
+`hostPath`, and the Linux capabilities listed below. The datapath requires
+exclusive use of local OVS and `br-int` on each worker.
 
-### 运行用户和资源
+Check the kubelet plugin directories, the CNI paths used by the CRI runtime, and
+the order in which the runtime loads CNI configurations. See
+[values.yaml](charts/fabric/values.yaml) for the defaults. Enable Dynamic
+Resource Allocation (DRA) and use a DRA-capable scheduler. The admission service
+and controller connect directly to the API server over `hostNetwork`.
 
-所有容器都设置 `privileged: false`、`allowPrivilegeEscalation: false`、只读根文件系统和 `RuntimeDefault` seccomp。每个容器先丢弃全部 capabilities。镜像默认使用 UID/GID 65532。按容器名设置 `resources.<容器名>.requests` 和 `resources.<容器名>.limits`，Helm 要求 CPU 和内存上限均为正数。
+### Container identities and resources
 
-| 容器 | UID | 附加能力及用途 |
+All containers set `privileged: false` and `allowPrivilegeEscalation: false`,
+use a read-only root filesystem and the `RuntimeDefault` seccomp profile, and
+drop all capabilities before adding the ones listed below. The image defaults to
+UID and GID 65532. Set `resources.<container>.requests` and
+`resources.<container>.limits` by container name. Helm requires positive CPU and
+memory limits.
+
+| Container | UID | Capabilities |
 | --- | ---: | --- |
-| `controller`、`admission` | 65532 | 仅在本地监听端口低于 1024 时添加 `NET_BIND_SERVICE` |
-| `ovsdb-ovs`、`ovsdb-nb`、`ovsdb-sb`、`init-switch`、`ovn-northd`、`ovn-controller` | 65531 | 无，通过共享组访问数据库和 OpenFlow 套接字 |
-| `datapath` | 65531 | 安装空库并提供数据面健康检查，低端口时添加 `NET_BIND_SERVICE` |
-| `prepare-datapath` | 0 | 无，初始化宿主机创建的运行目录和数据库目录的属组与权限后退出 |
-| `ovs-vswitchd` | 0 | `NET_ADMIN`、`NET_RAW`，操作内核数据面和原始套接字 |
-| `agent` | 0 | 访问 kubelet 插件目录和节点凭据，通过 `NET_ADMIN` 管理网络。GoBGP 或健康检查监听低端口时添加 `NET_BIND_SERVICE` |
-| `installer` | 0 | 向宿主机 root 管理的 CNI 目录原子写入插件与配置，健康检查监听低端口时添加 `NET_BIND_SERVICE` |
+| `controller`, `admission` | 65532 | `NET_BIND_SERVICE` for low ports |
+| `ovsdb-ovs`, `ovsdb-nb`, `ovsdb-sb` | 65531 | None |
+| `init-switch`, `ovn-northd`, `ovn-controller` | 65531 | None |
+| `datapath` | 65531 | `NET_BIND_SERVICE` for low ports |
+| `prepare-datapath` | 0 | None |
+| `ovs-vswitchd` | 0 | `NET_ADMIN`, `NET_RAW` |
+| `agent` | 0 | `NET_ADMIN`, `NET_BIND_SERVICE` for low ports |
+| `installer` | 0 | `NET_BIND_SERVICE` for low ports |
 
-`fabric-datapath` 的 `datapath` 容器从镜像中原子安装缺失的空库，随后提供健康检查。kubelet 依次启动 OVS、NB、SB 三个独立的 `ovsdb-server` sidecar，各自配置资源预算并通过 libovsdb Echo 检查。三库就绪后启动 `ovs-vswitchd`。这些守护进程启动时通过 `umask 007` 保留 Unix 套接字的组写权限。`init-switch` 读取 agent 写入的 Node UID 并初始化 `br-int`，随后启动 `ovn-northd` 和 `ovn-controller`。就绪探针检查 SB 中唯一的 Chassis 是否属于本节点。默认数据库文件位于 `/var/lib/kubeovn/db`，数据面套接字位于 `/run/kubeovn/ovs`，agent 的 `/run/kubeovn/cni.sock` 仅允许 root 访问。
+The chart adds `NET_BIND_SERVICE` only when a container listens on a port below
+1024. This applies to the controller and admission listeners, GoBGP, and health
+checks. A shared group grants access to the database and OpenFlow sockets.
 
-kubelet 使用 HTTP(S) 探针。工作节点的 `node.agentHealthPort`、`node.installerHealthPort`、`node.datapathHealthPort` 分别默认为 18082、18083、18084，监听 `127.0.0.1`。节点探针通过 CNI Unix socket 检查 PING 和 STATUS。数据面探针通过 unixctl JSON-RPC 查询守护进程。主机出网规则通过 Netlink 原子更新 `inet kubeovn_egress` 表。
+- `prepare-datapath` sets group ownership and permissions on the runtime and
+  database directories created by the host, then exits.
+- `ovs-vswitchd` manages the kernel datapath and uses raw sockets.
+- The agent accesses kubelet plugin directories and node credentials. It uses
+  `NET_ADMIN` to manage networking.
+- The installer writes the plugin and configuration atomically to root-owned
+  CNI directories on the host.
 
-### 安装
+The `datapath` container in `fabric-datapath` atomically installs an empty
+database from the image for each missing database and then serves health checks.
+The kubelet starts three independent `ovsdb-server` sidecars in order for OVS,
+NB, and SB. Each has its own resource budget and a libovsdb Echo probe. Once all
+three databases are ready, the kubelet starts `ovs-vswitchd`. These daemons
+start with `umask 007` to keep their Unix sockets group-writable.
+
+The `init-switch` container reads the Node UID written by the agent and
+initializes `br-int` before `ovn-northd` and `ovn-controller` start. The
+readiness probe verifies that the sole chassis in SB belongs to this node.
+Database files default to `/var/lib/kubeovn/db` and datapath sockets to
+`/run/kubeovn/ovs`. Only root can access the agent socket at
+`/run/kubeovn/cni.sock`.
+
+The kubelet uses HTTP or HTTPS probes. On workers, `node.agentHealthPort`,
+`node.installerHealthPort`, and `node.datapathHealthPort` default to 18082,
+18083, and 18084 respectively, all on `127.0.0.1`. Node probes check PING and
+STATUS over the CNI Unix socket. Datapath probes query daemons over unixctl
+JSON-RPC. The agent updates host egress rules in the `inet kubeovn_egress` table
+atomically through Netlink.
+
+### Installation
 
 ```bash
 kubectl create namespace fabric-system
 kubectl label node control-a control-b kubeovn.io/runtime=control
 kubectl label node node-a node-b kubeovn.io/runtime=worker
 kubectl label node node-a kubeovn.io/lan=enabled
-kubectl -n fabric-system create secret tls fabric-controller-tls --cert=controller.crt --key=controller.key
-kubectl -n fabric-system create secret tls fabric-admission-tls --cert=admission.crt --key=admission.key
+kubectl -n fabric-system create secret tls fabric-controller-tls \
+  --cert=controller.crt --key=controller.key
+kubectl -n fabric-system create secret tls fabric-admission-tls \
+  --cert=admission.crt --key=admission.key
 kubectl -n fabric-system create configmap fabric-control-ca --from-file=ca.crt=controller-ca.crt
 ```
 
-为各入口证书配置对应地址的 SAN。控制和准入各默认两个副本，需要两台控制节点。单控制节点环境把两项 replicas 调成 1。准备如下 `site.yaml`，将文档网段地址替换为实际可达地址。多副本使用外部四层入口，控制器入口只转发到在 **RPC 监听端口** 上响应 HTTPS `/readyz` 的 leader。独立的 `healthPort` 用于进程健康检查。准入入口对所有 HTTPS `/healthz` 健康的副本转发。单副本可直接填主机 IP。
+Include each endpoint address in the subject alternative names (SANs) of its
+certificate. The controller and admission service each default to two replicas
+and require two control nodes. For a single control node, set both `replicas`
+values to 1.
+
+Create `site.yaml` using reachable addresses in place of the documentation
+addresses below. For multiple replicas, use an external Layer 4 load balancer.
+Forward controller traffic only to the leader that passes the HTTPS `/readyz`
+check on the **RPC listen port**. The separate `healthPort` checks process
+health. Forward admission traffic to every replica that passes the HTTPS
+`/healthz` check. For a single replica, you can use the host IP directly.
 
 ```yaml
 image: registry.example.net/network/fabric:v2alpha1
@@ -113,12 +215,32 @@ vxlan:
 clusterNetworkPolicy: false
 ```
 
-BGP 选择一个后端。
+Choose one BGP backend.
 
-- `gobgp` 在 fabric-node 的 agent 进程中运行 GoBGP v4。TCP 认证 Secret 放在发布命名空间，将需要的名称逐条加入 `bgp.gobgp.authSecrets`。节点在本地状态目录记录转发表写前日志，重启后按收到的路由重建或撤销所管理的路由、FDB 和邻居项。主动连接模式设 `bgp.gobgp.activeOnly`。
-- `frr-k8s` 为 Chart 默认值。先独立部署 FRR-K8s 及其 CRD，配置 `bgp.frrNamespace`。控制器生成按节点选择的 FRRConfiguration，并读取 FRRNodeState 与 BGPSessionState。FRR 的本地监听端口由独立部署配置。当前适配的 v0.0.27 配置每个域最多 10 个 L2 VNI，对端端口上限 16384。
+- `gobgp` runs GoBGP v4 inside the `fabric-node` agent process. Place TCP
+  authentication Secrets in the Helm release namespace and list their names
+  individually under `bgp.gobgp.authSecrets`. The node keeps a write-ahead log
+  for forwarding state in its local state directory. After a restart, it uses
+  received routes to rebuild or withdraw managed routes, forwarding database
+  (FDB) entries, and neighbor entries. Set `bgp.gobgp.activeOnly` to initiate
+  all connections locally.
+- `frr-k8s` is the chart default. Deploy FRR-K8s and its CRDs separately before
+  installation and set `bgp.frrNamespace`. The controller generates
+  FRRConfiguration objects with node selectors and reads FRRNodeState and
+  BGPSessionState. Configure the local FRR listen port in the FRR-K8s
+  deployment. The supported v0.0.27 configuration allows up to 10 L2 VNIs per
+  domain and a maximum peer port of 16384.
 
-先安装运行组件和 CRD。根据现场配置替换 [网络示例](examples/network.yaml) 中的 BGP 邻居、ASN、VTEP 接口、地址范围、VNI 和 MTU。示例需要能交换 EVPN 路由的对端。VTEP 源地址须在指定接口上唯一匹配。检查底层路由、MTU 和 UDP 端口可达性，`FabricProfile.spec.vxlanPort` 控制线上 VXLAN 端口，节点辅助端口池要避开它。每个 peer 可指定 `remotePort`。
+Install the runtime components and CRDs first. Before applying the
+[network example](examples/network.yaml), adjust the BGP peers, ASNs, VTEP
+interface, address ranges, VNIs, and MTU for your environment. The example
+requires a peer that exchanges EVPN routes. Exactly one VTEP source address must
+match on the specified interface.
+
+Check underlay routing, MTU, and UDP reachability.
+`FabricProfile.spec.vxlanPort` sets the VXLAN port on the wire. Keep this port
+outside the node auxiliary port pool. Each peer can specify its own
+`remotePort`.
 
 ```bash
 helm upgrade --install fabric charts/fabric -n fabric-system -f site.yaml
@@ -132,38 +254,132 @@ helm upgrade fabric charts/fabric -n fabric-system -f site.yaml \
   --set admission.register=true --set-file admission.caPEM=admission-ca.crt
 ```
 
-确认准入地址对 API Server 可达后注册 webhook，注册后维持这两个 Helm 参数。先完成引导再创建普通工作负载。安装器在节点 agent 就绪后写入 `fabric-cni` 和 `10-fabric.conflist`。两个 DaemonSet 使用 `OnDelete` 更新策略。
+Run the final Helm upgrade to register the webhook once the API server can reach
+the admission endpoint. Keep both admission flags on subsequent upgrades.
+Complete bootstrap before creating regular workloads. The installer writes
+`fabric-cni` and `10-fabric.conflist` once the node agent is ready. Both
+DaemonSets use the `OnDelete` update strategy.
 
-## 网络、调度和路由
+## Networking, scheduling, and routing
 
-- 唯一的 Main 网络使用表 254，其他网络使用独立 VRF。网络与子网的 nodeSelector 取交集。每个 L3 块前两个可用地址分别分给 LR 和主机 internal port。VXLAN 模式的业务流量由逻辑路由器选择中转 VNI，EVPN Type 2 和 Type 3 负责 MAC/IP 与 VTEP 成员信息。
-- [原生路由示例](examples/route.yaml) 是独立的 Main 网络配置，在安装时与 network.yaml 二选一。用实际节点名、主机名标签和三层上联地址替换样例值。Route 通过独立的路由链路和 BGP 单播前缀传输。租户三层上联需预先归属相应 VRF。混合网络中，VXLAN 子网设置 `nativeInteropRef` 为同一个 route profile 才允许与远端 Route 子网进行原生互通。双栈时设置 secondaryLinkPool，另一族须在同一接口有唯一可用下一跳地址。
-- L2 使用共享地址池。reserved 只允许手动申请，excluded 禁止使用。网关、主机口、DHCP 和 Service 地址池从 Pod 地址中扣除。外部网关设 `gateway.mode: External` 并提供地址。桥接使用专用、无全局 IP 的物理接口。当前选择匹配条件且按节点名排序的首个桥接节点。
-- Pod 注解 `kubeovn.io/network`、`kubeovn.io/subnet` 和 `kubeovn.io/ip` 可指定网络、子网和固定地址。未显式指定时依次查找 NetworkBinding、命名空间注解、Main 网络默认子网。NetworkBinding 支持 podSelector 或 workloadRef。静态地址和 MAC 请求的提交者需要对目标 Subnet 的 `use` 权限。MACOnly 用于次级 L2 接口，指定允许的非 IP EtherType。
-- PodRoutePolicy 和 ClusterPodRoutePolicy 在 CNI ADD 时合并路由。按网络、子网、命名空间、工作负载、Pod、节点和接口筛选，支持 Add 和 Replace。对同一前缀以更高优先级的 Replace 覆盖已有路由。变更路由配置后重建 Pod 网络沙箱。
+### Network and subnet selection
+
+The single `Main` network uses routing table 254. Each other network uses a
+separate VRF. Nodes must match both the network and subnet `nodeSelector`.
+
+Use the Pod annotations `kubeovn.io/network`, `kubeovn.io/subnet`, and
+`kubeovn.io/ip` to request a network, subnet, and static IP. Selection falls
+back to a NetworkBinding, then namespace annotations, then the default subnet of
+the `Main` network. A NetworkBinding can select Pods by `podSelector` or
+`workloadRef`. Requesting a static IP or MAC address requires `use` permission
+on the target Subnet. For secondary L2 interfaces in `MACOnly` mode, specify the
+allowed non-IP EtherTypes.
+
+### L3 forwarding
+
+The first two usable addresses in each L3 block go to the logical router and the
+host internal port, respectively. In VXLAN mode the logical router selects the
+transit VNI. EVPN Type 2 routes advertise MAC/IP bindings and Type 3 routes
+advertise VTEP membership.
+
+The [native routing example](examples/route.yaml) defines a separate `Main`
+network. Choose either this example or `network.yaml` during installation.
+Replace the sample node names, hostname labels, and L3 uplink addresses with
+your own. `Route` mode uses dedicated routing links and BGP unicast prefixes.
+Assign each tenant uplink to its VRF before deployment.
+
+For native connectivity to remote `Route` subnets in a mixed network, set
+`nativeInteropRef` on the VXLAN subnet to the same route profile. For dual-stack
+operation, also set `secondaryLinkPool`. The same interface must have exactly
+one usable next-hop address for the other family.
+
+### L2 addressing and bridging
+
+L2 subnets share an address pool across nodes. Addresses in `reserved` require
+manual requests. Addresses in `excluded` are prohibited for all Pod requests.
+The allocator removes gateway, host port, DHCP, and Service addresses from the
+Pod pool.
+
+To use an external gateway, set `gateway.mode: External` and supply the gateway
+address. Bridging requires a dedicated physical interface without a global IP
+address. The first eligible bridge node in lexicographic order by node name
+becomes active.
+
+### Pod routes and multiple interfaces
+
+During CNI ADD, the plugin merges routes from PodRoutePolicy and
+ClusterPodRoutePolicy. Policies can select by network, subnet, namespace,
+workload, Pod, node, and interface. Use `Add` to add a route or a
+higher-priority `Replace` to override an existing route for the same prefix.
+Recreate the Pod network sandbox to apply policy changes.
 
 ```bash
 kubectl create namespace research
 kubectl annotate namespace research kubeovn.io/network=cluster
 kubectl apply -f examples/workload.yaml
-kubectl -n research run demo --image=busybox:1.37 --labels=app=dual-homed --command -- sleep 3600
+kubectl -n research run demo --image=busybox:1.37 \
+  --labels=app=dual-homed --command -- sleep 3600
 kubectl -n research get pod,resourceclaim,podattachment -o wide
 kubectl -n research exec demo -- ip address
 kubectl -n research exec demo -- ip route
 kubectl get addressleases,macleases
 ```
 
-[双网卡示例](examples/workload.yaml) 在 eth0 使用 application 子网，在 net1 请求保留地址 10.60.0.8 和一个自动地址。额外路由经 10.60.0.13 访问 198.51.100.0/24。该下一跳位于 Pod 禁用地址段，需由现场外部路由器提供并接入 shared 广播域。
+The [dual-interface example](examples/workload.yaml) uses the `application`
+subnet on `eth0` and requests the reserved address `10.60.0.8` and one automatic
+address on `net1`. An additional route reaches `198.51.100.0/24` via
+`10.60.0.13`. This next hop falls within the range excluded from Pod allocation.
+Provide it on an external router connected to the `shared` broadcast domain.
 
-## Service、策略和出口
+## Services, policies, and egress
 
-OVN LB 从受管 Pod、附件和 EndpointSlice 计算后端。网络和子网的 serviceScope 控制范围。L2 使用 serviceRange 分配各节点服务路由器地址，双栈补充 secondaryServiceRange。主接口通过服务路由器访问集群 ServiceCIDR。默认网络的 L3 客户端访问 kubernetes.default 时使用可信的同族 API 地址和端口，Host 出口策略需允许该连接。标准 NetworkPolicy 编译为 OVN ACL。可选 ClusterNetworkPolicy 使用 `policy.networking.k8s.io/v1beta1`，安装对应 API 后开启 `clusterNetworkPolicy`。
+OVN load balancers derive their backends from managed Pods, attachments, and
+EndpointSlices. The network and subnet `serviceScope` fields control visibility.
+L2 subnets allocate per-node service router addresses from `serviceRange`. Add
+`secondaryServiceRange` for dual-stack networking.
 
-[集中式出口示例](examples/egress.yaml) 选用 Host SNAT。配置节点标签、网卡和上联地址后，将目标 L3 子网的 `egressRef` 指向 internet。节点策略先选取唯一最高优先级，按规则顺序匹配源节点、源和目的网段、协议、端口、实际出接口和路由。支持 Fixed、InterfaceAddress、RoutePreferredSource、Masquerade、NoSNAT 和 Drop。Local 在本地处理，Centralized 使用被选中的网关，可开启 ECMP。网关也须被网络和子网选中。Route 的集中出口额外配置 nativeTransit。OVN 网关出口和 nativeTransit 需要提前在节点这套 OVS 中配置对应 physnet 的 provider bridge 映射。
+The primary interface reaches the cluster ServiceCIDR through the service
+router. L3 clients on the default network reach `kubernetes.default` through the
+trusted API endpoint for the same address family. Host egress policies must
+allow traffic to that address and port.
 
-## 当前验证边界
+The controller compiles Kubernetes NetworkPolicy objects into OVN ACLs. The
+optional ClusterNetworkPolicy feature uses `policy.networking.k8s.io/v1beta1`.
+Install that API before enabling `clusterNetworkPolicy`.
 
-- 单节点 OVN 事务、调度和隔离网络测试可通过上述命令复现。真实 kubelet 与 CRI、物理交换机、多机 VRF、BGP 收敛、VXLAN 转发、nftables NAT 和 ECMP 故障切换仍需在目标集群联调。
-- DHCP 当前提供 OVN 原生选项，地址由 DRA 分配并由 CNI 直接配置。外部 DHCP 租约适配、跨节点三层组播、EVPN Type 5 边界和 GoBGP BFD 尚未实现。组播覆盖 L2 Flood、Snooping 和 L3 LocalRelay。跨节点 L2 与 Route 的混合 Service 需要额外代理。
-- 节点退役后，控制器检查原 Node、Pod 和 ResourceClaim 的 UID，三者均已消失才回收遗留的 IP 和 MAC 租约。缺少 Pod UID 标签且找不到关联地址租约的旧 PrimaryIP 记录会保留，需人工核对。
-- 节点以完整配置确认就绪。无效配置会影响该节点上新的分配。节点通过 libovsdb 连接本地 OVS、OVN 北向库和南向库。拓扑变更在单个北向事务内提交，等待本机 chassis 确认配置生效。构建镜像时使用 `ovsdb-tool create` 生成与该版本 schema 对应的空库模板。
+The [centralized egress example](examples/egress.yaml) uses Host SNAT. Configure
+the node labels, interfaces, and uplink addresses, then set `egressRef` on the
+target L3 subnet to `internet`. Each node selects the unique highest-priority
+matching policy. The first matching rule wins. Rules can match the source node,
+source and destination prefixes, protocol, ports, outgoing interface, and
+selected route. SNAT sources include `Fixed`, `InterfaceAddress`,
+`RoutePreferredSource`, and `Masquerade`. Rules can also specify `NoSNAT` or
+`Drop`.
+
+`Local` handles egress on the source node. `Centralized` uses selected gateways
+and optionally supports ECMP. Gateways must match both network and subnet
+selectors. Centralized egress in `Route` mode also requires `nativeTransit`. For
+OVN gateway egress and `nativeTransit`, configure the provider bridge mapping
+for the corresponding physnet in the local OVS instance in advance.
+
+## Verification and limitations
+
+- The commands above reproduce single-node OVN transaction tests, scheduling
+  tests, and isolated network tests. Validate kubelet and CRI integration,
+  physical switches, multi-node VRFs, BGP convergence, VXLAN forwarding,
+  nftables NAT, and ECMP failover in your target cluster.
+- OVN supplies native DHCP options. DRA allocates addresses and CNI configures
+  them directly. Multicast support covers L2 `Flood` and `Snooping` and L3
+  `LocalRelay`. External DHCP lease integration, cross-node L3 multicast, EVPN
+  Type 5 boundaries, and GoBGP BFD are currently unsupported. Services spanning
+  L2 and `Route` subnets across nodes require an additional proxy.
+- After node retirement, the controller reclaims orphaned IP and MAC leases once
+  it confirms that the original Node, Pod, and ResourceClaim UIDs are all gone.
+  A `PrimaryIP` record with a missing Pod UID label and no corresponding address
+  lease requires manual review.
+- A node reports readiness for its entire configuration. Invalid settings can
+  block new allocations on that node. Nodes use libovsdb to connect to the local
+  OVS, NB, and SB databases. Each topology update commits in a single NB
+  transaction and waits for the local chassis to confirm that it applied the
+  configuration. The image build runs `ovsdb-tool create` to produce empty
+  database templates from the matching schemas.
