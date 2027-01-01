@@ -125,7 +125,7 @@ func TestForwardingReplacementRetry(t *testing.T) {
 func TestForwardingJournalErrors(t *testing.T) {
 	dir := t.TempDir()
 	table := restoredTable(t, dir)
-	if err := os.Mkdir(table.path, 0700); err != nil {
+	if err := os.Mkdir(table.path, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	table.write = func(forwardingKey, forwardingValue, bool) error { t.Fatal("kernel write before commit"); return nil }
@@ -136,7 +136,7 @@ func TestForwardingJournalErrors(t *testing.T) {
 	if err := os.Remove(table.path); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "gobgp-forwarding"), []byte(`{"Version":1,"Entries":[{"Kind":3,"Destination":"bad","Hop":"192.0.2.2","Table":254}]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "gobgp-forwarding"), []byte(`{"Version":1,"Entries":[{"Kind":3,"Destination":"bad","Hop":"192.0.2.2","Table":254}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if NewAgent(0, true, 0).SetStateDir(dir) == nil {

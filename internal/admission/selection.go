@@ -43,6 +43,7 @@ func Workload(ctx context.Context, r client.Reader, pod *core.Pod, ref *api.Work
 	}
 	return false, nil
 }
+
 func binding(ctx context.Context, r client.Reader, pod *core.Pod) ([]api.Attachment, error) {
 	var list api.NetworkBindingList
 	if err := r.List(ctx, &list, client.InNamespace(pod.Namespace)); err != nil {
@@ -76,6 +77,7 @@ func binding(ctx context.Context, r client.Reader, pod *core.Pod) ([]api.Attachm
 	}
 	return best.Attachments, nil
 }
+
 func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selection, error) {
 	var ns core.Namespace
 	if err := r.Get(ctx, client.ObjectKey{Name: pod.Namespace}, &ns); err != nil {
@@ -167,6 +169,7 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 	}
 	return out, nil
 }
+
 func normalize(a *api.Attachment, s api.SubnetSpec) (int, error) {
 	if a.Primary && !ipam.Eligible(s) {
 		return 0, errors.New("subnet is secondary only")

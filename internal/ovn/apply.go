@@ -154,6 +154,7 @@ func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
 	}
 	return nil
 }
+
 func removeLink(name string) error {
 	link, err := nl.LinkByName(name)
 	var missing nl.LinkNotFoundError

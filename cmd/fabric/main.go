@@ -45,6 +45,7 @@ func main() {
 		os.Exit(1)
 	}
 }
+
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errors.New("expected controller, admission, agent, datapath, installer or probe")
@@ -189,6 +190,7 @@ func serve(ctx context.Context, role string, c *control.Controller, health int) 
 	}
 	return mgr.Start(ctx)
 }
+
 func probe(ctx context.Context, target, kind string, port int, run, tlsDir string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()

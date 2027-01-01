@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/kubeovn/kube-ovn/v2/internal/state"
-	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/state"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
 type Config struct{ Run, Bin, Conf, Name string }
@@ -43,7 +44,7 @@ func (c Config) Start(ctx context.Context) error {
 	if err = c.install(binary); err != nil {
 		return err
 	}
-	if err = state.Write(marker, []byte(c.Name), 0600); err != nil {
+	if err = state.Write(marker, []byte(c.Name), 0o600); err != nil {
 		return err
 	}
 	<-ctx.Done()
@@ -80,12 +81,12 @@ func (c Config) install(binary []byte) error {
 		path string
 		data []byte
 		mode os.FileMode
-	}{{binPath, binary, 0755}, {confPath, config, 0644}} {
+	}{{binPath, binary, 0o755}, {confPath, config, 0o644}} {
 		if err := state.Write(file.path, file.data, file.mode); err != nil {
 			return err
 		}
 		checksum := fmt.Sprintf("%x", sha256.Sum256(file.data))
-		if err := state.Write(filepath.Join(filepath.Dir(file.path), "."+filepath.Base(file.path)+".sha256"), []byte(checksum), 0600); err != nil {
+		if err := state.Write(filepath.Join(filepath.Dir(file.path), "."+filepath.Base(file.path)+".sha256"), []byte(checksum), 0o600); err != nil {
 			return err
 		}
 	}

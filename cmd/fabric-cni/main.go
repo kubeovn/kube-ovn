@@ -58,6 +58,7 @@ func command(op string) func(*skel.CmdArgs) error {
 		return nil
 	}
 }
+
 func main() {
 	skel.PluginMainFuncs(skel.CNIFuncs{Add: command("ADD"), Del: command("DEL"), Check: command("CHECK"), GC: command("GC"), Status: command("STATUS")}, version.PluginSupports("1.0.0", "1.1.0"), "KubeOVN fabric CNI")
 }

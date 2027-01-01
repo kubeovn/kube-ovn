@@ -25,6 +25,7 @@ func (r Range) At(index int) (netip.Addr, error) {
 	}
 	return ip, nil
 }
+
 func offset(start netip.Addr, index, shift int) netip.Addr {
 	base := new(big.Int).SetBytes(start.AsSlice())
 	off := new(big.Int).Lsh(big.NewInt(int64(index)), uint(shift))
@@ -35,6 +36,7 @@ func offset(start netip.Addr, index, shift int) netip.Addr {
 	addr, _ := netip.AddrFromSlice(base.FillBytes(make([]byte, start.BitLen()/8)))
 	return addr
 }
+
 func Block(prefix netip.Prefix, bits, index int) (netip.Prefix, error) {
 	if bits < prefix.Bits() || bits > prefix.Addr().BitLen()-2 || index < 0 {
 		return netip.Prefix{}, fmt.Errorf("invalid block /%d for %s", bits, prefix)
@@ -45,6 +47,7 @@ func Block(prefix netip.Prefix, bits, index int) (netip.Prefix, error) {
 	}
 	return netip.PrefixFrom(base, bits), nil
 }
+
 func RangeOf(p netip.Prefix) Range {
 	start := p.Masked().Addr()
 	last := start.AsSlice()
@@ -54,6 +57,7 @@ func RangeOf(p netip.Prefix) Range {
 	end, _ := netip.AddrFromSlice(last)
 	return Range{start, end}
 }
+
 func Parse(value string) (Range, error) {
 	if prefix, err := netip.ParsePrefix(value); err == nil && !prefix.Addr().Is4In6() {
 		if prefix != prefix.Masked() {
@@ -75,6 +79,7 @@ func Parse(value string) (Range, error) {
 	}
 	return Range{start, end}, nil
 }
+
 func parseAll(items []string) ([]Range, error) {
 	var out []Range
 	for _, s := range items {
@@ -177,9 +182,11 @@ func New(spec api.SubnetSpec) (Pool, error) {
 	}
 	return p, nil
 }
+
 func Eligible(s api.SubnetSpec) bool {
 	return s.AddressMode != "MACOnly" && (s.IPAM == nil || s.IPAM.PrimaryEligible == nil || *s.IPAM.PrimaryEligible)
 }
+
 func (p Pool) Allowed(ip netip.Addr, auto bool) bool {
 	if !ip.IsValid() || ip.Zone() != "" || ip.Is4In6() {
 		return false

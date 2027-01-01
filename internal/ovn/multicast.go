@@ -2,10 +2,11 @@ package ovn
 
 import (
 	"fmt"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 const multicastData = "ip4.mcast || ip6.mcast"

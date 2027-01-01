@@ -23,6 +23,7 @@ func (a *agent) HandleError(_ context.Context, err error, message string) {
 		a.stop(err)
 	}
 }
+
 func (*agent) WatchHealthStatus(context.Context, chan<- plugin.DeviceHealthReport) error {
 	return plugin.ErrHealthNotSupported
 }
@@ -40,6 +41,7 @@ func (a *agent) store(e entry, remove bool) error {
 	a.entries = next
 	return nil
 }
+
 func (a *agent) PrepareResourceClaims(ctx context.Context, claims []*dra.ResourceClaim) (map[types.UID]plugin.PrepareResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -55,6 +57,7 @@ func (a *agent) PrepareResourceClaims(ctx context.Context, claims []*dra.Resourc
 	}
 	return results, nil
 }
+
 func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 	if !a.ready() || c.Status.Allocation == nil {
 		return errors.New("network or allocation not ready")
@@ -94,6 +97,7 @@ func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 	e.Pod = pod
 	return a.store(e, false)
 }
+
 func (a *agent) UnprepareResourceClaims(ctx context.Context, claims []plugin.NamespacedObject) (map[types.UID]error, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -112,10 +116,12 @@ func (a *agent) UnprepareResourceClaims(ctx context.Context, claims []plugin.Nam
 	}
 	return results, nil
 }
+
 func (a *agent) signal(ctx context.Context, e entry, phase string) error {
 	_, err := a.post(ctx, "/signal", model.Signal{Namespace: e.Claim.Namespace, Claim: e.Claim.Claim, ClaimUID: e.Claim.UID, PodUID: e.Pod.UID, Phase: phase, IfName: e.Request.IfName})
 	return err
 }
+
 func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 	// A lost Released response may mean the controller already freed the
 	// leases. Persist the fence before cleanup so even a restart blocks ADD.
@@ -153,6 +159,7 @@ func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 	}
 	return nil
 }
+
 func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*current.Result, error) {
 	if r.Command == "PING" {
 		return nil, nil

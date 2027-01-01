@@ -90,7 +90,7 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 		return err
 	}
 	defer listener.Close()
-	if err = os.Chmod(path, 0600); err != nil {
+	if err = os.Chmod(path, 0o600); err != nil {
 		return err
 	}
 	var clients sync.WaitGroup
@@ -123,6 +123,7 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 		})
 	}
 }
+
 func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, error) {
 	data := make([]byte, maxPacket)
 	oob := make([]byte, unix.CmsgSpace(4))

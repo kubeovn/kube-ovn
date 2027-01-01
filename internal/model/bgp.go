@@ -3,12 +3,13 @@ package model
 import (
 	"cmp"
 	"fmt"
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 )
 
 func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {

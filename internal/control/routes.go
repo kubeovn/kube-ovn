@@ -4,14 +4,15 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/admission"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	core "k8s.io/api/core/v1"
-	"net/netip"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"slices"
-	"strings"
 )
 
 type routePolicy struct {

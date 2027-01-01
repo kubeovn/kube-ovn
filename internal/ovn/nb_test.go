@@ -2,15 +2,16 @@ package ovn
 
 import (
 	"context"
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // FABRIC_OVN_TEST requires ovn-controller, northd, OVS, schemas, and a
@@ -25,7 +26,7 @@ func TestNorthbound(t *testing.T) {
 
 	stop := make(chan error, 1)
 	sup := datapath.Supervisor{Run: run, Data: run, OVNSchemaDir: os.Getenv("OVN_SCHEMA_DIR"), OVSSchemaDir: os.Getenv("OVS_SCHEMA_DIR"), Dummy: true}
-	if err := os.WriteFile(filepath.Join(run, "node-id"), []byte(uid), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(run, "node-id"), []byte(uid), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	go func() { defer close(stop); stop <- sup.Start(ctx) }()

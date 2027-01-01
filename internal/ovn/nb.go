@@ -43,6 +43,7 @@ func (c Client) commit(ctx context.Context, b batch) error {
 	_, err := c.ctl(ctx, "nb", args...)
 	return err
 }
+
 func switches(s model.Snapshot) (batch, error) {
 	var b batch
 	routers := map[string]bool{}
@@ -191,12 +192,14 @@ func switches(s model.Snapshot) (batch, error) {
 	}
 	return b, nil
 }
+
 func (b *batch) port(ls, name, mac string, addrs []string) {
 	addresses := strings.Join(append([]string{mac}, addrs...), " ")
 	b.add("--may-exist", "lsp-add", ls, name)
 	b.add("lsp-set-addresses", name, addresses)
 	b.add("lsp-set-port-security", name, addresses)
 }
+
 func (c Client) PutPort(ctx context.Context, p model.Port, seg model.Segment) error {
 	var b batch
 	var ips []string
@@ -227,6 +230,7 @@ func (c Client) PutPort(ctx context.Context, p model.Port, seg model.Segment) er
 	}
 	return c.commit(ctx, b)
 }
+
 func (b *batch) dhcp(seg model.Segment, port string, pfx netip.Prefix) error {
 	d := seg.Spec.DHCP
 	if d == nil {
@@ -277,6 +281,7 @@ func (b *batch) dhcp(seg model.Segment, port string, pfx netip.Prefix) error {
 	b.add("set", "Logical_Switch_Port", port, "dhcp"+family+"_options="+id)
 	return nil
 }
+
 func (c Client) DeletePort(ctx context.Context, name, host string) error {
 	_, err := c.ctl(ctx, "ovs", "--if-exists", "del-port", "br-int", host)
 	if err != nil {
@@ -292,6 +297,7 @@ func (c Client) DeletePort(ctx context.Context, name, host string) error {
 	}
 	return c.commit(ctx, b)
 }
+
 func (c Client) Bind(ctx context.Context, host, port string) error {
 	_, err := c.ctl(ctx, "ovs", "--may-exist", "add-port", "br-int", host, "--", "set", "Interface", host, "external_ids:iface-id="+port)
 	if err != nil {
@@ -300,6 +306,7 @@ func (c Client) Bind(ctx context.Context, host, port string) error {
 	_, err = c.ctl(ctx, "nb", "wait-until", "Logical_Switch_Port", port, "up=true")
 	return err
 }
+
 func (c Client) Check(ctx context.Context, host, port string) error {
 	id, err := c.ctl(ctx, "ovs", "get", "Interface", host, "external_ids:iface-id")
 	if err != nil {

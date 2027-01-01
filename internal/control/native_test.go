@@ -1,6 +1,10 @@
 package control
 
 import (
+	"net/netip"
+	"slices"
+	"testing"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	core "k8s.io/api/core/v1"
@@ -8,10 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
-	"net/netip"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"slices"
-	"testing"
 )
 
 // The remote subnet isn't selected here. Its blocks must still pass this

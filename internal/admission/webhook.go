@@ -136,12 +136,16 @@ func references(p *core.Pod, name string) bool {
 	}
 	return found
 }
+
 func HasGate(p *core.Pod) bool {
 	return slices.ContainsFunc(p.Spec.SchedulingGates, func(g core.PodSchedulingGate) bool { return g.Name == model.Gate })
 }
+
 func (h Handler) authorize(ctx context.Context, r wh.Request, sub string) error {
-	check := &auth.SubjectAccessReview{Spec: auth.SubjectAccessReviewSpec{User: r.UserInfo.Username, Groups: r.UserInfo.Groups, UID: r.UserInfo.UID,
-		ResourceAttributes: &auth.ResourceAttributes{Verb: "use", Group: "kubeovn.io", Resource: "subnets", Name: sub}}}
+	check := &auth.SubjectAccessReview{Spec: auth.SubjectAccessReviewSpec{
+		User: r.UserInfo.Username, Groups: r.UserInfo.Groups, UID: r.UserInfo.UID,
+		ResourceAttributes: &auth.ResourceAttributes{Verb: "use", Group: "kubeovn.io", Resource: "subnets", Name: sub},
+	}}
 	if err := h.Writer.Create(ctx, check); err != nil {
 		return err
 	}
@@ -150,6 +154,7 @@ func (h Handler) authorize(ctx context.Context, r wh.Request, sub string) error 
 	}
 	return nil
 }
+
 func (h Handler) validate(ctx context.Context, r wh.Request) error {
 	switch r.Kind.Kind {
 	case "DeviceClass":

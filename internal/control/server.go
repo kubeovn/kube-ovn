@@ -5,30 +5,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/policy"
-	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"io"
-	apps "k8s.io/api/apps/v1"
-	auth "k8s.io/api/authentication/v1"
-	core "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/policy"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	apps "k8s.io/api/apps/v1"
+	auth "k8s.io/api/authentication/v1"
+	core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"slices"
-	"strings"
-	"sync"
-	"time"
 )
 
 type nodeState struct {
@@ -68,6 +69,7 @@ func (c *Controller) Setup(mgr ctrl.Manager) error {
 	}
 	return b.Complete(c)
 }
+
 func (c *Controller) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

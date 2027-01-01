@@ -217,7 +217,6 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 }
 
 func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid string) ([]netip.Prefix, error) {
-
 	name := "block-" + model.ID(s.UID, uid)
 	prior, ok := t.blocks[name]
 	index := 0

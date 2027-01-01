@@ -45,9 +45,11 @@ func objects(s model.Snapshot, keys func(gatewayNames) []string) []string {
 func Switches(s model.Snapshot) []string {
 	return objects(s, func(g gatewayNames) []string { return []string{g.inside, g.outside} })
 }
+
 func Routers(s model.Snapshot) []string {
 	return objects(s, func(g gatewayNames) []string { return []string{g.router} })
 }
+
 func Ports(s model.Snapshot) []string {
 	return objects(s, func(g gatewayNames) []string { return []string{g.port} })
 }

@@ -5,6 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"reflect"
+	"slices"
+	"time"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
@@ -12,11 +17,7 @@ import (
 	dra "k8s.io/api/resource/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"net/netip"
-	"reflect"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"slices"
-	"time"
 )
 
 func (c *Controller) prepare(ctx context.Context, node string, req model.Prepare) (model.Pod, error) {
@@ -193,7 +194,8 @@ func (c *Controller) reservePort(ctx context.Context, plan model.Snapshot, pa *a
 		return errors.New("missing device")
 	}
 	mac := &api.MACLease{ObjectMeta: meta("mac-" + model.ID(spec.SubnetUID, nic.MAC)), Spec: api.MACLeaseSpec{
-		NetworkUID: spec.NetworkUID, SubnetUID: spec.SubnetUID, PodUID: spec.PodUID, ClaimUID: spec.ClaimUID, Namespace: pa.Namespace, AttachmentUID: string(pa.UID), NodeUID: plan.Host.UID, Epoch: 1, Pool: first.Pool, Device: first.Device, SlotEpoch: 1, BroadcastDomainUID: spec.SubnetUID, MAC: nic.MAC}}
+		NetworkUID: spec.NetworkUID, SubnetUID: spec.SubnetUID, PodUID: spec.PodUID, ClaimUID: spec.ClaimUID, Namespace: pa.Namespace, AttachmentUID: string(pa.UID), NodeUID: plan.Host.UID, Epoch: 1, Pool: first.Pool, Device: first.Device, SlotEpoch: 1, BroadcastDomainUID: spec.SubnetUID, MAC: nic.MAC,
+	}}
 	if err := acquire(ctx, c, mac, created, status.Phase); err != nil {
 		return err
 	}
@@ -367,6 +369,7 @@ func acquire(ctx context.Context, c client.Client, obj client.Object, created *[
 	}
 	return leasePhase(ctx, c, obj, phase)
 }
+
 func leasePhase(ctx context.Context, c client.Client, obj client.Object, phase string) error {
 	var generation *int64
 	var current *string

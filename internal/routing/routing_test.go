@@ -17,13 +17,21 @@ import (
 )
 
 func testDomain() Domain {
-	return Domain{Table: 254, ASN: 65000, RouterID: "127.0.0.11",
-		Peers: []Peer{{Address: "127.0.0.12", RemoteASN: 65000, RemotePort: 1179, Families: []string{"evpn", "unicast"},
-			ImportPrefixes: []string{"10.42.0.0/16", "2001:db8::/32"}, ExportPrefixes: []string{"10.42.0.0/16", "2001:db8::/32"}}},
-		VNIs: []VNI{{ID: 11001, RD: "65000:11", RT: "65000:11001", VTEP: "192.0.2.11", Bridge: "eb11001", VXLAN: "ev11001", Port: 8472,
-			MACs: []MAC{{Address: "02:00:00:00:00:11", IPs: []string{"10.60.0.50"}}}}},
-		Prefixes: []Prefix{{CIDR: "10.42.1.0/24", NextHop: "192.0.2.11"}, {CIDR: "2001:db8:1::/64", NextHop: "2001:db8::11"},
-			{CIDR: "10.100.1.0/24", NextHop: "192.0.2.11"}},
+	return Domain{
+		Table: 254, ASN: 65000, RouterID: "127.0.0.11",
+		Peers: []Peer{{
+			Address: "127.0.0.12", RemoteASN: 65000, RemotePort: 1179, Families: []string{"evpn", "unicast"},
+			ImportPrefixes: []string{"10.42.0.0/16", "2001:db8::/32"}, ExportPrefixes: []string{"10.42.0.0/16", "2001:db8::/32"},
+		}},
+		VNIs: []VNI{{
+			ID: 11001, RD: "65000:11", RT: "65000:11001", VTEP: "192.0.2.11", Bridge: "eb11001", VXLAN: "ev11001", Port: 8472,
+			MACs: []MAC{{Address: "02:00:00:00:00:11", IPs: []string{"10.60.0.50"}}},
+		}},
+		Prefixes: []Prefix{
+			{CIDR: "10.42.1.0/24", NextHop: "192.0.2.11"},
+			{CIDR: "2001:db8:1::/64", NextHop: "2001:db8::11"},
+			{CIDR: "10.100.1.0/24", NextHop: "192.0.2.11"},
+		},
 	}
 }
 

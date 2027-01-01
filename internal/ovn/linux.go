@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	nl "github.com/vishvananda/netlink"
 	"net"
 	"net/netip"
 	"os"
@@ -13,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	nl "github.com/vishvananda/netlink"
 )
 
 const alias = "kubeovn.io/fabric"
@@ -47,6 +48,7 @@ func owned(link nl.Link, master nl.Link) (nl.Link, error) {
 	}
 	return current, nl.LinkSetUp(current)
 }
+
 func (c Client) aux(ctx context.Context, s model.Segment, port int) error {
 	id := strconv.Itoa(s.VNI)
 	bridge, err := owned(&nl.Bridge{LinkAttrs: nl.LinkAttrs{Name: "eb" + id}}, nil)
@@ -83,6 +85,7 @@ func (c Client) aux(ctx context.Context, s model.Segment, port int) error {
 	}
 	return nil
 }
+
 func (c Client) host(ctx context.Context, s model.Segment) error {
 	var vrf nl.Link
 	if s.VRF != "" {
@@ -160,7 +163,7 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 	}
 	if s.Spec.Type == "L3" || s.Transit {
 		path := "/proc/sys/net/ipv4/conf/" + s.HostName + "/rp_filter"
-		if err := os.WriteFile(path, []byte("0"), 0644); err != nil {
+		if err := os.WriteFile(path, []byte("0"), 0o644); err != nil {
 			return err
 		}
 	}

@@ -49,8 +49,10 @@ func fixture(t *testing.T, extra ...client.Object) (client.Client, *model.Snapsh
 	} {
 		meta := metav1.ObjectMeta{Name: item.name, UID: types.UID(item.name), Namespace: item.ns, Labels: map[string]string{"app": "web"}}
 		pod := &core.Pod{ObjectMeta: meta, Spec: core.PodSpec{NodeName: item.node, Containers: []core.Container{{Ports: []core.ContainerPort{{Name: "https", ContainerPort: item.port}}}}}}
-		a := &api.PodAttachment{ObjectMeta: meta, Spec: api.PodAttachmentSpec{PodUID: item.name, Primary: true, InterfaceName: "eth0", NetworkUID: item.network, SubnetUID: item.subnet},
-			Status: api.PodAttachmentStatus{Phase: item.phase, Addresses: []api.PodAttachmentStatusAddresses{{Address: item.ip, Primary: true}}}}
+		a := &api.PodAttachment{
+			ObjectMeta: meta, Spec: api.PodAttachmentSpec{PodUID: item.name, Primary: true, InterfaceName: "eth0", NetworkUID: item.network, SubnetUID: item.subnet},
+			Status: api.PodAttachmentStatus{Phase: item.phase, Addresses: []api.PodAttachmentStatusAddresses{{Address: item.ip, Primary: true}}},
+		}
 		if item.name == "one" {
 			a.Status.Addresses = append(a.Status.Addresses, api.PodAttachmentStatusAddresses{Address: "10.0.1.11"})
 		}
@@ -68,8 +70,10 @@ func TestNativeRules(t *testing.T) {
 			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "blue"}},
 			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
 		}}, Ports: []networking.NetworkPolicyPort{{Port: &named}}},
-		{To: []networking.NetworkPolicyPeer{{IPBlock: &networking.IPBlock{CIDR: "192.0.2.0/24", Except: []string{"192.0.2.4/32"}}}},
-			Ports: []networking.NetworkPolicyPort{{Port: &start, EndPort: &end}}},
+		{
+			To:    []networking.NetworkPolicyPeer{{IPBlock: &networking.IPBlock{CIDR: "192.0.2.0/24", Except: []string{"192.0.2.4/32"}}}},
+			Ports: []networking.NetworkPolicyPort{{Port: &start, EndPort: &end}},
+		},
 	}
 	c, s := fixture(t, p)
 	if err := Compile(t.Context(), c, s, false); err != nil {
@@ -88,8 +92,10 @@ func TestNativeRules(t *testing.T) {
 	if drops[ingress] != 1 || drops[egress] != 1 || len(allowed) != 3 {
 		t.Fatal(s.Policies)
 	}
-	for _, suffix := range []string{"ip4.dst == {10.0.1.1, 10.0.1.11} && tcp.dst == 8443", "ip4.dst == 10.0.1.2 && tcp.dst == 9443",
-		"ip4.dst == 192.0.2.0/24 && ip4.dst != 192.0.2.4/32 && tcp.dst >= 8000 && tcp.dst <= 8100"} {
+	for _, suffix := range []string{
+		"ip4.dst == {10.0.1.1, 10.0.1.11} && tcp.dst == 8443", "ip4.dst == 10.0.1.2 && tcp.dst == 9443",
+		"ip4.dst == 192.0.2.0/24 && ip4.dst != 192.0.2.4/32 && tcp.dst >= 8000 && tcp.dst <= 8100",
+	} {
 		if !slices.ContainsFunc(allowed, func(match string) bool { return strings.HasSuffix(match, suffix) }) {
 			t.Fatal(allowed)
 		}
@@ -136,17 +142,23 @@ func TestClusterRules(t *testing.T) {
 }
 
 func TestServiceScopeAndLocality(t *testing.T) {
-	svc := &core.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "back", Name: "api", UID: "svc"},
-		Spec: core.ServiceSpec{ClusterIP: "10.96.0.80", Ports: []core.ServicePort{{Name: "api", Port: 443}}, SessionAffinity: core.ServiceAffinityClientIP}}
+	svc := &core.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "back", Name: "api", UID: "svc"},
+		Spec:       core.ServiceSpec{ClusterIP: "10.96.0.80", Ports: []core.ServicePort{{Name: "api", Port: 443}}, SessionAffinity: core.ServiceAffinityClientIP},
+	}
 	controller, ready, terminating, name, number := true, false, true, "api", int32(8443)
-	es := &discovery.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "slice", Namespace: "back",
-		Labels:          map[string]string{discovery.LabelManagedBy: "endpointslice-controller.k8s.io", discovery.LabelServiceName: "api"},
-		OwnerReferences: []metav1.OwnerReference{{Kind: "Service", APIVersion: "v1", UID: "svc", Controller: &controller, Name: "api"}}},
+	es := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "slice", Namespace: "back",
+			Labels:          map[string]string{discovery.LabelManagedBy: "endpointslice-controller.k8s.io", discovery.LabelServiceName: "api"},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Service", APIVersion: "v1", UID: "svc", Controller: &controller, Name: "api"}},
+		},
 		AddressType: discovery.AddressTypeIPv4, Ports: []discovery.EndpointPort{{Name: &name, Port: &number}},
 		Endpoints: []discovery.Endpoint{
 			{TargetRef: &core.ObjectReference{Namespace: "back", Name: "one", Kind: "Pod", UID: "one"}, Addresses: []string{"10.0.1.1", "10.0.1.11"}},
 			{TargetRef: &core.ObjectReference{Namespace: "back", Name: "two", Kind: "Pod", UID: "two"}, Addresses: []string{"10.0.1.2"}, Conditions: discovery.EndpointConditions{Ready: &ready, Terminating: &terminating}},
-		}}
+		},
+	}
 	copySlice := es.DeepCopy()
 	copySlice.Name = "second"
 	c, s := fixture(t, svc, es, copySlice)
@@ -202,12 +214,16 @@ func TestServiceScopeAndLocality(t *testing.T) {
 
 func TestDualStackService(t *testing.T) {
 	name, port, owner := "http", int32(8080), true
-	svc := &core.Service{ObjectMeta: metav1.ObjectMeta{Name: "dual", Namespace: "back", UID: "dual"},
-		Spec: core.ServiceSpec{ClusterIPs: []string{"10.96.0.80", "fd00::80"}, Ports: []core.ServicePort{{Name: name, Port: 80}}}}
+	svc := &core.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "dual", Namespace: "back", UID: "dual"},
+		Spec:       core.ServiceSpec{ClusterIPs: []string{"10.96.0.80", "fd00::80"}, Ports: []core.ServicePort{{Name: name, Port: 80}}},
+	}
 	slice := &discovery.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{Name: "ipv6", Namespace: "back",
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ipv6", Namespace: "back",
 			Labels:          map[string]string{discovery.LabelServiceName: "dual", discovery.LabelManagedBy: "endpointslice-controller.k8s.io"},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", UID: "dual", Name: "dual", Controller: &owner}}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", UID: "dual", Name: "dual", Controller: &owner}},
+		},
 		AddressType: discovery.AddressTypeIPv6,
 		Ports:       []discovery.EndpointPort{{Name: &name, Port: &port}},
 		Endpoints:   []discovery.Endpoint{{TargetRef: &core.ObjectReference{Kind: "Pod", UID: "one", Namespace: "back", Name: "one"}, Addresses: []string{"fd10::1"}}},
@@ -238,8 +254,10 @@ func TestDualStackService(t *testing.T) {
 }
 
 func TestBootstrapAPIService(t *testing.T) {
-	svc := &core.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes", UID: "svc"},
-		Spec: core.ServiceSpec{ClusterIP: "10.96.0.1", Ports: []core.ServicePort{{Name: "https", Port: 443}}}}
+	svc := &core.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes", UID: "svc"},
+		Spec:       core.ServiceSpec{ClusterIP: "10.96.0.1", Ports: []core.ServicePort{{Name: "https", Port: 443}}},
+	}
 	c, s := fixture(t, svc)
 	var network api.Network
 	if err := c.Get(t.Context(), client.ObjectKey{Name: "blue"}, &network); err != nil {

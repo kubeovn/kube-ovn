@@ -77,7 +77,7 @@ func (a *Agent) SetStateDir(dir string) error {
 	if a.kernel.path != "" || len(a.kernel.owned) != 0 || len(a.speakers) != 0 || a.closed {
 		return errors.New("BGP forwarding table already initialized")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, "gobgp-forwarding")
@@ -122,7 +122,7 @@ func (t *kernelTable) save() error {
 	if err != nil {
 		return err
 	}
-	if err := state.Write(t.path, data, 0600); err != nil {
+	if err := state.Write(t.path, data, 0o600); err != nil {
 		return fmt.Errorf("persist BGP forwarding journal: %w", err)
 	}
 	t.dirty = false

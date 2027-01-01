@@ -67,7 +67,7 @@ func testLifecycle(t *testing.T, dir, netns string) {
 		entries: map[string]entry{}, plan: plan, revision: "v1", applied: time.Now(),
 		tokenPath: filepath.Join(dir, "token"), client: &http.Client{Transport: controller},
 	}
-	if err := os.WriteFile(a.tokenPath, []byte("token"), 0600); err != nil {
+	if err := os.WriteFile(a.tokenPath, []byte("token"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a.readyUntil.Store(time.Now().Add(time.Minute).Unix())

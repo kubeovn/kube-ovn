@@ -52,7 +52,8 @@ func (data *inventory) indexServices() serviceIndex {
 		if subnet.Spec.L3Mode == "Route" {
 			ref = subnet.Spec.RouteRef
 		}
-		idx.scopes[string(subnet.UID)] = scope{native: ref,
+		idx.scopes[string(subnet.UID)] = scope{
+			native:        ref,
 			network:       string(n.UID),
 			main:          n.Spec.HostRouting.Mode == "Main",
 			acrossSubnets: n.Spec.ServiceScope == "Network" && (subnet.Spec.ServiceScope == "" || subnet.Spec.ServiceScope == "Network"),

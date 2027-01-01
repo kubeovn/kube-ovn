@@ -88,6 +88,7 @@ func Requests(intent model.Intent) []Request {
 	}
 	return result
 }
+
 func ClaimSpec(intent model.Intent) dra.ResourceClaimSpec {
 	var spec dra.ResourceClaimSpec
 	const attrs = `device.attributes["net.kubeovn.io"]`

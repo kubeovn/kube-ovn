@@ -95,6 +95,7 @@ func (v VNI) imports() []string {
 	}
 	return []string{v.RT}
 }
+
 func (v VNI) exports() []string {
 	if len(v.ExportRTs) > 0 {
 		return v.ExportRTs

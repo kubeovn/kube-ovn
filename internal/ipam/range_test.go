@@ -1,11 +1,12 @@
 package ipam
 
 import (
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"net/netip"
 	"slices"
 	"testing"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 func TestSlotIsolation(t *testing.T) {
@@ -24,6 +25,7 @@ func TestSlotIsolation(t *testing.T) {
 		t.Fatal("L2 must share one device pool")
 	}
 }
+
 func TestBlock(t *testing.T) {
 	v6 := netip.MustParsePrefix("fd00::/48")
 	block, err := Block(v6, 64, 65535)

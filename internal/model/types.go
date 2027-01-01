@@ -24,10 +24,12 @@ func ID(parts ...any) string {
 	data, _ := json.Marshal(parts)
 	return fmt.Sprintf("%x", sha256.Sum256(data))[:20]
 }
+
 func MAC(parts ...any) string {
 	key := ID(parts...)
 	return fmt.Sprintf("02:%s:%s:%s:%s:%s", key[:2], key[2:4], key[4:6], key[6:8], key[8:10])
 }
+
 func Match(s *metav1.LabelSelector, values map[string]string) bool {
 	if s == nil {
 		return true
@@ -35,6 +37,7 @@ func Match(s *metav1.LabelSelector, values map[string]string) bool {
 	selector, err := metav1.LabelSelectorAsSelector(s)
 	return err == nil && selector.Matches(labels.Set(values))
 }
+
 func Family(ip netip.Addr) string {
 	if ip.Is4() {
 		return "IPv4"
@@ -166,12 +169,15 @@ type Report struct {
 	Backend, Revision string
 	Ready             bool
 }
-type Prepare struct{ Namespace, Claim, UID string }
-type Signal struct {
-	IfName                  string
-	Namespace, Claim        string
-	ClaimUID, PodUID, Phase string
-}
+type (
+	Prepare struct{ Namespace, Claim, UID string }
+	Signal  struct {
+		IfName                  string
+		Namespace, Claim        string
+		ClaimUID, PodUID, Phase string
+	}
+)
+
 type Reply struct {
 	Snapshot Snapshot
 	Revision string

@@ -31,6 +31,7 @@ func (s Supervisor) serve(ctx context.Context, wg *sync.WaitGroup, exit chan<- e
 	wg.Go(func() { exit <- fmt.Errorf("%s stopped: %v", name, cmd.Wait()) })
 	return nil
 }
+
 func execTool(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -38,12 +39,13 @@ func execTool(ctx context.Context, name string, args ...string) error {
 	}
 	return nil
 }
+
 func (s Supervisor) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	for _, dir := range []string{s.Data, s.Run} {
-		if err := os.MkdirAll(dir, 0750); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return err
 		}
 	}
@@ -121,7 +123,7 @@ func (s Supervisor) Start(parent context.Context) error {
 	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := state.Write(path, []byte(uid), 0600); err != nil {
+	if err := state.Write(path, []byte(uid), 0o600); err != nil {
 		return err
 	}
 	if err := execTool(ctx, "ovs-vsctl", "--timeout=10", "--db="+db("ovs"), "set", "Open_vSwitch", ".", "external_ids:system-id="+uid, "external_ids:ovn-remote=\""+db("sb")+"\"", "external_ids:ovn-encap-type=geneve", "external_ids:ovn-encap-ip=127.0.0.1", "--", "--may-exist", "add-br", "br-int", "--", "set", "Bridge", "br-int", "fail_mode=secure"); err != nil {
@@ -137,6 +139,7 @@ func (s Supervisor) Start(parent context.Context) error {
 		return err
 	}
 }
+
 func Probe(ctx context.Context, run string, ready bool) error {
 	for _, name := range []string{"ovs", "nb", "sb"} {
 		if err := execTool(ctx, "ovsdb-client", "--timeout=1", "list-dbs", "unix:"+filepath.Join(run, name+".sock")); err != nil {

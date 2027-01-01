@@ -137,7 +137,8 @@ func TestCRDValidations(t *testing.T) {
 		check(t, sub, "")
 	})
 	t.Run("EgressPolicy", func(t *testing.T) {
-		egress := &api.EgressPolicy{Spec: api.EgressPolicySpec{NetworkRef: "tenant", Mode: "Local",
+		egress := &api.EgressPolicy{Spec: api.EgressPolicySpec{
+			NetworkRef: "tenant", Mode: "Local",
 			SNAT:   api.EgressPolicySpecSNAT{Enabled: true, Backend: "OVN", Ownership: "PerGateway", Pool: "203.0.113.20-203.0.113.30"},
 			Uplink: &api.EgressPolicySpecUplink{Physnet: "wan", CIDR: "192.0.2.0/24", NextHop: "192.0.2.1", SecondaryCIDR: "2001:db8::/64", SecondaryNextHop: "2001:db8::1"},
 		}}

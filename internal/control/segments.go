@@ -3,13 +3,13 @@ package control
 import (
 	"context"
 	"fmt"
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-
 	"net/netip"
 	"slices"
 	"strconv"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 func (t *topology) plan(ctx context.Context, h model.Host, backend string) (model.Snapshot, error) {
@@ -253,6 +253,7 @@ func (t *topology) layer2(ctx context.Context, seg *model.Segment, n *api.Networ
 	}
 	return nil
 }
+
 func (t *topology) transit(ctx context.Context, key, uid string, tr *api.Transit) ([]netip.Prefix, []netip.Addr, error) {
 	index, err := t.ordinal(ctx, "transit/"+key, uid)
 	if err != nil {
@@ -278,6 +279,7 @@ func (t *topology) transit(ctx context.Context, key, uid string, tr *api.Transit
 	}
 	return prefixes, ips, nil
 }
+
 func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Network, h model.Host, links map[string]model.Segment) error {
 	var tr *api.Transit
 	for _, x := range n.Spec.Transports {

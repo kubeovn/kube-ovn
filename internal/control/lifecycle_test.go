@@ -2,11 +2,12 @@ package control
 
 import (
 	"encoding/json"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"net/netip"
 	"os"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	patch "github.com/evanphx/json-patch/v5"
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"

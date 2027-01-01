@@ -14,9 +14,11 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
-const table = "inet kubeovn_egress"
-const removeTable = "add table " + table + "\ndelete table " + table + "\n"
-const deny = "counter drop"
+const (
+	table       = "inet kubeovn_egress"
+	removeTable = "add table " + table + "\ndelete table " + table + "\n"
+	deny        = "counter drop"
+)
 
 type batch struct {
 	strings.Builder

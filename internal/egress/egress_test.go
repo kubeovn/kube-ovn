@@ -117,9 +117,13 @@ func TestHostRoutes(t *testing.T) {
 	snat.Backend = "Host"
 	snat.Pool = ""
 	snat.NodePolicies = []api.NodePolicy{{Name: "local", Rules: []api.SNATRule{
-		{Match: &api.FlowMatch{Route: &api.FlowMatchRoute{Table: 10010, Prefix: "198.18.0.0/16", NextHop: "203.0.113.1"}, Protocol: "TCP", DestinationPorts: []int64{443},
-			SourceNodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "web"}}},
-			Action: "SNAT", Source: &api.SNATSource{Type: "RoutePreferredSource"}},
+		{
+			Match: &api.FlowMatch{
+				Route: &api.FlowMatchRoute{Table: 10010, Prefix: "198.18.0.0/16", NextHop: "203.0.113.1"}, Protocol: "TCP", DestinationPorts: []int64{443},
+				SourceNodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "web"}},
+			},
+			Action: "SNAT", Source: &api.SNATSource{Type: "RoutePreferredSource"},
+		},
 		{Match: &api.FlowMatch{DestinationCIDRs: []string{"198.18.0.0/16"}}, Action: "Drop"},
 		{Action: "SNAT", Source: &api.SNATSource{Type: "Masquerade"}},
 	}}}
@@ -150,9 +154,11 @@ func TestHostRoutes(t *testing.T) {
 
 func TestAPIServerForwarding(t *testing.T) {
 	server := netip.MustParseAddrPort("192.0.2.240:17443")
-	seg := model.Segment{Spec: api.SubnetSpec{Type: "L3"}, Table: 254, Switch: "ls-client", Router: "lr-main",
+	seg := model.Segment{
+		Spec: api.SubnetSpec{Type: "L3"}, Table: 254, Switch: "ls-client", Router: "lr-main",
 		HostName: "kh0", Hosts: []netip.Addr{netip.MustParseAddr("10.40.2.2")},
-		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.40.2.0/24")}}
+		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.40.2.0/24")},
+	}
 	s := model.Snapshot{APIServer: server, Services: []model.VIP{{Switch: seg.Switch, APIServer: true, Backends: []string{server.String()}}}, Segments: []model.Segment{seg}}
 	cmds, err := OVN(s)
 	if err != nil || len(cmds) != 1 || !strings.Contains(strings.Join(cmds[0], " "), `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443 reroute 10.40.2.2`) {

@@ -27,13 +27,15 @@ func linkFixture() (model.Snapshot, model.Pod, wire.Request) {
 	}}
 	pod := model.Pod{Ports: []model.Port{
 		{Name: "extra", Interface: "net1", Switch: "ether", MAC: "02:00:00:00:00:02", MTU: 1400},
-		{Name: "primary", Interface: "eth0", Switch: "ip", Primary: true, MAC: "02:00:00:00:00:01", MTU: 1400,
+		{
+			Name: "primary", Interface: "eth0", Switch: "ip", Primary: true, MAC: "02:00:00:00:00:01", MTU: 1400,
 			Addresses: []netip.Prefix{netip.MustParsePrefix("10.10.0.2/24"), netip.MustParsePrefix("fd00::2/64"), netip.MustParsePrefix("10.10.0.3/24")},
 			Routes: []api.AttachedRoute{
 				{Dst: "0.0.0.0/0", Via: "10.10.0.1"},
 				{Dst: "::/0", Via: "fd00::1"},
 				{Dst: "192.0.2.0/24", Via: "10.10.0.5", Metric: 8},
-			}},
+			},
+		},
 	}}
 	req := wire.Request{ContainerID: "sandbox", IfName: "ens3", Netns: "/cni/namespace"}
 	return snapshot, pod, req
@@ -89,7 +91,7 @@ esac
 	log := filepath.Join(dir, "deleted")
 	t.Setenv("DELETIONS", log)
 	for _, exe := range []string{"ovs-vsctl", "ovn-nbctl"} {
-		if err := os.WriteFile(filepath.Join(dir, exe), []byte(mock), 0700); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, exe), []byte(mock), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}

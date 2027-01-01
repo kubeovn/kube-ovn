@@ -175,8 +175,10 @@ type translation struct {
 	ips    []netip.Addr
 }
 
-var unavailable = errors.New("AddressUnavailable")
-var missingSource = errors.New("NoPreferredSource")
+var (
+	unavailable   = errors.New("AddressUnavailable")
+	missingSource = errors.New("NoPreferredSource")
+)
 
 func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 	var want netip.Addr

@@ -85,6 +85,7 @@ func (a *agent) post(ctx context.Context, path string, body any) (model.Reply, e
 	err = json.NewDecoder(resp.Body).Decode(&reply)
 	return reply, err
 }
+
 func (cfg Config) Start(parent context.Context, client kubernetes.Interface) error {
 	if cfg.Name == "" || cfg.Control == "" {
 		return errors.New("NODE_NAME and control endpoint required")
@@ -92,7 +93,7 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	registry := filepath.Join(cfg.KubeletRoot, "plugins_registry")
 	driver := filepath.Join(cfg.KubeletRoot, "plugins", model.Driver)
 	for _, dir := range []string{cfg.Data, cfg.OVS.Run, registry, driver} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}
@@ -168,12 +169,13 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	}
 	return nil
 }
+
 func (a *agent) save(name string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	return state.Write(filepath.Join(a.Data, name), data, 0600)
+	return state.Write(filepath.Join(a.Data, name), data, 0o600)
 }
 func (a *agent) ready() bool { return time.Now().Unix() < a.readyUntil.Load() }
 func (a *agent) sync(ctx context.Context) error {
@@ -205,7 +207,7 @@ func (a *agent) sync(ctx context.Context) error {
 		return errors.New("unexpected controller plan identity")
 	}
 	if a.revision == "" {
-		if err = state.Write(filepath.Join(a.OVS.Run, "node-id"), []byte(s.Host.UID), 0600); err != nil {
+		if err = state.Write(filepath.Join(a.OVS.Run, "node-id"), []byte(s.Host.UID), 0o600); err != nil {
 			return err
 		}
 	}
@@ -234,6 +236,7 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	return nil
 }
+
 func hasRoutes(s model.Snapshot) bool {
 	for _, seg := range s.Segments {
 		if seg.VNI != 0 || seg.Spec.L3Mode == "Route" {
@@ -242,6 +245,7 @@ func hasRoutes(s model.Snapshot) bool {
 	}
 	return false
 }
+
 func (a *agent) advertise(ctx context.Context) error {
 	if a.BGP == nil {
 		return nil
