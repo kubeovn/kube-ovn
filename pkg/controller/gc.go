@@ -146,6 +146,10 @@ func (c *Controller) gcVpcNatGateway() error {
 				return err
 			}
 			if err = c.config.KubeOvnClient.KubeovnV1().VpcNatGateways().Delete(context.Background(), gw.Name, metav1.DeleteOptions{}); err != nil {
+				if k8serrors.IsNotFound(err) {
+					// the gateway is already gone: do not keep its statefulset
+					continue
+				}
 				klog.Errorf("failed to delete vpc nat gateway, %v", err)
 				return err
 			}
@@ -163,7 +167,7 @@ func (c *Controller) gcVpcNatGateway() error {
 	for _, sts := range stss.Items {
 		if !slices.Contains(gwStsNames, sts.Name) {
 			err = c.config.KubeClient.AppsV1().StatefulSets(c.config.PodNamespace).Delete(context.Background(), sts.Name, metav1.DeleteOptions{})
-			if err != nil {
+			if err != nil && !k8serrors.IsNotFound(err) {
 				klog.Errorf("failed to delete vpc nat gateway statefulset, %v", err)
 				return err
 			}
@@ -1871,7 +1875,7 @@ func (c *Controller) gcVPCDNS() error {
 		if !canFind {
 			err := c.config.KubeClient.AppsV1().Deployments(c.config.PodNamespace).Delete(context.Background(),
 				dep.Name, metav1.DeleteOptions{})
-			if err != nil {
+			if err != nil && !k8serrors.IsNotFound(err) {
 				klog.Errorf("failed to delete vpc-dns deployment, %s", err)
 				return err
 			}
@@ -1896,7 +1900,7 @@ func (c *Controller) gcVPCDNS() error {
 		if !canFind {
 			err := c.config.KubeOvnClient.KubeovnV1().SwitchLBRules().Delete(context.Background(),
 				slr.Name, metav1.DeleteOptions{})
-			if err != nil {
+			if err != nil && !k8serrors.IsNotFound(err) {
 				klog.Errorf("failed to delete vpc-dns SwitchLBRule, %s", err)
 				return err
 			}
