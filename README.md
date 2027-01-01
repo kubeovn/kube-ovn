@@ -96,6 +96,24 @@ ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
   pairs, dual-stack networking, multiple addresses, and routes in an isolated
   network.
 
+### Multi-node E2E tests
+
+Run on a Linux Docker host with the Open vSwitch and VXLAN kernel modules,
+kind v0.33.0, kubectl, Helm, OpenSSL, and jq. Use the same image tag for both
+commands.
+
+```bash
+make image
+make test-e2e
+```
+
+The test creates a temporary Kubernetes 1.37 cluster with two workers, disables
+kind's default CNI and kube-proxy, and installs the chart with GoBGP. It checks
+admission, DRA placement, multi-interface IPAM and routes, cross-node HTTP,
+ClusterIP access, NetworkPolicy enforcement, and lease release and reuse.
+It uses a private kubeconfig and deletes the cluster on exit. The Fabric CI
+workflow runs the same test with the image built from the commit.
+
 ## Deployment
 
 Choose dedicated workers. The kernel must support OVS, VXLAN, bridges, VRFs,

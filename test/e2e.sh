@@ -19,12 +19,19 @@ cleanup() {
         kubectl get nodes,pods -A -o wide
         kubectl get nodenetworkstates,resourceslices,resourceclaims,podattachments,addressleases,macleases -A
         kubectl get events -A --sort-by=.metadata.creationTimestamp | tail -65
-        "${fabric[@]}" logs -l app.kubernetes.io/name --all-containers --prefix --tail=20 --max-log-requests=10
+        "${fabric[@]}" get pods -o json | jq -r '
+          .items[] | .metadata.name as $pod |
+          (.status.initContainerStatuses[]?, .status.containerStatuses[]?) |
+          select(.state.running or .state.terminated or .lastState.terminated) |
+          [$pod, .name] | @tsv' |
+        while read -r pod container; do
+            "${fabric[@]}" logs "$pod" -c "$container" --prefix --tail=15
+        done
         for worker in "$cluster-worker" "$cluster-worker2"; do
             docker exec "$worker" journalctl -u kubelet --no-pager -n 12
         done
     fi
-    kind delete cluster --name "$cluster"
+    kind delete cluster --name "$cluster" || result=1
     rm -rf -- "$run"
     exit "$result"
 }
@@ -155,6 +162,11 @@ grep -q 'inet 10\.60\.0\.8/24 ' "$run/net1"
 test "$(grep -c 'inet 10\.60\.0\.' "$run/net1")" -eq 2
 "${client[@]}" ip route | grep -E '^198\.51\.100\.0/24 via 10\.60\.0\.13 dev net1 .*metric 50'
 uid=$("${app[@]}" get pod client -o jsonpath='{.metadata.uid}')
+claim=$("${app[@]}" get pod client -o jsonpath='{.spec.resourceClaims[0].resourceClaimName}')
+"${app[@]}" get resourceclaim "$claim" -o json | jq -e --arg uid "$uid" '
+    any(.status.reservedFor[]; .uid == $uid) and
+    ([.status.devices[].networkData.interfaceName] | sort == ["eth0", "net1", "net1"]) and
+    all(.status.devices[]; .driver == "net.kubeovn.io" and (.networkData.ips | length == 1))'
 selector="kubeovn.io/pod-uid=$uid"
 kubectl get addressleases -l "$selector" -o json | jq -e '
     (.items | length == 3) and all(.items[]; .status.phase == "Bound") and
@@ -185,10 +197,14 @@ spec:
   policyTypes:
     - Ingress
 EOF
-# Only a failed request inside the client counts as denial. Verify the server is alive.
+# Require the client to time out while the server is still answering locally.
 denied() {
-    "${client[@]}" sh -c '! wget -T 3 -qO- "$1"' sh "http://$server:8080/" &&
-        "${app[@]}" exec server -- wget -qO- http://127.0.0.1:8080/ | grep -x fabric-server
+    local output
+    if output=$("${client[@]}" wget -T 3 -O- "http://$server:8080/" 2>&1); then
+        return 1
+    fi
+    [[ $output == *"wget: download timed out"* ]] || return 1
+    "${app[@]}" exec server -- wget -T 3 -qO- http://127.0.0.1:8080/ | grep -x fabric-server
 }
 eventually denied
 "${app[@]}" delete networkpolicy isolate
@@ -197,9 +213,10 @@ eventually fetch "$server:8080"
 echo "Release the sandbox and reacquire the reserved address"
 "${app[@]}" delete pod client --grace-period=1 --timeout=90s
 released() {
-    kubectl get addressleases,macleases -l "$selector" -o json | jq -e '.items | length == 0'
+    kubectl get addressleases,macleases,fabricallocations -l "$selector" -o json | jq -e '.items | length == 0'
 }
 eventually released
+"${app[@]}" wait --for=delete "resourceclaim/$claim" --timeout=90s
 create_client
 "${client[@]}" ip -4 addr show dev net1 | grep 'inet 10\.60\.0\.8/24 '
 eventually fetch "$service"

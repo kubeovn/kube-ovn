@@ -73,6 +73,9 @@ spec:
             {{- include "fabric.datapathSecurity" $database | nindent 12 }}
           volumeMounts:
             {{- include "fabric.extraMounts" $database }}
+            # ovsdb-server calls tmpfile() to store its live configuration.
+            - name: ovsdb-tmp
+              mountPath: /tmp
             - name: run
               mountPath: {{ $run | quote }}
             - name: db
@@ -146,6 +149,10 @@ spec:
               mountPath: {{ $run | quote }}
           {{- include "fabric.probes" (merge (dict "port" $health "path" "/healthz/controller" "readyPath" "/readyz") $ovnController) | trim | nindent 10 }}
       volumes:
+        - name: ovsdb-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
         - name: run
           hostPath:
             path: {{ $run | quote }}
