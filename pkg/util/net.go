@@ -162,6 +162,14 @@ func CIDRContainIP(cidrStr, ipStr string) bool {
 		}
 	}
 
+	// an invalid ip has no protocol, so the protocol check below would skip it
+	for _, ip := range ips {
+		if !IsValidIP(ip) {
+			klog.Errorf("invalid ip %q", ip)
+			return false
+		}
+	}
+
 	for _, cidr := range cidrs {
 		_, cidrNet, err := net.ParseCIDR(cidr)
 		if err != nil {
@@ -173,12 +181,7 @@ func CIDRContainIP(cidrStr, ipStr string) bool {
 			if CheckProtocol(cidr) != CheckProtocol(ip) {
 				continue
 			}
-			ipAddr := net.ParseIP(ip)
-			if ipAddr == nil {
-				klog.Errorf("invalid ip %q", ip)
-				return false
-			}
-			if !cidrNet.Contains(ipAddr) {
+			if !cidrNet.Contains(net.ParseIP(ip)) {
 				return false
 			}
 		}

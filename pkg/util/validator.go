@@ -443,7 +443,8 @@ func ValidatePodNetwork(annotations map[string]string) error {
 			for ips := range strings.SplitSeq(ipPool, ";") {
 				found := false
 				for ip := range strings.SplitSeq(ips, ",") {
-					if net.ParseIP(strings.TrimSpace(ip)) == nil {
+					ip = strings.TrimSpace(ip)
+					if net.ParseIP(ip) == nil {
 						errors = append(errors, fmt.Errorf("%s in %s is not a valid address", ip, IPPoolAnnotation))
 					}
 

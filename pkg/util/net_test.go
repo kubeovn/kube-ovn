@@ -425,6 +425,30 @@ func TestCIDRContainIP(t *testing.T) {
 			ipStr:   "192.168.0.1",
 			want:    false,
 		},
+		{
+			name:    "dual",
+			cidrStr: "10.16.0.0/16,fd00:10:16::/112",
+			ipStr:   "10.16.0.1,fd00:10:16::1",
+			want:    true,
+		},
+		{
+			name:    "dual with one family",
+			cidrStr: "10.16.0.0/16,fd00:10:16::/112",
+			ipStr:   "fd00:10:16::1",
+			want:    true,
+		},
+		{
+			name:    "dual with invalid ip",
+			cidrStr: "10.16.0.0/16,fd00:10:16::/112",
+			ipStr:   "10.16.0.300",
+			want:    false,
+		},
+		{
+			name:    "dual with valid v4 and invalid v6",
+			cidrStr: "10.16.0.0/16,fd00:10:16::/112",
+			ipStr:   "10.16.0.1,fd00:10:16::g",
+			want:    false,
+		},
 	}
 	for _, c := range tests {
 		t.Run(c.name, func(t *testing.T) {

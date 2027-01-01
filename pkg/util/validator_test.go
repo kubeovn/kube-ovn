@@ -1,8 +1,10 @@
 package util
 
 import (
+	"cmp"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
@@ -1009,6 +1011,61 @@ func TestValidateSubnet(t *testing.T) {
 	}
 }
 
+func TestValidateDualStackSubnetInvalidIP(t *testing.T) {
+	tests := []struct {
+		name         string
+		k8sAPIServer string
+		gateway      string
+		vips         []string
+		u2oIP        string
+		err          string
+	}{
+		{
+			name: "valid",
+			vips: []string{"10.16.0.50", "fd00:10:16::50"},
+		},
+		{
+			name:    "invalid gateway",
+			gateway: "10.16.0.300",
+			err:     "gateway 10.16.0.300 is not in cidr 10.16.0.0/16,fd00:10:16::/112",
+		},
+		{
+			name: "invalid vip",
+			vips: []string{"10.16.0.300"},
+			err:  "vip 10.16.0.300 conflicts with subnet utest cidr 10.16.0.0/16,fd00:10:16::/112",
+		},
+		{
+			name:  "invalid u2oInterconnectionIP",
+			u2oIP: "10.16.0.300",
+			err:   "u2oInterconnectionIP 10.16.0.300 is not in subnet utest cidr 10.16.0.0/16,fd00:10:16::/112",
+		},
+		{
+			name:         "k8s apiserver is a hostname",
+			k8sAPIServer: "api.example.com",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvKubernetesServiceHost, cmp.Or(tt.k8sAPIServer, "10.20.0.1"))
+			err := ValidateSubnet(kubeovnv1.Subnet{
+				Name: "utest",
+				Spec: kubeovnv1.SubnetSpec{
+					Vpc:                  DefaultVpc,
+					CIDRBlock:            "10.16.0.0/16,fd00:10:16::/112",
+					Gateway:              cmp.Or(tt.gateway, "10.16.0.1,fd00:10:16::1"),
+					Vips:                 tt.vips,
+					U2OInterconnectionIP: tt.u2oIP,
+				},
+			})
+			if tt.err == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.err)
+		})
+	}
+}
+
 func TestValidatePodNetwork(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -1119,6 +1176,14 @@ func TestValidatePodNetwork(t *testing.T) {
 				CidrAnnotation:        "10.16.0.0/16",
 			},
 			err: "a3 is not a valid " + IngressRateAnnotation,
+		},
+		{
+			name: "IPPoolWithSpaceOk",
+			annotations: map[string]string{
+				IPAddressAnnotation: "10.16.0.15",
+				IPPoolAnnotation:    "10.16.0.15; 10.16.0.16",
+				CidrAnnotation:      "10.16.0.0/16",
+			},
 		},
 		{
 			name: "EgressRateErr",
