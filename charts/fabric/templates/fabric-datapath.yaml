@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fabric-datapath
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabric-datapath
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fabric-datapath
+    spec:
+      hostNetwork: true
+      dnsPolicy: Default
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 75
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubeovn.io/runtime: worker
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/network-unavailable
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: datapath
+          image: {{ .Values.image | quote }}
+          command:
+            - /fabric
+          args:
+            - datapath
+            - --run={{ .Values.paths.run }}
+            - --db={{ .Values.paths.data }}/db
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: run
+              mountPath: "{{ .Values.paths.run }}"
+              readOnly: false
+            - name: db
+              mountPath: "{{ .Values.paths.data }}/db"
+              readOnly: false
+          startupProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - datapath
+                - startup
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - datapath
+                - live
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - datapath
+                - ready
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: run
+          hostPath:
+            path: "{{ .Values.paths.run }}"
+            type: DirectoryOrCreate
+        - name: db
+          hostPath:
+            path: "{{ .Values.paths.data }}/db"
+            type: DirectoryOrCreate
+  updateStrategy:
+    type: OnDelete

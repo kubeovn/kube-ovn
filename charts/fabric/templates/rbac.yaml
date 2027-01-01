@@ -1,0 +1,408 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fabric-controller
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fabric-admission
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fabric-node
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-admission
+rules:
+  - apiGroups:
+      - ''
+    resources:
+      - namespaces
+      - nodes
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+      - replicasets
+      - statefulsets
+      - daemonsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+      - cronjobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - deviceclasses
+      - resourceclaims
+      - resourceclaimtemplates
+      - resourceslices
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - kubeovn.io
+    resources:
+      - networks
+      - subnets
+      - fabricprofiles
+      - networkbindings
+      - egresspolicies
+      - clusterpodroutepolicies
+      - podroutepolicies
+      - fabricallocations
+      - nodesubnetblocks
+      - nodenetworkstates
+      - podattachments
+      - addressleases
+      - macleases
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - authorization.k8s.io
+    resources:
+      - subjectaccessreviews
+    verbs:
+      - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fabric-admission
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fabric-admission
+subjects:
+  - kind: ServiceAccount
+    name: fabric-admission
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-controller
+rules:
+  - apiGroups:
+      - ''
+    resources:
+      - namespaces
+      - nodes
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+      - replicasets
+      - statefulsets
+      - daemonsets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+      - cronjobs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - deviceclasses
+      - resourceclaims
+      - resourceclaimtemplates
+      - resourceslices
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ''
+    resources:
+      - nodes
+      - pods
+    verbs:
+      - patch
+  - apiGroups:
+      - ''
+    resources:
+      - services
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - kubeovn.io
+    resources:
+      - networks
+      - subnets
+      - fabricprofiles
+      - networkbindings
+      - egresspolicies
+      - clusterpodroutepolicies
+      - podroutepolicies
+    verbs:
+      - get
+      - list
+      - watch
+      - patch
+      - update
+  - apiGroups:
+      - kubeovn.io
+    resources:
+      - fabricallocations
+      - nodesubnetblocks
+      - nodenetworkstates
+      - podattachments
+      - addressleases
+      - macleases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+      - deletecollection
+  - apiGroups:
+      - kubeovn.io
+    resources:
+      - networks/status
+      - subnets/status
+      - fabricprofiles/status
+      - networkbindings/status
+      - egresspolicies/status
+      - clusterpodroutepolicies/status
+      - podroutepolicies/status
+      - fabricallocations/status
+      - nodesubnetblocks/status
+      - nodenetworkstates/status
+      - podattachments/status
+      - addressleases/status
+      - macleases/status
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - resourceslices
+      - resourceclaims
+    verbs:
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - resourceclaims/status
+    verbs:
+      - get
+      - update
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - resourceclaims/driver
+    verbs:
+      - arbitrary-node:update
+    resourceNames:
+      - net.kubeovn.io
+{{- if eq .Values.bgp.backend "frr-k8s" }}
+  - apiGroups:
+      - frrk8s.metallb.io
+    resources:
+      - frrnodestates
+    verbs:
+      - get
+      - list
+      - watch
+{{- end }}
+{{- if .Values.clusterNetworkPolicy }}
+  - apiGroups:
+      - policy.networking.k8s.io
+    resources:
+      - clusternetworkpolicies
+    verbs:
+      - get
+      - list
+      - watch
+{{- end }}
+  - apiGroups:
+      - authentication.k8s.io
+    resources:
+      - tokenreviews
+    verbs:
+      - create
+  - apiGroups:
+      - ''
+    resources:
+      - events
+    verbs:
+      - create
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fabric-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fabric-controller
+subjects:
+  - kind: ServiceAccount
+    name: fabric-controller
+    namespace: {{ .Release.Namespace }}
+---
+{{ if eq .Values.bgp.backend "frr-k8s" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fabric-frr
+  namespace: {{ .Values.bgp.frrNamespace }}
+rules:
+  - apiGroups:
+      - frrk8s.metallb.io
+    resources:
+      - frrconfigurations
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - frrk8s.metallb.io
+    resources:
+      - bgpsessionstates
+    verbs:
+      - get
+      - list
+      - watch
+{{ end }}
+---
+{{ if eq .Values.bgp.backend "frr-k8s" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fabric-frr
+  namespace: {{ .Values.bgp.frrNamespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fabric-frr
+subjects:
+  - kind: ServiceAccount
+    name: fabric-controller
+    namespace: {{ .Release.Namespace }}
+{{ end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fabric-leader
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - create
+      - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fabric-leader
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fabric-leader
+subjects:
+  - kind: ServiceAccount
+    name: fabric-controller
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-node
+rules:
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - resourceclaims
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fabric-node
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fabric-node
+subjects:
+  - kind: ServiceAccount
+    name: fabric-node
+    namespace: {{ .Release.Namespace }}

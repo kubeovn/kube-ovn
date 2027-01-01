@@ -66,7 +66,14 @@ type Route struct {
 	Dst, Via, Out, Table string
 	ECMP                 bool
 }
+type EgressSource struct {
+	IP     netip.Addr
+	Labels map[string]string
+}
 type Segment struct {
+	GatewayIndex                   int
+	EgressUID                      string
+	EgressSources                  []EgressSource
 	Name, UID, Switch, Router, VRF string
 	Network, NetworkUID, Node      string
 	Table                          int
@@ -115,25 +122,25 @@ type Snapshot struct {
 	Services []VIP
 }
 type ACL struct {
- Tier int
- BeforeLB bool
+	Tier                             int
+	BeforeLB                         bool
 	Switch, Direction, Match, Action string
 	Priority                         int
 }
 type VIP struct {
- AffinityTimeout int
+	AffinityTimeout           int
 	Switch, Address, Protocol string
 	Backends                  []string
 }
 type Report struct {
- Installed bool
+	Installed         bool
 	Host              Host
 	Backend, Revision string
 	Ready             bool
 }
 type Prepare struct{ Namespace, Claim, UID string }
 type Signal struct {
- Namespace,Claim string
+	Namespace, Claim        string
 	ClaimUID, PodUID, Phase string
 }
 type Reply struct {

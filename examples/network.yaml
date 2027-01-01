@@ -1,0 +1,68 @@
+apiVersion: kubeovn.io/v2alpha1
+kind: FabricProfile
+metadata:
+  name: datacenter
+spec:
+  localASN: 65000
+  rtAdmin: 65000
+  vxlanPort: 4789
+  peers:
+    - address: 192.0.2.250
+      remoteASN: 65000
+      families:
+        - evpn
+---
+apiVersion: kubeovn.io/v2alpha1
+kind: Network
+metadata:
+  name: cluster
+spec:
+  hostRouting:
+    mode: Main
+  defaultSubnet: application
+  serviceScope: Network
+  fabricRef: datacenter
+  transports:
+    - name: primary
+      source:
+        interface: ens5
+        addressCIDR: 192.0.2.0/24
+      transit:
+        vni: 21001
+        cidr: 172.30.10.0/24
+---
+apiVersion: kubeovn.io/v2alpha1
+kind: Subnet
+metadata:
+  name: application
+spec:
+  networkRef: cluster
+  type: L3
+  cidrs:
+    - 10.40.0.0/16
+  nodePrefixLength:
+    ipv4: 24
+  transportRef: primary
+---
+apiVersion: kubeovn.io/v2alpha1
+kind: Subnet
+metadata:
+  name: shared
+spec:
+  networkRef: cluster
+  type: L2
+  nodeSelector:
+    matchLabels:
+      kubeovn.io/lan: enabled
+  cidrs:
+    - 10.60.0.0/24
+  vni: 11001
+  transportRef: primary
+  ipam:
+    reserved:
+      - 10.60.0.8-10.60.0.12
+    excluded:
+      - 10.60.0.13-10.60.0.15
+  hostAccess:
+    enabled: true
+    range: 10.60.0.160-10.60.0.199

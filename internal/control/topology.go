@@ -1,0 +1,313 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type topology struct {
+	egressIDs map[string]string
+	sources   map[string][]model.EgressSource
+	client.Client
+	nodes       []core.Node
+	networks    []api.Network
+	subnets     []api.Subnet
+	profiles    map[string]api.FabricProfileSpec
+	egress      map[string]api.EgressPolicySpec
+	allocations map[string]api.FabricAllocationSpec
+	blocks      map[string]api.NodeSubnetBlock
+}
+
+func (t *topology) load(ctx context.Context) error {
+	var nodes core.NodeList
+	var networks api.NetworkList
+	var subnets api.SubnetList
+	var profiles api.FabricProfileList
+	var policies api.EgressPolicyList
+	var ports api.PodAttachmentList
+	var allocations api.FabricAllocationList
+	var blocks api.NodeSubnetBlockList
+	for _, list := range []client.ObjectList{&nodes, &networks, &subnets, &profiles, &policies, &ports, &allocations, &blocks} {
+		if err := t.List(ctx, list); err != nil {
+			return err
+		}
+	}
+	t.networks = networks.Items
+	t.subnets = subnets.Items
+	t.profiles = map[string]api.FabricProfileSpec{}
+	t.egress = map[string]api.EgressPolicySpec{}
+	t.egressIDs = map[string]string{}
+	t.sources = map[string][]model.EgressSource{}
+	t.allocations = map[string]api.FabricAllocationSpec{}
+	t.blocks = map[string]api.NodeSubnetBlock{}
+	for _, n := range nodes.Items {
+		if n.Labels[model.Key+"runtime"] == "worker" && n.DeletionTimestamp == nil {
+			t.nodes = append(t.nodes, n)
+		}
+	}
+	slices.SortFunc(t.nodes, func(a, b core.Node) int { return strings.Compare(a.Name, b.Name) })
+	for _, p := range profiles.Items {
+		t.profiles[p.Name] = p.Spec
+	}
+	for _, p := range policies.Items {
+		t.egress[p.Name] = p.Spec
+		t.egressIDs[p.Name] = string(p.UID)
+	}
+	for _, a := range allocations.Items {
+		t.allocations[a.Name] = a.Spec
+	}
+	for _, b := range blocks.Items {
+		t.blocks[b.Name] = b
+	}
+	for _, pa := range ports.Items {
+		if pa.Status.Phase != "Prepared" && pa.Status.Phase != "Bound" {
+			continue
+		}
+		for _, n := range t.nodes {
+			if string(n.UID) != pa.Status.NodeUID {
+				continue
+			}
+			for _, addr := range pa.Status.Addresses {
+				ip, err := netip.ParseAddr(addr.Address)
+				if err != nil {
+					return err
+				}
+				t.sources[pa.Spec.SubnetUID] = append(t.sources[pa.Spec.SubnetUID], model.EgressSource{IP: ip, Labels: n.Labels})
+			}
+		}
+	}
+	return t.validate()
+}
+
+func (t *topology) validate() error {
+	tables := map[int64]string{}
+	main := ""
+	for _, n := range t.networks {
+		if n.Spec.HostRouting.Mode == "Main" {
+			if main != "" {
+				return errors.New("duplicate main network")
+			}
+			main = n.Name
+		}
+		if table := n.Spec.HostRouting.Table; table != 0 {
+			if tables[table] != "" {
+				return fmt.Errorf("duplicate table %d", table)
+			}
+			tables[table] = n.Name
+		}
+	}
+	type occupied struct {
+		network, name string
+		primary       bool
+		r             ipam.Range
+	}
+	var ranges []occupied
+	for _, s := range t.subnets {
+		pool, err := ipam.New(s.Spec)
+		if err != nil {
+			return fmt.Errorf("%s: %w", s.Name, err)
+		}
+		add := func(r ipam.Range, primary bool) error {
+			for _, o := range ranges {
+				if o.name != s.Name && o.primary == primary && (primary || o.network == s.Spec.NetworkRef) && r.Overlaps(o.r) {
+					return fmt.Errorf("pool conflict: %s and %s", s.Name, o.name)
+				}
+			}
+			ranges = append(ranges, occupied{s.Spec.NetworkRef, s.Name, primary, r})
+			return nil
+		}
+		for _, cidr := range s.Spec.CIDRs {
+			p, err := netip.ParsePrefix(cidr)
+			if err != nil {
+				return err
+			}
+			if err = add(ipam.RangeOf(p), false); err != nil {
+				return err
+			}
+		}
+		if ipam.Eligible(s.Spec) {
+			for _, r := range pool.Ranges {
+				if err := add(r, true); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Each allocation key is reserved by a conditional API create. Retries reuse
+// only the same owner and purpose, even after a controller leader change.
+func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose string) error {
+	name := "alloc-" + model.ID(domain, key)
+	spec := api.FabricAllocationSpec{Domain: domain, Key: key, OwnerUID: owner, Purpose: purpose, Epoch: 1}
+	if prior, ok := t.allocations[name]; ok {
+		if prior != spec {
+			return fmt.Errorf("%s %q owned by %s", domain, key, prior.OwnerUID)
+		}
+		return nil
+	}
+	a := &api.FabricAllocation{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
+	if err := t.Create(ctx, a); err != nil {
+		return err
+	}
+	t.allocations[name] = spec
+	a.Status.Phase = "Committed"
+	a.Status.ObservedGeneration = a.Generation
+	return t.Status().Update(ctx, a)
+}
+
+func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) {
+	for i := 0; i < 65536; i++ {
+		key := scope + "/" + strconv.Itoa(i)
+		if a, ok := t.allocations["alloc-"+model.ID("SystemAddress", key)]; ok && a.OwnerUID != uid {
+			continue
+		}
+		return i, t.reserve(ctx, "SystemAddress", key, uid, "node-index")
+	}
+	return 0, errors.New("node indices exhausted")
+}
+
+func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid string) ([]netip.Prefix, error) {
+
+	name := "block-" + model.ID(s.UID, uid)
+	prior, ok := t.blocks[name]
+	index := 0
+	if s.Spec.Type == "L3" {
+		if s.Spec.NodePrefixLength == nil {
+			return nil, errors.New("missing nodePrefixLength")
+		}
+		var err error
+		index, err = t.ordinal(ctx, "block/"+string(s.UID), uid)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var cidrs []string
+	var prefixes []netip.Prefix
+	for _, v := range s.Spec.CIDRs {
+		p, err := netip.ParsePrefix(v)
+		if err != nil || p != p.Masked() {
+			return nil, fmt.Errorf("noncanonical subnet %s", v)
+		}
+		if s.Spec.Type == "L3" {
+			bits := s.Spec.NodePrefixLength.IPv4
+			if p.Addr().Is6() {
+				bits = s.Spec.NodePrefixLength.IPv6
+			}
+			p, err = ipam.Block(p, int(bits), index)
+			if err != nil {
+				return nil, err
+			}
+		}
+		cidrs = append(cidrs, p.String())
+		prefixes = append(prefixes, p)
+	}
+	if s.Spec.Type == "L3" {
+		if ok {
+			if !slices.Equal(cidrs, prior.Spec.CIDRs) || prior.Spec.NetworkUID != string(n.UID) {
+				return nil, fmt.Errorf("node block %s must be drained before changing prefixes", name)
+			}
+		} else {
+			b := api.NodeSubnetBlock{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.NodeSubnetBlockSpec{NetworkUID: string(n.UID), SubnetUID: string(s.UID), NodeUID: uid, Epoch: 1, CIDRs: cidrs}}
+			if err := t.Create(ctx, &b); err != nil {
+				return nil, err
+			}
+			b.Status.Phase = "Committed"
+			b.Status.ObservedGeneration = b.Generation
+			if err := t.Status().Update(ctx, &b); err != nil {
+				return nil, err
+			}
+			t.blocks[name] = b
+		}
+	}
+	return prefixes, nil
+}
+
+func source(tr api.Transport, h model.Host) (api.Source, error) {
+	src := tr.Source
+	var winner *api.TransportOverride
+	tied := false
+	for _, o := range tr.Overrides {
+		if o.NodeName != "" && o.NodeName != h.Name || !model.Match(o.NodeSelector, h.Labels) {
+			continue
+		}
+		if winner == nil || o.Priority > winner.Priority {
+			winner = &o
+			tied = false
+		} else if o.Priority == winner.Priority {
+			tied = true
+		}
+	}
+	if tied {
+		return src, fmt.Errorf("ambiguous source for %s", tr.Name)
+	}
+	if winner != nil {
+		src = winner.Source
+	}
+	var filter netip.Prefix
+	if src.AddressCIDR != "" {
+		var err error
+		filter, err = netip.ParsePrefix(src.AddressCIDR)
+		if err != nil {
+			return src, err
+		}
+	}
+	var found []netip.Addr
+	for _, ip := range h.Addresses[src.Interface] {
+		if !ip.IsGlobalUnicast() || filter.IsValid() && !filter.Contains(ip) || src.Family != "" && src.Family != model.Family(ip) || src.Address != "" && ip.String() != src.Address {
+			continue
+		}
+		found = append(found, ip)
+	}
+	if len(found) != 1 {
+		return src, fmt.Errorf("expected one source on %s for %s, found %d", src.Interface, tr.Name, len(found))
+	}
+	src.Address = found[0].String()
+	src.AddressCIDR = ""
+	return src, nil
+}
+
+func (t *topology) domain(ctx context.Context, n api.Network) (string, int, error) {
+	uid := string(n.UID)
+	if n.Spec.HostRouting.Mode == "Main" {
+		return "", 254, t.reserve(ctx, "Main", "cluster/main", uid, "main")
+	}
+	table := int(n.Spec.HostRouting.Table)
+	if table == 0 {
+		if n.Status.Table != 0 {
+			table = int(n.Status.Table)
+		} else {
+			for table = 10000; ; table++ {
+				v, ok := t.allocations["alloc-"+model.ID("Table", strconv.Itoa(table))]
+				if !ok || v.OwnerUID == uid {
+					break
+				}
+			}
+		}
+	}
+	if err := t.reserve(ctx, "Table", strconv.Itoa(table), uid, "vrf"); err != nil {
+		return "", 0, err
+	}
+	if n.Status.Table != int64(table) {
+		n.Status.Table = int64(table)
+		n.Status.ObservedGeneration = n.Generation
+		if err := t.Status().Update(ctx, &n); err != nil && !kerrors.IsNotFound(err) {
+			return "", 0, err
+		}
+	}
+	return "vr" + model.ID(uid)[:11], table, nil
+}

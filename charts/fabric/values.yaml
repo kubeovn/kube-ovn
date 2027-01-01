@@ -1,0 +1,45 @@
+# Replace documentation addresses and use the image built from this checkout before deployment.
+image: kubeovn/fabric:v2alpha1
+api:
+  address: 192.0.2.240
+  port: 6443
+controller:
+  window: 256
+  replicas: 2
+  address: 192.0.2.241
+  port: 19444
+  # Local RPC listener. Inherit the VIP port when unset.
+  listenPort: null
+  healthPort: 18081
+  tlsSecret: fabric-controller-tls
+  caConfigMap: fabric-control-ca
+admission:
+  replicas: 2
+  address: 192.0.2.242
+  port: 20443
+  # Local HTTPS listener. Inherit the VIP port when unset.
+  listenPort: null
+  tlsSecret: fabric-admission-tls
+  register: false
+  caPEM: ""
+  timeoutSeconds: 5
+bgp:
+  # Exactly one of frr-k8s and gobgp.
+  backend: frr-k8s
+  peerPort: 179
+  frrNamespace: frr-k8s-system
+  gobgp:
+    listenPort: 179
+    activeOnly: false
+    ribSyncSeconds: 60
+vxlan:
+  auxiliaryPortMin: 20000
+  auxiliaryPortMax: 20999
+clusterNetworkPolicy: false
+paths:
+  kubelet: /var/lib/kubelet
+  cniBin: /opt/cni/bin
+  cniConf: /etc/cni/net.d
+  conflist: 10-fabric.conflist
+  run: /run/kubeovn
+  data: /var/lib/kubeovn

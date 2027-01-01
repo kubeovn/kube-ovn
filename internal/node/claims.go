@@ -1,0 +1,227 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"os"
+	"slices"
+
+	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
+	dra "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/types"
+	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
+)
+
+func (a *agent) HandleError(_ context.Context, err error, message string) {
+	slog.Error(message, "error", err)
+	if !errors.Is(err, plugin.ErrRecoverable) {
+		a.stop(err)
+	}
+}
+func (*agent) WatchHealthStatus(context.Context, chan<- plugin.DeviceHealthReport) error {
+	return plugin.ErrHealthNotSupported
+}
+
+func (a *agent) store(e entry, remove bool) error {
+	next := maps.Clone(a.entries)
+	if remove {
+		delete(next, e.Claim.UID)
+	} else {
+		next[e.Claim.UID] = e
+	}
+	if err := a.save("claims", next); err != nil {
+		return err
+	}
+	a.entries = next
+	return nil
+}
+func (a *agent) PrepareResourceClaims(ctx context.Context, claims []*dra.ResourceClaim) (map[types.UID]plugin.PrepareResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	results := map[types.UID]plugin.PrepareResult{}
+	for _, c := range claims {
+		result := plugin.PrepareResult{Err: a.prepare(ctx, c)}
+		if result.Err == nil {
+			for _, dev := range c.Status.Allocation.Devices.Results {
+				result.Devices = append(result.Devices, plugin.Device{Requests: []string{dev.Request}, PoolName: dev.Pool, DeviceName: dev.Device})
+			}
+		}
+		results[c.UID] = result
+	}
+	return results, nil
+}
+func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
+	if !a.ready() || c.Status.Allocation == nil {
+		return errors.New("network or allocation not ready")
+	}
+	req := model.Prepare{Namespace: c.Namespace, Claim: c.Name, UID: string(c.UID)}
+	// Persist the intent first. Unprepare can then release a partially committed allocation.
+	e, found := a.entries[req.UID]
+	if !found {
+		e.Claim = req
+		if err := a.store(e, false); err != nil {
+			return err
+		}
+	} else if e.Claim != req {
+		return errors.New("claim identity changed")
+	}
+	reply, err := a.post(ctx, "/prepare", req)
+	if err != nil {
+		return err
+	}
+	pod := reply.Pod
+	if pod.ClaimUID != req.UID || pod.UID == "" || pod.Namespace != req.Namespace || len(pod.Ports) == 0 {
+		return errors.New("invalid controller allocation")
+	}
+	if e.Pod.UID != "" && model.ID(e.Pod) != model.ID(pod) {
+		return errors.New("prepared allocation changed")
+	}
+	e.Pod = pod
+	return a.store(e, false)
+}
+func (a *agent) UnprepareResourceClaims(ctx context.Context, claims []plugin.NamespacedObject) (map[types.UID]error, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	results := map[types.UID]error{}
+	for _, c := range claims {
+		results[c.UID] = nil
+		e, ok := a.entries[string(c.UID)]
+		if !ok {
+			continue
+		}
+		if e.Claim.Namespace != c.Namespace || e.Claim.Claim != c.Name {
+			results[c.UID] = errors.New("stale claim")
+			continue
+		}
+		results[c.UID] = a.detach(ctx, e, true)
+	}
+	return results, nil
+}
+func (a *agent) signal(ctx context.Context, e entry, phase string) error {
+	_, err := a.post(ctx, "/signal", model.Signal{Namespace: e.Claim.Namespace, Claim: e.Claim.Claim, ClaimUID: e.Claim.UID, PodUID: e.Pod.UID, Phase: phase})
+	return err
+}
+func (a *agent) detach(ctx context.Context, e entry, release bool) error {
+	if e.Request.ContainerID != "" {
+		if e.Bound {
+			e.Bound = false
+			if err := a.store(e, false); err != nil {
+				return err
+			}
+		}
+		if err := a.advertise(ctx); err != nil {
+			return err
+		}
+		if err := disconnect(ctx, a.OVS, e.Pod, e.Request); err != nil {
+			return err
+		}
+		e.Request = wire.Request{}
+		if err := a.store(e, false); err != nil {
+			return err
+		}
+		if !release {
+			// DEL also runs after Pod deletion, when there is no Claim status to update.
+			if err := a.signal(ctx, e, "Prepared"); err != nil {
+				slog.Warn("report CNI deletion", "error", err)
+			}
+		}
+	}
+	if release {
+		if err := a.signal(ctx, e, "Released"); err != nil {
+			return err
+		}
+		return a.store(e, true)
+	}
+	return nil
+}
+func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*current.Result, error) {
+	if r.Command == "PING" {
+		return nil, nil
+	}
+	if r.Command == "STATUS" {
+		if !a.ready() {
+			return nil, errors.New("node not ready")
+		}
+		return nil, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	switch r.Command {
+	case "DEL", "GC":
+		var errs []error
+		for _, e := range a.entries {
+			if e.Request.ContainerID == "" {
+				continue
+			}
+			id := wire.Attachment{ContainerID: e.Request.ContainerID, IfName: e.Request.IfName}
+			if r.Command == "GC" {
+				if slices.Contains(r.Valid, id) {
+					continue
+				}
+			} else if r.ContainerID != id.ContainerID || r.IfName != id.IfName || r.UID != "" && r.UID != e.Pod.UID {
+				continue
+			}
+			errs = append(errs, a.detach(ctx, e, false))
+		}
+		return nil, errors.Join(errs...)
+	case "ADD", "CHECK":
+		if !a.ready() || r.ContainerID == "" || r.IfName == "" || r.Namespace == "" || r.Pod == "" || fd == nil {
+			return nil, errors.New("node unavailable or incomplete CNI arguments")
+		}
+	default:
+		return nil, fmt.Errorf("unknown command %q", r.Command)
+	}
+	var matches []entry
+	for _, e := range a.entries {
+		if e.Pod.Namespace == r.Namespace && e.Pod.Name == r.Pod && (r.UID == "" || e.Pod.UID == r.UID) {
+			matches = append(matches, e)
+		}
+	}
+	if len(matches) != 1 {
+		return nil, errors.New("expected one prepared Pod allocation")
+	}
+	e := matches[0]
+	if e.Request.ContainerID != "" && (e.Request.ContainerID != r.ContainerID || e.Request.IfName != r.IfName) {
+		return nil, errors.New("previous sandbox is still attached")
+	}
+	if r.Command == "CHECK" {
+		if !e.Bound {
+			return nil, errors.New("sandbox not bound")
+		}
+		return nil, check(ctx, a.OVS, a.plan, e.Pod, r, fd)
+	}
+	// Refresh policy after Prepare and before exposing the port to the workload.
+	if err := a.sync(ctx); err != nil {
+		return nil, err
+	}
+	if !a.ready() {
+		return nil, errors.New("network topology converging")
+	}
+	e.Request = r
+	if err := a.store(e, false); err != nil {
+		return nil, err
+	}
+	result, err := connect(ctx, a.OVS, a.plan, e.Pod, r, fd)
+	if err != nil {
+		return nil, err
+	}
+	e.Bound = true
+	if err = a.store(e, false); err == nil {
+		err = a.advertise(ctx)
+	}
+	if err == nil {
+		err = a.signal(ctx, e, "Bound")
+	}
+	if err != nil {
+		return nil, errors.Join(err, a.detach(ctx, e, false))
+	}
+	return result, nil
+}

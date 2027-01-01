@@ -1,0 +1,42 @@
+{{- $b := .Values.bgp -}}
+{{- if not (has $b.backend (list "frr-k8s" "gobgp")) -}}
+  {{- fail "bgp.backend must be frr-k8s or gobgp" -}}
+{{- end -}}
+{{- $vx := .Values.vxlan -}}
+{{- $controllerPort := include "fabric.listenPort" .Values.controller -}}
+{{- $admissionPort := include "fabric.listenPort" .Values.admission -}}
+{{- $listeners := list $controllerPort .Values.controller.healthPort $admissionPort -}}
+{{- $ports := concat $listeners (list .Values.api.port .Values.controller.port .Values.admission.port $b.peerPort $vx.auxiliaryPortMin $vx.auxiliaryPortMax) -}}
+{{- if eq $b.backend "gobgp" -}}
+  {{- $ports = append $ports $b.gobgp.listenPort -}}
+  {{- if lt (int $b.gobgp.ribSyncSeconds) 1 -}}
+    {{- fail "ribSyncSeconds must be positive" -}}
+  {{- end -}}
+{{- else if or (not (kindIs "string" $b.frrNamespace)) (empty (trim $b.frrNamespace)) -}}
+  {{- fail "bgp.frrNamespace must name the FRR-K8s namespace" -}}
+{{- else if gt (int $b.peerPort) 16384 -}}
+  {{- fail "FRR-K8s v0.0.27 caps neighbor port at 16384" -}}
+{{- end -}}
+{{- range $p := $ports -}}
+  {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" (toString $p))) (gt (int $p) 65535) -}}
+    {{- fail "ports must be integers between 1 and 65535" -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len (uniq (toStrings $listeners))) 3 -}}
+  {{- fail "control host listener ports must be distinct" -}}
+{{- end -}}
+{{- if gt (int $vx.auxiliaryPortMin) (int $vx.auxiliaryPortMax) -}}
+  {{- fail "inverted VXLAN auxiliary port range" -}}
+{{- end -}}
+{{- if or (lt (int .Values.controller.replicas) 2) (lt (int .Values.admission.replicas) 2) -}}
+  {{- fail "the HA topology requires at least two replicas per control Deployment" -}}
+{{- end -}}
+{{- range $name, $path := .Values.paths -}}
+  {{- if eq $name "conflist" -}}
+    {{- if not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]conflist$" $path) -}}
+      {{- fail "conflist must be a plain .conflist filename" -}}
+    {{- end -}}
+  {{- else if or (not (regexMatch "^/[A-Za-z0-9_./-]+$" $path)) (ne (clean $path) $path) -}}
+    {{- fail "host paths must be absolute and normalized" -}}
+  {{- end -}}
+{{- end -}}

@@ -1,0 +1,146 @@
+package egress
+
+import (
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func testGateway() model.Snapshot {
+	p := &api.EgressPolicySpec{
+		Mode: "Centralized", ECMP: true,
+		GatewaySelector: &metav1.LabelSelector{MatchLabels: map[string]string{"zone": "c"}},
+		SNAT:            api.EgressPolicySpecSNAT{Enabled: true, Backend: "OVN", Pool: "203.0.113.20-203.0.113.40"},
+		Uplink:          &api.EgressPolicySpecUplink{Physnet: "internet", VLAN: 330, CIDR: "203.0.113.0/24", NextHop: "203.0.113.1"},
+	}
+	seg := model.Segment{
+		UID: "sub", Name: "app", NetworkUID: "blue", Switch: "app-c", Router: "lr-c", HostName: "eg-c", GatewayIndex: 2,
+		EgressUID: "policy", Egress: p, EgressSources: []model.EgressSource{{IP: netip.MustParseAddr("10.40.2.10"), Labels: map[string]string{"role": "web"}}},
+		Spec: api.SubnetSpec{CIDRs: []string{"10.40.0.0/16"}},
+	}
+	return model.Snapshot{Host: model.Host{UID: "gateway", Name: "node-c", Labels: map[string]string{"zone": "c"}}, Segments: []model.Segment{seg}}
+}
+
+func TestOVN(t *testing.T) {
+	s := testGateway()
+	second := s.Segments[0]
+	second.UID, second.Switch = "db", "db-c"
+	second.Spec.CIDRs = []string{"10.41.0.0/16"}
+	second.EgressSources = []model.EgressSource{{IP: netip.MustParseAddr("10.41.2.11")}}
+	s.Segments = append(s.Segments, second, model.Segment{Transit: true, NetworkUID: "blue", Switch: "tr-fast"})
+	commands, err := OVN(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(Routers(s)) != 1 || len(Switches(s)) != 2 || len(Ports(s)) != 1 {
+		t.Fatal("policy should reuse its gateway")
+	}
+	var lines []string
+	for _, cmd := range commands {
+		lines = append(lines, strings.Join(cmd, " "))
+	}
+	script := strings.Join(lines, "\n")
+	for _, want := range []string{"options:chassis=gateway", "network_name=internet", "tag_request=330", "--route-table=app-c --ecmp", "--route-table=db-c --ecmp", "snat 203.0.113.21 10.40.0.0/16", "snat 203.0.113.21 10.41.0.0/16", "inport == \"rp-tr-fast\""} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("missing %s in %s", want, script)
+		}
+	}
+	if strings.Count(script, "network_name=internet") != 1 {
+		t.Fatal(script)
+	}
+	s.Segments[0].GatewayIndex = 100
+	if _, err := OVN(s); err == nil {
+		t.Error("pool exhaustion")
+	}
+	s.Host.Labels = nil
+	if cmds, err := OVN(s); err != nil || len(cmds) != 0 {
+		t.Fatal("unselected gateway", cmds, err)
+	}
+}
+
+func TestNodePolicyAndAddressSelection(t *testing.T) {
+	h := testGateway().Host
+	policies := []api.NodePolicy{{Name: "default"}, {Name: "chosen", NodeName: "node-c", Priority: 100}, {Name: "another", NodeName: "node-a", Priority: 200}}
+	if got, err := selectPolicy(h, policies); err != nil || got.Name != "chosen" {
+		t.Fatal(got, err)
+	}
+	if _, err := selectPolicy(h, append(policies, policies[1])); err == nil {
+		t.Fatal("ambiguous policy accepted")
+	}
+	d := testDomain()
+	p := d.routes[0]
+	r := api.SNATRule{Action: "SNAT", Source: &api.SNATSource{Type: "RoutePreferredSource"}, FallbackSources: []api.SNATSource{{Type: "InterfaceAddress", AddressCIDR: "203.0.113.128/25"}}}
+	got, err := d.translation(r, p)
+	if err != nil || got.ips[0].String() != "203.0.113.130" {
+		t.Fatal(got, err)
+	}
+	r.Source = &api.SNATSource{Type: "InterfaceAddress"}
+	if _, err := d.translation(r, p); err == nil {
+		t.Fatal("ambiguous address fell through to fallback")
+	}
+	r.Source.Selection = "LowestIP"
+	got, err = d.translation(r, p)
+	if err != nil || got.ips[0].String() != "203.0.113.31" {
+		t.Fatal(got, err)
+	}
+	r.Source = &api.SNATSource{Type: "Fixed", Address: "203.0.113.31"}
+	got, err = d.translation(r, p)
+	if err != nil || got.ips[0].String() != "203.0.113.31" {
+		t.Fatal(got, err)
+	}
+}
+
+func testDomain() domain {
+	wan := []netip.Addr{netip.MustParseAddr("203.0.113.130"), netip.MustParseAddr("203.0.113.31")}
+	d := domain{addresses: map[string][]netip.Addr{"wan-c": wan}}
+	for _, raw := range []string{"0.0.0.0/0", "198.18.0.0/16", "198.18.4.0/24"} {
+		p := path{prefix: netip.MustParsePrefix(raw), gateway: netip.MustParseAddr("203.0.113.1"), iface: "wan-c", table: 10010}
+		if p.prefix.Bits() == 16 {
+			p.preferred = wan[1]
+		}
+		d.routes = append(d.routes, p)
+	}
+	return d
+}
+
+func TestHostRoutes(t *testing.T) {
+	s := testGateway()
+	snat := &s.Segments[0].Egress.SNAT
+	snat.Backend = "Host"
+	snat.Pool = ""
+	snat.NodePolicies = []api.NodePolicy{{Name: "local", Rules: []api.SNATRule{
+		{Match: &api.FlowMatch{Route: &api.FlowMatchRoute{Table: 10010, Prefix: "198.18.0.0/16", NextHop: "203.0.113.1"}, Protocol: "TCP", DestinationPorts: []int64{443},
+			SourceNodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "web"}}},
+			Action: "SNAT", Source: &api.SNATSource{Type: "RoutePreferredSource"}},
+		{Match: &api.FlowMatch{DestinationCIDRs: []string{"198.18.0.0/16"}}, Action: "Drop"},
+		{Action: "SNAT", Source: &api.SNATSource{Type: "Masquerade"}},
+	}}}
+	lookup := func(model.Segment, map[string]bool) (domain, error) { return testDomain(), nil }
+	b, err := compile(s, lookup)
+	if err != nil || len(b.errors) > 0 {
+		t.Fatal(err, b)
+	}
+	script := b.String()
+	for _, want := range []string{"ct zone set", "meta mark set meta mark | 0x00010000", "tcp dport { 443 }", "snat ip to 203.0.113.31", "masquerade", "ct status snat", "oifname \"wan-c\" rt ip nexthop 203.0.113.1", "ip saddr { 10.40.2.10 }"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("missing %s in %s", want, script)
+		}
+	}
+	denyMoreSpecific := strings.Index(script, "ip daddr 198.18.4.0/24 counter drop")
+	if denyMoreSpecific < 0 || denyMoreSpecific >= strings.Index(script, "snat ip to") {
+		t.Fatal("longest prefix handling", script)
+	}
+	if cmds, err := OVN(s); err != nil || len(cmds) != 0 {
+		t.Fatal("duplicate NAT backend")
+	}
+	snat.NodePolicies = slices.Concat(snat.NodePolicies, snat.NodePolicies)
+	b, err = compile(s, lookup)
+	if err != nil || len(b.errors) == 0 || !strings.Contains(b.String(), "iifname \"eg-c\" counter drop") {
+		t.Fatal("failed to block ambiguity", err, b)
+	}
+}

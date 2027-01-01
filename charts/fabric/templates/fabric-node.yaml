@@ -1,0 +1,242 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fabric-node
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabric-node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fabric-node
+    spec:
+      hostNetwork: true
+      dnsPolicy: Default
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 75
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubeovn.io/runtime: worker
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/network-unavailable
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: agent
+          image: {{ .Values.image | quote }}
+          command:
+            - /fabric
+          args:
+            - agent
+            - --bgp-backend={{ .Values.bgp.backend }}
+            - --bgp-peer-port={{ .Values.bgp.peerPort }}
+            - --run={{ .Values.paths.run }}
+            - --data={{ .Values.paths.data }}/state
+            - --kubelet-root={{ .Values.paths.kubelet }}
+            - --aux-port-min={{ .Values.vxlan.auxiliaryPortMin }}
+            - --aux-port-max={{ .Values.vxlan.auxiliaryPortMax }}
+{{- if eq .Values.bgp.backend "gobgp" }}
+            - --bgp-listen-port={{ .Values.bgp.gobgp.listenPort }}
+            - --bgp-active-only={{ .Values.bgp.gobgp.activeOnly }}
+            - --rib-sync-seconds={{ .Values.bgp.gobgp.ribSyncSeconds }}
+{{- end }}
+            - --control={{ include "fabric.endpoint" .Values.controller }}
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: run
+              mountPath: "{{ .Values.paths.run }}"
+              readOnly: false
+            - name: api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: identity
+              mountPath: /etc/fabric/identity
+              readOnly: true
+            - name: trust
+              mountPath: /etc/fabric/trust
+              readOnly: true
+            - name: registry
+              mountPath: "{{ .Values.paths.kubelet }}/plugins_registry"
+              readOnly: false
+            - name: driver
+              mountPath: "{{ .Values.paths.kubelet }}/plugins/net.kubeovn.io"
+              readOnly: false
+            - name: state
+              mountPath: "{{ .Values.paths.data }}/state"
+              readOnly: false
+          startupProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - agent
+                - startup
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - agent
+                - live
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - agent
+                - ready
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            - name: KUBERNETES_SERVICE_HOST
+              value: {{ .Values.api.address | quote }}
+            - name: KUBERNETES_SERVICE_PORT
+              value: {{ .Values.api.port | quote }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+        - name: installer
+          image: {{ .Values.image | quote }}
+          command:
+            - /fabric
+          args:
+            - installer
+            - --bin={{ .Values.paths.cniBin }}
+            - --conf={{ .Values.paths.cniConf }}
+            - --run={{ .Values.paths.run }}
+            - --conflist={{ .Values.paths.conflist }}
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: run
+              mountPath: "{{ .Values.paths.run }}"
+              readOnly: false
+            - name: bin
+              mountPath: "{{ .Values.paths.cniBin }}"
+              readOnly: false
+            - name: conf
+              mountPath: "{{ .Values.paths.cniConf }}"
+              readOnly: false
+          startupProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - installer
+                - startup
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - installer
+                - live
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /fabric
+                - probe
+                - installer
+                - ready
+                - --run={{ .Values.paths.run }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: run
+          hostPath:
+            path: "{{ .Values.paths.run }}"
+            type: DirectoryOrCreate
+        - name: api
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        - name: identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+                  audience: fabric-controller
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        - name: trust
+          configMap:
+            name: {{ .Values.controller.caConfigMap }}
+        - name: registry
+          hostPath:
+            path: "{{ .Values.paths.kubelet }}/plugins_registry"
+            type: DirectoryOrCreate
+        - name: driver
+          hostPath:
+            path: "{{ .Values.paths.kubelet }}/plugins/net.kubeovn.io"
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: "{{ .Values.paths.data }}/state"
+            type: DirectoryOrCreate
+        - name: bin
+          hostPath:
+            path: "{{ .Values.paths.cniBin }}"
+            type: DirectoryOrCreate
+        - name: conf
+          hostPath:
+            path: "{{ .Values.paths.cniConf }}"
+            type: DirectoryOrCreate
+      serviceAccountName: fabric-node
+  updateStrategy:
+    type: OnDelete

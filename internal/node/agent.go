@@ -1,0 +1,243 @@
+// Package node serves the kubelet DRA plugin and the local CNI socket.
+package node
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"github.com/kubeovn/kube-ovn/v2/internal/state"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
+	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/kubernetes"
+	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
+)
+
+type Config struct {
+	Name, Backend, Control, Data, KubeletRoot string
+	OVS                                       ovn.Client
+	PeerPort                                  int
+	BGP                                       *routing.Agent
+}
+type entry struct {
+	Claim   model.Prepare
+	Pod     model.Pod
+	Request wire.Request
+	Bound   bool
+}
+type agent struct {
+	Config
+	client     *http.Client
+	stop       context.CancelCauseFunc
+	mu         sync.Mutex
+	entries    map[string]entry
+	plan       model.Snapshot
+	revision   string
+	applied    time.Time
+	readyUntil atomic.Int64
+}
+
+func (a *agent) post(ctx context.Context, path string, body any) (model.Reply, error) {
+	var reply model.Reply
+	token, err := os.ReadFile("/etc/fabric/identity/token")
+	if err != nil {
+		return reply, err
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return reply, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+a.Control+path, bytes.NewReader(data))
+	if err != nil {
+		return reply, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return reply, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return reply, fmt.Errorf("controller %s: %s: %s", path, resp.Status, b)
+	}
+	err = json.NewDecoder(resp.Body).Decode(&reply)
+	return reply, err
+}
+func (cfg Config) Start(parent context.Context, client kubernetes.Interface) error {
+	if cfg.Name == "" || cfg.Control == "" {
+		return errors.New("NODE_NAME and control endpoint required")
+	}
+	for _, dir := range []string{cfg.Data, cfg.OVS.Run} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+	}
+	ca, err := os.ReadFile("/etc/fabric/trust/ca.crt")
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return errors.New("invalid controller CA")
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	group, ctx := errgroup.WithContext(ctx)
+	a := &agent{Config: cfg, stop: cancel, entries: map[string]entry{}, client: &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	for name, to := range map[string]any{"claims": &a.entries, "plan": &a.plan} {
+		data, err := os.ReadFile(filepath.Join(cfg.Data, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(data, to); err != nil {
+			return fmt.Errorf("read %s: %w", name, err)
+		}
+	}
+	helper, err := plugin.Start(ctx, a, plugin.DriverName(model.Driver), plugin.KubeClient(client), plugin.NodeName(cfg.Name), plugin.RegistrarDirectoryPath(filepath.Join(cfg.KubeletRoot, "plugins_registry")), plugin.PluginDataDirectoryPath(filepath.Join(cfg.KubeletRoot, "plugins", model.Driver)), plugin.NodeV1(true), plugin.NodeV1beta1(false), plugin.Serialize(true))
+	if err != nil {
+		return err
+	}
+	defer helper.Stop()
+	if a.BGP != nil {
+		group.Go(func() error { return a.BGP.Start(ctx) })
+	}
+	group.Go(func() error { return wire.Serve(ctx, filepath.Join(cfg.OVS.Run, "cni.sock"), a.handle) })
+	group.Go(func() error {
+		for ctx.Err() == nil {
+			a.mu.Lock()
+			err := a.sync(ctx)
+			if err != nil {
+				slog.Error("node reconciliation", "error", err)
+				if !a.ready() && a.BGP != nil && time.Since(a.applied) > 30*time.Second {
+					_ = a.BGP.Apply(ctx, routing.Plan{})
+				}
+			}
+			a.mu.Unlock()
+			select {
+			case <-ctx.Done():
+			case <-time.After(4 * time.Second):
+			}
+		}
+		return nil
+	})
+	if err = group.Wait(); err != nil {
+		return err
+	}
+	if parent.Err() == nil {
+		return context.Cause(ctx)
+	}
+	return nil
+}
+func (a *agent) save(name string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return state.Write(filepath.Join(a.Data, name), data, 0600)
+}
+func (a *agent) ready() bool { return time.Now().Unix() < a.readyUntil.Load() }
+func (a *agent) sync(ctx context.Context) error {
+	h := model.Host{Name: a.Name, UID: a.plan.Host.UID, Addresses: map[string][]netip.Addr{}}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	for _, dev := range ifaces {
+		if dev.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := dev.Addrs()
+		if err != nil {
+			return err
+		}
+		for _, addr := range addrs {
+			if p, err := netip.ParsePrefix(addr.String()); err == nil && p.Addr().IsGlobalUnicast() {
+				h.Addresses[dev.Name] = append(h.Addresses[dev.Name], p.Addr())
+			}
+		}
+	}
+	reply, err := a.post(ctx, "/plan", model.Report{Host: h, Backend: a.Backend, Revision: a.revision, Installed: a.revision != "", Ready: a.BGP == nil || a.BGP.Ready() || !hasRoutes(a.plan)})
+	if err != nil {
+		return err
+	}
+	s := reply.Snapshot
+	if s.Host.Name != a.Name || s.Host.UID == "" || s.Backend != a.Backend || reply.Revision == "" || h.UID != "" && s.Host.UID != h.UID {
+		return errors.New("unexpected controller plan identity")
+	}
+	if a.revision == "" {
+		if err = state.Write(filepath.Join(a.OVS.Run, "node-id"), []byte(s.Host.UID), 0600); err != nil {
+			return err
+		}
+	}
+	if !reply.Ready {
+		a.readyUntil.Store(0)
+	}
+	if a.revision != reply.Revision || model.ID(s) != model.ID(a.plan) || time.Since(a.applied) > time.Minute {
+		a.revision = ""
+		if err = a.OVS.Apply(ctx, s, a.plan); err != nil {
+			a.readyUntil.Store(0)
+			return err
+		}
+		a.plan = s
+		if err = a.save("plan", s); err != nil {
+			return err
+		}
+		a.applied = time.Now()
+	}
+	if err = a.advertise(ctx); err != nil {
+		a.readyUntil.Store(0)
+		return err
+	}
+	a.revision = reply.Revision
+	if reply.Ready {
+		a.readyUntil.Store(time.Now().Add(30 * time.Second).Unix())
+	}
+	return nil
+}
+func hasRoutes(s model.Snapshot) bool {
+	for _, seg := range s.Segments {
+		if seg.VNI != 0 || seg.Spec.L3Mode == "Route" {
+			return true
+		}
+	}
+	return false
+}
+func (a *agent) advertise(ctx context.Context) error {
+	if a.BGP == nil {
+		return nil
+	}
+	var pods []model.Pod
+	for _, e := range a.entries {
+		if e.Bound {
+			pods = append(pods, e.Pod)
+		}
+	}
+	plan, err := a.plan.BGP(a.PeerPort, pods)
+	if err != nil {
+		return err
+	}
+	return a.BGP.Apply(ctx, plan)
+}

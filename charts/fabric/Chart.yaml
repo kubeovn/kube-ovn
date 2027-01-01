@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kubeovn-runtime
+description: Reference deployment for KubeOVN network components
+type: application
+version: 0.1.0
+kubeVersion: ">=1.37.0-0"
