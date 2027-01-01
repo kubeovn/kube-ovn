@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	dra "k8s.io/api/resource/v1"
@@ -34,7 +35,7 @@ func (a *agent) store(e entry, remove bool) error {
 	} else {
 		next[e.Claim.UID] = e
 	}
-	if err := a.save("claims", next); err != nil {
+	if err := a.save(claimsJournal, next); err != nil {
 		return err
 	}
 	a.entries = next
@@ -82,7 +83,7 @@ func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 	} else if e.Releasing {
 		return errors.New("claim release in progress")
 	}
-	reply, err := a.post(ctx, "/prepare", req)
+	reply, err := a.post(ctx, model.PreparePath, req)
 	if err != nil {
 		return err
 	}
@@ -117,7 +118,7 @@ func (a *agent) UnprepareResourceClaims(ctx context.Context, claims []plugin.Nam
 }
 
 func (a *agent) signal(ctx context.Context, e entry, phase string) error {
-	_, err := a.post(ctx, "/signal", model.Signal{Namespace: e.Claim.Namespace, Claim: e.Claim.Claim, ClaimUID: e.Claim.UID, PodUID: e.Pod.UID, Phase: phase, IfName: e.Request.IfName})
+	_, err := a.post(ctx, model.SignalPath, model.Signal{Namespace: e.Claim.Namespace, Claim: e.Claim.Claim, ClaimUID: e.Claim.UID, PodUID: e.Pod.UID, Phase: phase, IfName: e.Request.IfName})
 	return err
 }
 
@@ -145,13 +146,13 @@ func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 		}
 		if !e.Releasing {
 			// DEL also runs after Pod deletion, when there is no Claim status to update.
-			if err := a.signal(ctx, detached, "Prepared"); err != nil {
+			if err := a.signal(ctx, detached, api.PhasePrepared); err != nil {
 				slog.Warn("report CNI deletion", "error", err)
 			}
 		}
 	}
 	if release {
-		if err := a.signal(ctx, e, "Released"); err != nil {
+		if err := a.signal(ctx, e, api.PhaseReleased); err != nil {
 			return err
 		}
 		return a.store(e, true)
@@ -160,10 +161,10 @@ func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 }
 
 func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbox) (*current.Result, error) {
-	if r.Command == "PING" {
+	if r.Command == wire.CommandPing {
 		return nil, nil
 	}
-	if r.Command == "STATUS" {
+	if r.Command == wire.CommandStatus {
 		if !a.ready() {
 			return nil, errors.New("node not ready")
 		}
@@ -175,14 +176,14 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 		return nil, ctx.Err()
 	}
 	switch r.Command {
-	case "DEL", "GC":
+	case wire.CommandDel, wire.CommandGC:
 		var errs []error
 		for _, e := range a.entries {
 			if e.Request.ContainerID == "" {
 				continue
 			}
 			id := wire.Attachment{ContainerID: e.Request.ContainerID, IfName: e.Request.IfName}
-			if r.Command == "GC" {
+			if r.Command == wire.CommandGC {
 				if slices.Contains(r.Valid, id) {
 					continue
 				}
@@ -192,7 +193,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 			errs = append(errs, a.detach(ctx, e, false))
 		}
 		return nil, errors.Join(errs...)
-	case "ADD", "CHECK":
+	case wire.CommandAdd, wire.CommandCheck:
 		if !a.ready() || r.ContainerID == "" || r.IfName == "" || r.Namespace == "" || r.Pod == "" || sandbox == nil {
 			return nil, errors.New("node unavailable or incomplete CNI arguments")
 		}
@@ -212,7 +213,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 	}
 	e := matches[0]
 	if e.Request.ContainerID != "" && (e.Request.ContainerID != r.ContainerID || e.Request.IfName != r.IfName) {
-		if e.Bound || r.Command != "ADD" {
+		if e.Bound || r.Command != wire.CommandAdd {
 			return nil, errors.New("previous sandbox is still attached")
 		}
 		// A failed ADD may have left an intent, even after rolling back its
@@ -222,7 +223,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 		}
 		e = a.entries[e.Claim.UID]
 	}
-	if r.Command == "CHECK" {
+	if r.Command == wire.CommandCheck {
 		if !e.Bound {
 			return nil, errors.New("sandbox not bound")
 		}
@@ -252,7 +253,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 		err = a.advertise(ctx)
 	}
 	if err == nil {
-		err = a.signal(ctx, e, "Bound")
+		err = a.signal(ctx, e, api.PhaseBound)
 	}
 	if err != nil {
 		if wasBound {

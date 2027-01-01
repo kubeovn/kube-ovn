@@ -10,6 +10,7 @@ import (
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"golang.org/x/sys/unix"
 )
 
 func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
@@ -18,7 +19,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		var vrf, id, source string
 		var peers []api.Peer
 		var asn, admin int64
-		table := 254
+		table := unix.RT_TABLE_MAIN
 		if seg.VNI != 0 {
 			f := s.Profiles[seg.Fabric]
 			asn = f.LocalASN
@@ -65,7 +66,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			}
 			peer := routing.Peer{Address: p.Address, SourceAddress: cmp.Or(p.SourceAddress, local), RemoteASN: uint32(p.RemoteASN), RemotePort: uint16(cmp.Or(p.RemotePort, int64(defaultPort))), Families: p.Families, HoldSeconds: uint32(p.HoldSeconds), KeepaliveSeconds: uint32(p.KeepaliveSeconds), EBGPMultiHop: uint32(p.EbgpMultiHop), BFDProfile: p.BfdProfile, ImportRTs: p.ImportRTs, ExportRTs: p.ExportRTs, ImportPrefixes: p.ImportPrefixes, ExportPrefixes: p.ExportPrefixes}
 			if len(peer.Families) == 0 {
-				peer.Families = []string{"unicast"}
+				peer.Families = []string{routing.FamilyUnicast}
 			}
 			if p.AuthSecretRef != nil {
 				peer.AuthSecretRef = &routing.SecretRef{Namespace: p.AuthSecretRef.Namespace, Name: p.AuthSecretRef.Name, Key: p.AuthSecretRef.Key}
@@ -101,7 +102,16 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			}
 			continue
 		}
-		v := routing.VNI{ImportRTs: seg.Spec.ImportRTs, ExportRTs: seg.Spec.ExportRTs, ID: uint32(seg.VNI), VTEP: source, Port: uint16(seg.UDP), VXLAN: "ev" + strconv.Itoa(seg.VNI), Bridge: "eb" + strconv.Itoa(seg.VNI), RT: fmt.Sprintf("%d:%d", admin, seg.VNI)}
+		v := routing.VNI{
+			ImportRTs: seg.Spec.ImportRTs,
+			ExportRTs: seg.Spec.ExportRTs,
+			ID:        uint32(seg.VNI),
+			VTEP:      source,
+			Port:      uint16(seg.UDP),
+			VXLAN:     VXLANPrefix + strconv.Itoa(seg.VNI),
+			Bridge:    EVPNBridgePrefix + strconv.Itoa(seg.VNI),
+			RT:        fmt.Sprintf("%d:%d", admin, seg.VNI),
+		}
 		add := func(mac string, ips []netip.Addr) {
 			entry := routing.MAC{Address: mac}
 			for _, ip := range ips {
@@ -139,7 +149,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		}
 		for j := range d.Peers {
 			p := &d.Peers[j]
-			if !slices.Contains(p.Families, "unicast") {
+			if !slices.Contains(p.Families, routing.FamilyUnicast) {
 				continue
 			}
 			if len(p.ExportPrefixes) == 0 {

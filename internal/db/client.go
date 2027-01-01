@@ -22,6 +22,15 @@ const (
 	OVS = ovs.DatabaseName
 	NB  = nb.DatabaseName
 	SB  = sb.DatabaseName
+
+	OVSBase      = "ovs"
+	NBBase       = "nb"
+	SBBase       = "sb"
+	SocketSuffix = ".sock"
+
+	transactionTimeout = 15 * time.Second
+	ovnWaitMillis      = int(transactionTimeout / time.Millisecond)
+	ovsWaitMillis      = 10000
 )
 
 type connection struct {
@@ -36,12 +45,15 @@ type Databases struct {
 	connections map[string]*connection
 }
 
+func SocketEndpoint(run, name string) string {
+	return "unix:" + filepath.Join(run, name+SocketSuffix)
+}
+
 func New(run string) *Databases {
-	socket := func(name string) string { return "unix:" + filepath.Join(run, name+".sock") }
 	return &Databases{connections: map[string]*connection{
-		OVS: {endpoint: socket("ovs"), schema: ovs.FullDatabaseModel},
-		NB:  {endpoint: socket("nb"), schema: nb.FullDatabaseModel},
-		SB:  {endpoint: socket("sb"), schema: sb.FullDatabaseModel},
+		OVS: {endpoint: SocketEndpoint(run, OVSBase), schema: ovs.FullDatabaseModel},
+		NB:  {endpoint: SocketEndpoint(run, NBBase), schema: nb.FullDatabaseModel},
+		SB:  {endpoint: SocketEndpoint(run, SBBase), schema: sb.FullDatabaseModel},
 	}}
 }
 
@@ -101,7 +113,7 @@ func (d *Databases) transaction(ctx context.Context, name string) (*transaction,
 	if conn == nil {
 		return nil, fmt.Errorf("unknown database %q", name)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, transactionTimeout)
 	defer cancel()
 	cl, err := conn.get(ctx)
 	if err != nil {
@@ -125,7 +137,7 @@ func (tx *transaction) run(ctx context.Context, destinations ...any) error {
 	if tx.err != nil {
 		return fmt.Errorf("build %s transaction: %w", tx.name, tx.err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, transactionTimeout)
 	defer cancel()
 	ops := tx.ops
 	tx.ops = nil
@@ -185,7 +197,7 @@ func List[T any](ctx context.Context, d *Databases, name string) ([]*T, error) {
 }
 
 func (d *Databases) Probe(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, transactionTimeout)
 	defer cancel()
 	for name, conn := range d.connections {
 		cl, err := conn.get(ctx)

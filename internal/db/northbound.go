@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"time"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/ovn-kubernetes/libovsdb/model"
 )
 
 const (
-	owner          = "kubeovn.io/owner"
+	owner          = api.GroupName + "/owner"
 	infrastructure = "fabric-topology"
 )
 
@@ -36,7 +36,7 @@ func (tx *transaction) commitNB(ctx context.Context, global *nb.NBGlobal) error 
 	if len(tx.ops) == 1 && tx.err == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, transactionTimeout)
 	defer cancel()
 	global.NbCfg++
 	tx.add(tx.Where(global).Update(global, &global.NbCfg))
@@ -44,7 +44,7 @@ func (tx *transaction) commitNB(ctx context.Context, global *nb.NBGlobal) error 
 		return err
 	}
 	// Wait for northd and the local chassis to apply this revision or later.
-	tx.waitConfig(global, &global.UUID, &global.HvCfg, global.NbCfg, 15000)
+	tx.waitConfig(global, &global.UUID, &global.HvCfg, global.NbCfg, ovnWaitMillis)
 	if err := tx.run(ctx); err != nil {
 		return fmt.Errorf("waiting for OVN hv_cfg >= %d: %w", global.NbCfg, err)
 	}
@@ -201,10 +201,10 @@ func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous Previou
 	// localnet ports can be identified by their OVN type on upgrade.
 	hosts := map[string]bool{}
 	for sw := range t.Switches {
-		hosts["host-"+sw] = true
+		hosts[HostPortPrefix+sw] = true
 	}
 	for _, sw := range previous.Switches {
-		hosts["host-"+sw] = true
+		hosts[HostPortPrefix+sw] = true
 	}
 	workloads := map[string]string{}
 	for _, p := range switchPorts {

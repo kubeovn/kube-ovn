@@ -2,11 +2,14 @@ package policy
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	core "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
@@ -14,8 +17,18 @@ import (
 )
 
 const (
-	ingress = "to-lport"
-	egress  = "from-lport"
+	ingress = nb.ACLDirectionToLport
+	egress  = nb.ACLDirectionFromLport
+
+	// Tier zero is reserved for fabric ACLs.
+	standaloneTier    = 1
+	adminTier         = 1
+	networkPolicyTier = 2
+	baselineTier      = 3
+
+	defaultPriority   = 1
+	allowPriority     = 2000
+	isolationPriority = 1000
 )
 
 type rule struct {
@@ -26,15 +39,15 @@ type rule struct {
 }
 
 func (sw *switchPolicy) compileRules(policies []networking.NetworkPolicy, cluster []clusterPolicy, enabled bool) error {
-	nativeTier, lastTier := 1, 1
+	nativeTier, lastTier := standaloneTier, standaloneTier
 	if enabled {
-		nativeTier, lastTier = 2, 3
+		nativeTier, lastTier = networkPolicyTier, baselineTier
 	}
 	for _, direction := range []string{ingress, egress} {
 		for tier := 0; tier < lastTier; tier++ {
-			sw.add(sw.local, rule{direction: direction, tier: tier, priority: 1, action: "pass"}, "", "")
+			sw.add(sw.local, rule{direction: direction, tier: tier, priority: defaultPriority, action: nb.ACLActionPass}, "", "")
 		}
-		sw.add(sw.local, rule{direction: direction, tier: lastTier, priority: 1, action: "allow-related"}, "", "")
+		sw.add(sw.local, rule{direction: direction, tier: lastTier, priority: defaultPriority, action: nb.ACLActionAllowRelated}, "", "")
 	}
 	for _, p := range cluster {
 		subjects := selectPods(sw.local, p.subject, "")
@@ -61,7 +74,7 @@ func (sw *switchPolicy) compileRules(policies []networking.NetworkPolicy, cluste
 				types = append(types, networking.PolicyTypeEgress)
 			}
 		}
-		allow := rule{namespace: p.Namespace, tier: nativeTier, priority: 2000, action: "allow-related"}
+		allow := rule{namespace: p.Namespace, tier: nativeTier, priority: allowPriority, action: nb.ACLActionAllowRelated}
 		if slices.Contains(types, networking.PolicyTypeIngress) {
 			isolated[ingress] = append(isolated[ingress], subjects...)
 			for _, in := range spec.Ingress {
@@ -82,7 +95,7 @@ func (sw *switchPolicy) compileRules(policies []networking.NetworkPolicy, cluste
 		}
 	}
 	for direction, subjects := range isolated {
-		sw.add(subjects, rule{direction: direction, tier: nativeTier, priority: 1000, action: "drop"}, "", "")
+		sw.add(subjects, rule{direction: direction, tier: nativeTier, priority: isolationPriority, action: nb.ACLActionDrop}, "", "")
 	}
 	return nil
 }
@@ -133,9 +146,9 @@ func (sw *switchPolicy) add(subjects []*endpoint, r rule, peer, port string) {
 }
 
 func ipField(ip netip.Addr, direction string) string {
-	field := "ip6"
+	field := db.OVNIPv6
 	if ip.Is4() {
-		field = "ip4"
+		field = db.OVNIPv4
 	}
 	if direction == egress {
 		return field + ".dst"
@@ -248,12 +261,12 @@ func (sw *switchPolicy) expandPorts(subjects []*endpoint, r rule, peers []*endpo
 			continue
 		}
 		start := p.Port.IntVal
-		if start < 1 || start > 65535 {
+		if start < 1 || start > math.MaxUint16 {
 			return fmt.Errorf("invalid port %d", start)
 		}
 		match := fmt.Sprintf("%s.dst == %d", protocol, start)
 		if p.EndPort != nil {
-			if *p.EndPort < start || *p.EndPort > 65535 {
+			if *p.EndPort < start || *p.EndPort > math.MaxUint16 {
 				return fmt.Errorf("invalid endPort %d", *p.EndPort)
 			}
 			match = fmt.Sprintf("%s.dst >= %d && %s.dst <= %d", protocol, start, protocol, *p.EndPort)
@@ -266,11 +279,11 @@ func (sw *switchPolicy) expandPorts(subjects []*endpoint, r rule, peers []*endpo
 func protocolName(p core.Protocol) (string, error) {
 	switch p {
 	case core.ProtocolTCP, "":
-		return "tcp", nil
+		return nb.LoadBalancerProtocolTCP, nil
 	case core.ProtocolUDP:
-		return "udp", nil
+		return nb.LoadBalancerProtocolUDP, nil
 	case core.ProtocolSCTP:
-		return "sctp", nil
+		return nb.LoadBalancerProtocolSCTP, nil
 	default:
 		return "", fmt.Errorf("unknown protocol %q", p)
 	}

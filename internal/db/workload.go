@@ -10,6 +10,10 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
 
+const (
+	dhcpPortKey = "port"
+)
+
 type Workload struct {
 	Switch, Name, Addresses string
 	DHCPv4, DHCPv6          *nb.DHCPOptions
@@ -28,7 +32,7 @@ func (d *Databases) DeleteWorkload(ctx context.Context, name string) error {
 
 func (tx *transaction) clearLeases(name string) {
 	var lease nb.DHCPOptions
-	owned := model.Condition{Field: &lease.ExternalIDs, Function: ovsdb.ConditionIncludes, Value: map[string]string{"port": name}}
+	owned := model.Condition{Field: &lease.ExternalIDs, Function: ovsdb.ConditionIncludes, Value: map[string]string{dhcpPortKey: name}}
 	tx.add(tx.WhereAll(&lease, owned).Delete())
 }
 
@@ -36,7 +40,7 @@ func (tx *transaction) lease(name string, opts *nb.DHCPOptions) *string {
 	if opts == nil {
 		return nil
 	}
-	lease := nb.DHCPOptions{Cidr: opts.Cidr, Options: opts.Options, ExternalIDs: map[string]string{"port": name}}
+	lease := nb.DHCPOptions{Cidr: opts.Cidr, Options: opts.Options, ExternalIDs: map[string]string{dhcpPortKey: name}}
 	tx.put(&lease, &lease.UUID)
 	return &lease.UUID
 }
@@ -107,7 +111,7 @@ func (d *Databases) PortUp(ctx context.Context, name string, wait bool) error {
 	}
 	port := &nb.LogicalSwitchPort{Name: name, Up: new(true)}
 	if wait {
-		tx.add(tx.Where(port).Wait(ovsdb.WaitConditionEqual, new(15000), port, &port.Up))
+		tx.add(tx.Where(port).Wait(ovsdb.WaitConditionEqual, new(ovnWaitMillis), port, &port.Up))
 		if err := tx.run(ctx); err != nil {
 			return fmt.Errorf("port %s: %w", name, err)
 		}

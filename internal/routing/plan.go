@@ -3,11 +3,33 @@ package routing
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
 
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	BackendFRRK8s = "frr-k8s"
+	BackendGoBGP  = "gobgp"
+	FamilyEVPN    = "evpn"
+	FamilyUnicast = "unicast"
+
+	DefaultBGPPort     = 179
+	DefaultVXLANPort   = 4789
+	defaultHoldSeconds = 180
+	minHoldSeconds     = 3
+	keepalivesPerHold  = 3
+	maxVNI             = 1<<24 - 1
+	ethernetAddressLen = 6
+	zeroMAC            = "00:00:00:00:00:00"
+
+	FRRMaxPeerPort = 16384
+	frrMaxRouters  = 50
+	frrMaxL2VNIs   = 10
 )
 
 // Plan is a full snapshot. Only locally owned, ready routes belong here.
@@ -75,16 +97,16 @@ type Prefix struct {
 
 func (p Peer) defaults(routerID string) Peer {
 	if p.RemotePort == 0 {
-		p.RemotePort = 179
+		p.RemotePort = DefaultBGPPort
 	}
 	if p.SourceAddress == "" {
 		p.SourceAddress = routerID
 	}
 	if p.HoldSeconds == 0 {
-		p.HoldSeconds = 180
+		p.HoldSeconds = defaultHoldSeconds
 	}
 	if p.KeepaliveSeconds == 0 {
-		p.KeepaliveSeconds = p.HoldSeconds / 3
+		p.KeepaliveSeconds = p.HoldSeconds / keepalivesPerHold
 	}
 	return p
 }
@@ -105,7 +127,7 @@ func (v VNI) exports() []string {
 
 func (v VNI) port() int {
 	if v.Port == 0 {
-		return 4789
+		return DefaultVXLANPort
 	}
 	return int(v.Port)
 }
@@ -114,8 +136,8 @@ func validAddr(ip netip.Addr) bool {
 	return ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() && !ip.IsUnspecified() && !ip.IsMulticast()
 }
 
-func validMAC(mac net.HardwareAddr) bool {
-	return len(mac) == 6 && mac[0]&1 == 0 && mac.String() != "00:00:00:00:00:00"
+func ValidUnicastMAC(mac net.HardwareAddr) bool {
+	return len(mac) == ethernetAddressLen && mac[0]&1 == 0 && mac.String() != zeroMAC
 }
 
 func permitRT(allowed []string, target string) bool {
@@ -133,11 +155,11 @@ func permitPrefix(allowed []string, prefix netip.Prefix) bool {
 }
 
 func Validate(plan Plan, backend string) error {
-	if backend != "gobgp" && backend != "frr-k8s" {
+	if backend != BackendGoBGP && backend != BackendFRRK8s {
 		return fmt.Errorf("unsupported BGP backend %q", backend)
 	}
-	if backend == "frr-k8s" && len(plan.Domains) > 50 {
-		return fmt.Errorf("FRR-K8s supports at most 50 routers")
+	if backend == BackendFRRK8s && len(plan.Domains) > frrMaxRouters {
+		return fmt.Errorf("FRR-K8s supports at most %d routers", frrMaxRouters)
 	}
 	vrfs := map[string]bool{}
 	tables := map[uint32]bool{}
@@ -146,8 +168,8 @@ func Validate(plan Plan, backend string) error {
 		if d.ASN == 0 || !id.Is4() || !validAddr(id) || len(d.Peers) == 0 {
 			return fmt.Errorf("VRF %q requires an ASN, IPv4 router ID and peers", d.VRF)
 		}
-		if vrfs[d.VRF] || tables[d.Table] || len(d.VRF) > 15 || (d.VRF == "" && d.Table != 254) ||
-			(d.VRF != "" && (d.Table == 0 || (d.Table >= 253 && d.Table <= 255))) {
+		if vrfs[d.VRF] || tables[d.Table] || len(d.VRF) >= unix.IFNAMSIZ || (d.VRF == "" && d.Table != unix.RT_TABLE_MAIN) ||
+			(d.VRF != "" && (d.Table == 0 || (d.Table >= unix.RT_TABLE_DEFAULT && d.Table <= unix.RT_TABLE_LOCAL))) {
 			return fmt.Errorf("duplicate or invalid VRF %q table %d", d.VRF, d.Table)
 		}
 		vrfs[d.VRF], tables[d.Table] = true, true
@@ -172,20 +194,20 @@ func (d Domain) validate(backend string) error {
 		if err := p.validate(backend, d); err != nil {
 			return fmt.Errorf("peer %s: %w", p.Address, err)
 		}
-		evpn = evpn || slices.Contains(p.Families, "evpn")
-		unicast = unicast || slices.Contains(p.Families, "unicast")
+		evpn = evpn || slices.Contains(p.Families, FamilyEVPN)
+		unicast = unicast || slices.Contains(p.Families, FamilyUnicast)
 	}
 	if (evpn && d.VRF != "") || (len(d.VNIs) > 0 && !evpn) || (len(d.Prefixes) > 0 && !unicast) {
 		return fmt.Errorf("incompatible route families or EVPN outside the main domain")
 	}
-	if backend == "frr-k8s" && len(d.VNIs) > 10 {
-		return fmt.Errorf("FRR-K8s supports at most 10 L2 VNIs")
+	if backend == BackendFRRK8s && len(d.VNIs) > frrMaxL2VNIs {
+		return fmt.Errorf("FRR-K8s supports at most %d L2 VNIs", frrMaxL2VNIs)
 	}
 	ids := map[uint32]bool{}
 	rds := map[string]bool{}
 	for _, v := range d.VNIs {
 		ip, _ := netip.ParseAddr(v.VTEP)
-		if v.ID == 0 || v.ID > 0xffffff || ids[v.ID] || rds[v.RD] || !validAddr(ip) || v.VXLAN == "" || v.Bridge == "" || v.Bridge == v.VXLAN {
+		if v.ID == 0 || v.ID > maxVNI || ids[v.ID] || rds[v.RD] || !validAddr(ip) || v.VXLAN == "" || v.Bridge == "" || v.Bridge == v.VXLAN {
 			return fmt.Errorf("duplicate or invalid VNI %d (RD %q)", v.ID, v.RD)
 		}
 		ids[v.ID], rds[v.RD] = true, true
@@ -197,7 +219,7 @@ func (d Domain) validate(backend string) error {
 		}
 		for _, m := range v.MACs {
 			mac, _ := net.ParseMAC(m.Address)
-			if !validMAC(mac) {
+			if !ValidUnicastMAC(mac) {
 				return fmt.Errorf("invalid MAC %q", m.Address)
 			}
 			for _, s := range m.IPs {
@@ -253,11 +275,11 @@ func (p Peer) validate(backend string, d Domain) error {
 		return fmt.Errorf("invalid address families")
 	}
 	for i, f := range p.Families {
-		if (f != "evpn" && f != "unicast") || slices.Contains(p.Families[:i], f) {
+		if (f != FamilyEVPN && f != FamilyUnicast) || slices.Contains(p.Families[:i], f) {
 			return fmt.Errorf("invalid address family %q", f)
 		}
 	}
-	if p.HoldSeconds < 3 || p.HoldSeconds > 65535 || p.KeepaliveSeconds >= p.HoldSeconds || p.EBGPMultiHop > 255 || (p.EBGPMultiHop > 1 && p.RemoteASN == d.ASN) {
+	if p.HoldSeconds < minHoldSeconds || p.HoldSeconds > math.MaxUint16 || p.KeepaliveSeconds >= p.HoldSeconds || p.EBGPMultiHop > math.MaxUint8 || (p.EBGPMultiHop > 1 && p.RemoteASN == d.ASN) {
 		return fmt.Errorf("invalid BGP timers or multihop TTL")
 	}
 	if err := ValidatePrefixFilters(p.ImportPrefixes, p.ExportPrefixes); err != nil {
@@ -269,10 +291,10 @@ func (p Peer) validate(backend string, d Domain) error {
 	if r := p.AuthSecretRef; r != nil && (r.Name == "" || r.Namespace == "" || r.Key == "") {
 		return fmt.Errorf("incomplete authentication reference")
 	}
-	if backend == "gobgp" {
+	if backend == BackendGoBGP {
 		// GoBGP matches any permitted RT and sends the whole path. A
 		// partial match would also expose RTs outside this peer's filter.
-		if slices.Contains(p.Families, "evpn") {
+		if slices.Contains(p.Families, FamilyEVPN) {
 			for _, v := range d.VNIs {
 				allow := 0
 				for _, rt := range v.exports() {
@@ -290,13 +312,13 @@ func (p Peer) validate(backend string, d Domain) error {
 		}
 		return nil
 	}
-	if p.RemotePort > 16384 {
-		return fmt.Errorf("FRR-K8s remote port %d exceeds 16384", p.RemotePort)
+	if p.RemotePort > FRRMaxPeerPort {
+		return fmt.Errorf("FRR-K8s remote port %d exceeds %d", p.RemotePort, FRRMaxPeerPort)
 	}
 	if p.Password != "" {
 		return fmt.Errorf("FRR-K8s requires a Secret reference")
 	}
-	if slices.Contains(p.Families, "evpn") {
+	if slices.Contains(p.Families, FamilyEVPN) {
 		for _, v := range d.VNIs {
 			if slices.ContainsFunc(v.imports(), func(rt string) bool { return !permitRT(p.ImportRTs, rt) }) || slices.ContainsFunc(v.exports(), func(rt string) bool { return !permitRT(p.ExportRTs, rt) }) {
 				return fmt.Errorf("FRR-K8s cannot isolate per-peer RTs for VNI %d", v.ID)

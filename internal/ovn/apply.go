@@ -9,14 +9,21 @@ import (
 	"strconv"
 	"syscall"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/egress"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	nl "github.com/vishvananda/netlink"
 )
 
+const (
+	routeProtocol = 196
+	returnMetric  = 427
+	guardMetric   = 4278198272
+)
+
 func routerIPs(s model.Segment) []netip.Addr {
-	if s.Spec.Type == "L2" {
+	if s.Spec.Type == api.SubnetTypeL2 {
 		return s.ServiceGateways
 	}
 	return s.Gateways
@@ -76,25 +83,25 @@ func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
 		used[s.HostName] = true
 		used[s.VRF] = true
 		if s.BridgeActive || s.VNI > 0 {
-			used["kb"+model.ID(s.UID)[:10]] = true
+			used[bridgeName(s.UID)] = true
 		}
 		if s.VNI != 0 {
-			used["ev"+strconv.Itoa(s.VNI)] = true
+			used[model.VXLANPrefix+strconv.Itoa(s.VNI)] = true
 		}
 	}
 	for _, s := range old.Segments {
 		if s.HostName != "" && !used[s.HostName] {
-			if err := c.DB.DeletePort(ctx, "br-int", s.HostName, "host-"+s.Switch); err != nil {
+			if err := c.DB.DeletePort(ctx, db.IntegrationBridge, s.HostName, db.HostPortPrefix+s.Switch); err != nil {
 				return err
 			}
 		}
-		if br := "kb" + model.ID(s.UID)[:10]; (s.BridgeActive || s.VNI > 0) && !used[br] {
+		if br := bridgeName(s.UID); (s.BridgeActive || s.VNI > 0) && !used[br] {
 			if err := c.DB.DeleteBridge(ctx, br); err != nil {
 				return err
 			}
 		}
-		if s.VNI != 0 && !used[fmt.Sprint("ev", s.VNI)] {
-			for _, prefix := range []string{"ev", "ea", "eb"} {
+		if s.VNI != 0 && !used[fmt.Sprint(model.VXLANPrefix, s.VNI)] {
+			for _, prefix := range []string{model.VXLANPrefix, model.AdvertisePrefix, model.EVPNBridgePrefix} {
 				if err := removeLink(fmt.Sprint(prefix, s.VNI)); err != nil {
 					return err
 				}
@@ -133,11 +140,11 @@ func returnRoutes(s model.Snapshot) map[string]nl.Route {
 	for _, seg := range s.Segments {
 		if seg.VRF != "" {
 			// A miss in a tenant table must never fall through to main.
-			for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+			for _, cidr := range []string{model.IPv4DefaultRoute, model.IPv6DefaultRoute} {
 				guard(paths, seg.Table, netip.MustParsePrefix(cidr))
 			}
 		}
-		if seg.Spec.Type != "L3" {
+		if seg.Spec.Type != api.SubnetTypeL3 {
 			continue
 		}
 		for _, r := range seg.Routes {
@@ -148,7 +155,7 @@ func returnRoutes(s model.Snapshot) map[string]nl.Route {
 			if err != nil || p.Bits() == 0 {
 				continue
 			}
-			if r.Via == "discard" || r.BGP {
+			if r.Via == model.DiscardNextHop || r.BGP {
 				guard(paths, seg.Table, p)
 				continue
 			}
@@ -160,7 +167,7 @@ func returnRoutes(s model.Snapshot) map[string]nl.Route {
 			if !gw.IsValid() {
 				continue
 			}
-			paths[key] = nl.Route{Protocol: 196, Priority: 427, Table: seg.Table, Dst: &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}, Gw: gw.AsSlice()}
+			paths[key] = nl.Route{Protocol: routeProtocol, Priority: returnMetric, Table: seg.Table, Dst: &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}, Gw: gw.AsSlice()}
 		}
 	}
 	return paths
@@ -170,7 +177,7 @@ func returnRoutes(s model.Snapshot) map[string]nl.Route {
 // withdraws the specific route. Connected routes always have precedence.
 func guard(paths map[string]nl.Route, table int, p netip.Prefix) {
 	paths[fmt.Sprint("guard/", table, "/", p)] = nl.Route{
-		Protocol: 196, Table: table, Priority: 4278198272, Type: syscall.RTN_UNREACHABLE,
+		Protocol: routeProtocol, Table: table, Priority: guardMetric, Type: syscall.RTN_UNREACHABLE,
 		Dst: &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())},
 	}
 }

@@ -20,10 +20,10 @@ func (c *Controller) collectLostLeases(ctx context.Context, nodes map[string]boo
 	var lost []lostLease
 	add := func(obj client.Object, node, pod, claim string) {
 		labels := obj.GetLabels()
-		if node == "" || nodes[node] || pod == "" || claim == "" || labels[model.Key+"node-uid"] != node || labels[model.Key+"claim"] != claim {
+		if node == "" || nodes[node] || pod == "" || claim == "" || labels[api.NodeUIDLabel] != node || labels[model.ClaimLabel] != claim {
 			return
 		}
-		if uid := labels[model.Key+"pod-uid"]; uid != "" && uid != pod {
+		if uid := labels[model.PodUIDLabel]; uid != "" && uid != pod {
 			return
 		}
 		lost = append(lost, lostLease{obj, pod, claim})
@@ -39,24 +39,24 @@ func (c *Controller) collectLostLeases(ctx context.Context, nodes map[string]boo
 	}
 	for i := range allocations {
 		a := &allocations[i]
-		if a.Spec.Domain != "PrimaryIP" || a.Name != "primary-"+model.ID(a.Spec.Key) || a.Spec.Purpose != "primary-interface" {
+		if a.Spec.Domain != api.DomainPrimaryIP || a.Name != primaryIPPrefix+model.ID(a.Spec.Key) || a.Spec.Purpose != primaryIPPurpose {
 			continue
 		}
 		pod := owners[a.Spec.OwnerUID]
 		if pod == "" {
-			pod = a.Labels[model.Key+"pod-uid"]
+			pod = a.Labels[model.PodUIDLabel]
 		}
-		add(a, a.Labels[model.Key+"node-uid"], pod, a.Labels[model.Key+"claim"])
+		add(a, a.Labels[api.NodeUIDLabel], pod, a.Labels[model.ClaimLabel])
 	}
 	for i := range ips {
 		l := &ips[i]
-		if l.Name == "ip-"+model.ID(l.Spec.NetworkUID, l.Spec.Address) {
+		if l.Name == ipLeasePrefix+model.ID(l.Spec.NetworkUID, l.Spec.Address) {
 			add(l, l.Spec.NodeUID, l.Spec.PodUID, l.Spec.ClaimUID)
 		}
 	}
 	for i := range macs {
 		l := &macs[i]
-		if l.Name == "mac-"+model.ID(l.Spec.SubnetUID, l.Spec.MAC) {
+		if l.Name == macLeasePrefix+model.ID(l.Spec.SubnetUID, l.Spec.MAC) {
 			add(l, l.Spec.NodeUID, l.Spec.PodUID, l.Spec.ClaimUID)
 		}
 	}

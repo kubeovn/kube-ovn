@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	nl "github.com/vishvananda/netlink"
@@ -17,7 +18,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const alias = "kubeovn.io/fabric"
+const (
+	alias             = api.GroupName + "/fabric"
+	linkAttempts      = 50
+	linkRetryInterval = 100 * time.Millisecond
+)
+
+func bridgeName(uid string) string {
+	return db.FabricBridgePrefix + model.ID(uid)[:db.FabricBridgeIDLength]
+}
 
 func owned(link nl.Link, master nl.Link) (nl.Link, error) {
 	name := link.Attrs().Name
@@ -52,16 +61,16 @@ func owned(link nl.Link, master nl.Link) (nl.Link, error) {
 
 func (c Client) aux(ctx context.Context, s model.Segment, port int) error {
 	id := strconv.Itoa(s.VNI)
-	bridge, err := owned(&nl.Bridge{LinkAttrs: nl.LinkAttrs{Name: "eb" + id}}, nil)
+	bridge, err := owned(&nl.Bridge{LinkAttrs: nl.LinkAttrs{Name: model.EVPNBridgePrefix + id}}, nil)
 	if err != nil {
 		return err
 	}
-	_, err = owned(&nl.Dummy{LinkAttrs: nl.LinkAttrs{Name: "ea" + id}}, bridge)
+	_, err = owned(&nl.Dummy{LinkAttrs: nl.LinkAttrs{Name: model.AdvertisePrefix + id}}, bridge)
 	if err != nil {
 		return err
 	}
 	var sys nl.Link
-	for range 50 {
+	for range linkAttempts {
 		sys, err = nl.LinkByName("vxlan_sys_" + strconv.Itoa(s.UDP))
 		if err == nil {
 			break
@@ -69,20 +78,20 @@ func (c Client) aux(ctx context.Context, s model.Segment, port int) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(linkRetryInterval):
 		}
 	}
 	if err != nil {
 		return fmt.Errorf("OVS VXLAN UDP %d: %w", s.UDP, err)
 	}
-	want := &nl.Vxlan{LinkAttrs: nl.LinkAttrs{Name: "ev" + id}, VxlanId: s.VNI, VtepDevIndex: sys.Attrs().Index, Port: port, SrcAddr: net.ParseIP(s.Source.Address), Learning: false}
+	want := &nl.Vxlan{LinkAttrs: nl.LinkAttrs{Name: model.VXLANPrefix + id}, VxlanId: s.VNI, VtepDevIndex: sys.Attrs().Index, Port: port, SrcAddr: net.ParseIP(s.Source.Address), Learning: false}
 	link, err := owned(want, bridge)
 	if err != nil {
 		return err
 	}
 	actual := link.(*nl.Vxlan)
 	if actual.VxlanId != s.VNI || actual.Port != port || actual.Learning || !actual.SrcAddr.Equal(want.SrcAddr) || actual.VtepDevIndex != want.VtepDevIndex {
-		return fmt.Errorf("VXLAN device ev%s needs drain before reconfiguration", id)
+		return fmt.Errorf("VXLAN device %s needs drain before reconfiguration", want.Name)
 	}
 	return nil
 }
@@ -115,7 +124,7 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 	if s.HostName == "" {
 		return nil
 	}
-	port := db.Port{Bridge: "br-int", Name: s.HostName, IfaceID: "host-" + s.Switch, MTU: s.MTU, MAC: s.HostMAC}
+	port := db.Port{Bridge: db.IntegrationBridge, Name: s.HostName, IfaceID: db.HostPortPrefix + s.Switch, MTU: s.MTU, MAC: s.HostMAC}
 	if err := c.DB.EnsurePort(ctx, port); err != nil {
 		return err
 	}
@@ -162,7 +171,7 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 			return err
 		}
 	}
-	if s.Spec.Type == "L3" || s.Transit {
+	if s.Spec.Type == api.SubnetTypeL3 || s.Transit {
 		if err := disableRPFilter(link.Attrs().Index); err != nil {
 			return fmt.Errorf("disable rp_filter on %s: %w", s.HostName, err)
 		}
@@ -201,7 +210,7 @@ func (c Client) detachUplinks(ctx context.Context, plan, previous model.Snapshot
 		}) {
 			continue
 		}
-		if err := c.DB.DeletePort(ctx, "kb"+model.ID(old.UID)[:10], before.Interface, ""); err != nil {
+		if err := c.DB.DeletePort(ctx, bridgeName(old.UID), before.Interface, ""); err != nil {
 			return err
 		}
 	}
@@ -220,10 +229,10 @@ func (c Client) linux(ctx context.Context, s model.Snapshot) error {
 			locals = append(locals, fmt.Sprintf("%d-%s", seg.VNI, seg.Source.Address))
 		}
 		if seg.BridgeActive || seg.VNI > 0 {
-			br := "kb" + model.ID(seg.UID)[:10]
+			br := bridgeName(seg.UID)
 			var uplink string
 			var vlan int64
-			physnet := "anchor-" + seg.Switch
+			physnet := anchorPrefix + seg.Switch
 			if seg.BridgeActive {
 				bind := seg.Spec.Bridge
 				nic, err := nl.LinkByName(bind.Interface)
@@ -254,7 +263,7 @@ func (c Client) linux(ctx context.Context, s model.Snapshot) error {
 		if seg.VNI == 0 {
 			continue
 		}
-		if link, err := nl.LinkByName(fmt.Sprint("ev", seg.VNI)); err == nil {
+		if link, err := nl.LinkByName(fmt.Sprint(model.VXLANPrefix, seg.VNI)); err == nil {
 			vx, ok := link.(*nl.Vxlan)
 			if !ok || vx.Port < c.AuxMin || vx.Port > c.AuxMax || used[vx.Port] {
 				return fmt.Errorf("auxiliary port conflict for VNI %d", seg.VNI)

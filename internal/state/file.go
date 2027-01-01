@@ -6,6 +6,11 @@ import (
 	"path/filepath"
 )
 
+const (
+	PrivateFileMode = 0o600
+	PrivateDirMode  = 0o700
+)
+
 func Write(path string, data []byte, mode os.FileMode) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {

@@ -8,9 +8,31 @@ import (
 	"strconv"
 	"strings"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+)
+
+const (
+	insideHostBits   = 2 // /30 for IPv4, /126 for IPv6
+	insideHostMask   = 1<<insideHostBits - 1
+	insideIPv6Prefix = "fd00:"
+
+	gatewayRouterPrefix = "egr-"
+	insideSwitchPrefix  = "egi-"
+	outsideSwitchPrefix = "ego-"
+	gatewayPrefix       = "eg-"
+	peerPrefix          = "peer-"
+	insidePortPrefix    = "in-"
+	outsidePortPrefix   = "out-"
+	uplinkPrefix        = "uplink-"
+
+	maxVLAN             = 4094
+	uplinkGuardPriority = 31000
+	egressRoutePriority = 15000
+	apiRoutePriority    = 16000
 )
 
 func gateway(s model.Snapshot, seg model.Segment) bool {
@@ -18,10 +40,10 @@ func gateway(s model.Snapshot, seg model.Segment) bool {
 		return false
 	}
 	p := seg.Egress
-	if p.Mode == "Centralized" {
+	if p.Mode == api.EgressModeCentralized {
 		return p.GatewaySelector != nil && model.Match(p.GatewaySelector, s.Host.Labels)
 	}
-	return p.Mode == "Local"
+	return p.Mode == api.EgressModeLocal
 }
 
 type gatewayNames struct{ router, inside, outside, port string }
@@ -29,13 +51,13 @@ type gatewayNames struct{ router, inside, outside, port string }
 func names(s model.Snapshot, seg model.Segment) gatewayNames {
 	u := seg.Egress.Uplink
 	id := model.ID(seg.NetworkUID, seg.EgressUID, s.Host.UID)
-	return gatewayNames{"egr-" + id, "egi-" + id, "ego-" + model.ID(u.Physnet, u.VLAN), "eg-" + id}
+	return gatewayNames{gatewayRouterPrefix + id, insideSwitchPrefix + id, outsideSwitchPrefix + model.ID(u.Physnet, u.VLAN), gatewayPrefix + id}
 }
 
 func objects(s model.Snapshot, keys func(gatewayNames) []string) []string {
 	var out []string
 	for _, seg := range s.Segments {
-		if gateway(s, seg) && seg.Egress.SNAT.Backend != "Host" && seg.Egress.Uplink != nil {
+		if gateway(s, seg) && seg.Egress.SNAT.Backend != api.SNATBackendHost && seg.Egress.Uplink != nil {
 			out = append(out, keys(names(s, seg))...)
 		}
 	}
@@ -97,11 +119,11 @@ func uplinkFamily(seg model.Segment, g gatewayNames, cidr, hop, pool string) (fa
 	token := model.ID(g.inside)
 	index, _ := strconv.ParseUint(token[:4], 16, 16)
 	if address.Is4() {
-		f.field, f.defaultRoute = "ip4", "0.0.0.0/0"
-		f.tenant = netip.AddrFrom4([4]byte{169, 254, byte(index >> 8), byte(index&252) + 1})
+		f.field, f.defaultRoute = db.OVNIPv4, model.IPv4DefaultRoute
+		f.tenant = netip.AddrFrom4([4]byte{169, 254, byte(index >> 8), byte(index&^insideHostMask) + 1})
 	} else {
-		f.field, f.defaultRoute = "ip6", "::/0"
-		f.tenant = netip.MustParseAddr("fd00:" + token[:4] + ":" + token[4:8] + "::1")
+		f.field, f.defaultRoute = db.OVNIPv6, model.IPv6DefaultRoute
+		f.tenant = netip.MustParseAddr(insideIPv6Prefix + token[:4] + ":" + token[4:8] + "::1")
 	}
 	f.gateway = f.tenant.Next()
 	return f, nil
@@ -110,23 +132,23 @@ func uplinkFamily(seg model.Segment, g gatewayNames, cidr, hop, pool string) (fa
 type gateways struct{ *db.Topology }
 
 func (c gateways) connect(router, sw, port string, addresses []string) {
-	c.Connect(router, sw, port, "peer-"+port, model.MAC(port), addresses)
+	c.Connect(router, sw, port, peerPrefix+port, model.MAC(port), addresses)
 }
 
 func (c gateways) attach(s model.Snapshot, seg model.Segment, g gatewayNames, families []family) {
 	var tenant, inside, outside []string
 	for _, f := range families {
-		bits := f.next.BitLen() - 2
+		bits := f.next.BitLen() - insideHostBits
 		tenant = append(tenant, netip.PrefixFrom(f.tenant, bits).String())
 		inside = append(inside, netip.PrefixFrom(f.gateway, bits).String())
 		outside = append(outside, f.external.String())
 	}
-	c.Router(g.router).Options["chassis"] = s.Host.UID
+	c.Router(g.router).Options[db.ChassisOption] = s.Host.UID
 	c.connect(seg.Router, g.inside, g.port, tenant)
-	c.connect(g.router, g.inside, "in-"+g.router, inside)
-	c.connect(g.router, g.outside, "out-"+g.router, outside)
+	c.connect(g.router, g.inside, insidePortPrefix+g.router, inside)
+	c.connect(g.router, g.outside, outsidePortPrefix+g.router, outside)
 	for _, f := range families {
-		c.Router(g.router).Route("", f.defaultRoute, f.next.String(), "out-"+g.router)
+		c.Router(g.router).Route("", f.defaultRoute, f.next.String(), outsidePortPrefix+g.router)
 	}
 }
 
@@ -150,18 +172,18 @@ func (c gateways) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f 
 	}
 	c.Router(seg.Router).Route(seg.Switch, f.defaultRoute, f.gateway.String(), g.port)
 	for _, block := range blocks {
-		c.Router(g.router).Route("", block, f.tenant.String(), "in-"+g.router)
+		c.Router(g.router).Route("", block, f.tenant.String(), insidePortPrefix+g.router)
 		if f.snat.IsValid() {
-			c.Router(g.router).SNAT(f.snat.String(), block, "out-"+g.router)
+			c.Router(g.router).SNAT(f.snat.String(), block, outsidePortPrefix+g.router)
 			// A packet aimed directly at an internal prefix did not traverse reverse NAT.
-			c.Switch(g.outside).ACL("to-lport", 31000, fmt.Sprintf("outport == %q && %s.dst == %s", "peer-out-"+g.router, f.field, block), "drop", 0, false)
+			c.Switch(g.outside).ACL(nb.ACLDirectionToLport, uplinkGuardPriority, fmt.Sprintf("outport == %q && %s.dst == %s", peerPrefix+outsidePortPrefix+g.router, f.field, block), nb.ACLActionDrop, 0, false)
 		}
 	}
 	return c.forwardTransit(s, seg, f)
 }
 
 func (c gateways) forwardTransit(s model.Snapshot, seg model.Segment, f family) error {
-	if seg.Egress.Mode == "Centralized" {
+	if seg.Egress.Mode == api.EgressModeCentralized {
 		var sources []string
 		for _, src := range seg.EgressSources {
 			if src.IP.Is4() == f.next.Is4() {
@@ -189,7 +211,7 @@ func (c gateways) forwardTransit(s model.Snapshot, seg model.Segment, f family) 
 		}
 		for _, tr := range s.Segments {
 			if tr.Transit && tr.HostName == "" && tr.NetworkUID == seg.NetworkUID {
-				c.Router(seg.Router).Reroute(15000, fmt.Sprintf("inport == %q && %s", "rp-"+tr.Switch, match), f.gateway.String())
+				c.Router(seg.Router).Reroute(egressRoutePriority, fmt.Sprintf("inport == %q && %s", model.RouterPortPrefix+tr.Switch, match), f.gateway.String())
 			}
 		}
 	}
@@ -206,11 +228,11 @@ func OVN(s model.Snapshot, t *db.Topology) error {
 		if !gateway(s, seg) {
 			continue
 		}
-		if seg.Egress.SNAT.Backend == "Host" {
+		if seg.Egress.SNAT.Backend == api.SNATBackendHost {
 			for _, host := range seg.Hosts {
-				f := family{field: "ip4", next: host, gateway: host}
+				f := family{field: db.OVNIPv4, next: host, gateway: host}
 				if host.Is6() {
-					f.field = "ip6"
+					f.field = db.OVNIPv6
 				}
 				if err := c.forwardTransit(s, seg, f); err != nil {
 					return err
@@ -219,7 +241,7 @@ func OVN(s model.Snapshot, t *db.Topology) error {
 			continue
 		}
 		u := seg.Egress.Uplink
-		if u == nil || u.Physnet == "" || u.VLAN < 0 || u.VLAN > 4094 {
+		if u == nil || u.Physnet == "" || u.VLAN < 0 || u.VLAN > maxVLAN {
 			return fmt.Errorf("invalid uplink on %s", seg.Name)
 		}
 		g := names(s, seg)
@@ -239,7 +261,7 @@ func OVN(s model.Snapshot, t *db.Topology) error {
 			families = append(families, second)
 		}
 		if !used[g.outside] {
-			c.Switch(g.outside).Localnet("uplink-"+g.outside, u.Physnet, u.VLAN)
+			c.Switch(g.outside).Localnet(uplinkPrefix+g.outside, u.Physnet, u.VLAN)
 			used[g.outside] = true
 		}
 		if !used[g.router] {

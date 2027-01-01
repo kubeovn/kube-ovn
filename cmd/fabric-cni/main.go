@@ -11,6 +11,12 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
+const (
+	podNamespaceArg = "K8S_POD_NAMESPACE"
+	podNameArg      = "K8S_POD_NAME"
+	podUIDArg       = "K8S_POD_UID"
+)
+
 func command(op string) func(*skel.CmdArgs) error {
 	return func(args *skel.CmdArgs) error {
 		var conf struct {
@@ -22,13 +28,13 @@ func command(op string) func(*skel.CmdArgs) error {
 		if err := json.Unmarshal(args.StdinData, &conf); err != nil {
 			return err
 		}
-		if conf.CNIVersion != "1.0.0" && conf.CNIVersion != "1.1.0" {
+		if conf.CNIVersion != wire.Version100 && conf.CNIVersion != wire.Version110 {
 			return fmt.Errorf("unsupported CNI version %s", conf.CNIVersion)
 		}
 		if conf.Socket == "" {
-			conf.Socket = "/run/kubeovn/cni.sock"
+			conf.Socket = wire.DefaultSocketPath
 		}
-		if op == "GC" {
+		if op == wire.CommandGC {
 			// Older runtimes use the original CNI 1.1 field name.
 			if conf.Valid == nil {
 				conf.Valid = conf.Attachments
@@ -44,12 +50,12 @@ func command(op string) func(*skel.CmdArgs) error {
 			key, value, _ := strings.Cut(arg, "=")
 			values[key] = value
 		}
-		req := wire.Request{Command: op, ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns, Namespace: values["K8S_POD_NAMESPACE"], Pod: values["K8S_POD_NAME"], UID: values["K8S_POD_UID"], Valid: conf.Valid}
+		req := wire.Request{Command: op, ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns, Namespace: values[podNamespaceArg], Pod: values[podNameArg], UID: values[podUIDArg], Valid: conf.Valid}
 		res, err := wire.Call(conf.Socket, req)
 		if err != nil {
 			return err
 		}
-		if op == "ADD" {
+		if op == wire.CommandAdd {
 			if res == nil {
 				return fmt.Errorf("empty ADD response")
 			}
@@ -60,5 +66,11 @@ func command(op string) func(*skel.CmdArgs) error {
 }
 
 func main() {
-	skel.PluginMainFuncs(skel.CNIFuncs{Add: command("ADD"), Del: command("DEL"), Check: command("CHECK"), GC: command("GC"), Status: command("STATUS")}, version.PluginSupports("1.0.0", "1.1.0"), "KubeOVN fabric CNI")
+	skel.PluginMainFuncs(skel.CNIFuncs{
+		Add:    command(wire.CommandAdd),
+		Del:    command(wire.CommandDel),
+		Check:  command(wire.CommandCheck),
+		GC:     command(wire.CommandGC),
+		Status: command(wire.CommandStatus),
+	}, version.PluginSupports(wire.Version100, wire.Version110), "KubeOVN fabric CNI")
 }

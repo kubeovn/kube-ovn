@@ -32,6 +32,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+const (
+	ServiceAccountPrefix = "system:serviceaccount:"
+	ControllerIdentity   = "fabric-controller"
+	nodeIdentity         = "fabric-node"
+	ReadyPath            = "/readyz"
+	publishInterval      = 10 * time.Second
+	readTimeout          = 10 * time.Second
+	writeTimeout         = 45 * time.Second
+	idleTimeout          = time.Minute
+	maxRequestBytes      = 2 << 20
+)
+
 type nodeState struct {
 	plan  model.Snapshot
 	ready bool
@@ -76,13 +88,13 @@ func (c *Controller) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result
 	if err := c.collectTopology(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, c.publish(ctx)
+	return ctrl.Result{RequeueAfter: publishInterval}, c.publish(ctx)
 }
 func (c *Controller) NeedLeaderElection() bool { return true }
 func (c *Controller) Start(ctx context.Context) error {
-	server := &http.Server{Handler: c, Addr: c.Listen, ReadTimeout: 10 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: time.Minute}
+	server := &http.Server{Handler: c, Addr: c.Listen, ReadTimeout: readTimeout, WriteTimeout: writeTimeout, IdleTimeout: idleTimeout}
 	go func() { <-ctx.Done(); _ = server.Close() }()
-	err := server.ListenAndServeTLS(filepath.Join(c.TLSDir, "tls.crt"), filepath.Join(c.TLSDir, "tls.key"))
+	err := server.ListenAndServeTLS(filepath.Join(c.TLSDir, core.TLSCertKey), filepath.Join(c.TLSDir, core.TLSPrivateKeyKey))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -90,16 +102,16 @@ func (c *Controller) Start(ctx context.Context) error {
 }
 
 func (c *Controller) identity(ctx context.Context, header string) (*core.Node, error) {
-	raw, ok := strings.CutPrefix(header, "Bearer ")
+	raw, ok := strings.CutPrefix(header, model.BearerPrefix)
 	if !ok || raw == "" {
 		return nil, errors.New("missing token")
 	}
-	review := &auth.TokenReview{Spec: auth.TokenReviewSpec{Token: raw, Audiences: []string{"fabric-controller"}}}
+	review := &auth.TokenReview{Spec: auth.TokenReviewSpec{Token: raw, Audiences: []string{ControllerIdentity}}}
 	if err := c.Create(ctx, review); err != nil {
 		return nil, err
 	}
 	u := review.Status.User
-	if !review.Status.Authenticated || !slices.Contains(review.Status.Audiences, "fabric-controller") || u.Username != "system:serviceaccount:"+c.Namespace+":fabric-node" {
+	if !review.Status.Authenticated || !slices.Contains(review.Status.Audiences, ControllerIdentity) || u.Username != ServiceAccountPrefix+c.Namespace+":"+nodeIdentity {
 		return nil, errors.New("invalid identity")
 	}
 	names := u.Extra["authentication.kubernetes.io/pod-name"]
@@ -112,10 +124,10 @@ func (c *Controller) identity(ctx context.Context, header string) (*core.Node, e
 		return nil, err
 	}
 	owner := metav1.GetControllerOf(&p)
-	if p.DeletionTimestamp != nil || string(p.UID) != uids[0] || p.Spec.ServiceAccountName != "fabric-node" || !p.Spec.HostNetwork || p.Spec.NodeName == "" {
+	if p.DeletionTimestamp != nil || string(p.UID) != uids[0] || p.Spec.ServiceAccountName != nodeIdentity || !p.Spec.HostNetwork || p.Spec.NodeName == "" {
 		return nil, errors.New("invalid agent pod")
 	}
-	if owner == nil || owner.APIVersion != "apps/v1" || owner.Name != "fabric-node" || owner.Kind != "DaemonSet" {
+	if owner == nil || owner.APIVersion != apps.SchemeGroupVersion.String() || owner.Name != nodeIdentity || owner.Kind != "DaemonSet" {
 		return nil, errors.New("invalid agent pod")
 	}
 	var ds apps.DaemonSet
@@ -129,7 +141,7 @@ func (c *Controller) identity(ctx context.Context, header string) (*core.Node, e
 	if err := c.Get(ctx, client.ObjectKey{Name: p.Spec.NodeName}, &n); err != nil {
 		return nil, err
 	}
-	if n.Labels[model.Key+"runtime"] != "worker" || n.DeletionTimestamp != nil {
+	if n.Labels[model.RuntimeLabel] != model.WorkerRuntime || n.DeletionTimestamp != nil {
 		return nil, errors.New("inactive worker")
 	}
 	if names, ok := u.Extra["authentication.kubernetes.io/node-name"]; ok && (len(names) != 1 || names[0] != n.Name) {
@@ -142,7 +154,7 @@ func (c *Controller) identity(ctx context.Context, header string) (*core.Node, e
 }
 
 func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/readyz" {
+	if r.URL.Path == ReadyPath {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -151,12 +163,12 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	node, err := c.identity(ctx, r.Header.Get("Authorization"))
+	node, err := c.identity(ctx, r.Header.Get(model.AuthorizationHeader))
 	if err != nil {
 		http.Error(w, "invalid node identity", http.StatusForbidden)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	if err != nil || !json.Valid(body) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
@@ -167,7 +179,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(model.ContentTypeHeader, model.JSONContentType)
 	_ = json.NewEncoder(w).Encode(reply)
 }
 
@@ -175,7 +187,7 @@ func (c *Controller) handleNode(ctx context.Context, node *core.Node, path strin
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var reply model.Reply
-	if path == "/plan" {
+	if path == model.PlanPath {
 		var report model.Report
 		if err := json.Unmarshal(body, &report); err != nil {
 			return reply, err
@@ -187,14 +199,14 @@ func (c *Controller) handleNode(ctx context.Context, node *core.Node, path strin
 		return reply, errors.New("node must register before handling claims")
 	}
 	switch path {
-	case "/prepare":
+	case model.PreparePath:
 		var req model.Prepare
 		if err := json.Unmarshal(body, &req); err != nil {
 			return reply, err
 		}
 		pod, err := c.prepare(ctx, node.Name, req)
 		return model.Reply{Pod: pod}, err
-	case "/signal":
+	case model.SignalPath:
 		var sig model.Signal
 		if err := json.Unmarshal(body, &sig); err != nil {
 			return reply, err
@@ -210,9 +222,9 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 	if req.Backend != c.Backend || n.Name != req.Host.Name || req.Host.UID != "" && req.Host.UID != string(n.UID) {
 		return reply, errors.New("node or backend mismatch")
 	}
-	if n.Labels[model.Key+"node-uid"] != string(n.UID) {
+	if n.Labels[api.NodeUIDLabel] != string(n.UID) {
 		old := n.DeepCopy()
-		n.Labels[model.Key+"node-uid"] = string(n.UID)
+		n.Labels[api.NodeUIDLabel] = string(n.UID)
 		if err := c.Patch(ctx, n, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{})); err != nil {
 			return reply, err
 		}
@@ -246,12 +258,12 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 	if err != nil {
 		return reply, err
 	}
-	if c.Backend == "frr-k8s" && ready {
+	if c.Backend == routing.BackendFRRK8s && ready {
 		ready, err = routing.ReconcileFRR(ctx, c.Client, c.FRRNamespace, n.Name, h.UID, bgp)
 		if err != nil {
 			return reply, err
 		}
-	} else if c.Backend == "gobgp" {
+	} else if c.Backend == routing.BackendGoBGP {
 		ready = ready && req.Ready
 	}
 	c.states[n.Name] = &nodeState{plan: plan, ready: ready, seen: time.Now()}
@@ -267,13 +279,27 @@ func (c *Controller) record(ctx context.Context, p model.Snapshot, ready bool, b
 	for _, seg := range p.Segments {
 		state := states[seg.NetworkUID]
 		if state == nil {
-			state = &api.NodeNetworkState{ObjectMeta: metav1.ObjectMeta{Name: "node-" + model.ID(seg.NetworkUID, p.Host.UID)}, Spec: api.NodeNetworkStateSpec{NetworkUID: seg.NetworkUID, NodeUID: p.Host.UID, Roles: []string{"Access"}, Revision: 1, DesiredState: "Active", Transports: []api.NodeTransport{}, Dependencies: []api.Revision{{UID: seg.NetworkUID, Revision: 1}}}}
-			state.OwnerReferences = []metav1.OwnerReference{topologyOwner("Network", seg.Network, seg.NetworkUID)}
+			state = &api.NodeNetworkState{
+				ObjectMeta: metav1.ObjectMeta{Name: nodeStatePrefix + model.ID(seg.NetworkUID, p.Host.UID)},
+				Spec: api.NodeNetworkStateSpec{
+					NetworkUID:   seg.NetworkUID,
+					NodeUID:      p.Host.UID,
+					Roles:        []string{api.NodeRoleAccess},
+					Revision:     1,
+					DesiredState: api.NodeStateActive,
+					Transports:   []api.NodeTransport{},
+					Dependencies: []api.Revision{{
+						UID:      seg.NetworkUID,
+						Revision: 1,
+					}},
+				},
+			}
+			state.OwnerReferences = []metav1.OwnerReference{topologyOwner(api.KindNetwork, seg.Network, seg.NetworkUID)}
 			states[seg.NetworkUID] = state
 		}
 		if !seg.Transit {
-			item := api.NodeNetworkStateSpecSubnets{SubnetUID: seg.UID, Roles: []string{"Access"}}
-			if b, ok := blocks["block-"+model.ID(seg.UID, p.Host.UID)]; ok {
+			item := api.NodeNetworkStateSpecSubnets{SubnetUID: seg.UID, Roles: []string{api.NodeRoleAccess}}
+			if b, ok := blocks[blockPrefix+model.ID(seg.UID, p.Host.UID)]; ok {
 				item.BlockUID = string(b.UID)
 			}
 			for _, ip := range seg.ServiceGateways {
@@ -320,9 +346,9 @@ func (c *Controller) record(ctx context.Context, p model.Snapshot, ready bool, b
 			}
 			s = &existing
 		}
-		phase := "Allocated"
+		phase := api.PhaseAllocated
 		if ready {
-			phase = "Schedulable"
+			phase = api.PhaseSchedulable
 		}
 		if s.Status.ObservedGeneration == s.Generation && s.Status.Phase == phase {
 			continue

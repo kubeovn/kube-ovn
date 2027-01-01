@@ -23,9 +23,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-func attachmentName(uid, name string) string { return "pa-" + model.ID(uid, name) }
+func attachmentName(uid, name string) string { return attachmentPrefix + model.ID(uid, name) }
 func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) error {
-	owner := []metav1.OwnerReference{*metav1.NewControllerRef(p, core.SchemeGroupVersion.WithKind("Pod"))}
+	owner := []metav1.OwnerReference{*metav1.NewControllerRef(p, core.SchemeGroupVersion.WithKind(model.PodKind))}
 	owner[0].BlockOwnerDeletion = nil
 	claim := &dra.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: in.ClaimName, Namespace: p.Namespace, OwnerReferences: owner}, Spec: ipam.ClaimSpec(in)}
 	key := client.ObjectKeyFromObject(claim)
@@ -43,12 +43,20 @@ func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) er
 		claim = &current
 	}
 	for _, a := range in.Interfaces {
-		mode := "Managed"
+		mode := api.AddressModeManaged
 		if len(a.AddressRequests) == 0 {
-			mode = "MACOnly"
+			mode = api.AddressModeMACOnly
 		}
 		spec := api.PodAttachmentSpec{PodUID: string(p.UID), ClaimUID: string(claim.UID), Primary: a.Primary, NetworkUID: a.NetworkUID, SubnetUID: a.SubnetUID, InterfaceName: a.InterfaceName, AddressMode: mode, MAC: a.MAC, AddressRequests: a.AddressRequests}
-		obj := &api.PodAttachment{ObjectMeta: metav1.ObjectMeta{Name: attachmentName(spec.PodUID, a.InterfaceName), Namespace: p.Namespace, OwnerReferences: owner, Labels: map[string]string{model.Key + "claim": string(claim.UID)}}, Spec: spec}
+		obj := &api.PodAttachment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            attachmentName(spec.PodUID, a.InterfaceName),
+				Namespace:       p.Namespace,
+				OwnerReferences: owner,
+				Labels:          map[string]string{model.ClaimLabel: string(claim.UID)},
+			},
+			Spec: spec,
+		}
 		var existing api.PodAttachment
 		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &existing); kerrors.IsNotFound(err) {
 			if err = c.Create(ctx, obj); err != nil {
@@ -56,7 +64,7 @@ func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) er
 			}
 		} else if err != nil {
 			return err
-		} else if existing.DeletionTimestamp != nil || !metav1.IsControlledBy(&existing, p) || !reflect.DeepEqual(existing.Spec, spec) || existing.Labels[model.Key+"claim"] != spec.ClaimUID {
+		} else if existing.DeletionTimestamp != nil || !metav1.IsControlledBy(&existing, p) || !reflect.DeepEqual(existing.Spec, spec) || existing.Labels[model.ClaimLabel] != spec.ClaimUID {
 			return fmt.Errorf("attachment conflict: %s", obj.Name)
 		}
 	}
@@ -95,7 +103,7 @@ func (c *Controller) publish(ctx context.Context) error {
 			}
 			for _, q := range a.AddressRequests {
 				demand[a.SubnetUID] += int(q.Count)
-				if q.Mode == "Static" {
+				if q.Mode == api.AddressRequestStatic {
 					requested[a.SubnetUID] = append(requested[a.SubnetUID], q.Address)
 				}
 			}
@@ -114,14 +122,14 @@ func (c *Controller) publish(ctx context.Context) error {
 	}
 	autoMAC := map[string]bool{}
 	for _, pa := range attachments.Items {
-		if pa.Status.Phase != "Prepared" && pa.Status.Phase != "Bound" {
+		if pa.Status.Phase != api.PhasePrepared && pa.Status.Phase != api.PhaseBound {
 			continue
 		}
 		uid := pa.Spec.SubnetUID
 		for _, addr := range pa.Status.Addresses {
 			requested[uid] = append(requested[uid], addr.Address)
 		}
-		if pa.Spec.AddressMode == "MACOnly" && pa.Spec.MAC == "" && pa.Status.MAC != "" {
+		if pa.Spec.AddressMode == api.AddressModeMACOnly && pa.Spec.MAC == "" && pa.Status.MAC != "" {
 			requested[uid] = append(requested[uid], pa.Status.MAC)
 			autoMAC[uid+"/"+pa.Status.MAC] = true
 		}
@@ -152,19 +160,19 @@ func (c *Controller) publish(ctx context.Context) error {
 			n.Labels = map[string]string{}
 		}
 		for k := range n.Labels {
-			if strings.HasPrefix(k, model.Key+"ready-") {
+			if strings.HasPrefix(k, model.ReadyLabelPrefix) {
 				delete(n.Labels, k)
 			}
 		}
 		st := c.states[n.Name]
-		if n.DeletionTimestamp == nil && n.Labels[model.Key+"runtime"] == "worker" && st != nil && st.plan.Host.UID == string(n.UID) && st.ready && time.Since(st.seen) < 30*time.Second {
+		if n.DeletionTimestamp == nil && n.Labels[model.RuntimeLabel] == model.WorkerRuntime && st != nil && st.plan.Host.UID == string(n.UID) && st.ready && time.Since(st.seen) < model.NodeReadinessTTL {
 			for _, s := range st.plan.Segments {
 				if s.Transit {
 					continue
 				}
 				pool := ipam.PoolName(s)
 				delete(pools, pool)
-				n.Labels[ipam.ReadyKey(s.UID)] = "true"
+				n.Labels[ipam.ReadyKey(s.UID)] = ipam.ReadyValue
 				window := max(c.Window, 1)
 				size := window * (1 + demand[s.UID]/window)
 				addresses := slices.Concat(requested[s.UID], candidates[pool])
@@ -174,7 +182,7 @@ func (c *Controller) publish(ctx context.Context) error {
 				}
 				for i := range devices {
 					d := &devices[i]
-					if d.Family == "MAC" && autoMAC[s.UID+"/"+d.Address] {
+					if d.Family == api.FamilyMAC && autoMAC[s.UID+"/"+d.Address] {
 						d.Auto = true
 					}
 					slots[d.Key()] = *d
@@ -198,7 +206,7 @@ func (c *Controller) publish(ctx context.Context) error {
 }
 
 func managedSlice(s *dra.ResourceSlice) bool {
-	return s.Spec.Driver == model.Driver && s.Labels[model.Key+"pool"] == s.Spec.Pool.Name
+	return s.Spec.Driver == model.Driver && s.Labels[model.PoolLabel] == s.Spec.Pool.Name
 }
 
 func retainAllocations(existing []dra.ResourceSlice, claims []dra.ResourceClaim, pending, autoMAC map[string]bool) (map[string][]ipam.Slot, map[string][]string) {
@@ -224,7 +232,7 @@ func retainAllocations(existing []dra.ResourceSlice, claims []dra.ResourceClaim,
 			key := s.Spec.Pool.Name + "/" + device.Name
 			// The scheduler can commit a pending Pod after the claim list
 			// snapshot. Keep the old candidate set until the Pod binds.
-			if !allocated[key] && !pending[ptr.Deref(device.Attributes["subnet"].StringValue, "")] {
+			if !allocated[key] && !pending[ptr.Deref(device.Attributes[ipam.AttrSubnet].StringValue, "")] {
 				continue
 			}
 			v, ok := ipam.PublishedSlot(s, device)
@@ -236,7 +244,7 @@ func retainAllocations(existing []dra.ResourceSlice, claims []dra.ResourceClaim,
 				delete(allocated, key)
 			}
 			candidates[v.Pool] = append(candidates[v.Pool], v.Address)
-			if v.Family == "MAC" && v.Auto {
+			if v.Family == api.FamilyMAC && v.Auto {
 				autoMAC[v.SubnetUID+"/"+v.Address] = true
 			}
 		}

@@ -15,6 +15,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const (
+	maxInterfaceRoutes = 512
+)
+
 type routePolicy struct {
 	uid           string
 	gen, priority int64
@@ -132,7 +136,7 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 				return fmt.Errorf("protected route %s", prefix)
 			}
 			via, err := netip.ParseAddr(rule.Via)
-			if rule.Via == "SubnetGateway" {
+			if rule.Via == api.RouteViaSubnetGateway {
 				via = segments[port.Switch].Gateway(model.Family(prefix.Addr()))
 			} else if err != nil {
 				return err
@@ -143,16 +147,16 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 			key := prefix.String()
 			r := api.AttachedRoute{Dst: key, Via: via.String(), Metric: rule.Metric, InterfaceName: port.Interface, PolicyUID: policy.uid, PolicyGeneration: policy.gen}
 			if old, ok := routes[key]; ok {
-				if rule.Action == "Replace" && rule.Metric == 0 {
+				if rule.Action == api.RouteActionReplace && rule.Metric == 0 {
 					r.Metric = old.Metric
 				}
 				if old.Via == r.Via && old.InterfaceName == r.InterfaceName && old.Metric == r.Metric {
 					continue
 				}
-				if rule.Action != "Replace" || old.PolicyUID != "" && precedence[key] == policy.priority {
+				if rule.Action != api.RouteActionReplace || old.PolicyUID != "" && precedence[key] == policy.priority {
 					return fmt.Errorf("route conflict for %s", key)
 				}
-			} else if rule.Action == "Replace" {
+			} else if rule.Action == api.RouteActionReplace {
 				return fmt.Errorf("cannot replace absent route %s", key)
 			}
 			routes[key] = r
@@ -166,7 +170,7 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 			}
 		}
 		slices.SortFunc(ports[i].Routes, func(a, b api.AttachedRoute) int { return strings.Compare(a.Dst, b.Dst) })
-		if len(ports[i].Routes) > 512 {
+		if len(ports[i].Routes) > maxInterfaceRoutes {
 			return fmt.Errorf("too many routes on %s", ports[i].Interface)
 		}
 	}

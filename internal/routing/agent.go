@@ -17,6 +17,12 @@ import (
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	"github.com/osrg/gobgp/v4/pkg/server"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	fallbackSyncInterval = 30 * time.Second
+	secretDir            = "/etc/fabric/bgp"
 )
 
 type speaker struct {
@@ -46,11 +52,11 @@ type Agent struct {
 
 func NewAgent(listenPort uint16, activeOnly bool, syncInterval time.Duration) *Agent {
 	if syncInterval <= 0 {
-		syncInterval = 30 * time.Second
+		syncInterval = fallbackSyncInterval
 	}
 	port := int32(listenPort)
 	if port == 0 {
-		port = 179
+		port = DefaultBGPPort
 	}
 	if activeOnly {
 		port = -1
@@ -189,7 +195,7 @@ func (a *Agent) Apply(ctx context.Context, plan Plan) error {
 	if a.closed {
 		return fmt.Errorf("BGP agent stopped")
 	}
-	if err := Validate(plan, "gobgp"); err != nil {
+	if err := Validate(plan, BackendGoBGP); err != nil {
 		return errors.Join(err, a.clear())
 	}
 	domains := map[string]Domain{}
@@ -202,8 +208,8 @@ func (a *Agent) Apply(ctx context.Context, plan Plan) error {
 				if !filepath.IsLocal(path) || path != ref.Namespace+"/"+ref.Name+"/"+ref.Key {
 					return fmt.Errorf("invalid peer secret path")
 				}
-				key, err := os.ReadFile(filepath.Join("/etc/fabric/bgp", path))
-				if err != nil || len(key) == 0 || len(key) > 80 {
+				key, err := os.ReadFile(filepath.Join(secretDir, path))
+				if err != nil || len(key) == 0 || len(key) > unix.TCP_MD5SIG_MAXKEYLEN {
 					return errors.Join(fmt.Errorf("unavailable or invalid BGP secret for %s", peer.Address), a.clear())
 				}
 				peer.Password = string(key)

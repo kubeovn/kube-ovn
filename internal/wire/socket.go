@@ -18,6 +18,31 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	Version100    = "1.0.0"
+	Version110    = "1.1.0"
+	CommandAdd    = "ADD"
+	CommandDel    = "DEL"
+	CommandCheck  = "CHECK"
+	CommandGC     = "GC"
+	CommandStatus = "STATUS"
+	CommandPing   = "PING"
+
+	DefaultRunDir     = "/run/kubeovn"
+	SocketName        = "cni.sock"
+	DefaultSocketPath = DefaultRunDir + "/" + SocketName
+	socketNetwork     = "unixpacket"
+	socketMode        = 0o600
+	maxPacket         = 192 << 10
+	sandboxFDCount    = 2 // Network namespace and route socket.
+
+	// Allow time for the handler to return an error and for the peer to read it.
+	handlerTimeout = 90 * time.Second
+	deadlineSlack  = 5 * time.Second
+	serverTimeout  = handlerTimeout + deadlineSlack
+	clientTimeout  = serverTimeout + deadlineSlack
+)
+
 type Attachment struct {
 	ContainerID string `json:"containerID"`
 	IfName      string `json:"ifname"`
@@ -31,17 +56,15 @@ type Response struct {
 	Error  string
 }
 
-const maxPacket = 192 << 10
-
 func Call(path string, req Request) (*current.Result, error) {
-	c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: path, Net: "unixpacket"})
+	c, err := net.DialUnix(socketNetwork, nil, &net.UnixAddr{Name: path, Net: socketNetwork})
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(100 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(clientTimeout))
 	var rights []byte
-	if req.Command == "ADD" || req.Command == "CHECK" {
+	if req.Command == CommandAdd || req.Command == CommandCheck {
 		file, err := os.Open(req.Netns)
 		if err != nil {
 			return nil, err
@@ -103,12 +126,12 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	listener, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	listener, err := net.ListenUnix(socketNetwork, &net.UnixAddr{Name: path, Net: socketNetwork})
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	if err = os.Chmod(path, 0o600); err != nil {
+	if err = os.Chmod(path, socketMode); err != nil {
 		return err
 	}
 	var clients sync.WaitGroup
@@ -129,8 +152,8 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 			defer c.Close()
 			stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 			defer stop()
-			_ = c.SetDeadline(time.Now().Add(95 * time.Second))
-			ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			_ = c.SetDeadline(time.Now().Add(serverTimeout))
+			ctx, cancel := context.WithTimeout(ctx, handlerTimeout)
 			defer cancel()
 			res, err := receive(ctx, c, handler)
 			reply := Response{Result: res}
@@ -144,7 +167,7 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 
 func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, error) {
 	data := make([]byte, maxPacket)
-	oob := make([]byte, unix.CmsgSpace(8))
+	oob := make([]byte, unix.CmsgSpace(sandboxFDCount*unix.SizeofInt))
 	n, m, flags, _, err := c.ReadMsgUnix(data, oob)
 	if err != nil {
 		return nil, err
@@ -171,8 +194,8 @@ func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, 
 	if err = json.Unmarshal(data[:n], &req); err != nil {
 		return nil, err
 	}
-	if req.Command == "ADD" || req.Command == "CHECK" {
-		if len(descriptors) != 2 {
+	if req.Command == CommandAdd || req.Command == CommandCheck {
+		if len(descriptors) != sandboxFDCount {
 			return nil, errors.New("expected a network namespace and route socket")
 		}
 		if !isNetworkNamespace(descriptors[0]) {

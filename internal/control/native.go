@@ -11,7 +11,7 @@ import (
 )
 
 func nativeRef(spec api.SubnetSpec) string {
-	if spec.L3Mode == "Route" {
+	if spec.L3Mode == api.L3ModeRoute {
 		return spec.RouteRef
 	}
 	return spec.NativeInteropRef
@@ -44,13 +44,13 @@ func (t *topology) nativeLink(ctx context.Context, n api.Network, link model.Seg
 				}
 			}
 			link.Transit = true
-			link.UID = model.ID(n.UID, "native", ref)
+			link.UID = model.ID(n.UID, nativeScope, ref)
 			link.Name = "native-" + link.UID
-			link.Switch = "rt-" + link.UID
-			link.HostName = "kr" + link.UID[:12]
-			link.HostMAC = model.MAC(link.UID, h.UID, "host")
-			link.GatewayMAC = model.MAC(link.UID, h.UID, "lr")
-			index, err := t.ordinal(ctx, "native/"+link.UID, h.UID)
+			link.Switch = nativeSwitchPrefix + link.UID
+			link.HostName = nativeLinkPrefix + link.UID[:hostIDLength]
+			link.HostMAC = model.MAC(link.UID, h.UID, hostMACKey)
+			link.GatewayMAC = model.MAC(link.UID, h.UID, routerMACKey)
+			index, err := t.ordinal(ctx, nativeScope+"/"+link.UID, h.UID)
 			if err != nil {
 				return link, err
 			}

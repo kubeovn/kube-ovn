@@ -13,20 +13,20 @@ import (
 )
 
 func networkService(n api.Network, sub api.SubnetSpec) bool {
-	return n.Spec.ServiceScope == "Network" && (sub.ServiceScope == "" || sub.ServiceScope == "Network") &&
-		sub.AddressMode != "MACOnly" && (sub.Type != "L2" || sub.ServiceRange != "")
+	return n.Spec.ServiceScope == api.ServiceScopeNetwork && (sub.ServiceScope == "" || sub.ServiceScope == api.ServiceScopeNetwork) &&
+		sub.AddressMode != api.AddressModeMACOnly && (sub.Type != api.SubnetTypeL2 || sub.ServiceRange != "")
 }
 
 func (t *topology) serviceGateways(ctx context.Context, seg *model.Segment, n api.Network, h model.Host) error {
-	if seg.Spec.ServiceRange == "" || seg.Spec.ServiceScope == "Disabled" {
+	if seg.Spec.ServiceRange == "" || seg.Spec.ServiceScope == api.ServiceScopeDisabled {
 		return nil
 	}
-	index, err := t.ordinal(ctx, "service/"+seg.UID, h.UID)
+	index, err := t.ordinal(ctx, serviceScope+"/"+seg.UID, h.UID)
 	if err != nil {
 		return err
 	}
 	if !networkService(n, seg.Spec) {
-		seg.Router = "svc-" + seg.Switch
+		seg.Router = servicePrefix + seg.Switch
 	}
 	for _, raw := range []string{seg.Spec.ServiceRange, seg.Spec.SecondaryServiceRange} {
 		if raw == "" {
@@ -76,7 +76,7 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 	}
 	for i := range plan.Segments {
 		seg := &plan.Segments[i]
-		if seg.Transit || seg.Spec.Type == "L2" && len(seg.ServiceGateways) == 0 {
+		if seg.Transit || seg.Spec.Type == api.SubnetTypeL2 && len(seg.ServiceGateways) == 0 {
 			continue
 		}
 		for _, dst := range cidrs {
@@ -86,16 +86,18 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 			if slices.ContainsFunc(seg.Prefixes, dst.Overlaps) {
 				return fmt.Errorf("ServiceCIDR %s overlaps %s", dst, seg.Name)
 			}
-			seg.Routes = append(seg.Routes, model.Route{Dst: dst.String(), Via: "discard", Table: seg.Switch, Service: true})
-			if seg.Spec.Type == "L2" {
+			seg.Routes = append(seg.Routes, model.Route{Dst: dst.String(), Via: model.DiscardNextHop, Table: seg.Switch, Service: true})
+			if seg.Spec.Type == api.SubnetTypeL2 {
 				seg.ServiceRoutes = append(seg.ServiceRoutes, dst)
 			}
 		}
-		if seg.Spec.ServiceScope != "Network" {
+		if seg.Spec.ServiceScope != api.ServiceScopeNetwork {
 			continue
 		}
 		for _, other := range t.subnets {
-			if other.Spec.NetworkRef != seg.Network || other.Name == seg.Name || other.DeletionTimestamp != nil || other.Spec.ServiceScope == "Disabled" || other.Spec.ServiceScope == "Subnet" || other.Spec.Type == "L2" && other.Spec.ServiceRange == "" {
+			if other.Spec.NetworkRef != seg.Network || other.Name == seg.Name || other.DeletionTimestamp != nil ||
+				other.Spec.ServiceScope == api.ServiceScopeDisabled || other.Spec.ServiceScope == api.ServiceScopeSubnet ||
+				other.Spec.Type == api.SubnetTypeL2 && other.Spec.ServiceRange == "" {
 				continue
 			}
 			for _, raw := range other.Spec.CIDRs {
@@ -103,10 +105,10 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 				if err != nil {
 					return err
 				}
-				if seg.Spec.Type == "L2" {
+				if seg.Spec.Type == api.SubnetTypeL2 {
 					seg.ServiceRoutes = append(seg.ServiceRoutes, p)
 				}
-				if other.Spec.Type == "L2" {
+				if other.Spec.Type == api.SubnetTypeL2 {
 					seg.L2Destinations = append(seg.L2Destinations, p)
 				}
 			}
@@ -120,7 +122,7 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 func (t *topology) l2Destinations(ctx context.Context, plan *model.Snapshot) error {
 	for i := range plan.Segments {
 		seg := &plan.Segments[i]
-		if len(seg.L2Destinations) == 0 || seg.Spec.L3Mode == "Route" {
+		if len(seg.L2Destinations) == 0 || seg.Spec.L3Mode == api.L3ModeRoute {
 			continue
 		}
 		for _, n := range t.networks {
@@ -133,7 +135,7 @@ func (t *topology) l2Destinations(ctx context.Context, plan *model.Snapshot) err
 				}
 				id := model.ID(n.UID, tr.Name)
 				for _, s := range t.subnets {
-					if s.Spec.NetworkRef != n.Name || s.Spec.Type != "L2" || s.Name == seg.Name || !networkService(n, s.Spec) || s.DeletionTimestamp != nil {
+					if s.Spec.NetworkRef != n.Name || s.Spec.Type != api.SubnetTypeL2 || s.Name == seg.Name || !networkService(n, s.Spec) || s.DeletionTimestamp != nil {
 						continue
 					}
 					for _, addr := range t.sources[string(s.UID)] {
@@ -147,7 +149,7 @@ func (t *topology) l2Destinations(ctx context.Context, plan *model.Snapshot) err
 						for _, hop := range hops {
 							if addr.IP.BitLen() == hop.BitLen() {
 								dst := netip.PrefixFrom(addr.IP, addr.IP.BitLen())
-								seg.Routes = append(seg.Routes, model.Route{Dst: dst.String(), Via: hop.String(), Out: "rp-tr-" + id, Table: seg.Switch, Service: true})
+								seg.Routes = append(seg.Routes, model.Route{Dst: dst.String(), Via: hop.String(), Out: transitPortPrefix + id, Table: seg.Switch, Service: true})
 							}
 						}
 					}

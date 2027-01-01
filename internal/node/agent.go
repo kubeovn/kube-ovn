@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
@@ -29,6 +31,18 @@ import (
 	"golang.org/x/sync/errgroup"
 	"k8s.io/client-go/kubernetes"
 	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
+)
+
+const (
+	claimsJournal     = "claims"
+	planJournal       = "plan"
+	controllerCAFile  = "/etc/fabric/trust/ca.crt"
+	identityTokenFile = "/etc/fabric/identity/token"
+	nodeIDFileMode    = 0o640
+	maxErrorBody      = 4 << 10
+	requestTimeout    = 25 * time.Second
+	reconcileInterval = 4 * time.Second
+	fullSyncInterval  = time.Minute
 )
 
 type Config struct {
@@ -72,15 +86,15 @@ func (a *agent) post(ctx context.Context, path string, body any) (model.Reply, e
 	if err != nil {
 		return reply, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set(model.ContentTypeHeader, model.JSONContentType)
+	req.Header.Set(model.AuthorizationHeader, model.BearerPrefix+strings.TrimSpace(string(token)))
 	resp, err := a.client.Do(req)
 	if err != nil {
 		return reply, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return reply, fmt.Errorf("controller %s: %s: %s", path, resp.Status, b)
 	}
 	err = json.NewDecoder(resp.Body).Decode(&reply)
@@ -94,11 +108,11 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	registry := filepath.Join(cfg.KubeletRoot, "plugins_registry")
 	driver := filepath.Join(cfg.KubeletRoot, "plugins", model.Driver)
 	for _, dir := range []string{cfg.Data, cfg.Run, registry, driver} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := os.MkdirAll(dir, state.PrivateDirMode); err != nil {
 			return err
 		}
 	}
-	ca, err := os.ReadFile("/etc/fabric/trust/ca.crt")
+	ca, err := os.ReadFile(controllerCAFile)
 	if err != nil {
 		return err
 	}
@@ -111,14 +125,14 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	group, ctx := errgroup.WithContext(ctx)
 	a := &agent{
 		Config: cfg, ports: cfg.OVS, stop: cancel, entries: map[string]entry{},
-		tokenPath: "/etc/fabric/identity/token",
+		tokenPath: identityTokenFile,
 		client: &http.Client{
-			Timeout:       25 * time.Second,
+			Timeout:       requestTimeout,
 			Transport:     &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
-	for name, to := range map[string]any{"claims": &a.entries, "plan": &a.plan} {
+	for name, to := range map[string]any{claimsJournal: &a.entries, planJournal: &a.plan} {
 		data, err := os.ReadFile(filepath.Join(cfg.Data, name))
 		if os.IsNotExist(err) {
 			continue
@@ -143,21 +157,21 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	if a.BGP != nil {
 		group.Go(func() error { return a.BGP.Start(ctx) })
 	}
-	group.Go(func() error { return wire.Serve(ctx, filepath.Join(cfg.Run, "cni.sock"), a.handle) })
+	group.Go(func() error { return wire.Serve(ctx, filepath.Join(cfg.Run, wire.SocketName), a.handle) })
 	group.Go(func() error {
 		for ctx.Err() == nil {
 			a.mu.Lock()
 			err := a.sync(ctx)
 			if err != nil {
 				slog.Error("node reconciliation", "error", err)
-				if !a.ready() && a.BGP != nil && time.Since(a.applied) > 30*time.Second {
+				if !a.ready() && a.BGP != nil && time.Since(a.applied) > model.NodeReadinessTTL {
 					_ = a.BGP.Apply(ctx, routing.Plan{})
 				}
 			}
 			a.mu.Unlock()
 			select {
 			case <-ctx.Done():
-			case <-time.After(4 * time.Second):
+			case <-time.After(reconcileInterval):
 			}
 		}
 		return nil
@@ -176,7 +190,7 @@ func (a *agent) save(name string, v any) error {
 	if err != nil {
 		return err
 	}
-	return state.Write(filepath.Join(a.Data, name), data, 0o600)
+	return state.Write(filepath.Join(a.Data, name), data, state.PrivateFileMode)
 }
 func (a *agent) ready() bool { return time.Now().Unix() < a.readyUntil.Load() }
 func (a *agent) sync(ctx context.Context) error {
@@ -199,7 +213,7 @@ func (a *agent) sync(ctx context.Context) error {
 			}
 		}
 	}
-	reply, err := a.post(ctx, "/plan", model.Report{Host: h, Backend: a.Backend, Revision: a.revision, Installed: a.revision != "", Ready: a.BGP == nil || a.BGP.Ready() || !hasRoutes(a.plan)})
+	reply, err := a.post(ctx, model.PlanPath, model.Report{Host: h, Backend: a.Backend, Revision: a.revision, Installed: a.revision != "", Ready: a.BGP == nil || a.BGP.Ready() || !hasRoutes(a.plan)})
 	if err != nil {
 		return err
 	}
@@ -208,21 +222,21 @@ func (a *agent) sync(ctx context.Context) error {
 		return errors.New("unexpected controller plan identity")
 	}
 	if a.revision == "" {
-		if err = state.Write(filepath.Join(a.Run, "ovs", "node-id"), []byte(s.Host.UID), 0o640); err != nil {
+		if err = state.Write(filepath.Join(a.Run, datapath.RunSubdir, datapath.NodeIDFile), []byte(s.Host.UID), nodeIDFileMode); err != nil {
 			return err
 		}
 	}
 	if !reply.Ready {
 		a.readyUntil.Store(0)
 	}
-	if a.revision != reply.Revision || model.ID(s) != model.ID(a.plan) || time.Since(a.applied) > time.Minute {
+	if a.revision != reply.Revision || model.ID(s) != model.ID(a.plan) || time.Since(a.applied) > fullSyncInterval {
 		a.revision = ""
 		if err = a.OVS.Apply(ctx, s, a.plan); err != nil {
 			a.readyUntil.Store(0)
 			return err
 		}
 		a.plan = s
-		if err = a.save("plan", s); err != nil {
+		if err = a.save(planJournal, s); err != nil {
 			return err
 		}
 		a.applied = time.Now()
@@ -233,14 +247,14 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	a.revision = reply.Revision
 	if reply.Ready {
-		a.readyUntil.Store(time.Now().Add(30 * time.Second).Unix())
+		a.readyUntil.Store(time.Now().Add(model.NodeReadinessTTL).Unix())
 	}
 	return nil
 }
 
 func hasRoutes(s model.Snapshot) bool {
 	for _, seg := range s.Segments {
-		if seg.VNI != 0 || seg.Spec.L3Mode == "Route" {
+		if seg.VNI != 0 || seg.Spec.L3Mode == api.L3ModeRoute {
 			return true
 		}
 	}

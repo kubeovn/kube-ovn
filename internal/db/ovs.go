@@ -13,6 +13,28 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
 
+const (
+	systemIDKey    = "system-id"
+	remoteKey      = "ovn-remote"
+	encapTypeKey   = "ovn-encap-type"
+	encapIPKey     = "ovn-encap-ip"
+	evpnPortsKey   = "ovn-evpn-vxlan-ports"
+	evpnLocalIPKey = "ovn-evpn-local-ip"
+	localEncapType = "geneve"
+	localEncapIP   = "127.0.0.1"
+
+	IntegrationBridge = "br-int"
+	ifaceIDKey        = "iface-id"
+	bridgeMappingsKey = "ovn-bridge-mappings"
+	internalType      = "internal"
+	systemType        = "system"
+	portUUID          = "port"
+
+	HostPortPrefix       = "host-"
+	FabricBridgePrefix   = "kb"
+	FabricBridgeIDLength = 10
+)
+
 type Port struct {
 	Bridge, Name, IfaceID string
 	MAC                   string
@@ -72,7 +94,7 @@ func (s *ovsState) checkOwner(p Port) error {
 	if s.iface == nil || len(s.port.Interfaces) != 1 || s.port.Interfaces[0] != s.iface.UUID {
 		return fmt.Errorf("unexpected interfaces on port %s", p.Name)
 	}
-	if s.iface.ExternalIDs["iface-id"] != p.IfaceID {
+	if s.iface.ExternalIDs[ifaceIDKey] != p.IfaceID {
 		return fmt.Errorf("wrong OVS binding for %s", p.Name)
 	}
 	return nil
@@ -92,11 +114,11 @@ func checkOFPort(name string, iface *ovs.Interface) error {
 }
 
 func (d *Databases) CheckPort(ctx context.Context, host, ifaceID string) error {
-	s, err := d.readOVS(ctx, "br-int", host)
+	s, err := d.readOVS(ctx, IntegrationBridge, host)
 	if err != nil {
 		return err
 	}
-	if err = s.checkOwner(Port{Bridge: "br-int", Name: host, IfaceID: ifaceID}); err != nil {
+	if err = s.checkOwner(Port{Bridge: IntegrationBridge, Name: host, IfaceID: ifaceID}); err != nil {
 		return err
 	}
 	return checkOFPort(host, s.iface)
@@ -127,7 +149,7 @@ func (s *ovsState) commit(ctx context.Context, name string) error {
 	if len(roots) != 1 {
 		return fmt.Errorf("Open_vSwitch singleton changed")
 	}
-	tx.waitConfig(root, &root.UUID, &root.CurCfg, roots[0].NextCfg, 10000)
+	tx.waitConfig(root, &root.UUID, &root.CurCfg, roots[0].NextCfg, ovsWaitMillis)
 	if name == "" {
 		return tx.run(ctx)
 	}
@@ -151,9 +173,9 @@ func (s *ovsState) replaceExternalIDs(values map[string]string) {
 func (s *ovsState) portOps(p Port) error {
 	tx := s.tx
 	iface := &ovs.Interface{UUID: "iface", Name: p.Name}
-	port := &ovs.Port{UUID: "port", Name: p.Name, Interfaces: []string{iface.UUID}}
+	port := &ovs.Port{UUID: portUUID, Name: p.Name, Interfaces: []string{iface.UUID}}
 	if p.MAC != "" {
-		iface.Type, iface.MAC, iface.MTURequest = "internal", &p.MAC, &p.MTU
+		iface.Type, iface.MAC, iface.MTURequest = internalType, &p.MAC, &p.MTU
 	}
 	if p.VLAN > 0 {
 		port.VLANMode = new(ovs.PortVLANModeTrunk)
@@ -161,7 +183,7 @@ func (s *ovsState) portOps(p Port) error {
 	}
 	if s.port == nil && s.iface == nil {
 		if p.IfaceID != "" {
-			iface.ExternalIDs = map[string]string{"iface-id": p.IfaceID}
+			iface.ExternalIDs = map[string]string{ifaceIDKey: p.IfaceID}
 		}
 		tx.add(tx.Create(iface))
 		tx.add(tx.Create(port))
@@ -175,7 +197,7 @@ func (s *ovsState) portOps(p Port) error {
 		return err
 	}
 	kind := s.iface.Type
-	if p.MAC != "" && kind != "internal" || p.MAC == "" && kind != "" && kind != "system" {
+	if p.MAC != "" && kind != internalType || p.MAC == "" && kind != "" && kind != systemType {
 		return fmt.Errorf("unexpected OVS interface type %v for %s", kind, p.Name)
 	}
 	// Ownership was verified above. Keep all other interface metadata.
@@ -204,8 +226,11 @@ func (d *Databases) EnsurePort(ctx context.Context, p Port) error {
 }
 
 func (d *Databases) InitSwitch(ctx context.Context, uid, remote string) error {
-	return d.ensureBridge(ctx, Port{Bridge: "br-int"}, map[string]string{
-		"system-id": uid, "ovn-remote": remote, "ovn-encap-type": "geneve", "ovn-encap-ip": "127.0.0.1",
+	return d.ensureBridge(ctx, Port{Bridge: IntegrationBridge}, map[string]string{
+		systemIDKey:  uid,
+		remoteKey:    remote,
+		encapTypeKey: localEncapType,
+		encapIPKey:   localEncapIP,
 	})
 }
 
@@ -233,11 +258,11 @@ func (d *Databases) ensureBridge(ctx context.Context, p Port, ids map[string]str
 	if s.bridge == nil {
 		// As with add-br, the local port is an internal interface named after
 		// its bridge. All references, including any uplink, commit atomically.
-		iface := &ovs.Interface{UUID: "localIface", Name: p.Bridge, Type: "internal"}
+		iface := &ovs.Interface{UUID: "localIface", Name: p.Bridge, Type: internalType}
 		port := &ovs.Port{UUID: "localPort", Name: p.Bridge, Interfaces: []string{iface.UUID}}
 		bridge.Ports = []string{port.UUID}
 		if p.Name != "" {
-			bridge.Ports = append(bridge.Ports, "port")
+			bridge.Ports = append(bridge.Ports, portUUID)
 		}
 		tx.add(tx.Create(iface))
 		tx.add(tx.Create(port))
@@ -268,7 +293,7 @@ func (d *Databases) DeletePort(ctx context.Context, bridge, name, ifaceID string
 	return s.commit(ctx, "")
 }
 
-var fabricBridge = regexp.MustCompile(`^kb[0-9a-f]{10}$`)
+var fabricBridge = regexp.MustCompile(fmt.Sprintf(`^%s[0-9a-f]{%d}$`, FabricBridgePrefix, FabricBridgeIDLength))
 
 func (d *Databases) DeleteBridge(ctx context.Context, bridge string) error {
 	if !fabricBridge.MatchString(bridge) {
@@ -290,7 +315,7 @@ func (d *Databases) ConfigureEVPN(ctx context.Context, ports, locals, mappings [
 		return err
 	}
 	// Preserve the site's external gateway provider bridges.
-	old := s.root.ExternalIDs["ovn-bridge-mappings"]
+	old := s.root.ExternalIDs[bridgeMappingsKey]
 	for entry := range strings.SplitSeq(old, ",") {
 		if _, br, ok := strings.Cut(entry, ":"); ok && !fabricBridge.MatchString(br) {
 			mappings = append(mappings, entry)
@@ -301,9 +326,9 @@ func (d *Databases) ConfigureEVPN(ctx context.Context, ports, locals, mappings [
 	slices.Sort(mappings)
 	s.tx.verify(s.root, &s.root.ExternalIDs)
 	s.replaceExternalIDs(map[string]string{
-		"ovn-evpn-vxlan-ports": strings.Join(ports, ","),
-		"ovn-evpn-local-ip":    strings.Join(locals, ","),
-		"ovn-bridge-mappings":  strings.Join(mappings, ","),
+		evpnPortsKey:      strings.Join(ports, ","),
+		evpnLocalIPKey:    strings.Join(locals, ","),
+		bridgeMappingsKey: strings.Join(mappings, ","),
 	})
 	return s.commit(ctx, "")
 }

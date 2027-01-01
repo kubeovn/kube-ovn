@@ -10,6 +10,13 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/server"
 )
 
+const (
+	rtPrefix     = "rt:"
+	globalPolicy = "global"
+	importPolicy = "import"
+	exportPolicy = "export"
+)
+
 var (
 	evpnFamily = &api.Family{Afi: api.Family_AFI_L2VPN, Safi: api.Family_SAFI_EVPN}
 	v4Family   = &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST}
@@ -28,10 +35,10 @@ func (p Peer) bgpPeer(vrf string) *api.Peer {
 	add := func(f *api.Family) {
 		peer.AfiSafis = append(peer.AfiSafis, &api.AfiSafi{Config: &api.AfiSafiConfig{Family: f, Enabled: true}})
 	}
-	if slices.Contains(p.Families, "evpn") {
+	if slices.Contains(p.Families, FamilyEVPN) {
 		add(evpnFamily)
 	}
-	if slices.Contains(p.Families, "unicast") {
+	if slices.Contains(p.Families, FamilyUnicast) {
 		add(v4Family)
 		add(v6Family)
 	}
@@ -41,11 +48,11 @@ func (p Peer) bgpPeer(vrf string) *api.Peer {
 // Policies are installed before any session can come up. Both directions
 // default to reject and exports always require a locally originated path.
 func installPolicy(ctx context.Context, s *server.BgpServer, d Domain) error {
-	inbound := &api.Policy{Name: "import", Statements: []*api.Statement{{
+	inbound := &api.Policy{Name: importPolicy, Statements: []*api.Statement{{
 		Name: "originate", Conditions: &api.Conditions{RouteType: api.Conditions_ROUTE_TYPE_LOCAL},
 		Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT},
 	}}}
-	outbound := &api.Policy{Name: "export"}
+	outbound := &api.Policy{Name: exportPolicy}
 	addSet := func(set *api.DefinedSet) error {
 		return s.AddDefinedSet(ctx, &api.AddDefinedSetRequest{DefinedSet: set})
 	}
@@ -79,7 +86,7 @@ func installPolicy(ctx context.Context, s *server.BgpServer, d Domain) error {
 				policy.Statements = append(policy.Statements, &api.Statement{Name: set.Name, Conditions: cond, Actions: action})
 				return nil
 			}
-			if slices.Contains(p.Families, "unicast") && len(prefixes) > 0 {
+			if slices.Contains(p.Families, FamilyUnicast) && len(prefixes) > 0 {
 				for _, family := range []*api.Family{v4Family, v6Family} {
 					set := &api.DefinedSet{Name: base + "-" + family.Afi.String(), DefinedType: api.DefinedType_DEFINED_TYPE_PREFIX}
 					for _, s := range prefixes {
@@ -96,7 +103,7 @@ func installPolicy(ctx context.Context, s *server.BgpServer, d Domain) error {
 					}
 				}
 			}
-			if slices.Contains(p.Families, "evpn") {
+			if slices.Contains(p.Families, FamilyEVPN) {
 				set := &api.DefinedSet{Name: base + "-rt", DefinedType: api.DefinedType_DEFINED_TYPE_EXT_COMMUNITY}
 				for _, v := range d.VNIs {
 					allowed := v.imports()
@@ -104,8 +111,8 @@ func installPolicy(ctx context.Context, s *server.BgpServer, d Domain) error {
 						allowed = v.exports()
 					}
 					for _, rt := range allowed {
-						if permitRT(targets, rt) && !slices.Contains(set.List, "rt:"+rt) {
-							set.List = append(set.List, "rt:"+rt)
+						if permitRT(targets, rt) && !slices.Contains(set.List, rtPrefix+rt) {
+							set.List = append(set.List, rtPrefix+rt)
 						}
 					}
 				}
@@ -118,7 +125,7 @@ func installPolicy(ctx context.Context, s *server.BgpServer, d Domain) error {
 		}
 	}
 	for _, policy := range []*api.Policy{inbound, outbound} {
-		assignment := &api.PolicyAssignment{Name: "global", Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}
+		assignment := &api.PolicyAssignment{Name: globalPolicy, Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}
 		if policy == outbound {
 			assignment.Direction = api.PolicyDirection_POLICY_DIRECTION_EXPORT
 		}

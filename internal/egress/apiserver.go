@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
@@ -27,13 +28,13 @@ func apiClients(s model.Snapshot) []model.Segment {
 // destination socket, without adding a default route to the host.
 func (c gateways) controlPlane(s model.Snapshot) {
 	server := s.APIServer
-	family := "ip4"
+	family := db.OVNIPv4
 	if server.Addr().Is6() {
-		family = "ip6"
+		family = db.OVNIPv6
 	}
 	for _, seg := range apiClients(s) {
-		match := fmt.Sprintf("inport == %q && %s.dst == %s && tcp.dst == %d", "rp-"+seg.Switch, family, server.Addr(), server.Port())
-		c.Router(seg.Router).Reroute(16000, match, seg.APIHost(server).String())
+		match := fmt.Sprintf("inport == %q && %s.dst == %s && tcp.dst == %d", model.RouterPortPrefix+seg.Switch, family, server.Addr(), server.Port())
+		c.Router(seg.Router).Reroute(apiRoutePriority, match, seg.APIHost(server).String())
 	}
 }
 
@@ -54,7 +55,7 @@ func (b *batch) controlPlane(s model.Snapshot) {
 
 func (b *batch) apiMasquerade(iface string, source netip.Prefix, server netip.AddrPort) {
 	ip := field(server.Addr())
-	b.rule("translate", fmt.Sprintf("iifname %q %s saddr %s %s daddr %s tcp dport %d masquerade",
+	b.rule(translateChain, fmt.Sprintf("iifname %q %s saddr %s %s daddr %s tcp dport %d masquerade",
 		iface, ip, source, ip, server.Addr(), server.Port()))
 	b.hasAPI = true
 }

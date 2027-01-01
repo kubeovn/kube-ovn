@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -16,7 +17,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const nodeUIDLabel = "kubeovn.io/node-uid"
+const (
+	frrConfigKind   = "FRRConfiguration"
+	nodeUIDLabel    = api.NodeUIDLabel
+	frrConfigPrefix = "kubeovn-"
+	frrSuccess      = "success"
+	bgpEstablished  = "Established"
+	bfdUp           = "up"
+	defaultVRF      = "default"
+)
 
 func (p Peer) frrNeighbor(d Domain, ns string) (frrv1beta1.Neighbor, error) {
 	n := frrv1beta1.Neighbor{
@@ -36,7 +45,7 @@ func (p Peer) frrNeighbor(d Domain, ns string) (frrv1beta1.Neighbor, error) {
 		n.AddressFamilies = append(n.AddressFamilies, frrv1beta1.AddressFamily(family))
 	}
 	if r := p.AuthSecretRef; r != nil {
-		if r.Namespace != ns || r.Key != "password" {
+		if r.Namespace != ns || r.Key != corev1.BasicAuthPasswordKey {
 			return frrv1beta1.Neighbor{}, fmt.Errorf("FRR-K8s peer %s requires the password key in namespace %s", p.Address, ns)
 		}
 		n.PasswordSecret = frrv1beta1.SecretReference{Name: r.Name, Namespace: ns}
@@ -87,13 +96,13 @@ func FRRConfiguration(ns, nodeUID string, plan Plan) (*frrv1beta1.FRRConfigurati
 	if strings.TrimSpace(ns) == "" || nodeUID == "" {
 		return nil, fmt.Errorf("FRR namespace and node UID required")
 	}
-	if err := Validate(plan, "frr-k8s"); err != nil {
+	if err := Validate(plan, BackendFRRK8s); err != nil {
 		return nil, err
 	}
 	cfg := &frrv1beta1.FRRConfiguration{
-		TypeMeta: metav1.TypeMeta{APIVersion: frrv1beta1.GroupVersion.String(), Kind: "FRRConfiguration"},
+		TypeMeta: metav1.TypeMeta{APIVersion: frrv1beta1.GroupVersion.String(), Kind: frrConfigKind},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "kubeovn-" + nodeUID,
+			Name:      frrConfigPrefix + nodeUID,
 			Namespace: ns,
 			Labels:    map[string]string{nodeUIDLabel: nodeUID},
 		},
@@ -127,7 +136,7 @@ func FRRConfiguration(ns, nodeUID string, plan Plan) (*frrv1beta1.FRRConfigurati
 func checkSelectors(ctx context.Context, c client.Client, configs []frrv1beta1.FRRConfiguration, nodeName, nodeUID string) error {
 	var node *corev1.Node
 	for _, other := range configs {
-		if other.Name == "kubeovn-"+nodeUID {
+		if other.Name == frrConfigPrefix+nodeUID {
 			continue
 		}
 		selector := other.Spec.NodeSelector
@@ -200,7 +209,7 @@ func frrReady(ctx context.Context, c client.Client, ns, nodeName string, plan Pl
 	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, state); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
-	if state.Status.LastConversionResult != "success" || state.Status.LastReloadResult != "success" {
+	if state.Status.LastConversionResult != frrSuccess || state.Status.LastReloadResult != frrSuccess {
 		return false, nil
 	}
 	running := state.Status.RunningConfig
@@ -212,14 +221,14 @@ func frrReady(ctx context.Context, c client.Client, ns, nodeName string, plan Pl
 	up := map[session]bool{}
 	for _, item := range sessions.Items {
 		status := item.Status
-		if status.Node != nodeName || !strings.EqualFold(status.BGPStatus, "Established") {
+		if status.Node != nodeName || !strings.EqualFold(status.BGPStatus, bgpEstablished) {
 			continue
 		}
 		vrf := status.VRF
-		if vrf == "default" {
+		if vrf == defaultVRF {
 			vrf = ""
 		}
-		up[session{vrf, status.Peer}] = strings.EqualFold(status.BFDStatus, "up")
+		up[session{vrf, status.Peer}] = strings.EqualFold(status.BFDStatus, bfdUp)
 	}
 	for _, d := range plan.Domains {
 		for _, p := range d.Peers {

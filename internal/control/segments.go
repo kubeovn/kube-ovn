@@ -10,6 +10,23 @@ import (
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+)
+
+const (
+	routerPrefix        = "lr-"
+	switchPrefix        = "ls-"
+	transitSwitchPrefix = "tr-"
+	nativeSwitchPrefix  = "rt-"
+	hostLinkPrefix      = "kh"
+	nativeLinkPrefix    = "kr"
+	routerMACKey        = "lr"
+	hostMACKey          = "host"
+	servicePrefix       = "svc-"
+	gatewayPrefix       = "gateway-"
+	transitPortPrefix   = model.RouterPortPrefix + transitSwitchPrefix
+	hostIDLength        = 12
+	defaultMTU          = 1400
 )
 
 func (t *topology) plan(ctx context.Context, h model.Host, backend string) (model.Snapshot, error) {
@@ -22,7 +39,7 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 		if err != nil {
 			return plan, err
 		}
-		base := model.Segment{NetworkUID: string(n.UID), Network: n.Name, Router: "lr-" + model.ID(n.UID), VRF: vrf, Table: table, Node: h.Name, Fabric: n.Spec.FabricRef, MTU: 1400}
+		base := model.Segment{NetworkUID: string(n.UID), Network: n.Name, Router: routerPrefix + model.ID(n.UID), VRF: vrf, Table: table, Node: h.Name, Fabric: n.Spec.FabricRef, MTU: defaultMTU}
 		receivers := map[string]bool{}
 		localTransit := false
 		links := map[string]model.Segment{}
@@ -31,7 +48,7 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 			if s.Spec.NetworkRef != n.Name || s.DeletionTimestamp != nil {
 				continue
 			}
-			needsTransit := s.Spec.Type == "L3" && s.Spec.L3Mode != "Route" || s.Spec.Type == "L2" && networkService(n, s.Spec)
+			needsTransit := s.Spec.Type == api.SubnetTypeL3 && s.Spec.L3Mode != api.L3ModeRoute || s.Spec.Type == api.SubnetTypeL2 && networkService(n, s.Spec)
 			if needsTransit {
 				receivers[s.Spec.TransportRef] = true
 			}
@@ -42,28 +59,28 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 			seg := base
 			seg.Name = s.Name
 			seg.UID = string(s.UID)
-			seg.Switch = "ls-" + model.ID(s.UID)
+			seg.Switch = switchPrefix + model.ID(s.UID)
 			seg.Spec = s.Spec
 			if seg.Spec.ServiceScope == "" {
 				seg.Spec.ServiceScope = n.Spec.ServiceScope
 			}
-			if n.Spec.ServiceScope == "Subnet" && seg.Spec.ServiceScope == "Network" {
-				seg.Spec.ServiceScope = "Subnet"
+			if n.Spec.ServiceScope == api.ServiceScopeSubnet && seg.Spec.ServiceScope == api.ServiceScopeNetwork {
+				seg.Spec.ServiceScope = api.ServiceScopeSubnet
 			}
-			if n.Spec.ServiceScope == "Disabled" {
-				seg.Spec.ServiceScope = "Disabled"
+			if n.Spec.ServiceScope == api.ServiceScopeDisabled {
+				seg.Spec.ServiceScope = api.ServiceScopeDisabled
 			}
 			if s.Spec.MTU != 0 {
 				seg.MTU = int(s.Spec.MTU)
 			}
-			seg.GatewayMAC = model.MAC(s.UID, h.UID, "lr")
-			seg.HostMAC = model.MAC(s.UID, h.UID, "host")
+			seg.GatewayMAC = model.MAC(s.UID, h.UID, routerMACKey)
+			seg.HostMAC = model.MAC(s.UID, h.UID, hostMACKey)
 			seg.Prefixes, err = t.block(ctx, &n, &s, h.UID)
 			if err != nil {
 				return plan, err
 			}
-			if s.Spec.Type == "L3" {
-				seg.HostName = "kh" + model.ID(s.UID)[:12]
+			if s.Spec.Type == api.SubnetTypeL3 {
+				seg.HostName = hostLinkPrefix + model.ID(s.UID)[:hostIDLength]
 				for _, p := range seg.Prefixes {
 					gw := p.Addr().Next()
 					seg.Gateways = append(seg.Gateways, gw)
@@ -77,8 +94,8 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 					seg.Egress = &e
 					seg.EgressUID = t.egressIDs[s.Spec.EgressRef]
 					seg.EgressSources = t.sources[seg.UID]
-					if e.Mode == "Local" || model.Match(e.GatewaySelector, h.Labels) {
-						index, err := t.ordinal(ctx, "gateway/"+string(n.UID), h.UID)
+					if e.Mode == api.EgressModeLocal || model.Match(e.GatewaySelector, h.Labels) {
+						index, err := t.ordinal(ctx, gatewayScope+"/"+string(n.UID), h.UID)
 						if err != nil {
 							return plan, err
 						}
@@ -95,18 +112,18 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 						access = append(access, link)
 					}
 					plan.Native[seg.UID] = links[ref].RouteNode
-					if e := seg.Egress; e != nil && e.Mode == "Centralized" && seg.Spec.L3Mode == "Route" {
+					if e := seg.Egress; e != nil && e.Mode == api.EgressModeCentralized && seg.Spec.L3Mode == api.L3ModeRoute {
 						if e.NativeTransit == nil {
 							return plan, fmt.Errorf("centralized Route egress %s requires nativeTransit", s.Name)
 						}
-						id := model.ID(n.UID, "egress", seg.EgressUID)
+						id := model.ID(n.UID, egressScope, seg.EgressUID)
 						if !slices.ContainsFunc(access, func(v model.Segment) bool { return v.UID == id }) {
 							tr := base
 							tr.Transit = true
 							tr.NativeTransit = e.NativeTransit
 							tr.UID = id
-							tr.Name = "gateway-" + id
-							tr.Switch = "tr-" + id
+							tr.Name = gatewayPrefix + id
+							tr.Switch = transitSwitchPrefix + id
 							tr.GatewayMAC = model.MAC(id, h.UID)
 							tr.Prefixes, tr.Gateways, err = t.transit(ctx, id, h.UID, nativePool(e))
 							if err != nil {
@@ -137,7 +154,7 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 			seg.Name = tr.Name
 			seg.Transit = true
 			seg.UID = model.ID(n.UID, tr.Name)
-			seg.Switch = "tr-" + seg.UID
+			seg.Switch = transitSwitchPrefix + seg.UID
 			seg.GatewayMAC = model.MAC(n.UID, tr.Name, h.UID)
 			seg.Spec.TransportRef = tr.Name
 			seg.Spec.ImportRTs = tr.Transit.ImportRTs
@@ -159,7 +176,7 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 				plan.Profiles[seg.Fabric] = f
 				seg.UDP = int(f.VXLANPort)
 				if seg.UDP == 0 {
-					seg.UDP = 4789
+					seg.UDP = routing.DefaultVXLANPort
 				}
 				for _, tr := range n.Spec.Transports {
 					if tr.Name == seg.Spec.TransportRef {
@@ -172,13 +189,13 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 				if seg.Source.Address == "" || len(f.AllowedInterfaces) > 0 && !slices.Contains(f.AllowedInterfaces, seg.Source.Interface) {
 					return plan, fmt.Errorf("no permitted VTEP on %s", seg.Name)
 				}
-				for domain, key := range map[string]string{"FabricVNI": seg.Fabric, "NodeVNI": h.UID} {
+				for domain, key := range map[string]string{api.DomainFabricVNI: seg.Fabric, api.DomainNodeVNI: h.UID} {
 					if err = t.reserve(ctx, domain, key+"/"+strconv.Itoa(seg.VNI), seg.NetworkUID, seg.UID); err != nil {
 						return plan, err
 					}
 				}
 			}
-			if seg.Spec.Type == "L3" || seg.Spec.Type == "L2" && networkService(n, seg.Spec) {
+			if seg.Spec.Type == api.SubnetTypeL3 || seg.Spec.Type == api.SubnetTypeL2 && networkService(n, seg.Spec) {
 				if err := t.routes(ctx, seg, &n, h, links); err != nil {
 					return plan, err
 				}
@@ -195,12 +212,12 @@ func (t *topology) layer2(ctx context.Context, seg *model.Segment, n *api.Networ
 	if err := t.serviceGateways(ctx, seg, *n, h); err != nil {
 		return err
 	}
-	if d := s.Spec.DHCP; d != nil && d.IPv4 != nil && d.IPv4.Mode == "OVNNative" && d.IPv4.ServerAddressRange != "" {
+	if d := s.Spec.DHCP; d != nil && d.IPv4 != nil && d.IPv4.Mode == api.DHCPModeOVNNative && d.IPv4.ServerAddressRange != "" {
 		pool, err := ipam.Parse(d.IPv4.ServerAddressRange)
 		if err != nil {
 			return err
 		}
-		index, err := t.ordinal(ctx, "dhcp/"+seg.UID, h.UID)
+		index, err := t.ordinal(ctx, dhcpScope+"/"+seg.UID, h.UID)
 		if err != nil {
 			return err
 		}
@@ -209,7 +226,7 @@ func (t *topology) layer2(ctx context.Context, seg *model.Segment, n *api.Networ
 			return err
 		}
 	}
-	if g := s.Spec.Gateway; g != nil && g.Mode == "External" {
+	if g := s.Spec.Gateway; g != nil && g.Mode == api.GatewayModeExternal {
 		for _, v := range []string{g.Address, g.SecondaryAddress} {
 			if v != "" {
 				ip, err := netip.ParseAddr(v)
@@ -221,8 +238,8 @@ func (t *topology) layer2(ctx context.Context, seg *model.Segment, n *api.Networ
 		}
 	}
 	if a := s.Spec.HostAccess; a != nil && a.Enabled {
-		seg.HostName = "kh" + model.ID(s.UID)[:12]
-		index, err := t.ordinal(ctx, "host/"+seg.UID, h.UID)
+		seg.HostName = hostLinkPrefix + model.ID(s.UID)[:hostIDLength]
+		index, err := t.ordinal(ctx, hostScope+"/"+seg.UID, h.UID)
 		if err != nil {
 			return err
 		}
@@ -255,7 +272,7 @@ func (t *topology) layer2(ctx context.Context, seg *model.Segment, n *api.Networ
 }
 
 func (t *topology) transit(ctx context.Context, key, uid string, tr *api.Transit) ([]netip.Prefix, []netip.Addr, error) {
-	index, err := t.ordinal(ctx, "transit/"+key, uid)
+	index, err := t.ordinal(ctx, transitScope+"/"+key, uid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -287,7 +304,7 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 			tr = x.Transit
 		}
 	}
-	native := seg.Spec.L3Mode == "Route"
+	native := seg.Spec.L3Mode == api.L3ModeRoute
 	if !native && tr == nil {
 		return fmt.Errorf("unknown L3 transport %s", seg.Spec.TransportRef)
 	}
@@ -296,10 +313,10 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 		seg.Routes = append(seg.Routes, model.Route{Dst: dst, Via: ip.String(), Out: out, Table: table, ECMP: ecmp})
 	}
 	for _, s := range t.subnets {
-		if s.Spec.NetworkRef != n.Name || s.Spec.Type != "L3" || s.DeletionTimestamp != nil {
+		if s.Spec.NetworkRef != n.Name || s.Spec.Type != api.SubnetTypeL3 || s.DeletionTimestamp != nil {
 			continue
 		}
-		if seg.Spec.Type == "L2" && !networkService(*n, s.Spec) {
+		if seg.Spec.Type == api.SubnetTypeL2 && !networkService(*n, s.Spec) {
 			continue
 		}
 		for _, cidr := range s.Spec.CIDRs {
@@ -315,7 +332,7 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 				bits = s.Spec.NodePrefixLength.IPv6
 			}
 			if p.Bits() < int(bits) {
-				seg.Routes = append(seg.Routes, model.Route{Dst: p.Masked().String(), Via: "discard", Table: table})
+				seg.Routes = append(seg.Routes, model.Route{Dst: p.Masked().String(), Via: model.DiscardNextHop, Table: table})
 			}
 		}
 		for _, node := range t.nodes {
@@ -327,14 +344,14 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 				return err
 			}
 			id := model.ID(n.UID, seg.Spec.TransportRef)
-			out := "rp-tr-" + id
+			out := transitPortPrefix + id
 			var hops []netip.Addr
-			if native || s.Spec.L3Mode == "Route" {
+			if native || s.Spec.L3Mode == api.L3ModeRoute {
 				ref := nativeRef(seg.Spec)
 				if ref != "" && ref == nativeRef(s.Spec) {
 					link := links[ref]
 					hops = link.Hosts
-					out = "rp-" + link.Switch
+					out = model.RouterPortPrefix + link.Switch
 				}
 			} else {
 				_, hops, err = t.transit(ctx, id, string(node.UID), tr)
@@ -350,7 +367,7 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 				if ref := nativeRef(seg.Spec); ref != "" && ref == nativeRef(s.Spec) {
 					seg.NativeSources = append(seg.NativeSources, p)
 				}
-				r := model.Route{Table: table, Dst: p.String(), Via: "discard", BGP: nativeRef(s.Spec) != ""}
+				r := model.Route{Table: table, Dst: p.String(), Via: model.DiscardNextHop, BGP: nativeRef(s.Spec) != ""}
 				for _, ip := range hops {
 					if model.Family(ip) == family {
 						r.Via, r.Out = ip.String(), out
@@ -361,10 +378,10 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 			}
 		}
 	}
-	if e := seg.Egress; e != nil && e.Mode == "Centralized" && !model.Match(e.GatewaySelector, h.Labels) {
+	if e := seg.Egress; e != nil && e.Mode == api.EgressModeCentralized && !model.Match(e.GatewaySelector, h.Labels) {
 		id := model.ID(n.UID, seg.Spec.TransportRef)
 		if native {
-			id = model.ID(n.UID, "egress", seg.EgressUID)
+			id = model.ID(n.UID, egressScope, seg.EgressUID)
 			tr = nativePool(e)
 		}
 		count := 0
@@ -377,7 +394,7 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 				return err
 			}
 			for _, ip := range ips {
-				add(netip.PrefixFrom(ip, 0).Masked().String(), ip, "rp-tr-"+id, e.ECMP)
+				add(netip.PrefixFrom(ip, 0).Masked().String(), ip, transitPortPrefix+id, e.ECMP)
 			}
 			count++
 			if !e.ECMP {
@@ -389,9 +406,9 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 		}
 		return nil
 	}
-	if seg.Egress != nil && seg.Egress.SNAT.Backend == "Host" {
+	if seg.Egress != nil && seg.Egress.SNAT.Backend == api.SNATBackendHost {
 		for _, ip := range seg.Hosts {
-			add(netip.PrefixFrom(ip, 0).Masked().String(), ip, "rp-"+seg.Switch, false)
+			add(netip.PrefixFrom(ip, 0).Masked().String(), ip, model.RouterPortPrefix+seg.Switch, false)
 		}
 	}
 	return nil

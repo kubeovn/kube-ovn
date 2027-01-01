@@ -8,7 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-var GroupVersion = schema.GroupVersion{Group: "kubeovn.io", Version: "v2alpha1"}
+var GroupVersion = schema.GroupVersion{Group: GroupName, Version: Version}
 
 // +kubebuilder:object:root=true
 type FabricProfile struct {

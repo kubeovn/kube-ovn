@@ -17,7 +17,7 @@ import (
 
 // Keep topology identities reserved across asynchronous owner deletion while
 // any attachment or lease still depends on them.
-const topologyProtection = "kubeovn.io/topology-protection"
+const topologyProtection = api.GroupName + "/topology-protection"
 
 func topologyOwner(kind, name, uid string) metav1.OwnerReference {
 	return metav1.OwnerReference{APIVersion: api.GroupVersion.String(), Kind: kind, Name: name, UID: types.UID(uid)}
@@ -34,7 +34,7 @@ func newOwnership(networks []api.Network, subnets []api.Subnet, policies []api.E
 	byName := map[string]metav1.OwnerReference{}
 	for _, n := range networks {
 		uid := string(n.UID)
-		owner := topologyOwner("Network", n.Name, uid)
+		owner := topologyOwner(api.KindNetwork, n.Name, uid)
 		byName[n.Name] = owner
 		o.owners[uid] = owner
 		o.fabrics[uid] = n.Spec.FabricRef
@@ -46,19 +46,19 @@ func newOwnership(networks []api.Network, subnets []api.Subnet, policies []api.E
 			}
 		}
 		for _, profile := range n.Spec.RouteProfiles {
-			o.owners[model.ID(n.UID, "native", profile.Name)] = owner
+			o.owners[model.ID(n.UID, nativeScope, profile.Name)] = owner
 		}
 	}
 	for _, s := range subnets {
 		id := string(s.UID)
-		o.owners[id] = topologyOwner("Subnet", s.Name, id)
+		o.owners[id] = topologyOwner(api.KindSubnet, s.Name, id)
 		if s.Spec.VNI > 0 {
 			o.vnis[id] = strconv.FormatInt(s.Spec.VNI, 10)
 		}
 	}
 	for _, e := range policies {
 		if n, ok := byName[e.Spec.NetworkRef]; ok && e.Spec.NativeTransit != nil {
-			o.owners[model.ID(n.UID, "egress", e.UID)] = topologyOwner("EgressPolicy", e.Name, string(e.UID))
+			o.owners[model.ID(n.UID, egressScope, e.UID)] = topologyOwner(api.KindEgressPolicy, e.Name, string(e.UID))
 		}
 	}
 	return o
@@ -66,11 +66,11 @@ func newOwnership(networks []api.Network, subnets []api.Subnet, policies []api.E
 
 func (o ownership) owner(a api.FabricAllocationSpec) metav1.OwnerReference {
 	switch a.Domain {
-	case "SystemAddress":
+	case api.DomainSystemAddress:
 		_, tail, _ := strings.Cut(a.Key, "/")
 		id, _, _ := strings.Cut(tail, "/")
 		return o.owners[id]
-	case "NodeVNI", "FabricVNI":
+	case api.DomainNodeVNI, api.DomainFabricVNI:
 		return o.owners[a.Purpose]
 	default:
 		return o.owners[a.OwnerUID]
@@ -94,11 +94,11 @@ type retiredObject struct {
 // changed worker label does not prove that a node has been decommissioned.
 func (o ownership) retired(a api.FabricAllocationSpec, nodes map[string]bool) bool {
 	switch a.Domain {
-	case "Main", "Table":
+	case api.DomainMain, api.DomainTable:
 		return o.owners[a.OwnerUID].UID == ""
-	case "SystemAddress":
-		return a.Purpose == "node-index" && (!nodes[a.OwnerUID] || o.owner(a).UID == "")
-	case "NodeVNI", "FabricVNI":
+	case api.DomainSystemAddress:
+		return a.Purpose == nodeIndexPurpose && (!nodes[a.OwnerUID] || o.owner(a).UID == "")
+	case api.DomainNodeVNI, api.DomainFabricVNI:
 		domain, vni, ok := strings.Cut(a.Key, "/")
 		if !ok {
 			return false
@@ -106,7 +106,7 @@ func (o ownership) retired(a api.FabricAllocationSpec, nodes map[string]bool) bo
 		if o.owners[a.OwnerUID].UID == "" || o.vnis[a.Purpose] != vni {
 			return true
 		}
-		if a.Domain == "NodeVNI" {
+		if a.Domain == api.DomainNodeVNI {
 			return !nodes[domain]
 		}
 		return o.fabrics[a.OwnerUID] != domain
@@ -144,14 +144,14 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 	var retired []retiredObject
 	for i := range states.Items {
 		s := &states.Items[i]
-		if s.Name == "node-"+model.ID(s.Spec.NetworkUID, s.Spec.NodeUID) && (!live[s.Spec.NodeUID] || o.owners[s.Spec.NetworkUID].UID == "") {
+		if s.Name == nodeStatePrefix+model.ID(s.Spec.NetworkUID, s.Spec.NodeUID) && (!live[s.Spec.NodeUID] || o.owners[s.Spec.NetworkUID].UID == "") {
 			retired = append(retired, retiredObject{s, s.Spec.NodeUID + "/" + s.Spec.NetworkUID})
 		}
 	}
 	for i := range blocks.Items {
 		b := &blocks.Items[i]
 		spec := b.Spec
-		if b.Name != "block-"+model.ID(spec.SubnetUID, spec.NodeUID) {
+		if b.Name != blockPrefix+model.ID(spec.SubnetUID, spec.NodeUID) {
 			continue
 		}
 		if !live[spec.NodeUID] || o.owners[spec.SubnetUID].UID == "" || o.owners[spec.NetworkUID].UID == "" {
@@ -161,30 +161,31 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 	for i := range allocations.Items {
 		a := &allocations.Items[i]
 		spec := a.Spec
-		if a.Name != "alloc-"+model.ID(spec.Domain, spec.Key) || !o.retired(spec, live) {
+		if a.Name != allocationPrefix+model.ID(spec.Domain, spec.Key) || !o.retired(spec, live) {
 			continue
 		}
 		dependency := spec.OwnerUID
 		switch spec.Domain {
-		case "SystemAddress":
+		case api.DomainSystemAddress:
 			scope, tail, _ := strings.Cut(spec.Key, "/")
 			id, _, _ := strings.Cut(tail, "/")
 			switch scope {
-			case "block", "service", "dhcp", "host", "gateway":
+			case blockScope, serviceScope, dhcpScope, hostScope, gatewayScope:
 				dependency = spec.OwnerUID + "/" + id
 			default:
 				for _, ref := range a.OwnerReferences {
-					if ref.Kind == "Network" {
+					if ref.Kind == api.KindNetwork {
 						dependency = spec.OwnerUID + "/" + string(ref.UID)
 					}
 				}
 			}
-		case "NodeVNI", "FabricVNI":
+		case api.DomainNodeVNI, api.DomainFabricVNI:
 			// An L2 VNI is owned by the subnet, a transit by its network.
-			if o.owners[spec.OwnerUID].UID != "" && (o.owners[spec.Purpose].Kind == "Subnet" || slices.ContainsFunc(a.OwnerReferences, func(owner metav1.OwnerReference) bool { return owner.Kind == "Subnet" })) {
+			if o.owners[spec.OwnerUID].UID != "" &&
+				(o.owners[spec.Purpose].Kind == api.KindSubnet || slices.ContainsFunc(a.OwnerReferences, func(owner metav1.OwnerReference) bool { return owner.Kind == api.KindSubnet })) {
 				dependency = spec.Purpose
 			}
-			if spec.Domain == "NodeVNI" {
+			if spec.Domain == api.DomainNodeVNI {
 				node, _, _ := strings.Cut(spec.Key, "/")
 				dependency = node + "/" + dependency
 			}
@@ -210,7 +211,7 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 		pin(mac.Spec.NodeUID, mac.Spec.NetworkUID, mac.Spec.SubnetUID)
 	}
 	for _, pa := range attachments.Items {
-		if pa.Status.Phase == "Prepared" || pa.Status.Phase == "Bound" {
+		if pa.Status.Phase == api.PhasePrepared || pa.Status.Phase == api.PhaseBound {
 			pin(pa.Status.NodeUID, pa.Spec.NetworkUID, pa.Spec.SubnetUID)
 		}
 	}

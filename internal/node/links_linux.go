@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -15,11 +16,20 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/cni/pkg/utils"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+)
+
+const (
+	vethType          = "veth"
+	cleanupTimeout    = 30 * time.Second
+	defaultIPv6Metric = 1024
+	vethPrefix        = "kv"
+	vethIDLength      = unix.IFNAMSIZ - 1 - len(vethPrefix)
 )
 
 type portManager interface {
@@ -40,7 +50,7 @@ type endpoint struct {
 
 func linkIdentity(p model.Port, req wire.Request) (string, string) {
 	id := model.ID(req.ContainerID, req.IfName, p.Name)
-	return "kv" + id[:13], model.Key + "pod/" + id
+	return vethPrefix + id[:vethIDLength], model.Key + "pod/" + id
 }
 
 func endpoints(snapshot model.Snapshot, pod model.Pod, req wire.Request) ([]endpoint, error) {
@@ -70,7 +80,7 @@ func endpoints(snapshot model.Snapshot, pod model.Pod, req wire.Request) ([]endp
 		}
 		hosts[host] = true
 		mac, err := net.ParseMAC(p.MAC)
-		if err != nil || len(mac) != 6 || mac[0]&1 != 0 || bytes.Equal(mac, make([]byte, 6)) {
+		if err != nil || !routing.ValidUnicastMAC(mac) {
 			return nil, fmt.Errorf("invalid MAC %q on %s", p.MAC, p.Interface)
 		}
 		e := endpoint{port: p, segment: seg, host: host, alias: alias, mac: mac}
@@ -87,7 +97,7 @@ func endpoints(snapshot model.Snapshot, pod model.Pod, req wire.Request) ([]endp
 		for _, route := range p.Routes {
 			_, dst, err := net.ParseCIDR(route.Dst)
 			via, viaErr := netip.ParseAddr(route.Via)
-			if err != nil || viaErr != nil || (dst.IP.To4() != nil) != via.Is4() || route.Metric < 0 || route.Metric > 1<<32-1 {
+			if err != nil || viaErr != nil || (dst.IP.To4() != nil) != via.Is4() || route.Metric < 0 || route.Metric > math.MaxUint32 {
 				return nil, fmt.Errorf("invalid route %s via %s on %s", route.Dst, route.Via, p.Interface)
 			}
 			e.routes = append(e.routes, &types.Route{Dst: *dst, GW: via.AsSlice(), Priority: int(route.Metric)})
@@ -174,7 +184,7 @@ func wireLinks(ctx context.Context, ovs portManager, snapshot model.Snapshot, po
 		if err == nil || len(created.Ports) == 0 {
 			return
 		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 		err = errors.Join(err, disconnect(cleanup, ovs, created, req))
 	}()
@@ -250,7 +260,7 @@ func ownedVeth(name, alias string) (netlink.Link, error) {
 	if err != nil {
 		return nil, err
 	}
-	if link.Type() != "veth" || link.Attrs().Alias != alias {
+	if link.Type() != vethType || link.Attrs().Alias != alias {
 		return nil, fmt.Errorf("foreign link %s (%s, alias %q, expected %q)", name, link.Type(), link.Attrs().Alias, alias)
 	}
 	return link, nil
@@ -266,7 +276,7 @@ func (e endpoint) configure(h *netlink.Handle, target netns.NsHandle, host netli
 		return err
 	}
 	a, b := host.Attrs(), peer.Attrs()
-	if peer.Type() != "veth" || nsid < 0 || a.NetNsID != nsid || b.ParentIndex != a.Index || a.ParentIndex != b.Index {
+	if peer.Type() != vethType || nsid < 0 || a.NetNsID != nsid || b.ParentIndex != a.Index || a.ParentIndex != b.Index {
 		return fmt.Errorf("unexpected peer of %s", a.Name)
 	}
 	if a.MTU != e.port.MTU || b.MTU != e.port.MTU || !bytes.Equal(b.HardwareAddr, e.mac) {
@@ -313,7 +323,7 @@ func (e endpoint) configure(h *netlink.Handle, target netns.NsHandle, host netli
 	for _, r := range e.routes {
 		metric := r.Priority
 		if metric == 0 && r.GW.To4() == nil {
-			metric = 1024 // Linux IPv6 default user route metric
+			metric = defaultIPv6Metric
 		}
 		if slices.ContainsFunc(routes, func(actual netlink.Route) bool {
 			return actual.Dst.String() == r.Dst.String() && actual.Gw.Equal(r.GW) && actual.Priority == metric

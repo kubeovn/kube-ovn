@@ -16,13 +16,24 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
+const (
+	MarkerFile     = "installed"
+	pluginName     = "fabric-cni"
+	networkName    = "fabric"
+	checksumSuffix = ".sha256"
+	configSuffix   = ".conflist"
+	retryInterval  = 2 * time.Second
+	binaryMode     = 0o755
+	configMode     = 0o644
+)
+
 type Config struct{ Run, Bin, Conf, Name string }
 
 func (c Config) Start(ctx context.Context) error {
-	if filepath.Base(c.Name) != c.Name || !strings.HasSuffix(c.Name, ".conflist") {
+	if filepath.Base(c.Name) != c.Name || !strings.HasSuffix(c.Name, configSuffix) {
 		return errors.New("invalid conflist filename")
 	}
-	binary, err := os.ReadFile("/fabric-cni")
+	binary, err := os.ReadFile("/" + pluginName)
 	if err != nil {
 		return err
 	}
@@ -34,37 +45,37 @@ func (c Config) Start(ctx context.Context) error {
 }
 
 func (c Config) installWhenReady(ctx context.Context, binary []byte) error {
-	marker := filepath.Join(c.Run, "installed")
+	marker := filepath.Join(c.Run, MarkerFile)
 	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	socket := filepath.Join(c.Run, "cni.sock")
+	socket := filepath.Join(c.Run, wire.SocketName)
 	for {
-		if _, err := wire.Call(socket, wire.Request{Command: "STATUS"}); err == nil {
+		if _, err := wire.Call(socket, wire.Request{Command: wire.CommandStatus}); err == nil {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(2 * time.Second):
+		case <-time.After(retryInterval):
 		}
 	}
 	if err := c.install(binary); err != nil {
 		return err
 	}
-	return state.Write(marker, []byte(c.Name), 0o600)
+	return state.Write(marker, []byte(c.Name), state.PrivateFileMode)
 }
 
 func (c Config) install(binary []byte) error {
 	config, err := json.MarshalIndent(map[string]any{
-		"name": "fabric", "cniVersion": "1.0.0", "cniVersions": []string{"1.0.0", "1.1.0"},
-		"plugins": []map[string]string{{"type": "fabric-cni", "socket": filepath.Join(c.Run, "cni.sock")}},
+		"name": networkName, "cniVersion": wire.Version100, "cniVersions": []string{wire.Version100, wire.Version110},
+		"plugins": []map[string]string{{"type": pluginName, "socket": filepath.Join(c.Run, wire.SocketName)}},
 	}, "", "  ")
 	if err != nil {
 		return err
 	}
 	confPath := filepath.Join(c.Conf, c.Name)
-	binPath := filepath.Join(c.Bin, "fabric-cni")
+	binPath := filepath.Join(c.Bin, pluginName)
 	for _, path := range []string{confPath, binPath} {
 		existing, err := os.ReadFile(path)
 		if os.IsNotExist(err) {
@@ -76,7 +87,7 @@ func (c Config) install(binary []byte) error {
 		if path == confPath && bytes.Equal(config, existing) || path == binPath && bytes.Equal(binary, existing) {
 			continue
 		}
-		marker, err := os.ReadFile(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".sha256"))
+		marker, err := os.ReadFile(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+checksumSuffix))
 		if err != nil || string(marker) != fmt.Sprintf("%x", sha256.Sum256(existing)) {
 			return fmt.Errorf("refusing to replace unmanaged %s", path)
 		}
@@ -85,12 +96,12 @@ func (c Config) install(binary []byte) error {
 		path string
 		data []byte
 		mode os.FileMode
-	}{{binPath, binary, 0o755}, {confPath, config, 0o644}} {
+	}{{binPath, binary, binaryMode}, {confPath, config, configMode}} {
 		if err := state.Write(file.path, file.data, file.mode); err != nil {
 			return err
 		}
 		checksum := fmt.Sprintf("%x", sha256.Sum256(file.data))
-		if err := state.Write(filepath.Join(filepath.Dir(file.path), "."+filepath.Base(file.path)+".sha256"), []byte(checksum), 0o600); err != nil {
+		if err := state.Write(filepath.Join(filepath.Dir(file.path), "."+filepath.Base(file.path)+checksumSuffix), []byte(checksum), state.PrivateFileMode); err != nil {
 			return err
 		}
 	}

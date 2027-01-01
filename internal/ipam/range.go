@@ -102,7 +102,7 @@ type Pool struct {
 }
 
 func New(spec api.SubnetSpec) (Pool, error) {
-	p := Pool{blockBits: map[int]int{}, layer3: spec.Type == "L3"}
+	p := Pool{blockBits: map[int]int{}, layer3: spec.Type == api.SubnetTypeL3}
 	for _, value := range spec.CIDRs {
 		prefix, err := netip.ParsePrefix(value)
 		if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
@@ -184,7 +184,7 @@ func New(spec api.SubnetSpec) (Pool, error) {
 }
 
 func Eligible(s api.SubnetSpec) bool {
-	return s.AddressMode != "MACOnly" && (s.IPAM == nil || s.IPAM.PrimaryEligible == nil || *s.IPAM.PrimaryEligible)
+	return s.AddressMode != api.AddressModeMACOnly && (s.IPAM == nil || s.IPAM.PrimaryEligible == nil || *s.IPAM.PrimaryEligible)
 }
 
 func (p Pool) Allowed(ip netip.Addr, auto bool) bool {
@@ -216,14 +216,14 @@ type Slot struct {
 func (s Slot) Key() string { return s.Pool + "/" + s.Device }
 
 func poolOwner(seg model.Segment) string {
-	if seg.Spec.Type == "L3" {
+	if seg.Spec.Type == api.SubnetTypeL3 {
 		return seg.Node
 	}
 	return ""
 }
 
 func PoolName(seg model.Segment) string {
-	return "net-" + model.ID(seg.UID, poolOwner(seg))
+	return poolPrefix + model.ID(seg.UID, poolOwner(seg))
 }
 
 func Slots(seg model.Segment, requested []string, limit int) ([]Slot, error) {
@@ -233,16 +233,16 @@ func Slots(seg model.Segment, requested []string, limit int) ([]Slot, error) {
 	used := map[string]bool{}
 	add := func(family, addr string, auto bool) {
 		if !used[addr] {
-			slots = append(slots, Slot{pool, "d-" + model.ID(addr), seg.UID, owner, family, addr, Eligible(seg.Spec), auto})
+			slots = append(slots, Slot{pool, DevicePrefix + model.ID(addr), seg.UID, owner, family, addr, Eligible(seg.Spec), auto})
 			used[addr] = true
 		}
 	}
-	if seg.Spec.AddressMode == "MACOnly" {
+	if seg.Spec.AddressMode == api.AddressModeMACOnly {
 		for i := 0; i < limit; i++ {
-			add("MAC", model.MAC(seg.UID, i), true)
+			add(api.FamilyMAC, model.MAC(seg.UID, i), true)
 		}
 		for _, mac := range requested {
-			add("MAC", mac, false)
+			add(api.FamilyMAC, mac, false)
 		}
 		return slots, nil
 	}

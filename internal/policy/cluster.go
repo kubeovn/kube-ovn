@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	core "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -11,6 +12,21 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	tierAdminName    = "Admin"
+	tierBaselineName = "Baseline"
+	actionAccept     = "Accept"
+	actionDeny       = "Deny"
+	actionPass       = "Pass"
+
+	clusterAPIVersion  = "policy.networking.k8s.io/v1beta1"
+	clusterListKind    = "ClusterNetworkPolicyList"
+	maxClusterPriority = 1000
+	// Each policy occupies a non-overlapping range of OVN priorities.
+	clusterPriorityBase  = 30000
+	maxRulesPerDirection = 25
 )
 
 type clusterPolicy struct {
@@ -61,8 +77,8 @@ type attributes struct {
 
 func readClusterPolicies(ctx context.Context, r client.Reader) ([]clusterPolicy, error) {
 	list := &unstructured.UnstructuredList{}
-	list.SetAPIVersion("policy.networking.k8s.io/v1beta1")
-	list.SetKind("ClusterNetworkPolicyList")
+	list.SetAPIVersion(clusterAPIVersion)
+	list.SetKind(clusterListKind)
 	if err := r.List(ctx, list); err != nil {
 		return nil, err
 	}
@@ -104,30 +120,30 @@ func (peer clusterPeer) selector() (networking.NetworkPolicyPeer, bool) {
 
 func (spec clusterSpec) compile(name string) (clusterPolicy, error) {
 	result := clusterPolicy{name: name}
-	tier := map[string]int{"Admin": 1, "Baseline": 3}[spec.Tier]
+	tier := map[string]int{tierAdminName: adminTier, tierBaselineName: baselineTier}[spec.Tier]
 	subject, ok := spec.Subject.selector()
-	if !ok || tier == 0 || spec.Priority < 0 || spec.Priority > 1000 || len(spec.Ingress) > 25 || len(spec.Egress) > 25 {
+	if !ok || tier == 0 || spec.Priority < 0 || spec.Priority > maxClusterPriority || len(spec.Ingress) > maxRulesPerDirection || len(spec.Egress) > maxRulesPerDirection {
 		return result, fmt.Errorf("invalid subject, tier, priority or rule count")
 	}
 	result.subject = subject
 	for direction, rules := range map[string][]clusterRule{ingress: spec.Ingress, egress: spec.Egress} {
 		for i, src := range rules {
-			action := map[string]string{"Accept": "allow-related", "Deny": "drop", "Pass": "pass"}[src.Action]
+			action := map[string]string{actionAccept: nb.ACLActionAllowRelated, actionDeny: nb.ACLActionDrop, actionPass: nb.ACLActionPass}[src.Action]
 			if action == "" {
 				return result, fmt.Errorf("unknown action %q", src.Action)
 			}
 			// Passing beyond Baseline evaluates the Kubernetes default action.
-			if tier == 3 && action == "pass" {
-				action = "allow-related"
+			if tier == baselineTier && action == nb.ACLActionPass {
+				action = nb.ACLActionAllowRelated
 			}
-			r := rule{direction: direction, action: action, tier: tier, priority: 30000 - 25*int(spec.Priority) - i}
+			r := rule{direction: direction, action: action, tier: tier, priority: clusterPriorityBase - maxRulesPerDirection*int(spec.Priority) - i}
 			if !src.populate(&r) {
 				// Unknown peers must fail closed for the entire rule, including
 				// Pass, even when a recognized peer precedes the unknown one.
-				if src.Action == "Accept" {
+				if src.Action == actionAccept {
 					continue
 				}
-				r.action, r.peers, r.ports = "drop", nil, nil
+				r.action, r.peers, r.ports = nb.ACLActionDrop, nil, nil
 			}
 			result.rules = append(result.rules, r)
 		}

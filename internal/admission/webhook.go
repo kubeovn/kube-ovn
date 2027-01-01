@@ -31,7 +31,7 @@ type Handler struct {
 }
 
 func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
-	if r.Kind.Kind != "Pod" {
+	if r.Kind.Kind != model.PodKind {
 		if err := h.validate(ctx, r); err != nil {
 			return wh.Denied(err.Error())
 		}
@@ -71,7 +71,7 @@ func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
 		return wh.Denied(err.Error())
 	}
 	for _, a := range nics {
-		if a.MAC != "" || slices.ContainsFunc(a.AddressRequests, func(q api.AddressRequest) bool { return q.Mode == "Static" }) {
+		if a.MAC != "" || slices.ContainsFunc(a.AddressRequests, func(q api.AddressRequest) bool { return q.Mode == api.AddressRequestStatic }) {
 			if err := h.authorize(ctx, r, a.SubnetRef); err != nil {
 				return wh.Denied(err.Error())
 			}
@@ -90,7 +90,7 @@ func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
 	if HasGate(&pod) || slices.ContainsFunc(pod.Spec.ResourceClaims, func(c core.PodResourceClaim) bool { return c.Name == model.Claim }) {
 		return wh.Denied("reserved gate or claim name")
 	}
-	intent := model.Intent{ClaimName: "net-" + model.ID(r.UID), Interfaces: nics}
+	intent := model.Intent{ClaimName: claimPrefix + model.ID(r.UID), Interfaces: nics}
 	data, err := json.Marshal(intent)
 	if err != nil {
 		return wh.Denied(err.Error())
@@ -112,7 +112,14 @@ func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
 	return wh.PatchResponseFromRaw(r.Object.Raw, raw)
 }
 
-var privateName = regexp.MustCompile("^net-[a-f0-9]{20}$")
+const (
+	claimPrefix       = "net-"
+	deviceClassKind   = "DeviceClass"
+	resourceClaimKind = "ResourceClaim"
+	claimTemplateKind = "ResourceClaimTemplate"
+)
+
+var privateName = regexp.MustCompile(fmt.Sprintf("^%s[a-f0-9]{%d}$", claimPrefix, model.IDLength))
 
 func references(p *core.Pod, name string) bool {
 	if !privateName.MatchString(name) {
@@ -144,7 +151,7 @@ func HasGate(p *core.Pod) bool {
 func (h Handler) authorize(ctx context.Context, r wh.Request, sub string) error {
 	check := &auth.SubjectAccessReview{Spec: auth.SubjectAccessReviewSpec{
 		User: r.UserInfo.Username, Groups: r.UserInfo.Groups, UID: r.UserInfo.UID,
-		ResourceAttributes: &auth.ResourceAttributes{Verb: "use", Group: "kubeovn.io", Resource: "subnets", Name: sub},
+		ResourceAttributes: &auth.ResourceAttributes{Verb: "use", Group: api.GroupName, Resource: "subnets", Name: sub},
 	}}
 	if err := h.Writer.Create(ctx, check); err != nil {
 		return err
@@ -157,7 +164,7 @@ func (h Handler) authorize(ctx context.Context, r wh.Request, sub string) error 
 
 func (h Handler) validate(ctx context.Context, r wh.Request) error {
 	switch r.Kind.Kind {
-	case "DeviceClass":
+	case deviceClassKind:
 		var obj dra.DeviceClass
 		if err := json.Unmarshal(r.Object.Raw, &obj); err != nil {
 			return err
@@ -171,13 +178,13 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 				return errors.New("network DeviceClass is immutable")
 			}
 		}
-	case "ResourceClaim", "ResourceClaimTemplate":
+	case resourceClaimKind, claimTemplateKind:
 		if r.UserInfo.Username == h.Controller {
 			return nil
 		}
 		var claim dra.ResourceClaim
 		var template dra.ResourceClaimTemplate
-		if r.Kind.Kind == "ResourceClaim" {
+		if r.Kind.Kind == resourceClaimKind {
 			if err := json.Unmarshal(r.Object.Raw, &claim); err != nil {
 				return err
 			}
@@ -207,7 +214,7 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 				}
 			}
 		}
-	case "Subnet":
+	case api.KindSubnet:
 		var s api.Subnet
 		if err := json.Unmarshal(r.Object.Raw, &s); err != nil {
 			return err
@@ -216,7 +223,7 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 			return err
 		}
 		return routing.ValidateRouteTargets(s.Spec.ImportRTs, s.Spec.ExportRTs)
-	case "FabricProfile":
+	case api.KindFabricProfile:
 		var profile api.FabricProfile
 		if err := json.Unmarshal(r.Object.Raw, &profile); err != nil {
 			return err
@@ -227,7 +234,7 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 			}
 		}
 		return h.validatePeers(profile.Spec.Peers)
-	case "Network":
+	case api.KindNetwork:
 		var network api.Network
 		if err := json.Unmarshal(r.Object.Raw, &network); err != nil {
 			return err
@@ -249,7 +256,7 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 		if boundary := network.Spec.Boundary; boundary != nil {
 			return routing.ValidateRouteTargets(boundary.ImportRTs, boundary.ExportRTs)
 		}
-	case "EgressPolicy":
+	case api.KindEgressPolicy:
 		var policy api.EgressPolicy
 		if err := json.Unmarshal(r.Object.Raw, &policy); err != nil {
 			return err
@@ -268,10 +275,10 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 
 func (h Handler) validatePeers(peers []api.Peer) error {
 	for _, p := range peers {
-		if h.Backend == "frr-k8s" && p.RemotePort > 16384 {
-			return fmt.Errorf("peer %s: FRR-K8s neighbor port exceeds 16384", p.Address)
+		if h.Backend == routing.BackendFRRK8s && p.RemotePort > routing.FRRMaxPeerPort {
+			return fmt.Errorf("peer %s: FRR-K8s neighbor port exceeds %d", p.Address, routing.FRRMaxPeerPort)
 		}
-		if h.Backend == "gobgp" && p.BfdProfile != "" {
+		if h.Backend == routing.BackendGoBGP && p.BfdProfile != "" {
 			return fmt.Errorf("peer %s: GoBGP has no BFD profile provider", p.Address)
 		}
 		if err := routing.ValidatePrefixFilters(p.ImportPrefixes, p.ExportPrefixes); err != nil {

@@ -12,9 +12,31 @@ import (
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"golang.org/x/sys/unix"
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	allocationPrefix = "alloc-"
+	blockPrefix      = "block-"
+	nodeStatePrefix  = "node-"
+	nodeIndexPurpose = "node-index"
+	vrfPrefix        = "vr"
+
+	nativeScope  = "native"
+	egressScope  = "egress"
+	blockScope   = "block"
+	serviceScope = "service"
+	dhcpScope    = "dhcp"
+	hostScope    = "host"
+	gatewayScope = "gateway"
+	transitScope = "transit"
+
+	nodeIndexCount = 1 << 16
+	firstVRFTable  = 10000
+	vrfIDLength    = 11
 )
 
 type topology struct {
@@ -58,7 +80,7 @@ func (t *topology) load(ctx context.Context) error {
 	t.allocations = map[string]api.FabricAllocationSpec{}
 	t.blocks = map[string]api.NodeSubnetBlock{}
 	for _, n := range nodes.Items {
-		if n.Labels[model.Key+"runtime"] == "worker" && n.DeletionTimestamp == nil {
+		if n.Labels[model.RuntimeLabel] == model.WorkerRuntime && n.DeletionTimestamp == nil {
 			t.nodes = append(t.nodes, n)
 		}
 	}
@@ -77,7 +99,7 @@ func (t *topology) load(ctx context.Context) error {
 		t.blocks[b.Name] = b
 	}
 	for _, pa := range ports.Items {
-		if pa.Status.Phase != "Prepared" && pa.Status.Phase != "Bound" {
+		if pa.Status.Phase != api.PhasePrepared && pa.Status.Phase != api.PhaseBound {
 			continue
 		}
 		for _, n := range t.nodes {
@@ -100,7 +122,7 @@ func (t *topology) validate() error {
 	tables := map[int64]string{}
 	main := ""
 	for _, n := range t.networks {
-		if n.Spec.HostRouting.Mode == "Main" {
+		if n.Spec.HostRouting.Mode == api.HostRoutingMain {
 			if main != "" {
 				return errors.New("duplicate main network")
 			}
@@ -156,7 +178,7 @@ func (t *topology) validate() error {
 // Each allocation key is reserved by a conditional API create. Retries reuse
 // only the same owner and purpose, even after a controller leader change.
 func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose string) error {
-	name := "alloc-" + model.ID(domain, key)
+	name := allocationPrefix + model.ID(domain, key)
 	spec := api.FabricAllocationSpec{Domain: domain, Key: key, OwnerUID: owner, Purpose: purpose, Epoch: 1}
 	if prior, ok := t.allocations[name]; ok {
 		if prior != spec {
@@ -169,7 +191,7 @@ func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose stri
 		return err
 	}
 	t.allocations[name] = spec
-	a.Status.Phase = "Committed"
+	a.Status.Phase = api.PhaseCommitted
 	a.Status.ObservedGeneration = a.Generation
 	return t.Status().Update(ctx, a)
 }
@@ -180,7 +202,7 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 	if t.ordinals == nil {
 		t.ordinals = map[string]int{}
 		for _, a := range t.allocations {
-			if a.Domain != "SystemAddress" || a.Purpose != "node-index" {
+			if a.Domain != api.DomainSystemAddress || a.Purpose != nodeIndexPurpose {
 				continue
 			}
 			pos := strings.LastIndexByte(a.Key, '/')
@@ -188,7 +210,7 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 				continue
 			}
 			index, err := strconv.Atoi(a.Key[pos+1:])
-			if err != nil || index < 0 || index >= 65536 {
+			if err != nil || index < 0 || index >= nodeIndexCount {
 				return 0, fmt.Errorf("invalid node index %s", a.Key)
 			}
 			key := a.Key[:pos+1] + a.OwnerUID
@@ -202,12 +224,12 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 	if i, ok := t.ordinals[assignment]; ok {
 		return i, nil
 	}
-	for i := 0; i < 65536; i++ {
+	for i := 0; i < nodeIndexCount; i++ {
 		key := scope + "/" + strconv.Itoa(i)
-		if a, ok := t.allocations["alloc-"+model.ID("SystemAddress", key)]; ok && a.OwnerUID != uid {
+		if a, ok := t.allocations[allocationPrefix+model.ID(api.DomainSystemAddress, key)]; ok && a.OwnerUID != uid {
 			continue
 		}
-		if err := t.reserve(ctx, "SystemAddress", key, uid, "node-index"); err != nil {
+		if err := t.reserve(ctx, api.DomainSystemAddress, key, uid, nodeIndexPurpose); err != nil {
 			return 0, err
 		}
 		t.ordinals[assignment] = i
@@ -217,15 +239,15 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 }
 
 func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid string) ([]netip.Prefix, error) {
-	name := "block-" + model.ID(s.UID, uid)
+	name := blockPrefix + model.ID(s.UID, uid)
 	prior, ok := t.blocks[name]
 	index := 0
-	if s.Spec.Type == "L3" {
+	if s.Spec.Type == api.SubnetTypeL3 {
 		if s.Spec.NodePrefixLength == nil {
 			return nil, errors.New("missing nodePrefixLength")
 		}
 		var err error
-		index, err = t.ordinal(ctx, "block/"+string(s.UID), uid)
+		index, err = t.ordinal(ctx, blockScope+"/"+string(s.UID), uid)
 		if err != nil {
 			return nil, err
 		}
@@ -237,7 +259,7 @@ func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid
 		if err != nil || p != p.Masked() {
 			return nil, fmt.Errorf("noncanonical subnet %s", v)
 		}
-		if s.Spec.Type == "L3" {
+		if s.Spec.Type == api.SubnetTypeL3 {
 			bits := s.Spec.NodePrefixLength.IPv4
 			if p.Addr().Is6() {
 				bits = s.Spec.NodePrefixLength.IPv6
@@ -250,17 +272,26 @@ func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid
 		cidrs = append(cidrs, p.String())
 		prefixes = append(prefixes, p)
 	}
-	if s.Spec.Type == "L3" {
+	if s.Spec.Type == api.SubnetTypeL3 {
 		if ok {
 			if !slices.Equal(cidrs, prior.Spec.CIDRs) || prior.Spec.NetworkUID != string(n.UID) {
 				return nil, fmt.Errorf("node block %s must be drained before changing prefixes", name)
 			}
 		} else {
-			b := api.NodeSubnetBlock{ObjectMeta: reservation(name, topologyOwner("Subnet", s.Name, string(s.UID))), Spec: api.NodeSubnetBlockSpec{NetworkUID: string(n.UID), SubnetUID: string(s.UID), NodeUID: uid, Epoch: 1, CIDRs: cidrs}}
+			b := api.NodeSubnetBlock{
+				ObjectMeta: reservation(name, topologyOwner(api.KindSubnet, s.Name, string(s.UID))),
+				Spec: api.NodeSubnetBlockSpec{
+					NetworkUID: string(n.UID),
+					SubnetUID:  string(s.UID),
+					NodeUID:    uid,
+					Epoch:      1,
+					CIDRs:      cidrs,
+				},
+			}
 			if err := t.Create(ctx, &b); err != nil {
 				return nil, err
 			}
-			b.Status.Phase = "Committed"
+			b.Status.Phase = api.PhaseCommitted
 			b.Status.ObservedGeneration = b.Generation
 			if err := t.Status().Update(ctx, &b); err != nil {
 				return nil, err
@@ -317,23 +348,23 @@ func source(tr api.Transport, h model.Host) (api.Source, error) {
 
 func (t *topology) domain(ctx context.Context, n api.Network) (string, int, error) {
 	uid := string(n.UID)
-	if n.Spec.HostRouting.Mode == "Main" {
-		return "", 254, t.reserve(ctx, "Main", "cluster/main", uid, "main")
+	if n.Spec.HostRouting.Mode == api.HostRoutingMain {
+		return "", unix.RT_TABLE_MAIN, t.reserve(ctx, api.DomainMain, "cluster/main", uid, "main")
 	}
 	table := int(n.Spec.HostRouting.Table)
 	if table == 0 {
 		if n.Status.Table != 0 {
 			table = int(n.Status.Table)
 		} else {
-			for table = 10000; ; table++ {
-				v, ok := t.allocations["alloc-"+model.ID("Table", strconv.Itoa(table))]
+			for table = firstVRFTable; ; table++ {
+				v, ok := t.allocations[allocationPrefix+model.ID(api.DomainTable, strconv.Itoa(table))]
 				if !ok || v.OwnerUID == uid {
 					break
 				}
 			}
 		}
 	}
-	if err := t.reserve(ctx, "Table", strconv.Itoa(table), uid, "vrf"); err != nil {
+	if err := t.reserve(ctx, api.DomainTable, strconv.Itoa(table), uid, "vrf"); err != nil {
 		return "", 0, err
 	}
 	if n.Status.Table != int64(table) {
@@ -343,5 +374,5 @@ func (t *topology) domain(ctx context.Context, n api.Network) (string, int, erro
 			return "", 0, err
 		}
 	}
-	return "vr" + model.ID(uid)[:11], table, nil
+	return vrfPrefix + model.ID(uid)[:vrfIDLength], table, nil
 }

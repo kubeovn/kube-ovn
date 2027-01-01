@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 // Keep both values of an in-flight replacement. For example, a VXLAN FDB
@@ -53,20 +55,20 @@ func (r journalRecord) valid() bool {
 	}
 	if r.Kind == route {
 		prefix, err := netip.ParsePrefix(r.Destination)
-		return err == nil && prefix.Addr().BitLen() == r.Hop.BitLen() && r.Table != 0 && (r.Device != "" || r.Table == 254)
+		return err == nil && prefix.Addr().BitLen() == r.Hop.BitLen() && r.Table != 0 && (r.Device != "" || r.Table == unix.RT_TABLE_MAIN)
 	}
 	if r.Device == "" {
 		return false
 	}
 	mac, _ := net.ParseMAC(r.MAC)
 	if r.Kind == neighbor {
-		return validMAC(mac) && r.Destination == r.Hop.String()
+		return ValidUnicastMAC(mac) && r.Destination == r.Hop.String()
 	}
-	if r.VNI == 0 || r.VNI > 0xffffff || r.Port < 1 || r.Port > 65535 {
+	if r.VNI == 0 || r.VNI > maxVNI || r.Port < 1 || r.Port > math.MaxUint16 {
 		return false
 	}
-	return r.Kind == fdb && validMAC(mac) && r.Destination == r.MAC ||
-		r.Kind == flood && r.MAC == "00:00:00:00:00:00" && r.Destination == r.Hop.String()
+	return r.Kind == fdb && ValidUnicastMAC(mac) && r.Destination == r.MAC ||
+		r.Kind == flood && r.MAC == zeroMAC && r.Destination == r.Hop.String()
 }
 
 // SetStateDir enables durable forwarding ownership before Start or Apply.
@@ -77,7 +79,7 @@ func (a *Agent) SetStateDir(dir string) error {
 	if a.kernel.path != "" || len(a.kernel.owned) != 0 || len(a.speakers) != 0 || a.closed {
 		return errors.New("BGP forwarding table already initialized")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, state.PrivateDirMode); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, "gobgp-forwarding")
@@ -122,7 +124,7 @@ func (t *kernelTable) save() error {
 	if err != nil {
 		return err
 	}
-	if err := state.Write(t.path, data, 0o600); err != nil {
+	if err := state.Write(t.path, data, state.PrivateFileMode); err != nil {
 		return fmt.Errorf("persist BGP forwarding journal: %w", err)
 	}
 	t.dirty = false

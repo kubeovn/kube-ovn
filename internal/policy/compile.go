@@ -119,16 +119,16 @@ func (data *inventory) switches(s *model.Snapshot) (map[string]*switchPolicy, er
 	owners := map[key]string{}
 	for i := range data.attachments.Items {
 		a := &data.attachments.Items[i]
-		if a.Status.Phase != "Bound" && a.Status.Phase != "Prepared" {
+		if a.Status.Phase != api.PhaseBound && a.Status.Phase != api.PhasePrepared {
 			continue
 		}
 		p := pods[a.Spec.PodUID]
-		if p == nil || a.Namespace != p.Namespace || a.Spec.AddressMode == "MACOnly" {
+		if p == nil || a.Namespace != p.Namespace || a.Spec.AddressMode == api.AddressModeMACOnly {
 			continue
 		}
 		e := &endpoint{
 			pod: p, namespaceLabels: namespaces[p.Namespace], subnet: a.Spec.SubnetUID,
-			port: "pod-" + model.ID(a.Spec.PodUID, a.Spec.InterfaceName),
+			port: model.PodPortPrefix + model.ID(a.Spec.PodUID, a.Spec.InterfaceName),
 		}
 		for _, item := range a.Status.Addresses {
 			ip, err := netip.ParseAddr(item.Address)
@@ -141,7 +141,7 @@ func (data *inventory) switches(s *model.Snapshot) (map[string]*switchPolicy, er
 			}
 			owners[k] = a.Name
 			e.addresses = append(e.addresses, ip)
-			if item.Primary && a.Spec.Primary && a.Status.Phase == "Bound" && a.DeletionTimestamp == nil {
+			if item.Primary && a.Spec.Primary && a.Status.Phase == api.PhaseBound && a.DeletionTimestamp == nil {
 				e.primary = append(e.primary, ip)
 			}
 		}

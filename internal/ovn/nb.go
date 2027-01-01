@@ -7,9 +7,38 @@ import (
 	"strconv"
 	"strings"
 
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+)
+
+const (
+	optionEnabled       = "true"
+	optionDisabled      = "false"
+	dhcpServerID        = "server_id"
+	dhcpServerMAC       = "server_mac"
+	dhcpLeaseTime       = "lease_time"
+	dhcpMTU             = "mtu"
+	dhcpRouter          = "router"
+	routeTableOption    = "route_table"
+	dynamicVNI          = "dynamic-routing-vni"
+	dynamicBridge       = "dynamic-routing-bridge-ifname"
+	dynamicVXLAN        = "dynamic-routing-vxlan-ifname"
+	dynamicAdvertise    = "dynamic-routing-advertise-ifname"
+	dynamicRedistribute = "dynamic-routing-redistribute"
+
+	routerPeerPrefix = "router-"
+	anchorPrefix     = "anchor-"
+	localnetPrefix   = "ln-"
+	lbPrefix         = "lb-"
+
+	defaultLeaseSeconds         = 3600
+	etherTypeAllowPriority      = 32761
+	etherTypeDropPriority       = 32760
+	controlTrafficPriority      = 32750
+	serviceGatewayGuardPriority = 31990
+	l2DestinationGuardPriority  = 31989
 )
 
 type Client struct {
@@ -25,38 +54,38 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 		sw.Network = seg.NetworkUID
 		if seg.VNI > 0 {
 			vni := strconv.Itoa(seg.VNI)
-			sw.Config["dynamic-routing-vni"] = vni
-			sw.Config["dynamic-routing-bridge-ifname"] = "eb" + vni
-			sw.Config["dynamic-routing-vxlan-ifname"] = "ev" + vni
-			sw.Config["dynamic-routing-advertise-ifname"] = "ea" + vni
-			sw.Config["dynamic-routing-redistribute"] = "fdb,ip"
+			sw.Config[dynamicVNI] = vni
+			sw.Config[dynamicBridge] = model.EVPNBridgePrefix + vni
+			sw.Config[dynamicVXLAN] = model.VXLANPrefix + vni
+			sw.Config[dynamicAdvertise] = model.AdvertisePrefix + vni
+			sw.Config[dynamicRedistribute] = "fdb,ip"
 		}
-		if seg.Spec.AddressMode == "MACOnly" {
+		if seg.Spec.AddressMode == api.AddressModeMACOnly {
 			if len(seg.Spec.AllowedEtherTypes) == 0 {
 				return nil, fmt.Errorf("missing EtherTypes for %s", ls)
 			}
-			for _, dir := range []string{"from-lport", "to-lport"} {
-				sw.ACL(dir, 32761, "eth.type == {"+strings.Join(seg.Spec.AllowedEtherTypes, ", ")+"}", "allow-stateless", 0, false)
-				sw.ACL(dir, 32760, "1", "drop", 0, false)
+			for _, dir := range []string{nb.ACLDirectionFromLport, nb.ACLDirectionToLport} {
+				sw.ACL(dir, etherTypeAllowPriority, "eth.type == {"+strings.Join(seg.Spec.AllowedEtherTypes, ", ")+"}", nb.ACLActionAllowStateless, 0, false)
+				sw.ACL(dir, etherTypeDropPriority, "1", nb.ACLActionDrop, 0, false)
 			}
 		}
-		for _, dir := range []string{"from-lport", "to-lport"} {
-			sw.ACL(dir, 32750, "nd || igmp || mldv1 || mldv2", "allow-stateless", 0, false)
+		for _, dir := range []string{nb.ACLDirectionFromLport, nb.ACLDirectionToLport} {
+			sw.ACL(dir, controlTrafficPriority, "nd || igmp || mldv1 || mldv2", nb.ACLActionAllowStateless, 0, false)
 		}
-		if m := seg.Spec.Multicast; m != nil && seg.Spec.Type == "L2" {
+		if m := seg.Spec.Multicast; m != nil && seg.Spec.Type == api.SubnetTypeL2 {
 			switch m.Mode {
-			case "Snooping":
-				sw.Config["mcast_snoop"] = "true"
+			case api.MulticastModeSnooping:
+				sw.Config[mcastSnoop] = optionEnabled
 				if m.QuerierAddress != "" {
-					sw.Config["mcast_querier"] = "true"
-					sw.Config["mcast_ip4_src"] = m.QuerierAddress
-					sw.Config["mcast_eth_src"] = m.QuerierMAC
+					sw.Config[mcastQuerier] = optionEnabled
+					sw.Config[mcastIPv4Source] = m.QuerierAddress
+					sw.Config[mcastEthernetSource] = m.QuerierMAC
 				}
-			case "Disabled":
-				sw.ACL("from-lport", 32000, multicastData, "drop", 0, false)
+			case api.MulticastModeDisabled:
+				sw.ACL(nb.ACLDirectionFromLport, multicastDisabledPriority, multicastData, nb.ACLActionDrop, 0, false)
 			}
 		}
-		if seg.Spec.Type == "L3" || seg.Transit || len(seg.ServiceGateways) > 0 {
+		if seg.Spec.Type == api.SubnetTypeL3 || seg.Transit || len(seg.ServiceGateways) > 0 {
 			if err := connectRouter(t, s.Host.UID, seg); err != nil {
 				return nil, err
 			}
@@ -71,19 +100,19 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 			}
 			addresses := strings.Join(addrs, " ")
 			host := &nb.LogicalSwitchPort{Addresses: []string{addresses}, PortSecurity: []string{addresses}}
-			if seg.Spec.Type == "L3" || seg.Transit {
+			if seg.Spec.Type == api.SubnetTypeL3 || seg.Transit {
 				// The trusted host port forwards packets with off-link source IPs.
 				host.PortSecurity = []string{seg.HostMAC}
 			}
-			sw.Ports["host-"+ls] = host
+			sw.Ports[db.HostPortPrefix+ls] = host
 		}
 		switch {
 		case seg.NativeTransit != nil:
-			sw.Localnet("ln-"+ls, seg.NativeTransit.Physnet, seg.NativeTransit.VLAN)
+			sw.Localnet(localnetPrefix+ls, seg.NativeTransit.Physnet, seg.NativeTransit.VLAN)
 		case seg.BridgeActive:
-			sw.Localnet("ln-"+ls, seg.Spec.Bridge.Physnet, seg.Spec.Bridge.VLAN)
+			sw.Localnet(localnetPrefix+ls, seg.Spec.Bridge.Physnet, seg.Spec.Bridge.VLAN)
 		case seg.VNI > 0:
-			sw.Localnet("ln-"+ls, "anchor-"+ls, 0)
+			sw.Localnet(localnetPrefix+ls, anchorPrefix+ls, 0)
 		}
 	}
 	returns := map[string]bool{}
@@ -93,7 +122,7 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 			if router == nil {
 				return nil, fmt.Errorf("route %s has no router %s", r.Dst, seg.Router)
 			}
-			if dst, err := netip.ParsePrefix(r.Dst); err == nil && r.Via != "discard" && dst.Bits() != 0 && r.Table != "" && !returns[seg.Router+"/"+r.Dst] {
+			if dst, err := netip.ParsePrefix(r.Dst); err == nil && r.Via != model.DiscardNextHop && dst.Bits() != 0 && r.Table != "" && !returns[seg.Router+"/"+r.Dst] {
 				// Transit and gateway replies enter through ports using the main LR table.
 				router.Route("", r.Dst, r.Via, r.Out)
 				returns[seg.Router+"/"+r.Dst] = true
@@ -106,7 +135,7 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 		if sw == nil {
 			return nil, fmt.Errorf("ACL has no switch %s", a.Switch)
 		}
-		sw.ACL(a.Direction, a.Priority, a.Match, a.Action, a.Tier, a.Direction == "from-lport" && !a.BeforeLB)
+		sw.ACL(a.Direction, a.Priority, a.Match, a.Action, a.Tier, a.Direction == nb.ACLDirectionFromLport && !a.BeforeLB)
 	}
 	for _, v := range s.Services {
 		sw := t.Switches[v.Switch]
@@ -126,25 +155,25 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 	return t, nil
 }
 
-func lbName(v model.VIP) string { return "lb-" + model.ID(v.Switch, v.Address, v.Protocol) }
+func lbName(v model.VIP) string { return lbPrefix + model.ID(v.Switch, v.Address, v.Protocol) }
 
 func connectRouter(t *db.Topology, uid string, seg model.Segment) error {
 	sw := t.Switches[seg.Switch]
 	r := t.Router(seg.Router)
-	r.Options["chassis"] = uid
-	if r.Options["mcast_relay"] == "" {
-		r.Options["mcast_relay"] = "false"
+	r.Options[db.ChassisOption] = uid
+	if r.Options[mcastRelay] == "" {
+		r.Options[mcastRelay] = optionDisabled
 	}
 	if len(seg.ServiceGateways) > 0 {
-		sw.ACL("from-lport", 31990, "eth.dst == "+seg.GatewayMAC+" && ip && !ct.dnat && !(ct.est && ct.rpl)", "drop", 0, true)
+		sw.ACL(nb.ACLDirectionFromLport, serviceGatewayGuardPriority, "eth.dst == "+seg.GatewayMAC+" && ip && !ct.dnat && !(ct.est && ct.rpl)", nb.ACLActionDrop, 0, true)
 	}
 	for _, dst := range seg.L2Destinations {
-		field := "ip4"
+		field := db.OVNIPv4
 		if dst.Addr().Is6() {
-			field = "ip6"
+			field = db.OVNIPv6
 		}
 		match := fmt.Sprintf("eth.dst == %s && %s.dst == %s && !ct.dnat && !(ct.est && ct.rpl)", seg.GatewayMAC, field, dst)
-		sw.ACL("from-lport", 31989, match, "drop", 0, true)
+		sw.ACL(nb.ACLDirectionFromLport, l2DestinationGuardPriority, match, nb.ACLActionDrop, 0, true)
 	}
 	var networks []string
 	for _, gw := range routerIPs(seg) {
@@ -154,16 +183,16 @@ func connectRouter(t *db.Topology, uid string, seg model.Segment) error {
 		}
 		networks = append(networks, ip.String())
 	}
-	lrp := "rp-" + seg.Switch
-	t.Connect(seg.Router, seg.Switch, lrp, "router-"+seg.Switch, seg.GatewayMAC, networks)
+	lrp := model.RouterPortPrefix + seg.Switch
+	t.Connect(seg.Router, seg.Switch, lrp, routerPeerPrefix+seg.Switch, seg.GatewayMAC, networks)
 	if !seg.Transit {
-		r.Ports[lrp].Options["route_table"] = seg.Switch
+		r.Ports[lrp].Options[routeTableOption] = seg.Switch
 	}
 	return nil
 }
 
 func (c Client) PutPort(ctx context.Context, p model.Port, seg model.Segment) error {
-	if len(p.Addresses) == 0 && (seg.Spec.AddressMode != "MACOnly" || len(seg.Spec.AllowedEtherTypes) == 0) {
+	if len(p.Addresses) == 0 && (seg.Spec.AddressMode != api.AddressModeMACOnly || len(seg.Spec.AllowedEtherTypes) == 0) {
 		return fmt.Errorf("invalid MAC-only port %s", p.Name)
 	}
 	port := db.Workload{Switch: p.Switch, Name: p.Name}
@@ -197,16 +226,16 @@ func lease(seg model.Segment, pfx netip.Prefix) (*nb.DHCPOptions, error) {
 	}
 	row := &nb.DHCPOptions{Cidr: pfx.Masked().String()}
 	if pfx.Addr().Is6() {
-		if d.IPv6 == nil || d.IPv6.Mode != "OVNNative" {
+		if d.IPv6 == nil || d.IPv6.Mode != api.DHCPModeOVNNative {
 			return nil, nil
 		}
-		row.Options = map[string]string{"server_id": seg.GatewayMAC}
+		row.Options = map[string]string{dhcpServerID: seg.GatewayMAC}
 		return row, nil
 	}
-	if d.IPv4 == nil || d.IPv4.Mode == "Disabled" {
+	if d.IPv4 == nil || d.IPv4.Mode == api.DHCPModeDisabled {
 		return nil, nil
 	}
-	if d.IPv4.Mode != "OVNNative" {
+	if d.IPv4.Mode != api.DHCPModeOVNNative {
 		return nil, fmt.Errorf("external DHCP reservation adapter %s required", d.IPv4.ReservationRef)
 	}
 	gw := seg.Gateway(model.Family(pfx.Addr()))
@@ -225,25 +254,25 @@ func lease(seg model.Segment, pfx netip.Prefix) (*nb.DHCPOptions, error) {
 	}
 	seconds := d.IPv4.LeaseSeconds
 	if seconds == 0 {
-		seconds = 3600
+		seconds = defaultLeaseSeconds
 	}
-	options := map[string]string{"server_id": server.String(), "server_mac": seg.GatewayMAC, "lease_time": fmt.Sprint(seconds), "mtu": strconv.Itoa(seg.MTU)}
+	options := map[string]string{dhcpServerID: server.String(), dhcpServerMAC: seg.GatewayMAC, dhcpLeaseTime: fmt.Sprint(seconds), dhcpMTU: strconv.Itoa(seg.MTU)}
 	if gw.IsValid() {
-		options["router"] = gw.String()
+		options[dhcpRouter] = gw.String()
 	}
 	row.Options = options
 	return row, nil
 }
 
 func (c Client) DeletePort(ctx context.Context, name, host string) error {
-	if err := c.DB.DeletePort(ctx, "br-int", host, name); err != nil {
+	if err := c.DB.DeletePort(ctx, db.IntegrationBridge, host, name); err != nil {
 		return err
 	}
 	return c.DB.DeleteWorkload(ctx, name)
 }
 
 func (c Client) Bind(ctx context.Context, host, port string) error {
-	if err := c.DB.EnsurePort(ctx, db.Port{Bridge: "br-int", Name: host, IfaceID: port}); err != nil {
+	if err := c.DB.EnsurePort(ctx, db.Port{Bridge: db.IntegrationBridge, Name: host, IfaceID: port}); err != nil {
 		return err
 	}
 	return c.DB.PortUp(ctx, port, true)

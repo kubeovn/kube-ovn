@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -29,6 +30,8 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	"golang.org/x/sys/unix"
+	core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -39,6 +42,48 @@ import (
 	metrics "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	wh "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+)
+
+const (
+	roleController      = "controller"
+	roleAdmission       = "admission"
+	roleAgent           = "agent"
+	roleOVSDB           = "ovsdb"
+	roleInstaller       = "installer"
+	rolePrepareDatapath = "prepare-datapath"
+	roleInitSwitch      = "init-switch"
+	roleProbe           = "probe"
+	targetDatapath      = "datapath"
+
+	probeReady   = "ready"
+	probeLive    = "live"
+	healthPath   = "/healthz"
+	mutatePath   = "/mutate"
+	validatePath = "/validate"
+	loopback     = "127.0.0.1:"
+
+	defaultNamespace      = metav1.NamespaceSystem
+	defaultFRRNamespace   = "frr-k8s-system"
+	defaultListen         = ":19444"
+	defaultTLSDir         = "/etc/fabric/tls"
+	defaultStateDir       = "/var/lib/kubeovn/state"
+	defaultDBDir          = "/var/lib/kubeovn/db"
+	defaultKubeletRoot    = "/var/lib/kubelet"
+	defaultCNIBin         = "/opt/cni/bin"
+	defaultCNIConf        = "/etc/cni/net.d"
+	defaultConflist       = "10-fabric.conflist"
+	defaultOVSSchemaDir   = "/usr/share/openvswitch"
+	defaultOVNSchemaDir   = "/usr/share/ovn"
+	defaultWindow         = 256
+	defaultHealthPort     = 18081
+	defaultRIBSyncSeconds = 60
+	defaultAuxMin         = 20000
+	defaultAuxMax         = 20999
+	ovsdbUmask            = 0o007
+
+	clientQPS    = 100
+	clientBurst  = 200
+	probeTimeout = 2 * time.Second
 )
 
 func main() {
@@ -55,7 +100,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	role, args := args[0], args[1:]
 	var target, kind string
-	if role == "probe" {
+	if role == roleProbe {
 		if len(args) < 2 {
 			return errors.New("expected target and probe type")
 		}
@@ -67,71 +112,71 @@ func run(ctx context.Context, args []string) error {
 	var ins installer.Config
 	var ovs ovn.Client
 	var dp datapath.Supervisor
-	f.StringVar(&controller.Namespace, "namespace", "kube-system", "component namespace")
-	f.StringVar(&controller.Backend, "bgp-backend", "frr-k8s", "frr-k8s or gobgp")
-	f.StringVar(&controller.FRRNamespace, "frr-namespace", "frr-k8s-system", "FRR-K8s namespace")
-	f.StringVar(&controller.Listen, "listen", ":19444", "HTTPS address")
-	f.StringVar(&controller.TLSDir, "tls-dir", "/etc/fabric/tls", "server certificate directory")
-	f.IntVar(&controller.PeerPort, "bgp-peer-port", 179, "default remote TCP port")
+	f.StringVar(&controller.Namespace, "namespace", defaultNamespace, "component namespace")
+	f.StringVar(&controller.Backend, "bgp-backend", routing.BackendFRRK8s, "frr-k8s or gobgp")
+	f.StringVar(&controller.FRRNamespace, "frr-namespace", defaultFRRNamespace, "FRR-K8s namespace")
+	f.StringVar(&controller.Listen, "listen", defaultListen, "HTTPS address")
+	f.StringVar(&controller.TLSDir, "tls-dir", defaultTLSDir, "server certificate directory")
+	f.IntVar(&controller.PeerPort, "bgp-peer-port", routing.DefaultBGPPort, "default remote TCP port")
 	f.BoolVar(&controller.CNP, "cluster-network-policy", false, "enable ClusterNetworkPolicy")
-	f.IntVar(&controller.Window, "window", 256, "initial address window per family")
+	f.IntVar(&controller.Window, "window", defaultWindow, "initial address window per family")
 	port := f.Int("port", 0, "probe target")
-	health := f.Int("health-port", 18081, "controller health port")
-	bgp := f.Int("bgp-listen-port", 179, "GoBGP TCP port")
+	health := f.Int("health-port", defaultHealthPort, "controller health port")
+	bgp := f.Int("bgp-listen-port", routing.DefaultBGPPort, "GoBGP TCP port")
 	active := f.Bool("bgp-active-only", false, "initiate BGP connections only")
-	interval := f.Int("rib-sync-seconds", 60, "BGP resync interval")
-	f.StringVar(&cfg.Run, "run", "/run/kubeovn", "socket directory")
-	f.IntVar(&ovs.AuxMin, "aux-port-min", 20000, "first auxiliary UDP port")
-	f.IntVar(&ovs.AuxMax, "aux-port-max", 20999, "last auxiliary UDP port")
-	f.StringVar(&cfg.Data, "data", "/var/lib/kubeovn/state", "node state")
-	f.StringVar(&cfg.KubeletRoot, "kubelet-root", "/var/lib/kubelet", "kubelet root")
+	interval := f.Int("rib-sync-seconds", defaultRIBSyncSeconds, "BGP resync interval")
+	f.StringVar(&cfg.Run, "run", wire.DefaultRunDir, "socket directory")
+	f.IntVar(&ovs.AuxMin, "aux-port-min", defaultAuxMin, "first auxiliary UDP port")
+	f.IntVar(&ovs.AuxMax, "aux-port-max", defaultAuxMax, "last auxiliary UDP port")
+	f.StringVar(&cfg.Data, "data", defaultStateDir, "node state")
+	f.StringVar(&cfg.KubeletRoot, "kubelet-root", defaultKubeletRoot, "kubelet root")
 	f.StringVar(&cfg.Control, "control", "", "controller host:port")
-	f.StringVar(&ins.Bin, "bin", "/opt/cni/bin", "CNI binaries")
-	f.StringVar(&ins.Conf, "conf", "/etc/cni/net.d", "CNI configurations")
-	f.StringVar(&ins.Name, "conflist", "10-fabric.conflist", "CNI config filename")
-	f.StringVar(&dp.Data, "db", "/var/lib/kubeovn/db", "OVSDB state")
-	f.StringVar(&dp.OVSSchemaDir, "ovs-schema-dir", "/usr/share/openvswitch", "OVS schema directory")
-	f.StringVar(&dp.OVNSchemaDir, "ovn-schema-dir", "/usr/share/ovn", "OVN schema directory")
+	f.StringVar(&ins.Bin, "bin", defaultCNIBin, "CNI binaries")
+	f.StringVar(&ins.Conf, "conf", defaultCNIConf, "CNI configurations")
+	f.StringVar(&ins.Name, "conflist", defaultConflist, "CNI config filename")
+	f.StringVar(&dp.Data, "db", defaultDBDir, "OVSDB state")
+	f.StringVar(&dp.OVSSchemaDir, "ovs-schema-dir", defaultOVSSchemaDir, "OVS schema directory")
+	f.StringVar(&dp.OVNSchemaDir, "ovn-schema-dir", defaultOVNSchemaDir, "OVN schema directory")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	if controller.Backend != "gobgp" && controller.Backend != "frr-k8s" {
+	if controller.Backend != routing.BackendGoBGP && controller.Backend != routing.BackendFRRK8s {
 		return errors.New("unknown BGP backend")
 	}
 	for _, v := range []int{*bgp, *health, controller.PeerPort, ovs.AuxMin, ovs.AuxMax} {
-		if v < 1 || v > 65535 {
+		if v < 1 || v > math.MaxUint16 {
 			return fmt.Errorf("invalid port %d", v)
 		}
 	}
 	if ovs.AuxMin > ovs.AuxMax || *interval < 1 || controller.Window < 1 {
 		return errors.New("invalid port range, sync interval or window")
 	}
-	dp.Run = filepath.Join(cfg.Run, "ovs")
+	dp.Run = filepath.Join(cfg.Run, datapath.RunSubdir)
 	switch role {
-	case "prepare-datapath":
+	case rolePrepareDatapath:
 		return dp.Prepare()
-	case "init-switch":
+	case roleInitSwitch:
 		return dp.InitSwitch(ctx)
-	case "ovsdb":
+	case roleOVSDB:
 		// Allow the switch and the agent to connect through the shared group.
-		unix.Umask(0o007)
+		unix.Umask(ovsdbUmask)
 		return dp.Start(ctx)
-	case "installer":
+	case roleInstaller:
 		ins.Run = cfg.Run
 		return ins.Start(ctx)
-	case "probe":
+	case roleProbe:
 		return probe(ctx, target, kind, *port, cfg.Run, controller.TLSDir)
-	case "agent":
+	case roleAgent:
 		cfg.Name = os.Getenv("NODE_NAME")
 		cfg.Backend = controller.Backend
 		cfg.PeerPort = controller.PeerPort
 		ovs.DB = db.New(dp.Run)
 		defer ovs.DB.Close()
 		cfg.OVS = ovs
-		if cfg.Backend == "gobgp" {
+		if cfg.Backend == routing.BackendGoBGP {
 			cfg.BGP = routing.NewAgent(uint16(*bgp), *active, time.Duration(*interval)*time.Second)
 			if err := cfg.BGP.SetStateDir(cfg.Data); err != nil {
 				return err
@@ -146,7 +191,7 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return cfg.Start(ctx, k)
-	case "controller", "admission":
+	case roleController, roleAdmission:
 		return serve(ctx, role, &controller, *health)
 	default:
 		return fmt.Errorf("unknown component %q", role)
@@ -168,66 +213,79 @@ func serve(ctx context.Context, role string, c *control.Controller, health int) 
 	if err != nil {
 		return err
 	}
-	config.QPS, config.Burst = 100, 200
+	config.QPS, config.Burst = clientQPS, clientBurst
 	c.Client, err = client.New(config, client.Options{Scheme: s})
 	if err != nil {
 		return err
 	}
-	if role == "admission" {
+	if role == roleAdmission {
 		host, p, err := net.SplitHostPort(c.Listen)
 		if err != nil {
 			return err
 		}
 		port, err := strconv.Atoi(p)
-		if err != nil || port < 1 || port > 65535 {
+		if err != nil || port < 1 || port > math.MaxUint16 {
 			return errors.New("invalid admission port")
 		}
 		server := webhook.NewServer(webhook.Options{Host: host, Port: port, CertDir: c.TLSDir})
-		for _, path := range []string{"/mutate", "/validate"} {
-			server.Register(path, &wh.Webhook{Handler: admission.Handler{Reader: c.Client, Writer: c.Client, Mutate: path == "/mutate", Controller: "system:serviceaccount:" + c.Namespace + ":fabric-controller", Backend: c.Backend}})
+		for _, path := range []string{mutatePath, validatePath} {
+			server.Register(path, &wh.Webhook{Handler: admission.Handler{
+				Reader:     c.Client,
+				Writer:     c.Client,
+				Mutate:     path == mutatePath,
+				Controller: control.ServiceAccountPrefix + c.Namespace + ":" + control.ControllerIdentity,
+				Backend:    c.Backend,
+			}})
 		}
-		server.Register("/healthz", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))
+		server.Register(healthPath, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 		return server.Start(ctx)
 	}
-	mgr, err := ctrl.NewManager(config, ctrl.Options{Scheme: s, LeaderElection: true, LeaderElectionID: "fabric-controller.kubeovn.io", LeaderElectionNamespace: c.Namespace, Metrics: metrics.Options{BindAddress: "0"}, HealthProbeBindAddress: "127.0.0.1:" + strconv.Itoa(health)})
+	mgr, err := ctrl.NewManager(config, ctrl.Options{
+		Scheme:                  s,
+		LeaderElection:          true,
+		LeaderElectionID:        control.ControllerIdentity + "." + api.GroupName,
+		LeaderElectionNamespace: c.Namespace,
+		Metrics:                 metrics.Options{BindAddress: "0"},
+		HealthProbeBindAddress:  loopback + strconv.Itoa(health),
+	})
 	if err != nil {
 		return err
 	}
 	if err = c.Setup(mgr); err != nil {
 		return err
 	}
-	if err = mgr.AddHealthzCheck("live", healthz.Ping); err != nil {
+	if err = mgr.AddHealthzCheck(probeLive, healthz.Ping); err != nil {
 		return err
 	}
-	if err = mgr.AddReadyzCheck("ready", healthz.Ping); err != nil {
+	if err = mgr.AddReadyzCheck(probeReady, healthz.Ping); err != nil {
 		return err
 	}
 	return mgr.Start(ctx)
 }
 
 func probe(ctx context.Context, target, kind string, port int, run, tlsDir string) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	switch target {
-	case "agent", "installer":
-		cmd := "PING"
-		if kind == "ready" {
-			cmd = "STATUS"
-			if target == "installer" {
-				if _, err := os.Stat(filepath.Join(run, "installed")); err != nil {
+	case roleAgent, roleInstaller:
+		cmd := wire.CommandPing
+		if kind == probeReady {
+			cmd = wire.CommandStatus
+			if target == roleInstaller {
+				if _, err := os.Stat(filepath.Join(run, installer.MarkerFile)); err != nil {
 					return err
 				}
 			}
 		}
-		_, err := wire.Call(filepath.Join(run, "cni.sock"), wire.Request{Command: cmd})
+		_, err := wire.Call(filepath.Join(run, wire.SocketName), wire.Request{Command: cmd})
 		return err
-	case "datapath":
-		return datapath.Probe(ctx, filepath.Join(run, "ovs"), kind == "ready")
-	case "controller", "admission":
-		url := "http://127.0.0.1:" + strconv.Itoa(port) + "/healthz"
+	case targetDatapath:
+		return datapath.Probe(ctx, filepath.Join(run, datapath.RunSubdir), kind == probeReady)
+	case roleController, roleAdmission:
+		url := "http://" + loopback + strconv.Itoa(port) + healthPath
 		hc := http.Client{}
-		if target == "admission" {
-			data, err := os.ReadFile(filepath.Join(tlsDir, "tls.crt"))
+		if target == roleAdmission {
+			data, err := os.ReadFile(filepath.Join(tlsDir, core.TLSCertKey))
 			if err != nil {
 				return err
 			}
@@ -242,9 +300,9 @@ func probe(ctx context.Context, target, kind string, port int, run, tlsDir strin
 				}
 				return nil
 			}}}
-			url = "https://127.0.0.1:" + strconv.Itoa(port) + "/healthz"
-		} else if kind == "ready" {
-			url = "http://127.0.0.1:" + strconv.Itoa(port) + "/readyz"
+			url = "https://" + loopback + strconv.Itoa(port) + healthPath
+		} else if kind == probeReady {
+			url = "http://" + loopback + strconv.Itoa(port) + control.ReadyPath
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
@@ -255,7 +313,7 @@ func probe(ctx context.Context, target, kind string, port int, run, tlsDir strin
 			return err
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
+		if resp.StatusCode != http.StatusOK {
 			return errors.New(resp.Status)
 		}
 		return nil

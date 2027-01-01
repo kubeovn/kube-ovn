@@ -12,11 +12,21 @@ import (
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"golang.org/x/sys/unix"
+	apps "k8s.io/api/apps/v1"
+	batch "k8s.io/api/batch/v1"
 	core "k8s.io/api/core/v1"
+	dra "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	primaryInterface = "eth0"
+	maxOwnerDepth    = 4
 )
 
 func Workload(ctx context.Context, r client.Reader, pod *core.Pod, ref *api.WorkloadRef) (bool, error) {
@@ -24,8 +34,8 @@ func Workload(ctx context.Context, r client.Reader, pod *core.Pod, ref *api.Work
 		return true, nil
 	}
 	owner := metav1.GetControllerOf(pod)
-	for i := 0; owner != nil && i < 4; i++ {
-		if !slices.Contains([]string{"apps/v1", "batch/v1"}, owner.APIVersion) {
+	for i := 0; owner != nil && i < maxOwnerDepth; i++ {
+		if !slices.Contains([]string{apps.SchemeGroupVersion.String(), batch.SchemeGroupVersion.String()}, owner.APIVersion) {
 			return false, nil
 		}
 		obj := &unstructured.Unstructured{}
@@ -83,7 +93,7 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 	if err := r.Get(ctx, client.ObjectKey{Name: pod.Namespace}, &ns); err != nil {
 		return nil, err
 	}
-	network, sub, ip := pod.Annotations[model.Key+"network"], pod.Annotations[model.Key+"subnet"], pod.Annotations[model.Key+"ip"]
+	network, sub, ip := pod.Annotations[model.NetworkAnnotation], pod.Annotations[model.SubnetAnnotation], pod.Annotations[model.IPAnnotation]
 	var nics []api.Attachment
 	if network == "" && sub == "" && ip == "" {
 		var err error
@@ -93,20 +103,20 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 		}
 	}
 	if network == "" && sub == "" {
-		network = ns.Annotations[model.Key+"network"]
-		sub = ns.Annotations[model.Key+"subnet"]
+		network = ns.Annotations[model.NetworkAnnotation]
+		sub = ns.Annotations[model.SubnetAnnotation]
 		if ip == "" {
-			ip = ns.Annotations[model.Key+"ip"]
+			ip = ns.Annotations[model.IPAnnotation]
 		}
 	}
 	if len(nics) == 0 {
-		a := api.Attachment{NetworkRef: network, SubnetRef: sub, InterfaceName: "eth0", Primary: true}
+		a := api.Attachment{NetworkRef: network, SubnetRef: sub, InterfaceName: primaryInterface, Primary: true}
 		if ip != "" {
 			addr, err := netip.ParseAddr(ip)
 			if err != nil {
 				return nil, err
 			}
-			a.AddressRequests = []api.AddressRequest{{Family: model.Family(addr), Mode: "Static", Address: addr.String(), Primary: true}}
+			a.AddressRequests = []api.AddressRequest{{Family: model.Family(addr), Mode: api.AddressRequestStatic, Address: addr.String(), Primary: true}}
 		}
 		nics = []api.Attachment{a}
 	}
@@ -114,7 +124,7 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 	names := map[string]bool{}
 	primary, total := 0, 0
 	for _, a := range nics {
-		if names[a.InterfaceName] || a.InterfaceName == "lo" || a.InterfaceName == "" || len(a.InterfaceName) > 15 || strings.ContainsAny(a.InterfaceName, " /:") {
+		if names[a.InterfaceName] || a.InterfaceName == "lo" || a.InterfaceName == "" || len(a.InterfaceName) >= unix.IFNAMSIZ || strings.ContainsAny(a.InterfaceName, " /:") {
 			return nil, errors.New("invalid or duplicate interface name")
 		}
 		names[a.InterfaceName] = true
@@ -127,7 +137,7 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 				return nil, err
 			}
 			for _, n := range list.Items {
-				if n.Spec.HostRouting.Mode == "Main" && n.DeletionTimestamp == nil {
+				if n.Spec.HostRouting.Mode == api.HostRoutingMain && n.DeletionTimestamp == nil {
 					if a.NetworkRef != "" {
 						return nil, errors.New("ambiguous main network")
 					}
@@ -164,8 +174,8 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 		total += count
 		out = append(out, model.Selection{Attachment: a, NetworkUID: string(n.UID), SubnetUID: string(s.UID)})
 	}
-	if total > 32 || primary != 1 {
-		return nil, errors.New("require exactly one primary and at most 32 devices")
+	if total > dra.AllocationResultsMaxSize || primary != 1 {
+		return nil, fmt.Errorf("require exactly one primary and at most %d devices", dra.AllocationResultsMaxSize)
 	}
 	return out, nil
 }
@@ -176,12 +186,12 @@ func normalize(a *api.Attachment, s api.SubnetSpec) (int, error) {
 	}
 	if a.MAC != "" {
 		m, err := net.ParseMAC(a.MAC)
-		if err != nil || len(m) != 6 || m[0]&1 != 0 || m.String() == "00:00:00:00:00:00" {
+		if err != nil || !routing.ValidUnicastMAC(m) {
 			return 0, errors.New("invalid MAC")
 		}
 		a.MAC = m.String()
 	}
-	if s.AddressMode == "MACOnly" {
+	if s.AddressMode == api.AddressModeMACOnly {
 		if len(a.AddressRequests) > 0 {
 			return 0, errors.New("MACOnly has no addresses")
 		}
@@ -201,7 +211,7 @@ func normalize(a *api.Attachment, s api.SubnetSpec) (int, error) {
 		f := model.Family(p.Addr())
 		families[f] = true
 		if auto {
-			a.AddressRequests = append(a.AddressRequests, api.AddressRequest{Family: f, Primary: true, Mode: "Auto", Count: 1})
+			a.AddressRequests = append(a.AddressRequests, api.AddressRequest{Family: f, Primary: true, Mode: api.AddressRequestAuto, Count: 1})
 		}
 	}
 	prim := map[string]int{}
@@ -220,7 +230,7 @@ func normalize(a *api.Attachment, s api.SubnetSpec) (int, error) {
 				return 0, errors.New("primary address count must equal one")
 			}
 		}
-		if q.Mode == "Static" {
+		if q.Mode == api.AddressRequestStatic {
 			ip, err := netip.ParseAddr(q.Address)
 			if err != nil || model.Family(ip) != q.Family || seen[ip] || !pool.Allowed(ip, false) {
 				return 0, fmt.Errorf("invalid static IP %q", q.Address)
@@ -239,7 +249,7 @@ func normalize(a *api.Attachment, s api.SubnetSpec) (int, error) {
 			return 0, fmt.Errorf("one primary required per family %s", f)
 		}
 		d := s.DHCP
-		if count > 1 && d != nil && (f == "IPv4" && d.IPv4 != nil && d.IPv4.Mode != "Disabled" || f == "IPv6" && d.IPv6 != nil && d.IPv6.Mode != "Disabled") {
+		if count > 1 && d != nil && (f == api.FamilyIPv4 && d.IPv4 != nil && d.IPv4.Mode != api.DHCPModeDisabled || f == api.FamilyIPv6 && d.IPv6 != nil && d.IPv6.Mode != api.DHCPModeDisabled) {
 			return 0, errors.New("DHCP cannot provide multiple addresses in one family")
 		}
 	}

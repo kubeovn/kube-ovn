@@ -105,7 +105,7 @@ func (r *rib) learn(d Domain, p Peer, path *apiutil.Path) {
 	}
 	switch n := path.Nlri.(type) {
 	case *bgp.IPAddrPrefix:
-		if !slices.Contains(p.Families, "unicast") || n.Prefix.Addr().BitLen() != hop.BitLen() || !permitPrefix(p.ImportPrefixes, n.Prefix) {
+		if !slices.Contains(p.Families, FamilyUnicast) || n.Prefix.Addr().BitLen() != hop.BitLen() || !permitPrefix(p.ImportPrefixes, n.Prefix) {
 			return
 		}
 		for _, local := range d.Prefixes {
@@ -115,7 +115,7 @@ func (r *rib) learn(d Domain, p Peer, path *apiutil.Path) {
 		}
 		r.entries[forwardingKey{kind: route, device: d.VRF, table: d.Table, dst: n.Prefix.String()}] = forwardingValue{hop: hop}
 	case *bgp.EVPNNLRI:
-		if !slices.Contains(p.Families, "evpn") {
+		if !slices.Contains(p.Families, FamilyEVPN) {
 			return
 		}
 		var vxlan, sticky bool
@@ -156,9 +156,9 @@ func (r *rib) learn(d Domain, p Peer, path *apiutil.Path) {
 				if !ok || id.Value != hop {
 					continue
 				}
-				r.entries[forwardingKey{kind: flood, device: v.VXLAN, dst: hop.String()}] = forwardingValue{hop: hop, port: v.port(), vni: v.ID, mac: "00:00:00:00:00:00"}
+				r.entries[forwardingKey{kind: flood, device: v.VXLAN, dst: hop.String()}] = forwardingValue{hop: hop, port: v.port(), vni: v.ID, mac: zeroMAC}
 			case *bgp.EVPNMacIPAdvertisementRoute:
-				if ad.ETag != 0 || ad.ESI.Type != 0 || len(bytes.Trim(ad.ESI.Value, "\x00")) != 0 || len(ad.Labels) != 1 || ad.Labels[0] != v.ID || !validMAC(ad.MacAddress) {
+				if ad.ETag != 0 || ad.ESI.Type != 0 || len(bytes.Trim(ad.ESI.Value, "\x00")) != 0 || len(ad.Labels) != 1 || ad.Labels[0] != v.ID || !ValidUnicastMAC(ad.MacAddress) {
 					continue
 				}
 				if ad.IPAddressLength != 0 && !validAddr(ad.IPAddress) {

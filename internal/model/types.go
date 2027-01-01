@@ -5,24 +5,59 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"time"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 const (
-	Driver    = "net.kubeovn.io"
-	Class     = "pod-net.kubeovn.io"
-	Key       = "kubeovn.io/"
+	PodKind             = "Pod"
+	AuthorizationHeader = "Authorization"
+	ContentTypeHeader   = "Content-Type"
+	JSONContentType     = runtime.ContentTypeJSON
+	BearerPrefix        = "Bearer "
+
+	IPv4DefaultRoute = "0.0.0.0/0"
+	IPv6DefaultRoute = "::/0"
+
+	Driver    = "net." + api.GroupName
+	Class     = Claim + "." + api.GroupName
+	Key       = api.GroupName + "/"
 	IntentKey = Key + "intent"
 	Gate      = Key + "claim-ready"
 	Claim     = "pod-net"
+
+	IDLength          = 20
+	NetworkAnnotation = Key + "network"
+	SubnetAnnotation  = Key + "subnet"
+	IPAnnotation      = Key + "ip"
+	ReadyLabelPrefix  = Key + "ready-"
+	PoolLabel         = Key + "pool"
+	RuntimeLabel      = Key + "runtime"
+	WorkerRuntime     = "worker"
+	PodUIDLabel       = Key + "pod-uid"
+	ClaimLabel        = Key + "claim"
+
+	PlanPath         = "/plan"
+	PreparePath      = "/prepare"
+	SignalPath       = "/signal"
+	NodeReadinessTTL = 30 * time.Second
+
+	PodPortPrefix    = "pod-"
+	RouterPortPrefix = "rp-"
+	VXLANPrefix      = "ev"
+	EVPNBridgePrefix = "eb"
+	AdvertisePrefix  = "ea"
+	DiscardNextHop   = "discard"
 )
 
 func ID(parts ...any) string {
 	data, _ := json.Marshal(parts)
-	return fmt.Sprintf("%x", sha256.Sum256(data))[:20]
+	return fmt.Sprintf("%x", sha256.Sum256(data))[:IDLength]
 }
 
 func MAC(parts ...any) string {
@@ -40,9 +75,9 @@ func Match(s *metav1.LabelSelector, values map[string]string) bool {
 
 func Family(ip netip.Addr) string {
 	if ip.Is4() {
-		return "IPv4"
+		return api.FamilyIPv4
 	}
-	return "IPv6"
+	return api.FamilyIPv6
 }
 
 type Intent struct {
@@ -116,7 +151,7 @@ func (s Segment) Gateway(family string) netip.Addr {
 // APIHost is the trusted host port for the control-plane Service. Only
 // main-table L3 clients get an exception to their ordinary egress path.
 func (s Segment) APIHost(server netip.AddrPort) netip.Addr {
-	if s.Spec.Type == "L3" && s.VRF == "" && s.Table == 254 && s.Spec.ServiceScope != "Disabled" &&
+	if s.Spec.Type == api.SubnetTypeL3 && s.VRF == "" && s.Table == unix.RT_TABLE_MAIN && s.Spec.ServiceScope != api.ServiceScopeDisabled &&
 		s.HostName != "" && server.Port() != 0 && server.Addr().IsGlobalUnicast() {
 		for _, host := range s.Hosts {
 			if host.BitLen() == server.Addr().BitLen() {

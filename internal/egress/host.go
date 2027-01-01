@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -15,6 +16,15 @@ import (
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+)
+
+const (
+	protocolTCP    = "tcp"
+	protocolUDP    = "udp"
+	protocolSCTP   = "sctp"
+	protocolICMP   = "icmp"
+	protocolICMPv6 = "icmpv6"
+	nftICMPv6      = "ipv6-icmp"
 )
 
 type path struct {
@@ -82,9 +92,9 @@ func inspect(seg model.Segment, excluded map[string]bool) (domain, error) {
 		return d, err
 	}
 	for _, r := range routes {
-		prefix := netip.MustParsePrefix("0.0.0.0/0")
+		prefix := netip.MustParsePrefix(model.IPv4DefaultRoute)
 		if r.Family == netlink.FAMILY_V6 {
-			prefix = netip.MustParsePrefix("::/0")
+			prefix = netip.MustParsePrefix(model.IPv6DefaultRoute)
 		}
 		if r.Dst != nil {
 			prefix, err = netip.ParsePrefix(r.Dst.String())
@@ -186,24 +196,24 @@ func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 	iface := p.iface
 	var err error
 	switch source.Type {
-	case "Fixed":
+	case api.SNATSourceFixed:
 		want, err = netip.ParseAddr(source.Address)
-	case "RoutePreferredSource":
+	case api.SNATSourceRoutePreferred:
 		want = p.preferred
 		if !want.IsValid() {
 			return translation{}, missingSource
 		}
-	case "InterfaceAddress":
+	case api.SNATSourceInterfaceAddress:
 		if source.Interface != "" {
 			iface = source.Interface
 		}
 		if source.AddressCIDR != "" {
 			within, err = netip.ParsePrefix(source.AddressCIDR)
 		}
-		if source.Selection != "" && source.Selection != "LowestIP" {
+		if source.Selection != "" && source.Selection != api.SNATSelectionLowestIP {
 			return translation{}, fmt.Errorf("unknown selection %q", source.Selection)
 		}
-	case "Masquerade":
+	case api.SNATSourceMasquerade:
 	default:
 		return translation{}, fmt.Errorf("unknown source type %q", source.Type)
 	}
@@ -212,7 +222,7 @@ func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 	}
 	var choices []netip.Addr
 	for name, addrs := range d.addresses {
-		if iface != "AnyAllowed" && name != iface {
+		if iface != api.SNATInterfaceAnyAllowed && name != iface {
 			continue
 		}
 		for _, ip := range addrs {
@@ -226,28 +236,28 @@ func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 		return translation{}, unavailable
 	}
 	slices.SortFunc(choices, netip.Addr.Compare)
-	if source.Type == "Masquerade" {
-		return translation{"Masquerade", choices}, nil
+	if source.Type == api.SNATSourceMasquerade {
+		return translation{api.SNATSourceMasquerade, choices}, nil
 	}
-	if len(choices) > 1 && source.Selection != "LowestIP" {
+	if len(choices) > 1 && source.Selection != api.SNATSelectionLowestIP {
 		return translation{}, fmt.Errorf("ambiguous %s address on %s", source.Type, iface)
 	}
-	return translation{"SNAT", choices[:1]}, nil
+	return translation{api.SNATActionSNAT, choices[:1]}, nil
 }
 
 func (d domain) translation(r api.SNATRule, p path) (translation, error) {
-	if r.Action == "Drop" || r.Action == "NoSNAT" {
+	if r.Action == api.SNATActionDrop || r.Action == api.SNATActionNoSNAT {
 		if r.Source != nil || len(r.FallbackSources) != 0 {
 			return translation{}, fmt.Errorf("invalid source on %s", r.Action)
 		}
 		return translation{action: r.Action}, nil
 	}
-	if r.Action != "SNAT" || r.Source == nil {
+	if r.Action != api.SNATActionSNAT || r.Source == nil {
 		return translation{}, fmt.Errorf("invalid action or missing source")
 	}
 	var err error
 	for i, source := range append([]api.SNATSource{*r.Source}, r.FallbackSources...) {
-		if source.Type == "Masquerade" && i != len(r.FallbackSources) {
+		if source.Type == api.SNATSourceMasquerade && i != len(r.FallbackSources) {
 			return translation{}, errors.New("Masquerade must be last")
 		}
 		var t translation
@@ -302,13 +312,13 @@ func trafficMatch(m *api.FlowMatch, seg model.Segment, p path) (string, bool, er
 	}
 	proto := strings.ToLower(m.Protocol)
 	switch proto {
-	case "tcp", "udp", "sctp":
-	case "icmp", "icmpv6", "ipv6-icmp", "":
+	case protocolTCP, protocolUDP, protocolSCTP:
+	case protocolICMP, protocolICMPv6, nftICMPv6, "":
 		if len(m.DestinationPorts) != 0 {
 			return "", false, errors.New("ports require TCP, UDP or SCTP")
 		}
-		if proto == "icmpv6" {
-			proto = "ipv6-icmp"
+		if proto == protocolICMPv6 {
+			proto = nftICMPv6
 		}
 	default:
 		return "", false, fmt.Errorf("unsupported transport %q", m.Protocol)
@@ -319,7 +329,7 @@ func trafficMatch(m *api.FlowMatch, seg model.Segment, p path) (string, bool, er
 	if len(m.DestinationPorts) > 0 {
 		var ports []string
 		for _, n := range m.DestinationPorts {
-			if n < 1 || n > 65535 {
+			if n < 1 || n > math.MaxUint16 {
 				return "", false, fmt.Errorf("bad destination port %d", n)
 			}
 			ports = append(ports, strconv.FormatInt(n, 10))
