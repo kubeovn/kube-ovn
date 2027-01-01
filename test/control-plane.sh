@@ -78,6 +78,7 @@ chart=(helm template fabric charts/fabric --namespace fabric-system --kube-versi
       ($node.spec.template.spec) as $worker |
       ($worker | container("agent")) as $agent |
       ($dp | container("ovsdb-nb")) as $nb |
+      ($dp | container("ovn-controller")) as $ovn |
       (length == 5) and
       (all(.[]; .metadata.labels.environment == "staging")) and
       ([.[] | select(.kind == "PodDisruptionBudget") | .spec.maxUnavailable] == ["25%"]) and
@@ -103,6 +104,11 @@ chart=(helm template fabric charts/fabric --namespace fabric-system --kube-versi
       ($agent.startupProbe | .timeoutSeconds == 4 and .failureThreshold == 90) and
       ($dp.terminationGracePeriodSeconds == 120 and $nb.imagePullPolicy == "IfNotPresent") and
       ($nb.args | contains(["--verbose=console:info", "/srv/fabric/ovsdb/nb.db"])) and
+      ($nb.volumeMounts | any(.name == "ovsdb-tmp" and .mountPath == "/tmp")) and
+      ($ovn.securityContext.capabilities.add == ["NET_ADMIN"] and
+       $ovn.securityContext.privileged == false and $ovn.securityContext.readOnlyRootFilesystem and
+       $ovn.securityContext.runAsGroup == $nb.securityContext.runAsGroup and
+       ($ovn.command[2] | contains("umask 007"))) and
       ($nb.livenessProbe.periodSeconds == 7 and $nb.securityContext.runAsUser == 20003) and
       (($dp | container("ovsdb-sb")).livenessProbe.periodSeconds == 2)
     '

@@ -213,8 +213,8 @@ The `datapath` container in `fabric-datapath` atomically installs an empty
 database from the image for each missing database and then serves health checks.
 The kubelet starts three independent `ovsdb-server` sidecars in order for OVS,
 NB, and SB. Each has its own resource budget and a libovsdb Echo probe. Once all
-three databases are ready, the kubelet starts `ovs-vswitchd`. These daemons
-start with `umask 007` to keep their Unix sockets group-writable.
+three databases are ready, the kubelet starts `ovs-vswitchd`. These daemons and
+`ovn-controller` start with `umask 007` to keep their Unix sockets group-writable.
 
 The `init-switch` container reads the Node UID written by the agent and
 initializes `br-int` before `ovn-northd` and `ovn-controller` start. The

@@ -135,9 +135,7 @@ spec:
         {{- $ovnController := dict "root" $ "name" "ovn-controller" }}
         - name: ovn-controller
           {{- include "fabric.container" $ovnController | nindent 10 }}
-          command:
-            - /usr/bin/ovn-controller
-          args:
+          {{- include "fabric.socketDaemon" "ovn-controller" | nindent 10 }}
             {{- include "fabric.daemonArgs" $ovnController }}
             - --unixctl={{ $run }}/controller.ctl
             - unix:{{ $run }}/ovs.sock
