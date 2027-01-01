@@ -21,8 +21,10 @@ type serviceIndex struct {
 
 type scope struct {
 	network       string
+	main          bool
 	acrossSubnets bool
 	l2, route     bool
+	native        string
 }
 
 func (data *inventory) indexServices() serviceIndex {
@@ -36,14 +38,23 @@ func (data *inventory) indexServices() serviceIndex {
 	}
 	for _, subnet := range data.subnets.Items {
 		n := networks[subnet.Spec.NetworkRef]
-		if n == nil || subnet.DeletionTimestamp != nil || subnet.Spec.AddressMode == "MACOnly" {
+		if n == nil || subnet.DeletionTimestamp != nil || subnet.Spec.AddressMode == "MACOnly" ||
+			n.Spec.ServiceScope == "Disabled" || subnet.Spec.ServiceScope == "Disabled" {
 			continue
 		}
 		if uid := subnet.Status.NetworkUID; uid != "" && uid != string(n.UID) {
 			continue
 		}
-		idx.scopes[string(subnet.UID)] = scope{
+		if subnet.Spec.Type == "L2" && subnet.Spec.ServiceRange == "" {
+			continue
+		}
+		ref := subnet.Spec.NativeInteropRef
+		if subnet.Spec.L3Mode == "Route" {
+			ref = subnet.Spec.RouteRef
+		}
+		idx.scopes[string(subnet.UID)] = scope{native: ref,
 			network:       string(n.UID),
+			main:          n.Spec.HostRouting.Mode == "Main",
 			acrossSubnets: n.Spec.ServiceScope == "Network" && (subnet.Spec.ServiceScope == "" || subnet.Spec.ServiceScope == "Network"),
 			l2:            subnet.Spec.Type == "L2",
 			route:         subnet.Spec.L3Mode == "Route",
@@ -61,7 +72,7 @@ func (data *inventory) indexServices() serviceIndex {
 	return idx
 }
 
-func (sw *switchPolicy) compileServices(idx serviceIndex) []model.VIP {
+func (sw *switchPolicy) compileServices(idx serviceIndex, server netip.AddrPort) []model.VIP {
 	client := idx.scopes[sw.segment.UID]
 	backends := map[netip.Addr]*endpoint{}
 	for _, e := range sw.peers {
@@ -72,7 +83,7 @@ func (sw *switchPolicy) compileServices(idx serviceIndex) []model.VIP {
 		if e.subnet != sw.segment.UID && !(client.acrossSubnets && backend.acrossSubnets) {
 			continue
 		}
-		if (client.l2 && backend.route || client.route && backend.l2) && e.pod.Spec.NodeName != sw.node {
+		if (client.route || backend.route) && e.pod.Spec.NodeName != sw.node && (client.l2 || backend.l2 || client.native != backend.native) {
 			continue
 		}
 		for _, ip := range e.primary {
@@ -105,14 +116,27 @@ func (sw *switchPolicy) compileServices(idx serviceIndex) []model.VIP {
 				if err != nil || port.Port < 1 || port.Port > 65535 {
 					continue
 				}
-				targets := serviceTargets(svc, idx.slices[svc.UID], backends, address, port.Name, proto, sw.node)
+				apiService := svc.Namespace == core.NamespaceDefault && svc.Name == "kubernetes"
+				var targets []string
+				if apiService {
+					// This selectorless Service has no Pod identity. Never allow a
+					// user-supplied EndpointSlice to pick a management-plane address.
+					if client.main && client.network == sw.segment.NetworkUID && sw.segment.APIHost(server).IsValid() &&
+						address != server.Addr() && address.Is4() == server.Addr().Is4() &&
+						proto == "tcp" && port.Name == "https" && len(svc.Spec.Selector) == 0 &&
+						(svc.Spec.InternalTrafficPolicy == nil || *svc.Spec.InternalTrafficPolicy != core.ServiceInternalTrafficPolicyLocal) {
+						targets = []string{server.String()}
+					}
+				} else {
+					targets = serviceTargets(svc, idx.slices[svc.UID], backends, address, port.Name, proto, sw.node)
+				}
 				if len(targets) == 0 {
 					match := fmt.Sprintf("%s && %s == %s && %s.dst == %d", portMatch(sw.local, egress), ipField(address, egress), address, proto, port.Port)
 					sw.acls = append(sw.acls, model.ACL{Switch: sw.segment.Switch, Direction: egress, Match: match, Priority: 32000, Action: "reject", BeforeLB: true})
 					continue
 				}
 				vip := netip.AddrPortFrom(address, uint16(port.Port))
-				vips = append(vips, model.VIP{Switch: sw.segment.Switch, Address: vip.String(), Protocol: proto, Backends: targets, AffinityTimeout: affinityTimeout(svc)})
+				vips = append(vips, model.VIP{Switch: sw.segment.Switch, Address: vip.String(), Protocol: proto, Backends: targets, APIServer: apiService, AffinityTimeout: affinityTimeout(svc)})
 			}
 		}
 	}

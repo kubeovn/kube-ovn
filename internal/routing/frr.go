@@ -105,7 +105,14 @@ func FRRConfiguration(ns, nodeUID string, plan Plan) (*unstructured.Unstructured
 			router["prefixes"] = prefixes
 		}
 		for _, v := range d.VNIs {
-			vnis = append(vnis, map[string]any{"vni": int64(v.ID), "rd": v.RD, "importRTs": []any{v.RT}, "exportRTs": []any{v.RT}})
+			var imports, exports []any
+			for _, rt := range v.imports() {
+				imports = append(imports, rt)
+			}
+			for _, rt := range v.exports() {
+				exports = append(exports, rt)
+			}
+			vnis = append(vnis, map[string]any{"vni": int64(v.ID), "rd": v.RD, "importRTs": imports, "exportRTs": exports})
 		}
 		if len(vnis) > 0 {
 			router["evpn"] = map[string]any{"advertiseVNIs": "All", "l2vnis": vnis}

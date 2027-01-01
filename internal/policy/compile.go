@@ -76,7 +76,7 @@ func Compile(ctx context.Context, r client.Reader, s *model.Snapshot, cnp bool) 
 		if err := sw.compileRules(data.policies.Items, cluster, cnp); err != nil {
 			return err
 		}
-		vips = append(vips, sw.compileServices(services)...)
+		vips = append(vips, sw.compileServices(services, s.APIServer)...)
 		acls = append(acls, sw.acls...)
 	}
 	compare := func(a, b model.ACL) int {

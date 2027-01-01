@@ -59,6 +59,14 @@ func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 	if !a.ready() || c.Status.Allocation == nil {
 		return errors.New("network or allocation not ready")
 	}
+	if len(c.Status.Allocation.Devices.Results) == 0 {
+		return errors.New("empty device allocation")
+	}
+	for _, dev := range c.Status.Allocation.Devices.Results {
+		if dev.Driver != model.Driver {
+			return fmt.Errorf("unexpected device driver %q", dev.Driver)
+		}
+	}
 	req := model.Prepare{Namespace: c.Namespace, Claim: c.Name, UID: string(c.UID)}
 	// Persist the intent first. Unprepare can then release a partially committed allocation.
 	e, found := a.entries[req.UID]
@@ -69,6 +77,8 @@ func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 		}
 	} else if e.Claim != req {
 		return errors.New("claim identity changed")
+	} else if e.Releasing {
+		return errors.New("claim release in progress")
 	}
 	reply, err := a.post(ctx, "/prepare", req)
 	if err != nil {
@@ -103,30 +113,34 @@ func (a *agent) UnprepareResourceClaims(ctx context.Context, claims []plugin.Nam
 	return results, nil
 }
 func (a *agent) signal(ctx context.Context, e entry, phase string) error {
-	_, err := a.post(ctx, "/signal", model.Signal{Namespace: e.Claim.Namespace, Claim: e.Claim.Claim, ClaimUID: e.Claim.UID, PodUID: e.Pod.UID, Phase: phase})
+	_, err := a.post(ctx, "/signal", model.Signal{Namespace: e.Claim.Namespace, Claim: e.Claim.Claim, ClaimUID: e.Claim.UID, PodUID: e.Pod.UID, Phase: phase, IfName: e.Request.IfName})
 	return err
 }
 func (a *agent) detach(ctx context.Context, e entry, release bool) error {
-	if e.Request.ContainerID != "" {
-		if e.Bound {
-			e.Bound = false
-			if err := a.store(e, false); err != nil {
-				return err
-			}
+	// A lost Released response may mean the controller already freed the
+	// leases. Persist the fence before cleanup so even a restart blocks ADD.
+	if e.Bound || release && !e.Releasing {
+		e.Bound = false
+		e.Releasing = release || e.Releasing
+		if err := a.store(e, false); err != nil {
+			return err
 		}
+	}
+	if e.Request.ContainerID != "" {
 		if err := a.advertise(ctx); err != nil {
 			return err
 		}
 		if err := disconnect(ctx, a.OVS, e.Pod, e.Request); err != nil {
 			return err
 		}
+		detached := e
 		e.Request = wire.Request{}
 		if err := a.store(e, false); err != nil {
 			return err
 		}
-		if !release {
+		if !e.Releasing {
 			// DEL also runs after Pod deletion, when there is no Claim status to update.
-			if err := a.signal(ctx, e, "Prepared"); err != nil {
+			if err := a.signal(ctx, detached, "Prepared"); err != nil {
 				slog.Warn("report CNI deletion", "error", err)
 			}
 		}
@@ -181,8 +195,10 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 	}
 	var matches []entry
 	for _, e := range a.entries {
-		if e.Pod.Namespace == r.Namespace && e.Pod.Name == r.Pod && (r.UID == "" || e.Pod.UID == r.UID) {
+		if !e.Releasing && e.Pod.Namespace == r.Namespace && e.Pod.Name == r.Pod && (r.UID == "" || e.Pod.UID == r.UID) {
 			matches = append(matches, e)
+		} else if e.Request.ContainerID == r.ContainerID && e.Request.IfName == r.IfName {
+			return nil, errors.New("sandbox belongs to another allocation")
 		}
 	}
 	if len(matches) != 1 {
@@ -190,7 +206,15 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 	}
 	e := matches[0]
 	if e.Request.ContainerID != "" && (e.Request.ContainerID != r.ContainerID || e.Request.IfName != r.IfName) {
-		return nil, errors.New("previous sandbox is still attached")
+		if e.Bound || r.Command != "ADD" {
+			return nil, errors.New("previous sandbox is still attached")
+		}
+		// A failed ADD may have left an intent, even after rolling back its
+		// links. Finish cleanup before accepting a replacement sandbox.
+		if err := a.detach(ctx, e, false); err != nil {
+			return nil, err
+		}
+		e = a.entries[e.Claim.UID]
 	}
 	if r.Command == "CHECK" {
 		if !e.Bound {
@@ -205,14 +229,18 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 	if !a.ready() {
 		return nil, errors.New("network topology converging")
 	}
-	e.Request = r
-	if err := a.store(e, false); err != nil {
-		return nil, err
+	wasBound := e.Bound
+	if !wasBound {
+		e.Request = r
+		if err := a.store(e, false); err != nil {
+			return nil, err
+		}
 	}
 	result, err := connect(ctx, a.OVS, a.plan, e.Pod, r, fd)
 	if err != nil {
 		return nil, err
 	}
+	e.Request = r
 	e.Bound = true
 	if err = a.store(e, false); err == nil {
 		err = a.advertise(ctx)
@@ -221,6 +249,9 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 		err = a.signal(ctx, e, "Bound")
 	}
 	if err != nil {
+		if wasBound {
+			return nil, err
+		}
 		return nil, errors.Join(err, a.detach(ctx, e, false))
 	}
 	return result, nil

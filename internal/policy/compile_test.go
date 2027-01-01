@@ -2,6 +2,7 @@ package policy
 
 import (
 	"encoding/json"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -233,5 +234,70 @@ func TestDualStackService(t *testing.T) {
 	}
 	if !slices.ContainsFunc(s.Policies, func(a model.ACL) bool { return a.BeforeLB && strings.Contains(a.Match, "ip4.dst == 10.96.0.80") }) {
 		t.Fatal(s.Policies)
+	}
+}
+
+func TestBootstrapAPIService(t *testing.T) {
+	svc := &core.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes", UID: "svc"},
+		Spec: core.ServiceSpec{ClusterIP: "10.96.0.1", Ports: []core.ServicePort{{Name: "https", Port: 443}}}}
+	c, s := fixture(t, svc)
+	var network api.Network
+	if err := c.Get(t.Context(), client.ObjectKey{Name: "blue"}, &network); err != nil {
+		t.Fatal(err)
+	}
+	network.Spec.HostRouting.Mode = "Main"
+	if err := c.Update(t.Context(), &network); err != nil {
+		t.Fatal(err)
+	}
+	server := netip.MustParseAddrPort("192.0.2.240:17443")
+	s.APIServer = server
+	seg := &s.Segments[0]
+	seg.Spec.Type, seg.HostName, seg.Table = "L3", "kh0", 254
+	seg.Hosts = []netip.Addr{netip.MustParseAddr("10.0.0.2")}
+	check := func(allowed bool) {
+		t.Helper()
+		if err := Compile(t.Context(), c, s, false); err != nil {
+			t.Fatal(err)
+		}
+		if allowed {
+			if len(s.Services) != 1 || !s.Services[0].APIServer || s.Services[0].Address != "10.96.0.1:443" ||
+				!slices.Equal(s.Services[0].Backends, []string{server.String()}) {
+				t.Fatal(s.Services)
+			}
+		} else if len(s.Services) != 0 || !slices.ContainsFunc(s.Policies, func(a model.ACL) bool {
+			return a.BeforeLB && a.Action == "reject" && strings.Contains(a.Match, "10.96.0.1")
+		}) {
+			t.Fatal("must reject unavailable API VIP", s.Services, s.Policies)
+		}
+	}
+	check(true)
+	seg.VRF = "tenant"
+	check(false)
+	seg.VRF = ""
+	s.APIServer = netip.MustParseAddrPort("[2001:db8::1]:6443")
+	check(false)
+	s.APIServer = server
+	network.Spec.ServiceScope = "Disabled"
+	if err := c.Update(t.Context(), &network); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestDisabledSubnetsRejectLocalService(t *testing.T) {
+	for _, disabled := range []string{"network", "subnet"} {
+		t.Run(disabled, func(t *testing.T) {
+			n := api.Network{ObjectMeta: metav1.ObjectMeta{Name: "blue", UID: "blue"}}
+			subnet := api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "app", UID: "app"}, Spec: api.SubnetSpec{NetworkRef: "blue", Type: "L3"}}
+			if disabled == "network" {
+				n.Spec.ServiceScope = "Disabled"
+			} else {
+				subnet.Spec.ServiceScope = "Disabled"
+			}
+			inv := inventory{networks: api.NetworkList{Items: []api.Network{n}}, subnets: api.SubnetList{Items: []api.Subnet{subnet}}}
+			if _, found := inv.indexServices().scopes["app"]; found {
+				t.Fatal("disabled subnet remains a Service client/backend")
+			}
+		})
 	}
 }

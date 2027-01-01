@@ -39,3 +39,23 @@ func TestBlock(t *testing.T) {
 		t.Fatal(slots, err)
 	}
 }
+
+func TestStaticBlockReservations(t *testing.T) {
+	pool, err := New(api.SubnetSpec{
+		Type: "L3", CIDRs: []string{"10.40.0.0/16", "fd00::/48"},
+		NodePrefixLength: &api.NodePrefixLength{IPv4: 24, IPv6: 64},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ip := range []string{"10.40.9.0", "10.40.9.1", "10.40.9.2", "10.40.9.255", "fd00:0:0:5::", "fd00:0:0:5::1", "fd00:0:0:5::2"} {
+		if pool.Allowed(netip.MustParseAddr(ip), false) {
+			t.Errorf("accepted reserved address %s", ip)
+		}
+	}
+	for _, ip := range []string{"10.40.9.3", "fd00:0:0:5::3", "fd00:0:0:5:ffff:ffff:ffff:ffff"} {
+		if !pool.Allowed(netip.MustParseAddr(ip), false) {
+			t.Errorf("rejected available address %s", ip)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package routing
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -45,9 +46,13 @@ func localPaths(d Domain) (map[pathKey]*apiutil.Path, error) {
 		if err != nil {
 			return nil, err
 		}
-		rt, err := bgp.ParseRouteTarget(v.RT)
-		if err != nil {
-			return nil, err
+		var targets []bgp.ExtendedCommunityInterface
+		for _, raw := range v.exports() {
+			rt, err := bgp.ParseRouteTarget(raw)
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, rt)
 		}
 		hop := netip.MustParseAddr(v.VTEP)
 		imet, err := bgp.NewEVPNMulticastEthernetTagRoute(rd, 0, hop)
@@ -59,7 +64,7 @@ func localPaths(d Domain) (map[pathKey]*apiutil.Path, error) {
 			if err != nil {
 				return err
 			}
-			communities := []bgp.ExtendedCommunityInterface{rt, bgp.NewEncapExtended(bgp.TUNNEL_TYPE_VXLAN)}
+			communities := append(targets[:len(targets):len(targets)], bgp.NewEncapExtended(bgp.TUNNEL_TYPE_VXLAN))
 			if seq > 0 {
 				communities = append(communities, bgp.NewMacMobilityExtended(seq, false))
 			}
@@ -71,7 +76,7 @@ func localPaths(d Domain) (map[pathKey]*apiutil.Path, error) {
 				}
 				attrs = append(attrs, bgp.NewPathAttributePmsiTunnel(bgp.PMSI_TUNNEL_TYPE_INGRESS_REPL, false, v.ID, id))
 			}
-			key := pathKey{family: bgp.RF_EVPN, nlri: n.String(), nextHop: hop, target: v.RT, seq: seq}
+			key := pathKey{family: bgp.RF_EVPN, nlri: n.String(), nextHop: hop, target: strings.Join(v.exports(), ","), seq: seq}
 			paths[key] = &apiutil.Path{Family: bgp.RF_EVPN, Nlri: n, Attrs: attrs}
 			return nil
 		}

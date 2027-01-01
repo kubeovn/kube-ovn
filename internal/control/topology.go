@@ -14,11 +14,12 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type topology struct {
+	ownership ownership
+	ordinals  map[string]int
 	egressIDs map[string]string
 	sources   map[string][]model.EgressSource
 	client.Client
@@ -45,6 +46,9 @@ func (t *topology) load(ctx context.Context) error {
 			return err
 		}
 	}
+	t.nodes = nil
+	t.ordinals = nil
+	t.ownership = newOwnership(networks.Items, subnets.Items, policies.Items)
 	t.networks = networks.Items
 	t.subnets = subnets.Items
 	t.profiles = map[string]api.FabricProfileSpec{}
@@ -85,7 +89,7 @@ func (t *topology) load(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				t.sources[pa.Spec.SubnetUID] = append(t.sources[pa.Spec.SubnetUID], model.EgressSource{IP: ip, Labels: n.Labels})
+				t.sources[pa.Spec.SubnetUID] = append(t.sources[pa.Spec.SubnetUID], model.EgressSource{NodeUID: string(n.UID), IP: ip, Labels: n.Labels})
 			}
 		}
 	}
@@ -160,7 +164,7 @@ func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose stri
 		}
 		return nil
 	}
-	a := &api.FabricAllocation{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
+	a := &api.FabricAllocation{ObjectMeta: reservation(name, t.ownership.owner(spec)), Spec: spec}
 	if err := t.Create(ctx, a); err != nil {
 		return err
 	}
@@ -171,12 +175,43 @@ func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose stri
 }
 
 func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) {
+	// Recover all current assignments before looking for a free index.
+	// Reclaiming a lower slot must not renumber a surviving worker.
+	if t.ordinals == nil {
+		t.ordinals = map[string]int{}
+		for _, a := range t.allocations {
+			if a.Domain != "SystemAddress" || a.Purpose != "node-index" {
+				continue
+			}
+			pos := strings.LastIndexByte(a.Key, '/')
+			if pos < 0 {
+				continue
+			}
+			index, err := strconv.Atoi(a.Key[pos+1:])
+			if err != nil || index < 0 || index >= 65536 {
+				return 0, fmt.Errorf("invalid node index %s", a.Key)
+			}
+			key := a.Key[:pos+1] + a.OwnerUID
+			if _, duplicate := t.ordinals[key]; duplicate {
+				return 0, fmt.Errorf("duplicate node index for %s", key)
+			}
+			t.ordinals[key] = index
+		}
+	}
+	assignment := scope + "/" + uid
+	if i, ok := t.ordinals[assignment]; ok {
+		return i, nil
+	}
 	for i := 0; i < 65536; i++ {
 		key := scope + "/" + strconv.Itoa(i)
 		if a, ok := t.allocations["alloc-"+model.ID("SystemAddress", key)]; ok && a.OwnerUID != uid {
 			continue
 		}
-		return i, t.reserve(ctx, "SystemAddress", key, uid, "node-index")
+		if err := t.reserve(ctx, "SystemAddress", key, uid, "node-index"); err != nil {
+			return 0, err
+		}
+		t.ordinals[assignment] = i
+		return i, nil
 	}
 	return 0, errors.New("node indices exhausted")
 }
@@ -222,7 +257,7 @@ func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid
 				return nil, fmt.Errorf("node block %s must be drained before changing prefixes", name)
 			}
 		} else {
-			b := api.NodeSubnetBlock{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.NodeSubnetBlockSpec{NetworkUID: string(n.UID), SubnetUID: string(s.UID), NodeUID: uid, Epoch: 1, CIDRs: cidrs}}
+			b := api.NodeSubnetBlock{ObjectMeta: reservation(name, topologyOwner("Subnet", s.Name, string(s.UID))), Spec: api.NodeSubnetBlockSpec{NetworkUID: string(n.UID), SubnetUID: string(s.UID), NodeUID: uid, Epoch: 1, CIDRs: cidrs}}
 			if err := t.Create(ctx, &b); err != nil {
 				return nil, err
 			}

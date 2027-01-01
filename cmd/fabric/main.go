@@ -121,6 +121,9 @@ func run(ctx context.Context, args []string) error {
 		cfg.OVS = ovs
 		if cfg.Backend == "gobgp" {
 			cfg.BGP = routing.NewAgent(uint16(*bgp), *active, time.Duration(*interval)*time.Second)
+			if err := cfg.BGP.SetStateDir(cfg.Data); err != nil {
+				return err
+			}
 		}
 		config, err := ctrl.GetConfig()
 		if err != nil {
@@ -203,7 +206,7 @@ func probe(ctx context.Context, target, kind string, port int, run, tlsDir strin
 		_, err := wire.Call(filepath.Join(run, "cni.sock"), wire.Request{Command: cmd})
 		return err
 	case "datapath":
-		return datapath.Probe(ctx, run)
+		return datapath.Probe(ctx, run, kind == "ready")
 	case "controller", "admission":
 		url := "http://127.0.0.1:" + strconv.Itoa(port) + "/healthz"
 		hc := http.Client{}

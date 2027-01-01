@@ -1,0 +1,54 @@
+apiVersion: kubeovn.io/v2alpha1
+kind: Network
+metadata:
+  name: default
+spec:
+  nodeSelector:
+    matchExpressions:
+      - key: kubernetes.io/hostname
+        operator: In
+        values:
+          - node-a
+          - node-b
+  hostRouting:
+    mode: Main
+  defaultSubnet: compute
+  serviceScope: Network
+  routeProfiles:
+    - name: native
+      linkPool: 172.31.0.0/16
+      nodes:
+        - node: node-a
+          source:
+            interface: uplink-a
+            address: 192.0.2.1
+          localASN: 65001
+          peers:
+            - address: 192.0.2.2
+              remoteASN: 65002
+        - node: node-b
+          source:
+            interface: uplink-b
+            address: 192.0.2.2
+          localASN: 65002
+          peers:
+            - address: 192.0.2.1
+              remoteASN: 65001
+---
+apiVersion: kubeovn.io/v2alpha1
+kind: Subnet
+metadata:
+  name: compute
+spec:
+  networkRef: default
+  type: L3
+  l3Mode: Route
+  routeRef: native
+  dhcp:
+    ipv4:
+      mode: OVNNative
+      leaseSeconds: 3600
+  cidrs:
+    - 10.42.0.0/16
+  nodePrefixLength:
+    ipv4: 24

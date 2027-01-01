@@ -1733,6 +1733,16 @@ spec:
                     - Subnet
                     - Disabled
                   description: 服务可见范围。子网省略时继承网络，可进一步收窄。
+                serviceRange:
+                  type: string
+                  minLength: 1
+                  maxLength: 91
+                  description: L2 服务路由器的节点地址池，使用单地址、CIDR 或首尾地址范围。从 Pod 地址池扣除。
+                secondaryServiceRange:
+                  type: string
+                  minLength: 1
+                  maxLength: 91
+                  description: 双栈 L2 服务路由器的另一地址族地址池。
                 allowedEtherTypes:
                   type: array
                   items:
@@ -2181,6 +2191,10 @@ spec:
                   message: 子网类型 不可变，迁移时创建新对象
                 - rule: self.addressMode == oldSelf.addressMode
                   message: 地址模式 不可变，迁移时创建新对象
+                - rule: "!has(self.serviceRange) || (self.type == 'L2' && self.addressMode == 'Managed' && (!has(self.serviceScope) || self.serviceScope != 'Disabled'))"
+                  message: 服务路由器地址池仅用于启用 Service 的受管二层子网
+                - rule: "!has(self.secondaryServiceRange) || has(self.serviceRange)"
+                  message: 双栈服务地址池须指定主地址池
                 - rule: (self.addressMode == 'MACOnly') == has(self.allowedEtherTypes)
                   message: 仅 MACOnly 必须指定 EtherType 白名单
                 - rule: self.addressMode != 'MACOnly' || (self.type == 'L2' && !has(self.ipam) && !has(self.cidrs) && !has(self.dhcp)

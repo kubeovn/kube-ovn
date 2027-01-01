@@ -68,6 +68,13 @@ spec:
             - name: trust
               mountPath: /etc/fabric/trust
               readOnly: true
+{{- if eq .Values.bgp.backend "gobgp" }}
+{{- range $secret := .Values.bgp.gobgp.authSecrets }}
+            - name: bgp-{{ $secret | sha256sum | trunc 16 }}
+              mountPath: /etc/fabric/bgp/{{ $.Release.Namespace }}/{{ $secret }}
+              readOnly: true
+{{- end }}
+{{- end }}
             - name: registry
               mountPath: "{{ .Values.paths.kubelet }}/plugins_registry"
               readOnly: false
@@ -193,6 +200,7 @@ spec:
             type: DirectoryOrCreate
         - name: api
           projected:
+            defaultMode: 0400
             sources:
               - serviceAccountToken:
                   path: token
@@ -204,6 +212,7 @@ spec:
                       path: ca.crt
         - name: identity
           projected:
+            defaultMode: 0400
             sources:
               - serviceAccountToken:
                   path: token
@@ -217,6 +226,14 @@ spec:
         - name: trust
           configMap:
             name: {{ .Values.controller.caConfigMap }}
+{{- if eq .Values.bgp.backend "gobgp" }}
+{{- range $secret := .Values.bgp.gobgp.authSecrets }}
+        - name: bgp-{{ $secret | sha256sum | trunc 16 }}
+          secret:
+            defaultMode: 0400
+            secretName: {{ $secret | quote }}
+{{- end }}
+{{- end }}
         - name: registry
           hostPath:
             path: "{{ .Values.paths.kubelet }}/plugins_registry"

@@ -178,6 +178,7 @@ rules:
       - networking.k8s.io
     resources:
       - networkpolicies
+      - servicecidrs
     verbs:
       - get
       - list

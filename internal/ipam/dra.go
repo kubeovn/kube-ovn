@@ -3,6 +3,8 @@ package ipam
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,12 +18,36 @@ import (
 )
 
 func ReadyKey(uid string) string { return model.Key + "ready-" + model.ID(uid) }
+
+// PublishedSlot recovers a device before its first Prepare. Claims contain
+// opaque pool and device names, so validate both against the slice attributes.
+func PublishedSlot(s *dra.ResourceSlice, d dra.Device) (Slot, bool) {
+	a := d.Attributes
+	v := Slot{
+		Pool: s.Spec.Pool.Name, Device: d.Name, Node: ptr.Deref(s.Spec.NodeName, ""),
+		SubnetUID:       ptr.Deref(a["subnet"].StringValue, ""),
+		Family:          ptr.Deref(a["family"].StringValue, ""),
+		Address:         ptr.Deref(a["address"].StringValue, ""),
+		Auto:            ptr.Deref(a["auto"].BoolValue, false),
+		PrimaryEligible: ptr.Deref(a["primaryEligible"].BoolValue, false),
+	}
+	if v.SubnetUID == "" || v.Pool != "net-"+model.ID(v.SubnetUID, v.Node) || v.Device != "d-"+model.ID(v.Address) {
+		return Slot{}, false
+	}
+	if v.Family == "MAC" {
+		mac, err := net.ParseMAC(v.Address)
+		return v, err == nil && len(mac) == 6 && mac[0]&1 == 0 && mac.String() == v.Address && v.Address != "00:00:00:00:00:00"
+	}
+	ip, err := netip.ParseAddr(v.Address)
+	return v, err == nil && ip.String() == v.Address && model.Family(ip) == v.Family
+}
+
 func Slices(slots []Slot, generation int64) []dra.ResourceSlice {
 	var out []dra.ResourceSlice
 	for chunk := range slices.Chunk(slots, 128) {
 		first := chunk[0]
 		s := dra.ResourceSlice{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", first.Pool, len(out)), Labels: map[string]string{model.Key + "pool": first.Pool}},
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d-%d", first.Pool, generation, len(out)), Labels: map[string]string{model.Key + "pool": first.Pool}},
 			Spec:       dra.ResourceSliceSpec{Driver: model.Driver, Pool: dra.ResourcePool{Name: first.Pool, Generation: generation, ResourceSliceCount: int64((len(slots) + 127) / 128)}},
 		}
 		if first.Node != "" {

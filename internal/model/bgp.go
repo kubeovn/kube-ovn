@@ -58,7 +58,11 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			if !Match(p.NodeSelector, s.Host.Labels) {
 				continue
 			}
-			peer := routing.Peer{Address: p.Address, SourceAddress: cmp.Or(p.SourceAddress, d.RouterID), RemoteASN: uint32(p.RemoteASN), RemotePort: uint16(cmp.Or(p.RemotePort, int64(defaultPort))), Families: p.Families, HoldSeconds: uint32(p.HoldSeconds), KeepaliveSeconds: uint32(p.KeepaliveSeconds), EBGPMultiHop: uint32(p.EbgpMultiHop), BFDProfile: p.BfdProfile, ImportRTs: p.ImportRTs, ExportRTs: p.ExportRTs, ImportPrefixes: p.ImportPrefixes, ExportPrefixes: p.ExportPrefixes}
+			local := d.RouterID
+			if seg.VNI == 0 {
+				local = source
+			}
+			peer := routing.Peer{Address: p.Address, SourceAddress: cmp.Or(p.SourceAddress, local), RemoteASN: uint32(p.RemoteASN), RemotePort: uint16(cmp.Or(p.RemotePort, int64(defaultPort))), Families: p.Families, HoldSeconds: uint32(p.HoldSeconds), KeepaliveSeconds: uint32(p.KeepaliveSeconds), EBGPMultiHop: uint32(p.EbgpMultiHop), BFDProfile: p.BfdProfile, ImportRTs: p.ImportRTs, ExportRTs: p.ExportRTs, ImportPrefixes: p.ImportPrefixes, ExportPrefixes: p.ExportPrefixes}
 			if len(peer.Families) == 0 {
 				peer.Families = []string{"unicast"}
 			}
@@ -76,20 +80,36 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		if seg.VNI == 0 {
 			for _, cidr := range seg.Prefixes {
 				hop, err := netip.ParseAddr(source)
-				if err != nil || hop.BitLen() != cidr.Addr().BitLen() {
-					return plan, fmt.Errorf("missing unicast next hop for %s", cidr)
+				if err != nil {
+					return plan, err
 				}
-				d.Prefixes = append(d.Prefixes, routing.Prefix{CIDR: cidr.String(), NextHop: source})
+				if hop.BitLen() != cidr.Addr().BitLen() {
+					iface := s.Native[seg.UID].Source.Interface
+					var matches []netip.Addr
+					for _, candidate := range s.Host.Addresses[iface] {
+						if candidate.IsGlobalUnicast() && candidate.BitLen() == cidr.Addr().BitLen() {
+							matches = append(matches, candidate)
+						}
+					}
+					if len(matches) != 1 {
+						return plan, fmt.Errorf("need one %s next hop on %s for %s", Family(cidr.Addr()), iface, cidr)
+					}
+					hop = matches[0]
+				}
+				d.Prefixes = append(d.Prefixes, routing.Prefix{CIDR: cidr.String(), NextHop: hop.String()})
 			}
 			continue
 		}
-		v := routing.VNI{ID: uint32(seg.VNI), VTEP: source, Port: uint16(seg.UDP), VXLAN: "ev" + strconv.Itoa(seg.VNI), Bridge: "eb" + strconv.Itoa(seg.VNI), RD: fmt.Sprintf("%s:%d", d.RouterID, seg.VNI%65536), RT: fmt.Sprintf("%d:%d", admin, seg.VNI)}
+		v := routing.VNI{ImportRTs: seg.Spec.ImportRTs, ExportRTs: seg.Spec.ExportRTs, ID: uint32(seg.VNI), VTEP: source, Port: uint16(seg.UDP), VXLAN: "ev" + strconv.Itoa(seg.VNI), Bridge: "eb" + strconv.Itoa(seg.VNI), RT: fmt.Sprintf("%d:%d", admin, seg.VNI)}
 		add := func(mac string, ips []netip.Addr) {
 			entry := routing.MAC{Address: mac}
 			for _, ip := range ips {
 				entry.IPs = append(entry.IPs, ip.String())
 			}
 			v.MACs = append(v.MACs, entry)
+		}
+		if len(seg.ServiceGateways) > 0 {
+			add(seg.GatewayMAC, seg.ServiceGateways)
 		}
 		if seg.Transit {
 			add(seg.GatewayMAC, seg.Gateways)
@@ -113,6 +133,9 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 	}
 	for i := range plan.Domains {
 		d := &plan.Domains[i]
+		if err := assignRDs(d); err != nil {
+			return plan, err
+		}
 		for j := range d.Peers {
 			p := &d.Peers[j]
 			if !slices.Contains(p.Families, "unicast") {
@@ -125,12 +148,42 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			}
 			if len(p.ImportPrefixes) == 0 {
 				for _, seg := range s.Segments {
-					if seg.Spec.L3Mode == "Route" && seg.VRF == d.VRF {
-						p.ImportPrefixes = append(p.ImportPrefixes, seg.Spec.CIDRs...)
+					if seg.Transit && seg.VRF == d.VRF {
+						p.ImportPrefixes = append(p.ImportPrefixes, seg.NativeCIDRs...)
 					}
 				}
 			}
 		}
 	}
 	return plan, routing.Validate(plan, s.Backend)
+}
+
+// IPv4-address RDs have a 16-bit assigned number, but VNIs have 24 bits.
+// Reserve each preferred suffix before handling collisions in VNI order.
+func assignRDs(d *routing.Domain) error {
+	const limit = 1 << 16
+	if len(d.VNIs) > limit {
+		return fmt.Errorf("too many VNIs for router ID %s", d.RouterID)
+	}
+	slices.SortFunc(d.VNIs, func(a, b routing.VNI) int { return cmp.Compare(a.ID, b.ID) })
+	used := make(map[uint32]bool, len(d.VNIs))
+	var collisions []int
+	for i, v := range d.VNIs {
+		preferred := v.ID % limit
+		if used[preferred] {
+			collisions = append(collisions, i)
+			continue
+		}
+		used[preferred] = true
+		d.VNIs[i].RD = fmt.Sprintf("%s:%d", d.RouterID, preferred)
+	}
+	var next uint32
+	for _, i := range collisions {
+		for used[next] {
+			next++
+		}
+		d.VNIs[i].RD = fmt.Sprintf("%s:%d", d.RouterID, next)
+		next++
+	}
+	return nil
 }

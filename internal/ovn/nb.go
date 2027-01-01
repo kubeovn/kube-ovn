@@ -60,10 +60,16 @@ func switches(s model.Snapshot) (batch, error) {
 				return nil, fmt.Errorf("missing EtherTypes for %s", ls)
 			}
 			for _, dir := range []string{"from-lport", "to-lport"} {
-				b.add("acl-add", ls, dir, "32760", "eth.type != {"+strings.Join(seg.Spec.AllowedEtherTypes, ", ")+"}", "drop")
+				b.add("acl-add", ls, dir, "32761", "eth.type == {"+strings.Join(seg.Spec.AllowedEtherTypes, ", ")+"}", "allow-stateless")
+				b.add("acl-add", ls, dir, "32760", "1", "drop")
 			}
 		}
-		if m := seg.Spec.Multicast; m != nil {
+		// OVN nominal predicates cannot be negated. Handle control
+		// traffic before the multicast data and workload policies.
+		for _, dir := range []string{"from-lport", "to-lport"} {
+			b.add("acl-add", ls, dir, "32750", "nd || igmp || mldv1 || mldv2", "allow-stateless")
+		}
+		if m := seg.Spec.Multicast; m != nil && seg.Spec.Type == "L2" {
 			switch m.Mode {
 			case "Snooping":
 				b.add("set", "Logical_Switch", ls, "other_config:mcast_snoop=true")
@@ -71,19 +77,31 @@ func switches(s model.Snapshot) (batch, error) {
 					b.add("set", "Logical_Switch", ls, "other_config:mcast_querier=true", "other_config:mcast_ip4_src="+m.QuerierAddress, "other_config:mcast_eth_src="+strconv.Quote(m.QuerierMAC))
 				}
 			case "Disabled":
-				b.add("acl-add", ls, "from-lport", "32000", "ip4.mcast || (ip6.mcast && !nd)", "drop")
+				b.add("acl-add", ls, "from-lport", "32000", multicastData, "drop")
 			}
 		}
-		if seg.Spec.Type == "L3" || seg.Transit {
+		if seg.Spec.Type == "L3" || seg.Transit || len(seg.ServiceGateways) > 0 {
 			if !routers[seg.Router] {
 				routers[seg.Router] = true
 				b.add("--may-exist", "lr-add", seg.Router)
-				b.add("set", "Logical_Router", seg.Router, "options:chassis="+s.Host.UID)
+				b.add("set", "Logical_Router", seg.Router, "options:chassis="+s.Host.UID, "options:mcast_relay=false")
 				b.add("clear", "Logical_Router", seg.Router, "static_routes", "nat", "policies")
 			}
 			lrp, lsp := "rp-"+ls, "router-"+ls
 			args := []string{"--may-exist", "lrp-add", seg.Router, lrp, seg.GatewayMAC}
-			for _, gw := range seg.Gateways {
+			gateways := routerIPs(seg)
+			if len(seg.ServiceGateways) > 0 {
+				b.add("--apply-after-lb", "acl-add", ls, "from-lport", "31990", "eth.dst == "+seg.GatewayMAC+" && ip && !ct.dnat && !(ct.est && ct.rpl)", "drop")
+			}
+			for _, dst := range seg.L2Destinations {
+				field := "ip4"
+				if dst.Addr().Is6() {
+					field = "ip6"
+				}
+				match := fmt.Sprintf("eth.dst == %s && %s.dst == %s && !ct.dnat && !(ct.est && ct.rpl)", seg.GatewayMAC, field, dst)
+				b.add("--apply-after-lb", "acl-add", ls, "from-lport", "31989", match, "drop")
+			}
+			for _, gw := range gateways {
 				ip, err := seg.Prefix(gw)
 				if err != nil {
 					return nil, err
@@ -99,22 +117,28 @@ func switches(s model.Snapshot) (batch, error) {
 			b.add("lsp-set-addresses", lsp, "router")
 			b.add("lsp-set-options", lsp, "router-port="+lrp)
 		}
+		if err := b.multicast(s, seg); err != nil {
+			return nil, err
+		}
 		if seg.HostName != "" {
 			var addrs []string
 			for _, ip := range seg.Hosts {
 				addrs = append(addrs, ip.String())
 			}
 			b.port(ls, "host-"+ls, seg.HostMAC, addrs)
-			if seg.Spec.Type == "L3" {
+			if seg.Spec.Type == "L3" || seg.Transit {
 				// The trusted host port forwards packets with off-link source IPs.
 				b.add("lsp-set-port-security", "host-"+ls, seg.HostMAC)
 			}
 		}
-		if seg.BridgeActive || seg.Transit {
+		if seg.BridgeActive || seg.VNI > 0 || seg.NativeTransit != nil {
 			name := "ln-" + ls
 			mapping := "anchor-" + ls
 			var vlan int64
-			if seg.BridgeActive {
+			if seg.NativeTransit != nil {
+				mapping = seg.NativeTransit.Physnet
+				vlan = seg.NativeTransit.VLAN
+			} else if seg.BridgeActive {
 				mapping = seg.Spec.Bridge.Physnet
 				vlan = seg.Spec.Bridge.VLAN
 			}
@@ -134,7 +158,7 @@ func switches(s model.Snapshot) (batch, error) {
 	returns := map[string]bool{}
 	for _, seg := range s.Segments {
 		for _, r := range seg.Routes {
-			if dst, err := netip.ParsePrefix(r.Dst); err == nil && dst.Bits() != 0 && r.Table != "" && !returns[seg.Router+"/"+r.Dst] {
+			if dst, err := netip.ParsePrefix(r.Dst); err == nil && r.Via != "discard" && dst.Bits() != 0 && r.Table != "" && !returns[seg.Router+"/"+r.Dst] {
 				// Transit and gateway replies enter through ports using the main LR table.
 				b.add("lr-route-add", seg.Router, r.Dst, r.Via, r.Out)
 				returns[seg.Router+"/"+r.Dst] = true
@@ -228,7 +252,9 @@ func (b *batch) dhcp(seg model.Segment, port string, pfx netip.Prefix) error {
 		args = append(args, "options:server_id="+strconv.Quote(mac))
 	} else {
 		server := gw
-		if val := d.IPv4.ServerAddressRange; val != "" {
+		if seg.DHCPServer.IsValid() {
+			server = seg.DHCPServer
+		} else if val := d.IPv4.ServerAddressRange; val != "" {
 			ip, err := netip.ParseAddr(strings.Split(val, "-")[0])
 			if err != nil {
 				return err

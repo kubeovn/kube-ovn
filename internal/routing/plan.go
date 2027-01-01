@@ -50,14 +50,16 @@ type SecretRef struct {
 }
 
 type VNI struct {
-	ID     uint32 `json:"id"`
-	RD     string `json:"rd"`
-	RT     string `json:"rt"`
-	VTEP   string `json:"vtep"`
-	VXLAN  string `json:"vxlan"`
-	Bridge string `json:"bridge"`
-	Port   uint16 `json:"port,omitempty"`
-	MACs   []MAC  `json:"macs,omitempty"`
+	ImportRTs []string `json:"importRTs,omitempty"`
+	ExportRTs []string `json:"exportRTs,omitempty"`
+	ID        uint32   `json:"id"`
+	RD        string   `json:"rd"`
+	RT        string   `json:"rt"`
+	VTEP      string   `json:"vtep"`
+	VXLAN     string   `json:"vxlan"`
+	Bridge    string   `json:"bridge"`
+	Port      uint16   `json:"port,omitempty"`
+	MACs      []MAC    `json:"macs,omitempty"`
 }
 
 type MAC struct {
@@ -85,6 +87,19 @@ func (p Peer) defaults(routerID string) Peer {
 		p.KeepaliveSeconds = p.HoldSeconds / 3
 	}
 	return p
+}
+
+func (v VNI) imports() []string {
+	if len(v.ImportRTs) > 0 {
+		return v.ImportRTs
+	}
+	return []string{v.RT}
+}
+func (v VNI) exports() []string {
+	if len(v.ExportRTs) > 0 {
+		return v.ExportRTs
+	}
+	return []string{v.RT}
 }
 
 func (v VNI) port() int {
@@ -176,8 +191,10 @@ func (d Domain) validate(backend string) error {
 		if _, err := bgp.ParseRouteDistinguisher(v.RD); err != nil {
 			return err
 		}
-		if _, err := bgp.ParseRouteTarget(v.RT); err != nil {
-			return err
+		for _, rt := range slices.Concat(v.imports(), v.exports()) {
+			if _, err := bgp.ParseRouteTarget(rt); err != nil {
+				return err
+			}
 		}
 		for _, m := range v.MACs {
 			mac, _ := net.ParseMAC(m.Address)
@@ -234,6 +251,21 @@ func (p Peer) validate(backend string, d Domain) error {
 		return fmt.Errorf("incomplete authentication reference")
 	}
 	if backend == "gobgp" {
+		// GoBGP matches any permitted RT and sends the whole path. A
+		// partial match would also expose RTs outside this peer's filter.
+		if slices.Contains(p.Families, "evpn") {
+			for _, v := range d.VNIs {
+				allow := 0
+				for _, rt := range v.exports() {
+					if permitRT(p.ExportRTs, rt) {
+						allow++
+					}
+				}
+				if allow != 0 && allow != len(v.exports()) {
+					return fmt.Errorf("peer %s permits only some export targets of VNI %d", p.Address, v.ID)
+				}
+			}
+		}
 		if p.BFDProfile != "" {
 			return fmt.Errorf("GoBGP has no BFD profile provider")
 		}
@@ -247,7 +279,7 @@ func (p Peer) validate(backend string, d Domain) error {
 	}
 	if slices.Contains(p.Families, "evpn") {
 		for _, v := range d.VNIs {
-			if !permitRT(p.ImportRTs, v.RT) || !permitRT(p.ExportRTs, v.RT) {
+			if slices.ContainsFunc(v.imports(), func(rt string) bool { return !permitRT(p.ImportRTs, rt) }) || slices.ContainsFunc(v.exports(), func(rt string) bool { return !permitRT(p.ExportRTs, rt) }) {
 				return fmt.Errorf("FRR-K8s cannot isolate per-peer RTs for VNI %d", v.ID)
 			}
 		}

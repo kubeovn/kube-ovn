@@ -1,0 +1,62 @@
+apiVersion: kubeovn.io/v2alpha1
+kind: EgressPolicy
+metadata:
+  name: internet
+spec:
+  networkRef: cluster
+  mode: Centralized
+  gatewaySelector:
+    matchExpressions:
+      - key: kubeovn.io/zone
+        operator: In
+        values:
+          - a
+          - c
+  ecmp: true
+  snat:
+    enabled: true
+    backend: Host
+    nodePolicies:
+      - name: fixed-a
+        priority: 200
+        nodeName: node-a
+        rules:
+          - match:
+              outputInterface: wan-a
+            action: SNAT
+            source:
+              type: Fixed
+              address: 203.0.113.21
+      - name: routed-c
+        priority: 100
+        nodeSelector:
+          matchLabels:
+            kubeovn.io/zone: c
+        rules:
+          - match:
+              outputInterface: wan-c
+              route:
+                table: 254
+                prefix: 198.18.0.0/16
+                nextHop: 203.0.113.1
+            action: SNAT
+            source:
+              type: RoutePreferredSource
+          - match:
+              destinationCIDRs:
+                - 198.18.0.0/16
+            action: Drop
+          - match:
+              outputInterface: wan-c
+              destinationCIDRs:
+                - 198.19.0.0/16
+            action: SNAT
+            source:
+              type: InterfaceAddress
+              interface: wan-c
+              addressCIDR: 203.0.113.128/25
+          - match:
+              outputInterface: wan-c
+            action: SNAT
+            source:
+              type: Masquerade

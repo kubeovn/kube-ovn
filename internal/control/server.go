@@ -10,11 +10,14 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/policy"
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"io"
 	apps "k8s.io/api/apps/v1"
 	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -35,6 +38,7 @@ type nodeState struct {
 }
 type Controller struct {
 	client.Client
+	apiServer                                        netip.AddrPort
 	Namespace, Backend, FRRNamespace, Listen, TLSDir string
 	CNP                                              bool
 	Window, PeerPort                                 int
@@ -44,6 +48,13 @@ type Controller struct {
 }
 
 func (c *Controller) Setup(mgr ctrl.Manager) error {
+	// Use only the controller's trusted bootstrap address. DNS names and
+	// loopback kubeconfigs do not identify a target routable from every node.
+	if server, err := url.Parse(mgr.GetConfig().Host); err == nil && server.Scheme == "https" {
+		if endpoint, err := netip.ParseAddrPort(server.Host); err == nil && endpoint.Port() != 0 && endpoint.Addr().IsGlobalUnicast() {
+			c.apiServer = endpoint
+		}
+	}
 	c.states = map[string]*nodeState{}
 	if err := mgr.Add(c); err != nil {
 		return err
@@ -60,6 +71,9 @@ func (c *Controller) Setup(mgr ctrl.Manager) error {
 func (c *Controller) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.collectTopology(ctx); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{RequeueAfter: 10 * time.Second}, c.publish(ctx)
 }
 func (c *Controller) NeedLeaderElection() bool { return true }
@@ -96,7 +110,10 @@ func (c *Controller) identity(ctx context.Context, header string) (*core.Node, e
 		return nil, err
 	}
 	owner := metav1.GetControllerOf(&p)
-	if p.DeletionTimestamp != nil || string(p.UID) != uids[0] || p.Spec.ServiceAccountName != "fabric-node" || owner == nil || owner.Name != "fabric-node" || owner.Kind != "DaemonSet" {
+	if p.DeletionTimestamp != nil || string(p.UID) != uids[0] || p.Spec.ServiceAccountName != "fabric-node" || !p.Spec.HostNetwork || p.Spec.NodeName == "" {
+		return nil, errors.New("invalid agent pod")
+	}
+	if owner == nil || owner.APIVersion != "apps/v1" || owner.Name != "fabric-node" || owner.Kind != "DaemonSet" {
 		return nil, errors.New("invalid agent pod")
 	}
 	var ds apps.DaemonSet
@@ -113,6 +130,12 @@ func (c *Controller) identity(ctx context.Context, header string) (*core.Node, e
 	if n.Labels[model.Key+"runtime"] != "worker" || n.DeletionTimestamp != nil {
 		return nil, errors.New("inactive worker")
 	}
+	if names, ok := u.Extra["authentication.kubernetes.io/node-name"]; ok && (len(names) != 1 || names[0] != n.Name) {
+		return nil, errors.New("token belongs to a different node")
+	}
+	if ids, ok := u.Extra["authentication.kubernetes.io/node-uid"]; ok && (len(ids) != 1 || ids[0] != string(n.UID)) {
+		return nil, errors.New("stale node token")
+	}
 	return &n, nil
 }
 
@@ -121,39 +144,22 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	ctx := r.Context()
 	node, err := c.identity(ctx, r.Header.Get("Authorization"))
 	if err != nil {
 		http.Error(w, "invalid node identity", http.StatusForbidden)
 		return
 	}
-	if r.Method != "POST" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil || !json.Valid(body) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
-	var reply model.Reply
-	c.mu.Lock()
-	switch r.URL.Path {
-	case "/plan":
-		var req model.Report
-		if err = dec.Decode(&req); err == nil {
-			reply, err = c.report(ctx, node, req)
-		}
-	case "/prepare":
-		var req model.Prepare
-		if err = dec.Decode(&req); err == nil {
-			reply.Pod, err = c.prepare(ctx, node.Name, req)
-		}
-	case "/signal":
-		var req model.Signal
-		if err = dec.Decode(&req); err == nil {
-			err = c.signal(ctx, node.Name, req)
-		}
-	default:
-		err = errors.New("unknown operation")
-	}
-	c.mu.Unlock()
+	reply, err := c.handleNode(ctx, node, r.URL.Path, body)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "node request", "node", node.Name, "method", r.URL.Path)
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -162,6 +168,41 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(reply)
 }
+
+func (c *Controller) handleNode(ctx context.Context, node *core.Node, path string, body []byte) (model.Reply, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var reply model.Reply
+	if path == "/plan" {
+		var report model.Report
+		if err := json.Unmarshal(body, &report); err != nil {
+			return reply, err
+		}
+		return c.report(ctx, node, report)
+	}
+	st := c.states[node.Name]
+	if st == nil || st.plan.Host.UID != string(node.UID) {
+		return reply, errors.New("node must register before handling claims")
+	}
+	switch path {
+	case "/prepare":
+		var req model.Prepare
+		if err := json.Unmarshal(body, &req); err != nil {
+			return reply, err
+		}
+		pod, err := c.prepare(ctx, node.Name, req)
+		return model.Reply{Pod: pod}, err
+	case "/signal":
+		var sig model.Signal
+		if err := json.Unmarshal(body, &sig); err != nil {
+			return reply, err
+		}
+		return reply, c.signal(ctx, node.Name, sig)
+	default:
+		return reply, errors.New("unknown operation")
+	}
+}
+
 func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report) (model.Reply, error) {
 	var reply model.Reply
 	if req.Backend != c.Backend || n.Name != req.Host.Name || req.Host.UID != "" && req.Host.UID != string(n.UID) {
@@ -170,7 +211,7 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 	if n.Labels[model.Key+"node-uid"] != string(n.UID) {
 		old := n.DeepCopy()
 		n.Labels[model.Key+"node-uid"] = string(n.UID)
-		if err := c.Patch(ctx, n, client.MergeFrom(old)); err != nil {
+		if err := c.Patch(ctx, n, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{})); err != nil {
 			return reply, err
 		}
 	}
@@ -185,6 +226,7 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 	if err != nil {
 		return reply, err
 	}
+	plan.APIServer = c.apiServer
 	if err = policy.Compile(ctx, c.Client, &plan, c.CNP); err != nil {
 		return reply, err
 	}
@@ -194,6 +236,9 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 		topologySegments[i].EgressSources = nil
 	}
 	rev := model.ID(h.UID, topologySegments, plan.Profiles, plan.Native)
+	if err = t.l2Destinations(ctx, &plan); err != nil {
+		return reply, err
+	}
 	ready := req.Revision == rev && req.Installed
 	bgp, err := plan.BGP(c.PeerPort, nil)
 	if err != nil {
@@ -221,6 +266,7 @@ func (c *Controller) record(ctx context.Context, p model.Snapshot, ready bool, b
 		state := states[seg.NetworkUID]
 		if state == nil {
 			state = &api.NodeNetworkState{ObjectMeta: metav1.ObjectMeta{Name: "node-" + model.ID(seg.NetworkUID, p.Host.UID)}, Spec: api.NodeNetworkStateSpec{NetworkUID: seg.NetworkUID, NodeUID: p.Host.UID, Roles: []string{"Access"}, Revision: 1, DesiredState: "Active", Transports: []api.NodeTransport{}, Dependencies: []api.Revision{{UID: seg.NetworkUID, Revision: 1}}}}
+			state.OwnerReferences = []metav1.OwnerReference{topologyOwner("Network", seg.Network, seg.NetworkUID)}
 			states[seg.NetworkUID] = state
 		}
 		if !seg.Transit {
@@ -228,19 +274,28 @@ func (c *Controller) record(ctx context.Context, p model.Snapshot, ready bool, b
 			if b, ok := blocks["block-"+model.ID(seg.UID, p.Host.UID)]; ok {
 				item.BlockUID = string(b.UID)
 			}
+			for _, ip := range seg.ServiceGateways {
+				item.ServiceAddresses = append(item.ServiceAddresses, ip.String())
+			}
 			for _, ip := range seg.Hosts {
 				item.HostAddresses = append(item.HostAddresses, ip.String())
 			}
 			state.Spec.Subnets = append(state.Spec.Subnets, item)
 		}
-		if seg.VNI > 0 && !slices.ContainsFunc(state.Spec.Transports, func(tr api.NodeTransport) bool { return tr.Name == seg.Spec.TransportRef }) {
-			tr := api.NodeTransport{Name: seg.Spec.TransportRef, Source: seg.Source, VNI: int64(seg.VNI)}
-			if seg.Transit {
-				for _, ip := range seg.Gateways {
-					tr.TransitAddresses = append(tr.TransitAddresses, ip.String())
-				}
+		if seg.VNI == 0 {
+			continue
+		}
+		index := slices.IndexFunc(state.Spec.Transports, func(tr api.NodeTransport) bool { return tr.Name == seg.Spec.TransportRef })
+		if index == -1 {
+			index = len(state.Spec.Transports)
+			state.Spec.Transports = append(state.Spec.Transports, api.NodeTransport{Name: seg.Spec.TransportRef, Source: seg.Source, VNI: int64(seg.VNI)})
+		}
+		if seg.Transit {
+			tr := &state.Spec.Transports[index]
+			tr.VNI = int64(seg.VNI)
+			for _, ip := range seg.Gateways {
+				tr.TransitAddresses = append(tr.TransitAddresses, ip.String())
 			}
-			state.Spec.Transports = append(state.Spec.Transports, tr)
 		}
 	}
 	for _, s := range states {

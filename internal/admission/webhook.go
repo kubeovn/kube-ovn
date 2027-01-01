@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"regexp"
 	"slices"
-	"strings"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
@@ -40,6 +40,11 @@ func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
 		return wh.Errored(http.StatusBadRequest, err)
 	}
 	if pod.Spec.HostNetwork {
+		for _, c := range pod.Spec.ResourceClaims {
+			if c.ResourceClaimName != nil && privateName.MatchString(*c.ResourceClaimName) {
+				return wh.Denied("host network pods cannot consume network claims")
+			}
+		}
 		return wh.Allowed("")
 	}
 	if r.Operation == admissionv1.Update {
@@ -72,7 +77,7 @@ func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
 	}
 	if data, ok := pod.Annotations[model.IntentKey]; ok {
 		var old model.Intent
-		if json.Unmarshal([]byte(data), &old) != nil || !reflect.DeepEqual(old.Interfaces, nics) || !HasGate(&pod) || !strings.HasPrefix(old.ClaimName, "net-") || !references(&pod, old.ClaimName) {
+		if json.Unmarshal([]byte(data), &old) != nil || !reflect.DeepEqual(old.Interfaces, nics) || !HasGate(&pod) || !references(&pod, old.ClaimName) {
 			return wh.Denied("invalid frozen network intent")
 		}
 		return wh.Allowed("")
@@ -104,12 +109,26 @@ func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
 	}
 	return wh.PatchResponseFromRaw(r.Object.Raw, raw)
 }
+
+var privateName = regexp.MustCompile("^net-[a-f0-9]{20}$")
+
 func references(p *core.Pod, name string) bool {
+	if !privateName.MatchString(name) {
+		return false
+	}
 	found := false
 	for _, c := range p.Spec.ResourceClaims {
 		if c.Name == model.Claim {
-			found = c.ResourceClaimName != nil && *c.ResourceClaimName == name
-		} else if c.ResourceClaimName != nil && strings.HasPrefix(*c.ResourceClaimName, "net-") {
+			if found || c.ResourceClaimName == nil || *c.ResourceClaimName != name {
+				return false
+			}
+			found = true
+		} else if c.ResourceClaimName != nil && privateName.MatchString(*c.ResourceClaimName) {
+			return false
+		}
+	}
+	for _, container := range p.Spec.Containers {
+		if !slices.Contains(container.Resources.Claims, core.ResourceClaim{Name: model.Claim}) {
 			return false
 		}
 	}
@@ -137,7 +156,13 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 			return err
 		}
 		if obj.Name == model.Class && r.Operation == admissionv1.Update {
-			return errors.New("network DeviceClass is immutable")
+			var old dra.DeviceClass
+			if err := json.Unmarshal(r.OldObject.Raw, &old); err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(old.Spec, obj.Spec) {
+				return errors.New("network DeviceClass is immutable")
+			}
 		}
 	case "ResourceClaim", "ResourceClaimTemplate":
 		if r.UserInfo.Username == h.Controller {
@@ -148,6 +173,16 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 		if r.Kind.Kind == "ResourceClaim" {
 			if err := json.Unmarshal(r.Object.Raw, &claim); err != nil {
 				return err
+			}
+			// The scheduler adds its allocation finalizer via the main resource.
+			if r.Operation == admissionv1.Update {
+				var old dra.ResourceClaim
+				if err := json.Unmarshal(r.OldObject.Raw, &old); err != nil {
+					return err
+				}
+				if reflect.DeepEqual(old.Spec, claim.Spec) && reflect.DeepEqual(old.OwnerReferences, claim.OwnerReferences) {
+					return nil
+				}
 			}
 		} else {
 			if err := json.Unmarshal(r.Object.Raw, &template); err != nil {

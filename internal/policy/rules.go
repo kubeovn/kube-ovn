@@ -122,7 +122,7 @@ func portMatch(subjects []*endpoint, direction string) string {
 }
 
 func (sw *switchPolicy) add(subjects []*endpoint, r rule, peer, port string) {
-	match := portMatch(subjects, r.direction) + " && ip && !nd"
+	match := portMatch(subjects, r.direction) + " && ip"
 	if peer != "" {
 		match += " && " + peer
 	}

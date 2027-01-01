@@ -67,6 +67,25 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 			routes[dst] = api.AttachedRoute{Dst: dst, Via: gateway.String(), InterfaceName: port.Interface}
 		}
 	}
+	var protected []netip.Prefix
+	for _, port := range ports {
+		if !port.Primary {
+			continue
+		}
+		seg := segments[port.Switch]
+		for _, prefix := range seg.ServiceRoutes {
+			if slices.ContainsFunc(connected, prefix.Overlaps) {
+				continue
+			}
+			for _, via := range seg.ServiceGateways {
+				if via.BitLen() != prefix.Addr().BitLen() || !slices.ContainsFunc(port.Addresses, func(a netip.Prefix) bool { return a.Contains(via) }) {
+					continue
+				}
+				routes[prefix.String()] = api.AttachedRoute{Dst: prefix.String(), Via: via.String(), InterfaceName: port.Interface}
+				protected = append(protected, prefix)
+			}
+		}
+	}
 	precedence := map[string]int64{}
 	for _, policy := range policies {
 		t := policy.target
@@ -108,7 +127,7 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 				return err
 			}
 			prefix = prefix.Masked()
-			if slices.Contains(connected, prefix) || prefix.Addr().IsMulticast() || prefix.Addr().IsLinkLocalUnicast() {
+			if slices.ContainsFunc(protected, func(p netip.Prefix) bool { return prefix.Bits() >= p.Bits() && p.Contains(prefix.Addr()) }) || slices.Contains(connected, prefix) || prefix.Addr().IsMulticast() || prefix.Addr().IsLinkLocalUnicast() {
 				return fmt.Errorf("protected route %s", prefix)
 			}
 			via, err := netip.ParseAddr(rule.Via)
@@ -123,12 +142,17 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 			key := prefix.String()
 			r := api.AttachedRoute{Dst: key, Via: via.String(), Metric: rule.Metric, InterfaceName: port.Interface, PolicyUID: policy.uid, PolicyGeneration: policy.gen}
 			if old, ok := routes[key]; ok {
+				if rule.Action == "Replace" && rule.Metric == 0 {
+					r.Metric = old.Metric
+				}
 				if old.Via == r.Via && old.InterfaceName == r.InterfaceName && old.Metric == r.Metric {
 					continue
 				}
 				if rule.Action != "Replace" || old.PolicyUID != "" && precedence[key] == policy.priority {
 					return fmt.Errorf("route conflict for %s", key)
 				}
+			} else if rule.Action == "Replace" {
+				return fmt.Errorf("cannot replace absent route %s", key)
 			}
 			routes[key] = r
 			precedence[key] = policy.priority

@@ -63,14 +63,25 @@ type Port struct {
 	Routes                       []api.AttachedRoute
 }
 type Route struct {
+	Service              bool
+	BGP                  bool
 	Dst, Via, Out, Table string
 	ECMP                 bool
 }
 type EgressSource struct {
-	IP     netip.Addr
-	Labels map[string]string
+	NodeUID string
+	IP      netip.Addr
+	Labels  map[string]string
 }
 type Segment struct {
+	NativeCIDRs                    []string
+	NativeSources                  []netip.Prefix
+	L2Destinations                 []netip.Prefix
+	ServiceGateways                []netip.Addr
+	ServiceRoutes                  []netip.Prefix
+	RouteNode                      api.RouteNode
+	DHCPServer                     netip.Addr
+	NativeTransit                  *api.EgressPolicySpecNativeTransit
 	GatewayIndex                   int
 	EgressUID                      string
 	EgressSources                  []EgressSource
@@ -98,6 +109,21 @@ func (s Segment) Gateway(family string) netip.Addr {
 	}
 	return netip.Addr{}
 }
+
+// APIHost is the trusted host port for the control-plane Service. Only
+// main-table L3 clients get an exception to their ordinary egress path.
+func (s Segment) APIHost(server netip.AddrPort) netip.Addr {
+	if s.Spec.Type == "L3" && s.VRF == "" && s.Table == 254 && s.Spec.ServiceScope != "Disabled" &&
+		s.HostName != "" && server.Port() != 0 && server.Addr().IsGlobalUnicast() {
+		for _, host := range s.Hosts {
+			if host.BitLen() == server.Addr().BitLen() {
+				return host
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
 func (s Segment) Prefix(ip netip.Addr) (netip.Prefix, error) {
 	for _, p := range s.Prefixes {
 		if p.Contains(ip) {
@@ -113,13 +139,14 @@ type Host struct {
 	Addresses map[string][]netip.Addr
 }
 type Snapshot struct {
-	Host     Host
-	Backend  string
-	Segments []Segment
-	Profiles map[string]api.FabricProfileSpec
-	Native   map[string]api.RouteNode
-	Policies []ACL
-	Services []VIP
+	APIServer netip.AddrPort
+	Host      Host
+	Backend   string
+	Segments  []Segment
+	Profiles  map[string]api.FabricProfileSpec
+	Native    map[string]api.RouteNode
+	Policies  []ACL
+	Services  []VIP
 }
 type ACL struct {
 	Tier                             int
@@ -128,6 +155,7 @@ type ACL struct {
 	Priority                         int
 }
 type VIP struct {
+	APIServer                 bool
 	AffinityTimeout           int
 	Switch, Address, Protocol string
 	Backends                  []string
@@ -140,6 +168,7 @@ type Report struct {
 }
 type Prepare struct{ Namespace, Claim, UID string }
 type Signal struct {
+	IfName                  string
 	Namespace, Claim        string
 	ClaimUID, PodUID, Phase string
 }

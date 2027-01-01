@@ -61,8 +61,11 @@ func (c *Controller) prepare(ctx context.Context, node string, req model.Prepare
 		if err := c.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: attachmentName(out.UID, a.InterfaceName)}, pa); err != nil {
 			return out, err
 		}
-		if pa.Spec.ClaimUID != req.UID || pa.Spec.PodUID != out.UID || pa.Spec.SubnetUID != seg.UID || pa.DeletionTimestamp != nil {
+		if pa.Spec.ClaimUID != req.UID || pa.Spec.PodUID != out.UID || pa.Spec.SubnetUID != seg.UID || pa.Spec.NetworkUID != seg.NetworkUID || pa.DeletionTimestamp != nil || !metav1.IsControlledBy(pa, &pod) {
 			return out, errors.New("stale attachment")
+		}
+		if pa.Status.NodeUID != "" && pa.Status.NodeUID != st.plan.Host.UID {
+			return out, errors.New("attachment belongs to a different node")
 		}
 		nic := model.Port{Interface: a.InterfaceName, Switch: seg.Switch, Name: "pod-" + model.ID(out.UID, a.InterfaceName), MTU: seg.MTU, Primary: a.Primary, MAC: a.MAC}
 		// Primary requests must precede additional IPs in the CNI result.
@@ -138,26 +141,10 @@ func (c *Controller) reservePort(ctx context.Context, plan model.Snapshot, pa *a
 	status := api.PodAttachmentStatus{Phase: "Prepared", NodeUID: plan.Host.UID, ObservedGeneration: pa.Generation, Epoch: 1, MAC: nic.MAC, InterfaceName: nic.Interface, MTU: int64(nic.MTU), Routes: nic.Routes}
 	if pa.Status.Phase == "Bound" {
 		status.Phase = "Bound"
+		status.InterfaceName = pa.Status.InterfaceName
 	}
 	meta := func(name string) metav1.ObjectMeta {
-		return metav1.ObjectMeta{Name: name, Labels: map[string]string{model.Key + "claim": spec.ClaimUID, model.Key + "node-uid": plan.Host.UID}}
-	}
-	acquire := func(obj client.Object) error {
-		if err := c.Create(ctx, obj); err == nil {
-			*created = append(*created, obj)
-			return nil
-		} else if !kerrors.IsAlreadyExists(err) {
-			return err
-		}
-		old := obj.DeepCopyObject().(client.Object)
-		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), old); err != nil {
-			return err
-		}
-		if old.GetDeletionTimestamp() != nil || !reflect.DeepEqual(reflect.ValueOf(obj).Elem().FieldByName("Spec").Interface(), reflect.ValueOf(old).Elem().FieldByName("Spec").Interface()) {
-			return fmt.Errorf("lease %s held by another owner", obj.GetName())
-		}
-		obj.SetUID(old.GetUID())
-		return nil
+		return metav1.ObjectMeta{Name: name, Labels: map[string]string{model.Key + "claim": spec.ClaimUID, model.Key + "node-uid": plan.Host.UID, model.Key + "pod-uid": spec.PodUID}}
 	}
 	var first *ipam.Slot
 	for _, a := range allocs {
@@ -178,12 +165,12 @@ func (c *Controller) reservePort(ctx context.Context, plan model.Snapshot, pa *a
 		lease := &api.AddressLease{ObjectMeta: meta("ip-" + model.ID(spec.NetworkUID, slot.Address)), Spec: api.AddressLeaseSpec{
 			NetworkUID: spec.NetworkUID, SubnetUID: spec.SubnetUID, PodUID: spec.PodUID, ClaimUID: spec.ClaimUID, Namespace: pa.Namespace, AttachmentUID: string(pa.UID), NodeUID: plan.Host.UID, Epoch: 1, Pool: slot.Pool, Device: slot.Device, SlotEpoch: 1, Address: slot.Address, Family: slot.Family, PrimaryInterface: nic.Primary,
 		}}
-		if err := acquire(lease); err != nil {
+		if err := acquire(ctx, c, lease, created, status.Phase); err != nil {
 			return err
 		}
 		if nic.Primary {
 			guard := &api.FabricAllocation{ObjectMeta: meta("primary-" + model.ID(slot.Address)), Spec: api.FabricAllocationSpec{Domain: "PrimaryIP", Key: slot.Address, OwnerUID: string(pa.UID), Epoch: 1, Purpose: "primary-interface", NetworkUID: spec.NetworkUID}}
-			if err := acquire(guard); err != nil {
+			if err := acquire(ctx, c, guard, created, "Committed"); err != nil {
 				return err
 			}
 		}
@@ -207,7 +194,7 @@ func (c *Controller) reservePort(ctx context.Context, plan model.Snapshot, pa *a
 	}
 	mac := &api.MACLease{ObjectMeta: meta("mac-" + model.ID(spec.SubnetUID, nic.MAC)), Spec: api.MACLeaseSpec{
 		NetworkUID: spec.NetworkUID, SubnetUID: spec.SubnetUID, PodUID: spec.PodUID, ClaimUID: spec.ClaimUID, Namespace: pa.Namespace, AttachmentUID: string(pa.UID), NodeUID: plan.Host.UID, Epoch: 1, Pool: first.Pool, Device: first.Device, SlotEpoch: 1, BroadcastDomainUID: spec.SubnetUID, MAC: nic.MAC}}
-	if err := acquire(mac); err != nil {
+	if err := acquire(ctx, c, mac, created, status.Phase); err != nil {
 		return err
 	}
 	status.MACLeaseUID = string(mac.UID)
@@ -222,6 +209,33 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 	}
 	selector := client.MatchingLabels{model.Key + "claim": sig.ClaimUID, model.Key + "node-uid": st.plan.Host.UID}
 	if sig.Phase == "Released" {
+		if sig.Namespace == "" || sig.Claim == "" {
+			return errors.New("missing release identity")
+		}
+		var items api.PodAttachmentList
+		if err := c.List(ctx, &items, client.InNamespace(sig.Namespace), client.MatchingLabels{model.Key + "claim": sig.ClaimUID}); err != nil {
+			return err
+		}
+		for _, item := range items.Items {
+			if item.Spec.ClaimUID != sig.ClaimUID || item.Status.NodeUID != st.plan.Host.UID || item.Status.Phase == "Released" {
+				continue
+			}
+			item.Status.Phase = "Released"
+			if err := client.IgnoreNotFound(c.Status().Update(ctx, &item)); err != nil {
+				return err
+			}
+		}
+		var claim dra.ResourceClaim
+		if err := c.Get(ctx, client.ObjectKey{Namespace: sig.Namespace, Name: sig.Claim}, &claim); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+		} else if string(claim.UID) == sig.ClaimUID && len(items.Items) > 0 && items.Items[0].Status.NodeUID == st.plan.Host.UID && len(claim.Status.Devices) > 0 {
+			claim.Status.Devices = nil
+			if err := client.IgnoreNotFound(c.Status().Update(ctx, &claim)); err != nil {
+				return err
+			}
+		}
 		// Unprepare follows local port deletion. Labels restrict stale requests
 		// to the original claim and node incarnation.
 		for _, obj := range []client.Object{&api.AddressLease{}, &api.MACLease{}, &api.FabricAllocation{}} {
@@ -263,15 +277,41 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 	}
 	byName := map[string]api.PodAttachmentStatus{}
 	for _, pa := range attachments.Items {
-		if pa.Status.NodeUID != st.plan.Host.UID || pa.Spec.PodUID != sig.PodUID {
+		if pa.Status.NodeUID != st.plan.Host.UID || pa.Spec.PodUID != sig.PodUID || pa.Spec.ClaimUID != sig.ClaimUID || pa.Status.Phase == "Released" {
 			return errors.New("wrong device owner")
 		}
-		byName[pa.Spec.InterfaceName] = pa.Status
-		if pa.Status.Phase != sig.Phase {
+		actual := pa.Spec.InterfaceName
+		if pa.Spec.Primary && sig.Phase == "Bound" && sig.IfName != "" {
+			actual = sig.IfName
+		}
+		if pa.Status.Phase != sig.Phase || pa.Status.InterfaceName != actual {
+			pa.Status.InterfaceName = actual
 			pa.Status.Phase = sig.Phase
 			if err := c.Status().Update(ctx, &pa); err != nil {
 				return err
 			}
+		}
+		byName[pa.Spec.InterfaceName] = pa.Status
+	}
+	if len(byName) != len(intent.Interfaces) {
+		return errors.New("incomplete attachments")
+	}
+	var ips api.AddressLeaseList
+	var macs api.MACLeaseList
+	if err := c.List(ctx, &ips, selector); err != nil {
+		return err
+	}
+	if err := c.List(ctx, &macs, selector); err != nil {
+		return err
+	}
+	for i := range ips.Items {
+		if err := leasePhase(ctx, c, &ips.Items[i], sig.Phase); err != nil {
+			return err
+		}
+	}
+	for i := range macs.Items {
+		if err := leasePhase(ctx, c, &macs.Items[i], sig.Phase); err != nil {
+			return err
 		}
 	}
 	var devices []dra.AllocatedDeviceStatus
@@ -284,7 +324,9 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 				nic := byName[intent.Interfaces[q.Interface].InterfaceName]
 				data := &dra.NetworkDeviceData{InterfaceName: nic.InterfaceName, HardwareAddress: nic.MAC}
 				for _, addr := range nic.Addresses {
-					data.IPs = append(data.IPs, fmt.Sprintf("%s/%d", addr.Address, addr.PrefixLength))
+					if d.Device == "d-"+model.ID(addr.Address) {
+						data.IPs = append(data.IPs, fmt.Sprintf("%s/%d", addr.Address, addr.PrefixLength))
+					}
 				}
 				devices = append(devices, dra.AllocatedDeviceStatus{Driver: model.Driver, Pool: d.Pool, Device: d.Device, NetworkData: data})
 			}
@@ -295,4 +337,53 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 	}
 	claim.Status.Devices = devices
 	return c.Status().Update(ctx, &claim)
+}
+
+func leaseSpec(obj client.Object) any {
+	switch v := obj.(type) {
+	case *api.AddressLease:
+		return v.Spec
+	case *api.MACLease:
+		return v.Spec
+	case *api.FabricAllocation:
+		return v.Spec
+	}
+	return nil
+}
+
+func acquire(ctx context.Context, c client.Client, obj client.Object, created *[]client.Object, phase string) error {
+	if err := c.Create(ctx, obj); err == nil {
+		*created = append(*created, obj)
+	} else if !kerrors.IsAlreadyExists(err) {
+		return err
+	} else {
+		desired := leaseSpec(obj)
+		if err = c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			return err
+		}
+		if obj.GetDeletionTimestamp() != nil || desired == nil || !reflect.DeepEqual(desired, leaseSpec(obj)) {
+			return fmt.Errorf("lease %s held by another owner", obj.GetName())
+		}
+	}
+	return leasePhase(ctx, c, obj, phase)
+}
+func leasePhase(ctx context.Context, c client.Client, obj client.Object, phase string) error {
+	var generation *int64
+	var current *string
+	switch v := obj.(type) {
+	case *api.AddressLease:
+		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase
+	case *api.MACLease:
+		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase
+	case *api.FabricAllocation:
+		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase
+	default:
+		return errors.New("unexpected lease type")
+	}
+	if *generation == obj.GetGeneration() && *current == phase {
+		return nil
+	}
+	*generation = obj.GetGeneration()
+	*current = phase
+	return c.Status().Update(ctx, obj)
 }

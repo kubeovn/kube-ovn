@@ -99,8 +99,14 @@ func installPolicy(ctx context.Context, s *server.BgpServer, d Domain) error {
 			if slices.Contains(p.Families, "evpn") {
 				set := &api.DefinedSet{Name: base + "-rt", DefinedType: api.DefinedType_DEFINED_TYPE_EXT_COMMUNITY}
 				for _, v := range d.VNIs {
-					if permitRT(targets, v.RT) {
-						set.List = append(set.List, "rt:"+v.RT)
+					allowed := v.imports()
+					if policy == outbound {
+						allowed = v.exports()
+					}
+					for _, rt := range allowed {
+						if permitRT(targets, rt) && !slices.Contains(set.List, "rt:"+rt) {
+							set.List = append(set.List, "rt:"+rt)
+						}
 					}
 				}
 				if len(set.List) > 0 {

@@ -7,6 +7,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	nl "github.com/vishvananda/netlink"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -26,6 +27,12 @@ func owned(link nl.Link, master nl.Link) (nl.Link, error) {
 			return nil, fmt.Errorf("create %s: %w", name, err)
 		}
 		current, err = nl.LinkByName(name)
+		if err == nil && current.Attrs().Alias != alias {
+			if err = nl.LinkSetAlias(current, alias); err != nil {
+				return nil, err
+			}
+			current, err = nl.LinkByName(name)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -88,6 +95,19 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 			return fmt.Errorf("VRF table mismatch on %s", s.VRF)
 		}
 	}
+	if s.RouteNode.Source.Interface != "" {
+		upstream, err := nl.LinkByName(s.RouteNode.Source.Interface)
+		if err != nil {
+			return err
+		}
+		index := 0
+		if vrf != nil {
+			index = vrf.Attrs().Index
+		}
+		if upstream.Attrs().MasterIndex != index {
+			return fmt.Errorf("uplink %s is outside table %d", upstream.Attrs().Name, s.Table)
+		}
+	}
 	if s.HostName == "" {
 		return nil
 	}
@@ -100,14 +120,30 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 		return err
 	}
 	if vrf != nil {
-		if err = nl.LinkSetMaster(link, vrf); err != nil {
-			return err
+		if link.Attrs().MasterIndex != vrf.Attrs().Index {
+			if err = nl.LinkSetMaster(link, vrf); err != nil {
+				return err
+			}
 		}
 	} else if link.Attrs().MasterIndex != 0 {
 		return fmt.Errorf("main interface %s already enslaved", s.HostName)
 	}
 	if err = nl.LinkSetUp(link); err != nil {
 		return err
+	}
+	current, err := nl.AddrList(link, nl.FAMILY_ALL)
+	if err != nil {
+		return err
+	}
+	for _, a := range current {
+		if !a.IP.IsGlobalUnicast() {
+			continue
+		}
+		if !slices.ContainsFunc(s.Hosts, func(ip netip.Addr) bool { return a.IP.Equal(ip.AsSlice()) }) {
+			if err = nl.AddrDel(link, &a); err != nil {
+				return err
+			}
+		}
 	}
 	for _, a := range s.Hosts {
 		p, err := s.Prefix(a)
@@ -122,9 +158,30 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 			return err
 		}
 	}
-	if s.Spec.Type == "L3" {
+	if s.Spec.Type == "L3" || s.Transit {
 		path := "/proc/sys/net/ipv4/conf/" + s.HostName + "/rp_filter"
 		if err := os.WriteFile(path, []byte("0"), 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A former external bridge can survive as an isolated EVPN anchor. Detach
+// the old NIC before changing its network mapping or enabling a new gateway.
+func (c Client) detachUplinks(ctx context.Context, plan, previous model.Snapshot) error {
+	for _, old := range previous.Segments {
+		if !old.BridgeActive || old.Spec.Bridge == nil {
+			continue
+		}
+		before := old.Spec.Bridge
+		if slices.ContainsFunc(plan.Segments, func(s model.Segment) bool {
+			after := s.Spec.Bridge
+			return s.UID == old.UID && s.BridgeActive && after != nil && after.Interface == before.Interface && after.VLAN == before.VLAN && after.Physnet == before.Physnet
+		}) {
+			continue
+		}
+		if _, err := c.ctl(ctx, "ovs", "--if-exists", "del-port", "kb"+model.ID(old.UID)[:10], before.Interface); err != nil {
 			return err
 		}
 	}
@@ -142,7 +199,7 @@ func (c Client) linux(ctx context.Context, s model.Snapshot) error {
 			}
 			locals = append(locals, fmt.Sprintf("%d-%s", seg.VNI, seg.Source.Address))
 		}
-		if seg.BridgeActive || seg.Transit {
+		if seg.BridgeActive || seg.VNI > 0 {
 			br := "kb" + model.ID(seg.UID)[:10]
 			args := []string{"--may-exist", "add-br", br}
 			physnet := "anchor-" + seg.Switch

@@ -447,29 +447,31 @@ type SubnetSpecMulticast struct {
 }
 
 type SubnetSpec struct {
-	NetworkRef        string                `json:"networkRef"`
-	Type              string                `json:"type"`
-	AddressMode       string                `json:"addressMode,omitempty"`
-	NodeSelector      *metav1.LabelSelector `json:"nodeSelector,omitempty"`
-	ServiceScope      string                `json:"serviceScope,omitempty"`
-	AllowedEtherTypes []string              `json:"allowedEtherTypes,omitempty"`
-	VNI               int64                 `json:"vni,omitempty"`
-	TransportRef      string                `json:"transportRef,omitempty"`
-	ImportRTs         []string              `json:"importRTs,omitempty"`
-	ExportRTs         []string              `json:"exportRTs,omitempty"`
-	L3Mode            string                `json:"l3Mode,omitempty"`
-	NativeInteropRef  string                `json:"nativeInteropRef,omitempty"`
-	RouteRef          string                `json:"routeRef,omitempty"`
-	NodePrefixLength  *NodePrefixLength     `json:"nodePrefixLength,omitempty"`
-	CIDRs             []string              `json:"cidrs,omitempty"`
-	MTU               int64                 `json:"mtu,omitempty"`
-	EgressRef         string                `json:"egressRef,omitempty"`
-	IPAM              *IPAM                 `json:"ipam,omitempty"`
-	DHCP              *DHCP                 `json:"dhcp,omitempty"`
-	HostAccess        *SubnetSpecHostAccess `json:"hostAccess,omitempty"`
-	Gateway           *SubnetSpecGateway    `json:"gateway,omitempty"`
-	Bridge            *SubnetSpecBridge     `json:"bridge,omitempty"`
-	Multicast         *SubnetSpecMulticast  `json:"multicast,omitempty"`
+	ServiceRange          string                `json:"serviceRange,omitempty"`
+	SecondaryServiceRange string                `json:"secondaryServiceRange,omitempty"`
+	NetworkRef            string                `json:"networkRef"`
+	Type                  string                `json:"type"`
+	AddressMode           string                `json:"addressMode,omitempty"`
+	NodeSelector          *metav1.LabelSelector `json:"nodeSelector,omitempty"`
+	ServiceScope          string                `json:"serviceScope,omitempty"`
+	AllowedEtherTypes     []string              `json:"allowedEtherTypes,omitempty"`
+	VNI                   int64                 `json:"vni,omitempty"`
+	TransportRef          string                `json:"transportRef,omitempty"`
+	ImportRTs             []string              `json:"importRTs,omitempty"`
+	ExportRTs             []string              `json:"exportRTs,omitempty"`
+	L3Mode                string                `json:"l3Mode,omitempty"`
+	NativeInteropRef      string                `json:"nativeInteropRef,omitempty"`
+	RouteRef              string                `json:"routeRef,omitempty"`
+	NodePrefixLength      *NodePrefixLength     `json:"nodePrefixLength,omitempty"`
+	CIDRs                 []string              `json:"cidrs,omitempty"`
+	MTU                   int64                 `json:"mtu,omitempty"`
+	EgressRef             string                `json:"egressRef,omitempty"`
+	IPAM                  *IPAM                 `json:"ipam,omitempty"`
+	DHCP                  *DHCP                 `json:"dhcp,omitempty"`
+	HostAccess            *SubnetSpecHostAccess `json:"hostAccess,omitempty"`
+	Gateway               *SubnetSpecGateway    `json:"gateway,omitempty"`
+	Bridge                *SubnetSpecBridge     `json:"bridge,omitempty"`
+	Multicast             *SubnetSpecMulticast  `json:"multicast,omitempty"`
 }
 
 type SubnetStatusAllocations struct {

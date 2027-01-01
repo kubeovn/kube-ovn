@@ -67,7 +67,7 @@ func Parse(value string) (Range, error) {
 		return Range{}, err
 	}
 	end, err := netip.ParseAddr(b)
-	if err != nil || start.BitLen() != end.BitLen() || start.Compare(end) > 0 || start.Is4In6() || start.Zone() != "" || end.Zone() != "" {
+	if err != nil || start.BitLen() != end.BitLen() || start.Compare(end) > 0 || start.Is4In6() || end.Is4In6() || start.Zone() != "" || end.Zone() != "" {
 		return Range{}, fmt.Errorf("invalid range %q", value)
 	}
 	return Range{start, end}, nil
@@ -89,10 +89,29 @@ func parseAll(items []string) ([]Range, error) {
 
 type Pool struct {
 	Ranges, Reserved, Excluded, System []Range
+	blockBits                          map[int]int
+	layer3                             bool
 }
 
 func New(spec api.SubnetSpec) (Pool, error) {
-	var p Pool
+	p := Pool{blockBits: map[int]int{}, layer3: spec.Type == "L3"}
+	for _, value := range spec.CIDRs {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
+			return p, fmt.Errorf("invalid subnet prefix %q", value)
+		}
+		bits := prefix.Bits()
+		if lengths := spec.NodePrefixLength; p.layer3 && lengths != nil {
+			bits = int(lengths.IPv4)
+			if prefix.Addr().Is6() {
+				bits = int(lengths.IPv6)
+			}
+			if bits < prefix.Bits() || bits > prefix.Addr().BitLen()-3 {
+				return p, fmt.Errorf("invalid node prefix length /%d for %s", bits, value)
+			}
+		}
+		p.blockBits[prefix.Addr().BitLen()] = bits
+	}
 	var err error
 	ranges := spec.CIDRs
 	if a := spec.IPAM; a != nil {
@@ -109,12 +128,18 @@ func New(spec api.SubnetSpec) (Pool, error) {
 	if p.Ranges, err = parseAll(ranges); err != nil {
 		return p, err
 	}
-	var system []string
+	system := []string{spec.ServiceRange, spec.SecondaryServiceRange}
 	if g := spec.Gateway; g != nil {
 		system = append(system, g.Address, g.SecondaryAddress)
 	}
 	if h := spec.HostAccess; h != nil && h.Enabled {
+		if h.Range == "" && h.SecondaryRange == "" {
+			return p, fmt.Errorf("host access requires an address range")
+		}
 		system = append(system, h.Range, h.SecondaryRange)
+	}
+	if m := spec.Multicast; m != nil {
+		system = append(system, m.QuerierAddress)
 	}
 	if d := spec.DHCP; d != nil && d.IPv4 != nil {
 		system = append(system, d.IPv4.ServerAddressRange)
@@ -143,6 +168,20 @@ func Eligible(s api.SubnetSpec) bool {
 	return s.AddressMode != "MACOnly" && (s.IPAM == nil || s.IPAM.PrimaryEligible == nil || *s.IPAM.PrimaryEligible)
 }
 func (p Pool) Allowed(ip netip.Addr, auto bool) bool {
+	if !ip.IsValid() || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	// Static requests are checked before a node has been selected. Derive
+	// their candidate node block directly from the requested address.
+	if bits, ok := p.blockBits[ip.BitLen()]; ok {
+		block := RangeOf(netip.PrefixFrom(ip, bits))
+		if ip == block.First || ip.Is4() && ip == block.Last {
+			return false
+		}
+		if p.layer3 && (ip == block.First.Next() || ip == block.First.Next().Next()) {
+			return false
+		}
+	}
 	has := func(items []Range) bool {
 		return slices.ContainsFunc(items, func(r Range) bool { return r.Contains(ip) })
 	}
@@ -155,12 +194,21 @@ type Slot struct {
 }
 
 func (s Slot) Key() string { return s.Pool + "/" + s.Device }
-func Slots(seg model.Segment, requested []string, limit int) ([]Slot, error) {
-	owner := ""
+
+func poolOwner(seg model.Segment) string {
 	if seg.Spec.Type == "L3" {
-		owner = seg.Node
+		return seg.Node
 	}
-	pool := "net-" + model.ID(seg.UID, owner)
+	return ""
+}
+
+func PoolName(seg model.Segment) string {
+	return "net-" + model.ID(seg.UID, poolOwner(seg))
+}
+
+func Slots(seg model.Segment, requested []string, limit int) ([]Slot, error) {
+	owner := poolOwner(seg)
+	pool := PoolName(seg)
 	var slots []Slot
 	used := map[string]bool{}
 	add := func(family, addr string, auto bool) {

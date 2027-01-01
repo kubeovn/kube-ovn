@@ -1,0 +1,65 @@
+package control
+
+import (
+	"testing"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	core "k8s.io/api/core/v1"
+	dra "k8s.io/api/resource/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+func TestLostNodeLeaseRecovery(t *testing.T) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sch := runtime.NewScheme()
+	must(scheme.AddToScheme(sch))
+	must(api.AddToScheme(sch))
+	c := Controller{Client: fake.NewClientBuilder().WithScheme(sch).Build()}
+	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "original"}}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "app", UID: "p"}}
+	claim := &dra.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "app", UID: "c"}}
+	meta := func(name string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Labels: map[string]string{model.Key + "claim": "c", model.Key + "node-uid": "original"}}
+	}
+	ip := "10.0.1.5"
+	mac := "02:00:00:00:00:01"
+	address := &api.AddressLease{ObjectMeta: meta("ip-" + model.ID("n", ip)), Spec: api.AddressLeaseSpec{Address: ip, NetworkUID: "n", AttachmentUID: "a", ClaimUID: "c", NodeUID: "original", PodUID: "p", PrimaryInterface: true}}
+	hardware := &api.MACLease{ObjectMeta: meta("mac-" + model.ID("s", mac)), Spec: api.MACLeaseSpec{MAC: mac, SubnetUID: "s", ClaimUID: "c", NodeUID: "original", PodUID: "p"}}
+	primary := &api.FabricAllocation{ObjectMeta: meta("primary-" + model.ID(ip)), Spec: api.FabricAllocationSpec{Domain: "PrimaryIP", Key: ip, OwnerUID: "a", Purpose: "primary-interface"}}
+	for _, obj := range []client.Object{node, pod, claim, address, hardware, primary} {
+		must(c.Create(ctx, obj))
+	}
+	check := func(want bool) {
+		t.Helper()
+		must(c.collectTopology(ctx))
+		for _, obj := range []client.Object{address, hardware, primary} {
+			err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			if want {
+				must(err)
+			} else if !kerrors.IsNotFound(err) {
+				t.Fatalf("orphan %s: %v", obj.GetName(), err)
+			}
+		}
+	}
+	check(true)
+	must(c.Delete(ctx, node))
+	must(c.Create(ctx, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "replacement"}}))
+	check(true)
+	must(c.Delete(ctx, pod))
+	check(true)
+	must(c.Delete(ctx, claim))
+	check(false)
+	check(false)
+}

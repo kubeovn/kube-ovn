@@ -38,14 +38,16 @@ type Config struct {
 	BGP                                       *routing.Agent
 }
 type entry struct {
-	Claim   model.Prepare
-	Pod     model.Pod
-	Request wire.Request
-	Bound   bool
+	Claim     model.Prepare
+	Pod       model.Pod
+	Request   wire.Request
+	Bound     bool
+	Releasing bool
 }
 type agent struct {
 	Config
 	client     *http.Client
+	tokenPath  string
 	stop       context.CancelCauseFunc
 	mu         sync.Mutex
 	entries    map[string]entry
@@ -57,7 +59,7 @@ type agent struct {
 
 func (a *agent) post(ctx context.Context, path string, body any) (model.Reply, error) {
 	var reply model.Reply
-	token, err := os.ReadFile("/etc/fabric/identity/token")
+	token, err := os.ReadFile(a.tokenPath)
 	if err != nil {
 		return reply, err
 	}
@@ -87,7 +89,9 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	if cfg.Name == "" || cfg.Control == "" {
 		return errors.New("NODE_NAME and control endpoint required")
 	}
-	for _, dir := range []string{cfg.Data, cfg.OVS.Run} {
+	registry := filepath.Join(cfg.KubeletRoot, "plugins_registry")
+	driver := filepath.Join(cfg.KubeletRoot, "plugins", model.Driver)
+	for _, dir := range []string{cfg.Data, cfg.OVS.Run, registry, driver} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
 		}
@@ -103,7 +107,15 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	group, ctx := errgroup.WithContext(ctx)
-	a := &agent{Config: cfg, stop: cancel, entries: map[string]entry{}, client: &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	a := &agent{
+		Config: cfg, stop: cancel, entries: map[string]entry{},
+		tokenPath: "/etc/fabric/identity/token",
+		client: &http.Client{
+			Timeout:       25 * time.Second,
+			Transport:     &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 	for name, to := range map[string]any{"claims": &a.entries, "plan": &a.plan} {
 		data, err := os.ReadFile(filepath.Join(cfg.Data, name))
 		if os.IsNotExist(err) {
@@ -116,7 +128,12 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 			return fmt.Errorf("read %s: %w", name, err)
 		}
 	}
-	helper, err := plugin.Start(ctx, a, plugin.DriverName(model.Driver), plugin.KubeClient(client), plugin.NodeName(cfg.Name), plugin.RegistrarDirectoryPath(filepath.Join(cfg.KubeletRoot, "plugins_registry")), plugin.PluginDataDirectoryPath(filepath.Join(cfg.KubeletRoot, "plugins", model.Driver)), plugin.NodeV1(true), plugin.NodeV1beta1(false), plugin.Serialize(true))
+	if a.entries == nil {
+		return errors.New("invalid claims journal")
+	}
+	helper, err := plugin.Start(ctx, a, plugin.DriverName(model.Driver), plugin.KubeClient(client), plugin.NodeName(cfg.Name),
+		plugin.RegistrarDirectoryPath(registry), plugin.PluginDataDirectoryPath(driver),
+		plugin.NodeV1(true), plugin.NodeV1beta1(false), plugin.HealthService(false), plugin.Serialize(true))
 	if err != nil {
 		return err
 	}

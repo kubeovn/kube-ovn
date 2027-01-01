@@ -3,19 +3,21 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
 	"github.com/containernetworking/cni/pkg/version"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
-	"strings"
 )
 
 func command(op string) func(*skel.CmdArgs) error {
 	return func(args *skel.CmdArgs) error {
 		var conf struct {
-			CNIVersion string            `json:"cniVersion"`
-			Socket     string            `json:"socket"`
-			Valid      []wire.Attachment `json:"cni.dev/valid-attachments"`
+			CNIVersion  string            `json:"cniVersion"`
+			Socket      string            `json:"socket"`
+			Valid       []wire.Attachment `json:"cni.dev/valid-attachments"`
+			Attachments []wire.Attachment `json:"cni.dev/attachments"`
 		}
 		if err := json.Unmarshal(args.StdinData, &conf); err != nil {
 			return err
@@ -25,6 +27,17 @@ func command(op string) func(*skel.CmdArgs) error {
 		}
 		if conf.Socket == "" {
 			conf.Socket = "/run/kubeovn/cni.sock"
+		}
+		if op == "GC" {
+			// Older runtimes use the original CNI 1.1 field name.
+			if conf.Valid == nil {
+				conf.Valid = conf.Attachments
+			}
+			for _, attachment := range conf.Valid {
+				if attachment.ContainerID == "" || attachment.IfName == "" {
+					return fmt.Errorf("incomplete GC attachment")
+				}
+			}
 		}
 		values := map[string]string{}
 		for _, arg := range strings.Split(args.Args, ";") {

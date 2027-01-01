@@ -9,7 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/state"
 )
 
 type Supervisor struct {
@@ -17,7 +20,7 @@ type Supervisor struct {
 	Dummy                                 bool
 }
 
-func (s Supervisor) serve(ctx context.Context, exit chan<- error, name string, args ...string) error {
+func (s Supervisor) serve(ctx context.Context, wg *sync.WaitGroup, exit chan<- error, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -25,7 +28,7 @@ func (s Supervisor) serve(ctx context.Context, exit chan<- error, name string, a
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	go func() { exit <- fmt.Errorf("%s stopped: %v", name, cmd.Wait()) }()
+	wg.Go(func() { exit <- fmt.Errorf("%s stopped: %v", name, cmd.Wait()) })
 	return nil
 }
 func execTool(ctx context.Context, name string, args ...string) error {
@@ -37,7 +40,8 @@ func execTool(ctx context.Context, name string, args ...string) error {
 }
 func (s Supervisor) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
 	for _, dir := range []string{s.Data, s.Run} {
 		if err := os.MkdirAll(dir, 0750); err != nil {
 			return err
@@ -56,7 +60,7 @@ func (s Supervisor) Start(parent context.Context) error {
 		} else if err != nil {
 			return err
 		}
-		if err := s.serve(ctx, exit, "ovsdb-server", ctl(name), "--remote=punix:"+socket(name), path); err != nil {
+		if err := s.serve(ctx, &wg, exit, "ovsdb-server", ctl(name), "--remote=punix:"+socket(name), path); err != nil {
 			return err
 		}
 	}
@@ -89,10 +93,10 @@ func (s Supervisor) Start(parent context.Context) error {
 	if s.Dummy {
 		args = append(args, "--enable-dummy=system")
 	}
-	if err := s.serve(ctx, exit, "ovs-vswitchd", args...); err != nil {
+	if err := s.serve(ctx, &wg, exit, "ovs-vswitchd", args...); err != nil {
 		return err
 	}
-	if err := s.serve(ctx, exit, "ovn-northd", ctl("northd"), "--ovnnb-db="+db("nb"), "--ovnsb-db="+db("sb")); err != nil {
+	if err := s.serve(ctx, &wg, exit, "ovn-northd", ctl("northd"), "--ovnnb-db="+db("nb"), "--ovnsb-db="+db("sb")); err != nil {
 		return err
 	}
 	// Only the authenticated node agent can supply the Kubernetes node UID.
@@ -117,13 +121,13 @@ func (s Supervisor) Start(parent context.Context) error {
 	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.WriteFile(path, []byte(uid), 0600); err != nil {
+	if err := state.Write(path, []byte(uid), 0600); err != nil {
 		return err
 	}
 	if err := execTool(ctx, "ovs-vsctl", "--timeout=10", "--db="+db("ovs"), "set", "Open_vSwitch", ".", "external_ids:system-id="+uid, "external_ids:ovn-remote=\""+db("sb")+"\"", "external_ids:ovn-encap-type=geneve", "external_ids:ovn-encap-ip=127.0.0.1", "--", "--may-exist", "add-br", "br-int", "--", "set", "Bridge", "br-int", "fail_mode=secure"); err != nil {
 		return err
 	}
-	if err := s.serve(ctx, exit, "ovn-controller", ctl("controller"), db("ovs")); err != nil {
+	if err := s.serve(ctx, &wg, exit, "ovn-controller", ctl("controller"), db("ovs")); err != nil {
 		return err
 	}
 	select {
@@ -133,11 +137,25 @@ func (s Supervisor) Start(parent context.Context) error {
 		return err
 	}
 }
-func Probe(ctx context.Context, run string) error {
+func Probe(ctx context.Context, run string, ready bool) error {
 	for _, name := range []string{"ovs", "nb", "sb"} {
 		if err := execTool(ctx, "ovsdb-client", "--timeout=1", "list-dbs", "unix:"+filepath.Join(run, name+".sock")); err != nil {
 			return err
 		}
 	}
-	return execTool(ctx, "ovn-sbctl", "--timeout=2", "--db=unix:"+filepath.Join(run, "sb.sock"), "--bare", "--columns=name", "list", "Chassis")
+	if !ready {
+		return nil
+	}
+	id, err := os.ReadFile(filepath.Join(run, "node-id"))
+	if err != nil {
+		return err
+	}
+	chassis, err := exec.CommandContext(ctx, "ovn-sbctl", "--timeout=2", "--db=unix:"+filepath.Join(run, "sb.sock"), "--bare", "--columns=name", "list", "Chassis").Output()
+	if err != nil {
+		return err
+	}
+	if len(id) == 0 || strings.TrimSpace(string(chassis)) != string(id) {
+		return errors.New("local OVN chassis is not registered")
+	}
+	return nil
 }

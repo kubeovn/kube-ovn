@@ -1,0 +1,41 @@
+apiVersion: kubeovn.io/v2alpha1
+kind: NetworkBinding
+metadata:
+  namespace: research
+  name: dual-homed
+spec:
+  podSelector:
+    matchLabels:
+      app: dual-homed
+  attachments:
+    - interfaceName: eth0
+      primary: true
+      subnetRef: application
+    - interfaceName: net1
+      subnetRef: shared
+      addressRequests:
+        - family: IPv4
+          mode: Static
+          primary: true
+          address: 10.60.0.8
+        - family: IPv4
+          mode: Auto
+          count: 1
+---
+apiVersion: kubeovn.io/v2alpha1
+kind: PodRoutePolicy
+metadata:
+  namespace: research
+  name: research-lan
+spec:
+  target:
+    interfaceName: net1
+    subnetRef: shared
+    podSelector:
+      matchLabels:
+        app: dual-homed
+  routes:
+    - action: Add
+      dst: 198.51.100.0/24
+      via: 10.60.0.13
+      metric: 50

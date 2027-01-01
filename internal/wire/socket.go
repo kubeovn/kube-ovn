@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	current "github.com/containernetworking/cni/pkg/types/100"
-	"golang.org/x/sys/unix"
 	"net"
 	"os"
+	"sync"
 	"time"
+
+	current "github.com/containernetworking/cni/pkg/types/100"
+	"golang.org/x/sys/unix"
 )
 
 type Attachment struct {
@@ -53,9 +55,12 @@ func Call(path string, req Request) (*current.Result, error) {
 		return nil, err
 	}
 	buf := make([]byte, maxPacket)
-	n, err := c.Read(buf)
+	n, _, flags, _, err := c.ReadMsgUnix(buf, nil)
 	if err != nil {
 		return nil, err
+	}
+	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
+		return nil, errors.New("truncated CNI response")
 	}
 	var reply Response
 	if err = json.Unmarshal(buf[:n], &reply); err != nil {
@@ -70,7 +75,14 @@ func Call(path string, req Request) (*current.Result, error) {
 type Handler func(context.Context, Request, *os.File) (*current.Result, error)
 
 func Serve(ctx context.Context, path string, handler Handler) error {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("refusing to remove non-socket %s", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	listener, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
@@ -81,7 +93,12 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 	if err = os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	go func() { <-ctx.Done(); _ = listener.Close() }()
+	var clients sync.WaitGroup
+	ctx, cancel := context.WithCancel(ctx)
+	defer clients.Wait()
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
 	for {
 		c, err := listener.AcceptUnix()
 		if err != nil {
@@ -90,8 +107,10 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 			}
 			return err
 		}
-		go func() {
+		clients.Go(func() {
 			defer c.Close()
+			stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+			defer stop()
 			_ = c.SetDeadline(time.Now().Add(95 * time.Second))
 			ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
@@ -101,7 +120,7 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 				reply.Error = err.Error()
 			}
 			_ = json.NewEncoder(c).Encode(reply)
-		}()
+		})
 	}
 }
 func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, error) {
@@ -116,12 +135,14 @@ func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, 
 		return nil, err
 	}
 	var file *os.File
+	count := 0
 	for _, msg := range msgs {
 		fds, err := unix.ParseUnixRights(&msg)
 		if err != nil {
 			return nil, err
 		}
 		for _, fd := range fds {
+			count++
 			file = os.NewFile(uintptr(fd), "namespace")
 			defer file.Close()
 		}
@@ -134,13 +155,30 @@ func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, 
 		return nil, err
 	}
 	if req.Command == "ADD" || req.Command == "CHECK" {
-		if file == nil {
-			return nil, errors.New("missing network namespace")
+		if count != 1 {
+			return nil, errors.New("expected one network namespace")
 		}
-		kind, err := unix.IoctlRetInt(int(file.Fd()), unix.NS_GET_NSTYPE)
-		if err != nil || kind != unix.CLONE_NEWNET {
+		if !isNetworkNamespace(int(file.Fd())) {
 			return nil, errors.New("invalid network namespace")
 		}
+	} else if count != 0 {
+		return nil, errors.New("unexpected network namespace")
 	}
 	return h(ctx, req, file)
+}
+
+func isNetworkNamespace(fd int) bool {
+	kind, err := unix.IoctlRetInt(fd, unix.NS_GET_NSTYPE)
+	if !errors.Is(err, unix.ENOTTY) {
+		return err == nil && kind == unix.CLONE_NEWNET
+	}
+	// Procfs-backed namespaces may not implement NS_GET_NSTYPE. Verify
+	// the received descriptor itself, never a path supplied by the caller.
+	var fs unix.Statfs_t
+	var stat unix.Stat_t
+	if unix.Fstatfs(fd, &fs) != nil || (fs.Type != unix.NSFS_MAGIC && fs.Type != unix.PROC_SUPER_MAGIC) || unix.Fstat(fd, &stat) != nil {
+		return false
+	}
+	name, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	return err == nil && name == fmt.Sprintf("net:[%d]", stat.Ino)
 }

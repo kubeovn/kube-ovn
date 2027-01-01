@@ -18,6 +18,7 @@ import (
 	dra "k8s.io/api/resource/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -36,7 +37,7 @@ func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) er
 	} else if err != nil {
 		return err
 	} else {
-		if !metav1.IsControlledBy(&current, p) || !reflect.DeepEqual(claim.Spec, current.Spec) {
+		if current.DeletionTimestamp != nil || !metav1.IsControlledBy(&current, p) || !reflect.DeepEqual(claim.Spec, current.Spec) {
 			return fmt.Errorf("claim conflict: %s", key)
 		}
 		claim = &current
@@ -55,7 +56,7 @@ func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) er
 			}
 		} else if err != nil {
 			return err
-		} else if existing.Spec.ClaimUID != spec.ClaimUID || existing.Spec.PodUID != spec.PodUID || existing.Spec.SubnetUID != spec.SubnetUID {
+		} else if existing.DeletionTimestamp != nil || !metav1.IsControlledBy(&existing, p) || !reflect.DeepEqual(existing.Spec, spec) || existing.Labels[model.Key+"claim"] != spec.ClaimUID {
 			return fmt.Errorf("attachment conflict: %s", obj.Name)
 		}
 	}
@@ -73,6 +74,8 @@ func (c *Controller) publish(ctx context.Context) error {
 		return err
 	}
 	requested := map[string][]string{}
+	demand := map[string]int{}
+	pending := map[string]bool{}
 	for _, p := range pods.Items {
 		data := p.Annotations[model.IntentKey]
 		if data == "" || p.Spec.HostNetwork {
@@ -83,10 +86,15 @@ func (c *Controller) publish(ctx context.Context) error {
 			continue
 		}
 		for _, a := range in.Interfaces {
+			if p.Spec.NodeName == "" && p.DeletionTimestamp == nil {
+				pending[a.SubnetUID] = true
+			}
+			demand[a.SubnetUID] += 1
 			if len(a.AddressRequests) == 0 && a.MAC != "" {
 				requested[a.SubnetUID] = append(requested[a.SubnetUID], a.MAC)
 			}
 			for _, q := range a.AddressRequests {
+				demand[a.SubnetUID] += int(q.Count)
 				if q.Mode == "Static" {
 					requested[a.SubnetUID] = append(requested[a.SubnetUID], q.Address)
 				}
@@ -98,11 +106,45 @@ func (c *Controller) publish(ctx context.Context) error {
 			}
 		}
 	}
+	// A lower demand window must not retire an allocated device. Recover
+	// active addresses from the durable attachment even after leader changes.
+	var attachments api.PodAttachmentList
+	if err := c.List(ctx, &attachments); err != nil {
+		return err
+	}
+	autoMAC := map[string]bool{}
+	for _, pa := range attachments.Items {
+		if pa.Status.Phase != "Prepared" && pa.Status.Phase != "Bound" {
+			continue
+		}
+		uid := pa.Spec.SubnetUID
+		for _, addr := range pa.Status.Addresses {
+			requested[uid] = append(requested[uid], addr.Address)
+		}
+		if pa.Spec.AddressMode == "MACOnly" && pa.Spec.MAC == "" && pa.Status.MAC != "" {
+			requested[uid] = append(requested[uid], pa.Status.MAC)
+			autoMAC[uid+"/"+pa.Status.MAC] = true
+		}
+	}
+	var existing dra.ResourceSliceList
+	if err := c.List(ctx, &existing); err != nil {
+		return err
+	}
+	var claims dra.ResourceClaimList
+	if err := c.List(ctx, &claims); err != nil {
+		return err
+	}
+	// A leader can publish before nodes have reported readiness. Keep just the
+	// allocated devices in such pools, without admitting them for Prepare.
+	pools, candidates := retainAllocations(existing.Items, claims.Items, pending, autoMAC)
+	for uid, addresses := range requested {
+		slices.Sort(addresses)
+		requested[uid] = slices.Compact(addresses)
+	}
 	var nodes core.NodeList
 	if err := c.List(ctx, &nodes); err != nil {
 		return err
 	}
-	pools := map[string][]ipam.Slot{}
 	slots := map[string]ipam.Slot{}
 	for _, n := range nodes.Items {
 		original := n.DeepCopy()
@@ -115,20 +157,27 @@ func (c *Controller) publish(ctx context.Context) error {
 			}
 		}
 		st := c.states[n.Name]
-		if st != nil && st.plan.Host.UID == string(n.UID) && st.ready && time.Since(st.seen) < 30*time.Second {
+		if n.DeletionTimestamp == nil && n.Labels[model.Key+"runtime"] == "worker" && st != nil && st.plan.Host.UID == string(n.UID) && st.ready && time.Since(st.seen) < 30*time.Second {
 			for _, s := range st.plan.Segments {
 				if s.Transit {
 					continue
 				}
+				pool := ipam.PoolName(s)
+				delete(pools, pool)
 				n.Labels[ipam.ReadyKey(s.UID)] = "true"
-				addresses := requested[s.UID]
-				slices.Sort(addresses)
-				devices, err := ipam.Slots(s, addresses, c.Window)
+				window := max(c.Window, 1)
+				size := window * (1 + demand[s.UID]/window)
+				addresses := slices.Concat(requested[s.UID], candidates[pool])
+				devices, err := ipam.Slots(s, addresses, size)
 				if err != nil {
 					return err
 				}
-				for _, d := range devices {
-					slots[d.Key()] = d
+				for i := range devices {
+					d := &devices[i]
+					if d.Family == "MAC" && autoMAC[s.UID+"/"+d.Address] {
+						d.Auto = true
+					}
+					slots[d.Key()] = *d
 				}
 				if len(devices) > 0 {
 					pools[devices[0].Pool] = devices
@@ -141,43 +190,90 @@ func (c *Controller) publish(ctx context.Context) error {
 			}
 		}
 	}
-	if err := c.slices(ctx, pools); err != nil {
+	if err := c.slices(ctx, pools, existing.Items); err != nil {
 		return err
 	}
 	c.slots = slots
 	return nil
 }
-func (c *Controller) slices(ctx context.Context, pools map[string][]ipam.Slot) error {
-	var existing dra.ResourceSliceList
-	if err := c.List(ctx, &existing); err != nil {
-		return err
+
+func managedSlice(s *dra.ResourceSlice) bool {
+	return s.Spec.Driver == model.Driver && s.Labels[model.Key+"pool"] == s.Spec.Pool.Name
+}
+
+func retainAllocations(existing []dra.ResourceSlice, claims []dra.ResourceClaim, pending, autoMAC map[string]bool) (map[string][]ipam.Slot, map[string][]string) {
+	allocated := map[string]bool{}
+	for _, claim := range claims {
+		if claim.Status.Allocation == nil {
+			continue
+		}
+		for _, result := range claim.Status.Allocation.Devices.Results {
+			if result.Driver == model.Driver {
+				allocated[result.Pool+"/"+result.Device] = true
+			}
+		}
 	}
+	pools := map[string][]ipam.Slot{}
+	candidates := map[string][]string{}
+	for i := range existing {
+		s := &existing[i]
+		if !managedSlice(s) {
+			continue
+		}
+		for _, device := range s.Spec.Devices {
+			key := s.Spec.Pool.Name + "/" + device.Name
+			// The scheduler can commit a pending Pod after the claim list
+			// snapshot. Keep the old candidate set until the Pod binds.
+			if !allocated[key] && !pending[ptr.Deref(device.Attributes["subnet"].StringValue, "")] {
+				continue
+			}
+			v, ok := ipam.PublishedSlot(s, device)
+			if !ok {
+				continue
+			}
+			if allocated[key] {
+				pools[v.Pool] = append(pools[v.Pool], v)
+				delete(allocated, key)
+			}
+			candidates[v.Pool] = append(candidates[v.Pool], v.Address)
+			if v.Family == "MAC" && v.Auto {
+				autoMAC[v.SubnetUID+"/"+v.Address] = true
+			}
+		}
+	}
+	return pools, candidates
+}
+
+func (c *Controller) slices(ctx context.Context, pools map[string][]ipam.Slot, existing []dra.ResourceSlice) error {
 	old := map[string]dra.ResourceSlice{}
 	generations := map[string]int64{}
-	for _, s := range existing.Items {
-		if s.Spec.Driver != model.Driver || s.Labels[model.Key+"pool"] != s.Spec.Pool.Name {
+	for _, s := range existing {
+		if !managedSlice(&s) {
 			continue
 		}
 		old[s.Name] = s
 		generations[s.Spec.Pool.Name] = max(generations[s.Spec.Pool.Name], s.Spec.Pool.Generation)
 	}
 	for name, slots := range pools {
+		// Keep the same layout when a device moves from the dynamic window
+		// to a retained allocation.
+		slices.SortFunc(slots, func(a, b ipam.Slot) int {
+			return strings.Compare(a.Device, b.Device)
+		})
 		gen := generations[name]
 		desired := ipam.Slices(slots, gen)
 		changed := slices.ContainsFunc(desired, func(s dra.ResourceSlice) bool { return !reflect.DeepEqual(old[s.Name].Spec, s.Spec) })
-		for _, s := range desired {
-			current, found := old[s.Name]
-			delete(old, s.Name)
-			if !changed {
-				continue
+		if !changed {
+			for _, s := range desired {
+				delete(old, s.Name)
 			}
-			s.Spec.Pool.Generation++
-			if found {
-				current.Spec = s.Spec
-				if err := c.Update(ctx, &current); err != nil {
-					return err
-				}
-			} else if err := c.Create(ctx, &s); err != nil {
+			continue
+		}
+		// Stage all new chunks before deleting the previous generation.
+		// Overwriting in place could erase an allocated device that moves to
+		// a later chunk if the leader crashes in the middle of publication.
+		for _, s := range ipam.Slices(slots, gen+1) {
+			if err := c.Create(ctx, &s); err != nil {
 				return err
 			}
 		}

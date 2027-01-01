@@ -110,6 +110,9 @@ func testDomain() domain {
 
 func TestHostRoutes(t *testing.T) {
 	s := testGateway()
+	s.Native = map[string]api.RouteNode{"sub": {Source: api.Source{Interface: "uplink"}}}
+	s.Segments[0].Prefixes = []netip.Prefix{netip.MustParsePrefix("10.40.2.0/24")}
+	s.Segments[0].NativeSources = []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")}
 	snat := &s.Segments[0].Egress.SNAT
 	snat.Backend = "Host"
 	snat.Pool = ""
@@ -126,7 +129,7 @@ func TestHostRoutes(t *testing.T) {
 		t.Fatal(err, b)
 	}
 	script := b.String()
-	for _, want := range []string{"ct zone set", "meta mark set meta mark | 0x00010000", "tcp dport { 443 }", "snat ip to 203.0.113.31", "masquerade", "ct status snat", "oifname \"wan-c\" rt ip nexthop 203.0.113.1", "ip saddr { 10.40.2.10 }"} {
+	for _, want := range []string{`iifname "uplink" oifname "eg-c" ip saddr { 10.42.0.0/24 } ip daddr 10.40.2.0/24 accept`, "ct zone set", "meta mark set meta mark | 0x00010000", "tcp dport { 443 }", "snat ip to 203.0.113.31", "masquerade", "ct status snat", "oifname \"wan-c\" rt ip nexthop 203.0.113.1", "ip saddr { 10.40.2.10 }"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("missing %s in %s", want, script)
 		}
@@ -142,5 +145,28 @@ func TestHostRoutes(t *testing.T) {
 	b, err = compile(s, lookup)
 	if err != nil || len(b.errors) == 0 || !strings.Contains(b.String(), "iifname \"eg-c\" counter drop") {
 		t.Fatal("failed to block ambiguity", err, b)
+	}
+}
+
+func TestAPIServerForwarding(t *testing.T) {
+	server := netip.MustParseAddrPort("192.0.2.240:17443")
+	seg := model.Segment{Spec: api.SubnetSpec{Type: "L3"}, Table: 254, Switch: "ls-client", Router: "lr-main",
+		HostName: "kh0", Hosts: []netip.Addr{netip.MustParseAddr("10.40.2.2")},
+		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.40.2.0/24")}}
+	s := model.Snapshot{APIServer: server, Services: []model.VIP{{Switch: seg.Switch, APIServer: true, Backends: []string{server.String()}}}, Segments: []model.Segment{seg}}
+	cmds, err := OVN(s)
+	if err != nil || len(cmds) != 1 || !strings.Contains(strings.Join(cmds[0], " "), `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443 reroute 10.40.2.2`) {
+		t.Fatal(cmds, err)
+	}
+	b, err := compile(s, nil)
+	if err != nil || !b.hasAPI || !strings.Contains(b.String(), `iifname "kh0" ip saddr 10.40.2.0/24 ip daddr 192.0.2.240 tcp dport 17443 masquerade`) {
+		t.Fatal(b, err)
+	}
+	s.Segments[0].VRF = "tenant"
+	if cmds, err = OVN(s); err != nil || len(cmds) != 0 {
+		t.Fatal(cmds, err)
+	}
+	if b, err = compile(s, nil); err != nil || b.hasAPI {
+		t.Fatal(b, err)
 	}
 }

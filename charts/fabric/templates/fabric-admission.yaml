@@ -16,6 +16,8 @@ spec:
       hostNetwork: true
       dnsPolicy: Default
       automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 65532
       terminationGracePeriodSeconds: 75
       nodeSelector:
         kubernetes.io/os: linux
@@ -118,6 +120,7 @@ spec:
       volumes:
         - name: api
           projected:
+            defaultMode: 0440
             sources:
               - serviceAccountToken:
                   path: token
@@ -129,6 +132,7 @@ spec:
                       path: ca.crt
         - name: tls
           secret:
+            defaultMode: 0440
             secretName: {{ .Values.admission.tlsSecret }}
       serviceAccountName: fabric-admission
       affinity:

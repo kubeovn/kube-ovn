@@ -19,23 +19,40 @@ const (
 
 // Recompute from the complete RIB. A withdrawal of one RD thus cannot
 // remove another RD's identical forwarding entry.
-func (installed forwarding) reconcile(want forwarding) error {
+func (t *kernelTable) reconcile(want forwarding) error {
+	// Persist ownership before netlink. A crash may happen on either side
+	// of the ACK, so replay desired entries even if they are in the journal.
+	for k, v := range want {
+		e := kernelEntry{k, v}
+		if !t.owned[e] {
+			t.owned[e] = true
+			t.dirty = true
+		}
+	}
+	if err := t.save(); err != nil {
+		return err
+	}
 	var problems []error
 	for _, kind := range []entryKind{route, neighbor, fdb, flood} {
-		for k, old := range installed {
+		for e := range t.owned {
+			k, old := e.key, e.value
 			if k.kind != kind {
 				continue
 			}
-			if _, ok := want[k]; ok {
+			// Only flood uses APPEND. The other kinds replace old values
+			// atomically and need no explicit delete on a next-hop change.
+			if v, ok := want[k]; ok && (kind != flood || v == old) {
 				continue
 			}
-			err := k.write(old, false)
+			err := t.write(k, old, false)
 			var missing netlink.LinkNotFoundError
 			if err != nil && !errors.As(err, &missing) && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) && !errors.Is(err, unix.ENODEV) {
 				problems = append(problems, fmt.Errorf("withdraw %s on %s: %w", k.dst, k.device, err))
 				continue
 			}
-			delete(installed, k)
+			delete(t.owned, e)
+			delete(t.installed, k)
+			t.dirty = true
 		}
 	}
 	for _, kind := range []entryKind{flood, fdb, neighbor, route} {
@@ -43,20 +60,27 @@ func (installed forwarding) reconcile(want forwarding) error {
 			if k.kind != kind {
 				continue
 			}
-			if installed[k] == v {
+			if t.installed[k] == v {
 				continue
 			}
-			if err := k.write(v, true); err != nil {
+			if err := t.write(k, v, true); err != nil {
+				delete(t.installed, k)
 				problems = append(problems, fmt.Errorf("install %s on %s: %w", k.dst, k.device, err))
 				continue
 			}
-			installed[k] = v
+			t.installed[k] = v
 		}
 		if len(problems) > 0 {
 			break
 		}
 	}
-	return errors.Join(problems...)
+	for e := range t.owned {
+		if actual, ok := t.installed[e.key]; ok && actual != e.value && actual == want[e.key] && e.key.kind != flood {
+			delete(t.owned, e)
+			t.dirty = true
+		}
+	}
+	return errors.Join(errors.Join(problems...), t.save())
 }
 
 func (k forwardingKey) write(v forwardingValue, add bool) error {
@@ -95,6 +119,9 @@ func (k forwardingKey) write(v forwardingValue, add bool) error {
 	}
 	if k.kind == neighbor {
 		if link.Type() != "bridge" {
+			if !add {
+				return nil // the original bridge is gone
+			}
 			return fmt.Errorf("expected bridge")
 		}
 		n := &netlink.Neigh{LinkIndex: link.Attrs().Index, IP: v.hop.AsSlice(), HardwareAddr: mac, Flags: unix.NTF_EXT_LEARNED, State: unix.NUD_NOARP}
@@ -105,6 +132,9 @@ func (k forwardingKey) write(v forwardingValue, add bool) error {
 	}
 	vx, ok := link.(*netlink.Vxlan)
 	if !ok || vx.VxlanId != int(v.vni) {
+		if !add {
+			return nil // the original VXLAN device is gone
+		}
 		return fmt.Errorf("expected VXLAN VNI %d", v.vni)
 	}
 	return writeFDB(vx.Index, mac, v, k.kind == flood, add)

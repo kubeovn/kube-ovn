@@ -164,6 +164,7 @@ esac
 	if _, err := h.LinkByName(req.IfName); err == nil {
 		t.Fatal("pod link survived DEL")
 	}
+	t.Run("Lifecycle", func(t *testing.T) { testLifecycle(t, dir, fd.Name()) })
 	foreign := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: "other"}
 	if err := netlink.LinkAdd(foreign); err != nil {
 		t.Fatal(err)

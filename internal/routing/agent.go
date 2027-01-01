@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -32,14 +34,14 @@ func (s *speaker) stop() {
 // Agent is a controller-runtime Runnable. Only Start owns the lifetime of
 // sessions. Apply may run under a shorter per-request context.
 type Agent struct {
-	mu        sync.Mutex
-	speakers  map[string]*speaker
-	installed forwarding
-	port      int32
-	interval  time.Duration
-	wake      chan struct{}
-	ready     atomic.Bool
-	closed    bool
+	mu       sync.Mutex
+	speakers map[string]*speaker
+	kernel   kernelTable
+	port     int32
+	interval time.Duration
+	wake     chan struct{}
+	ready    atomic.Bool
+	closed   bool
 }
 
 func NewAgent(listenPort uint16, activeOnly bool, syncInterval time.Duration) *Agent {
@@ -53,7 +55,7 @@ func NewAgent(listenPort uint16, activeOnly bool, syncInterval time.Duration) *A
 	if activeOnly {
 		port = -1
 	}
-	return &Agent{speakers: map[string]*speaker{}, installed: forwarding{}, port: port, interval: syncInterval, wake: make(chan struct{}, 1)}
+	return &Agent{speakers: map[string]*speaker{}, kernel: newKernelTable(), port: port, interval: syncInterval, wake: make(chan struct{}, 1)}
 }
 
 func (a *Agent) Ready() bool { return a.ready.Load() }
@@ -88,7 +90,7 @@ func (a *Agent) clear() error {
 		s.stop()
 		delete(a.speakers, vrf)
 	}
-	return a.installed.reconcile(nil)
+	return a.kernel.reconcile(nil)
 }
 
 func (a *Agent) startSpeaker(ctx context.Context, d Domain) (*speaker, error) {
@@ -171,6 +173,8 @@ func snapshot(d Domain) Domain {
 	d.VNIs = slices.Clone(d.VNIs)
 	for i := range d.VNIs {
 		v := &d.VNIs[i]
+		v.ImportRTs = slices.Clone(v.ImportRTs)
+		v.ExportRTs = slices.Clone(v.ExportRTs)
 		v.MACs = slices.Clone(v.MACs)
 		for j := range v.MACs {
 			v.MACs[j].IPs = slices.Clone(v.MACs[j].IPs)
@@ -190,6 +194,21 @@ func (a *Agent) Apply(ctx context.Context, plan Plan) error {
 	}
 	domains := map[string]Domain{}
 	for _, d := range plan.Domains {
+		d = snapshot(d)
+		for i := range d.Peers {
+			peer := &d.Peers[i]
+			if ref := peer.AuthSecretRef; ref != nil && peer.Password == "" {
+				path := filepath.Join(ref.Namespace, ref.Name, ref.Key)
+				if !filepath.IsLocal(path) || path != ref.Namespace+"/"+ref.Name+"/"+ref.Key {
+					return fmt.Errorf("invalid peer secret path")
+				}
+				key, err := os.ReadFile(filepath.Join("/etc/fabric/bgp", path))
+				if err != nil || len(key) == 0 || len(key) > 80 {
+					return errors.Join(fmt.Errorf("unavailable or invalid BGP secret for %s", peer.Address), a.clear())
+				}
+				peer.Password = string(key)
+			}
+		}
 		domains[d.VRF] = d
 	}
 	for name, s := range a.speakers {
@@ -198,7 +217,7 @@ func (a *Agent) Apply(ctx context.Context, plan Plan) error {
 			delete(a.speakers, name)
 		}
 	}
-	for _, d := range plan.Domains {
+	for _, d := range domains {
 		s := a.speakers[d.VRF]
 		if s == nil {
 			var err error
@@ -236,7 +255,7 @@ func (a *Agent) refresh(ctx context.Context) error {
 		ready = ready && established == len(s.domain.Peers)
 	}
 	entries, err := rib.finish()
-	err = errors.Join(err, a.installed.reconcile(entries))
+	err = errors.Join(err, a.kernel.reconcile(entries))
 	a.ready.Store(ready && err == nil)
 	return err
 }

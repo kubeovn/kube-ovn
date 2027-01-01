@@ -20,6 +20,7 @@ const deny = "counter drop"
 
 type batch struct {
 	strings.Builder
+	hasAPI   bool
 	zones    map[int]string
 	external map[string]int
 	marks    map[string]string
@@ -244,6 +245,7 @@ func hostGateway(s model.Snapshot, seg model.Segment) bool {
 
 func compile(s model.Snapshot, lookup func(model.Segment, map[string]bool) (domain, error)) (*batch, error) {
 	b := startBatch()
+	b.controlPlane(s)
 	excluded := map[string]bool{}
 	for _, seg := range s.Segments {
 		excluded[seg.HostName] = true
@@ -264,6 +266,23 @@ func compile(s model.Snapshot, lookup func(model.Segment, map[string]bool) (doma
 		if !hostGateway(s, seg) {
 			continue
 		}
+		// Unencapsulated traffic enters through the native uplink and
+		// follows the connected route. It has no egress conntrack mark.
+		if node, ok := s.Native[seg.UID]; ok {
+			for _, local := range seg.Prefixes {
+				var sources []string
+				for _, remote := range seg.NativeSources {
+					if local.Addr().BitLen() == remote.Addr().BitLen() {
+						sources = append(sources, remote.String())
+					}
+				}
+				if len(sources) == 0 {
+					continue
+				}
+				ip := field(local.Addr())
+				b.rule("classify", fmt.Sprintf("iifname %q oifname %q", node.Source.Interface, seg.HostName), ip, "saddr", set(sources), ip, "daddr", local.String(), "accept")
+			}
+		}
 		b.rule("classify", fmt.Sprintf("oifname %q", seg.HostName), deny)
 	}
 	return b, nil
@@ -283,7 +302,7 @@ func Apply(ctx context.Context, s model.Snapshot) error {
 		}
 	}
 	script := b.String()
-	if len(b.zones) == 0 && err == nil {
+	if len(b.zones) == 0 && !b.hasAPI && err == nil {
 		if _, findErr := exec.LookPath("nft"); findErr != nil {
 			return nil
 		}

@@ -172,6 +172,10 @@ func (c *commands) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f
 			c.add("--may-exist", "acl-add", g.outside, "to-lport", "31000", fmt.Sprintf("outport == %q && %s.dst == %s", "peer-out-"+g.router, f.field, block), "drop")
 		}
 	}
+	return c.forwardTransit(s, seg, f)
+}
+
+func (c *commands) forwardTransit(s model.Snapshot, seg model.Segment, f family) error {
 	if seg.Egress.Mode == "Centralized" {
 		var sources []string
 		for _, src := range seg.EgressSources {
@@ -199,7 +203,7 @@ func (c *commands) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f
 			}
 		}
 		for _, tr := range s.Segments {
-			if tr.Transit && tr.NetworkUID == seg.NetworkUID {
+			if tr.Transit && tr.HostName == "" && tr.NetworkUID == seg.NetworkUID {
 				c.add("--may-exist", "lr-policy-add", seg.Router, "15000", fmt.Sprintf("inport == %q && %s", "rp-"+tr.Switch, match), "reroute", f.gateway.String())
 			}
 		}
@@ -211,10 +215,23 @@ func (c *commands) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f
 // reconciles stale routers, switches and routes before applying these commands.
 func OVN(s model.Snapshot) ([][]string, error) {
 	var c commands
+	c.controlPlane(s)
 	used := map[string]bool{}
 	owners := map[string]string{}
 	for _, seg := range s.Segments {
-		if !gateway(s, seg) || seg.Egress.SNAT.Backend == "Host" {
+		if !gateway(s, seg) {
+			continue
+		}
+		if seg.Egress.SNAT.Backend == "Host" {
+			for _, host := range seg.Hosts {
+				f := family{field: "ip4", next: host, gateway: host}
+				if host.Is6() {
+					f.field = "ip6"
+				}
+				if err := c.forwardTransit(s, seg, f); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		u := seg.Egress.Uplink

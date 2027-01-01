@@ -28,8 +28,8 @@
 {{- if gt (int $vx.auxiliaryPortMin) (int $vx.auxiliaryPortMax) -}}
   {{- fail "inverted VXLAN auxiliary port range" -}}
 {{- end -}}
-{{- if or (lt (int .Values.controller.replicas) 2) (lt (int .Values.admission.replicas) 2) -}}
-  {{- fail "the HA topology requires at least two replicas per control Deployment" -}}
+{{- if or (lt (int .Values.controller.replicas) 1) (lt (int .Values.admission.replicas) 1) -}}
+  {{- fail "at least one replica per control Deployment is required" -}}
 {{- end -}}
 {{- range $name, $path := .Values.paths -}}
   {{- if eq $name "conflist" -}}

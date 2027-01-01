@@ -56,6 +56,7 @@ spec:
       kubeovn.io/lan: enabled
   cidrs:
     - 10.60.0.0/24
+  serviceRange: 10.60.0.200-10.60.0.239
   vni: 11001
   transportRef: primary
   ipam:

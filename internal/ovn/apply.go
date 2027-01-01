@@ -15,6 +15,13 @@ import (
 	nl "github.com/vishvananda/netlink"
 )
 
+func routerIPs(s model.Segment) []netip.Addr {
+	if s.Spec.Type == "L2" {
+		return s.ServiceGateways
+	}
+	return s.Gateways
+}
+
 func transaction(plan, previous model.Snapshot) (batch, error) {
 	b, err := switches(plan)
 	if err != nil {
@@ -26,26 +33,60 @@ func transaction(plan, previous model.Snapshot) (batch, error) {
 	}
 	var clean batch
 	for _, port := range egress.Ports(previous) {
-		clean.add("--if-exists", "lrp-del", port)
+		if !slices.Contains(egress.Ports(plan), port) {
+			clean.add("--if-exists", "lrp-del", port)
+		}
 	}
 	for _, name := range egress.Routers(previous) {
-		clean.add("--if-exists", "lr-del", name)
+		if slices.Contains(egress.Routers(plan), name) {
+			clean.add("--if-exists", "clear", "Logical_Router", name, "static_routes", "nat", "policies")
+		} else {
+			clean.add("--if-exists", "lsp-del", "peer-out-"+name)
+			clean.add("--if-exists", "lr-del", name)
+		}
 	}
 	for _, name := range egress.Switches(previous) {
-		clean.add("--if-exists", "ls-del", name)
+		if slices.Contains(egress.Switches(plan), name) {
+			clean.add("--if-exists", "clear", "Logical_Switch", name, "acls")
+		} else {
+			clean.add("--if-exists", "ls-del", name)
+		}
 	}
 	for _, v := range previous.Services {
 		clean.add("--if-exists", "lb-del", "lb-"+model.ID(v.Switch, v.Address, v.Protocol))
 	}
+	next := map[string]model.Segment{}
+	routers := map[string]bool{}
+	for _, seg := range plan.Segments {
+		next[seg.Switch] = seg
+		if len(routerIPs(seg)) > 0 {
+			routers[seg.Router] = true
+		}
+	}
+	var retired []string
 	for _, old := range previous.Segments {
-		if slices.ContainsFunc(plan.Segments, func(s model.Segment) bool { return s.Switch == old.Switch }) {
+		seg, keep := next[old.Switch]
+		if !keep {
+			clean.add("--if-exists", "ls-del", old.Switch)
+		} else if old.HostName != "" && seg.HostName == "" {
+			clean.add("--if-exists", "lsp-del", "host-"+old.Switch)
+		}
+		if len(routerIPs(old)) == 0 {
 			continue
 		}
-		clean.add("--if-exists", "ls-del", old.Switch)
-		clean.add("--if-exists", "lrp-del", "rp-"+old.Switch)
-		if !slices.ContainsFunc(plan.Segments, func(s model.Segment) bool { return s.Router == old.Router }) {
-			clean.add("--if-exists", "lr-del", old.Router)
+		if !keep || old.Router != seg.Router || old.GatewayMAC != seg.GatewayMAC || !slices.Equal(routerIPs(old), routerIPs(seg)) || !slices.Equal(old.Prefixes, seg.Prefixes) {
+			clean.add("--if-exists", "lrp-del", "rp-"+old.Switch)
+			if keep && len(routerIPs(seg)) == 0 {
+				clean.add("--if-exists", "lsp-del", "router-"+old.Switch)
+			}
 		}
+		if !routers[old.Router] {
+			retired = append(retired, old.Router)
+		}
+	}
+	slices.Sort(retired)
+	for _, router := range slices.Compact(retired) {
+		clean.add("--if-exists", "lr-del", router)
 	}
 	return append(append(clean, b...), gateways...), nil
 }
@@ -53,6 +94,9 @@ func transaction(plan, previous model.Snapshot) (batch, error) {
 func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot) error {
 	b, err := transaction(plan, previous)
 	if err != nil {
+		return err
+	}
+	if err = c.detachUplinks(ctx, plan, previous); err != nil {
 		return err
 	}
 	if err = c.linux(ctx, plan); err != nil {
@@ -75,7 +119,7 @@ func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
 	for _, s := range plan.Segments {
 		used[s.HostName] = true
 		used[s.VRF] = true
-		if s.BridgeActive || s.Transit {
+		if s.BridgeActive || s.VNI > 0 {
 			used["kb"+model.ID(s.UID)[:10]] = true
 		}
 		if s.VNI != 0 {
@@ -88,7 +132,7 @@ func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
 				return err
 			}
 		}
-		if br := "kb" + model.ID(s.UID)[:10]; (s.BridgeActive || s.Transit) && !used[br] {
+		if br := "kb" + model.ID(s.UID)[:10]; (s.BridgeActive || s.VNI > 0) && !used[br] {
 			if _, err := c.ctl(ctx, "ovs", "--if-exists", "del-br", br); err != nil {
 				return err
 			}
@@ -130,12 +174,25 @@ func removeLink(name string) error {
 func returnRoutes(s model.Snapshot) map[string]nl.Route {
 	paths := map[string]nl.Route{}
 	for _, seg := range s.Segments {
-		if seg.Spec.Type != "L3" || seg.Spec.L3Mode == "Route" {
+		if seg.VRF != "" {
+			// A miss in a tenant table must never fall through to main.
+			for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+				guard(paths, seg.Table, netip.MustParsePrefix(cidr))
+			}
+		}
+		if seg.Spec.Type != "L3" {
 			continue
 		}
 		for _, r := range seg.Routes {
+			if r.Service {
+				continue
+			}
 			p, err := netip.ParsePrefix(r.Dst)
 			if err != nil || p.Bits() == 0 {
+				continue
+			}
+			if r.Via == "discard" || r.BGP {
+				guard(paths, seg.Table, p)
 				continue
 			}
 			key := fmt.Sprint(seg.Table, "/", r.Dst)
@@ -151,6 +208,16 @@ func returnRoutes(s model.Snapshot) map[string]nl.Route {
 	}
 	return paths
 }
+
+// A less preferred unreachable route catches stale destinations when BGP
+// withdraws the specific route. Connected routes always have precedence.
+func guard(paths map[string]nl.Route, table int, p netip.Prefix) {
+	paths[fmt.Sprint("guard/", table, "/", p)] = nl.Route{
+		Protocol: 196, Table: table, Priority: 4278198272, Type: syscall.RTN_UNREACHABLE,
+		Dst: &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())},
+	}
+}
+
 func hostRoutes(plan, previous model.Snapshot) error {
 	desired := returnRoutes(plan)
 	for key, r := range desired {

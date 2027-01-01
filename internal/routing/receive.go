@@ -138,11 +138,13 @@ func (r *rib) learn(d Domain, p Peer, path *apiutil.Path) {
 			return
 		}
 		for _, v := range d.VNIs {
-			if hop == netip.MustParseAddr(v.VTEP) || !permitRT(p.ImportRTs, v.RT) {
+			if hop == netip.MustParseAddr(v.VTEP) {
 				continue
 			}
-			target, _ := bgp.ParseRouteTarget(v.RT)
-			if !slices.Contains(targets, target.String()) {
+			if !slices.ContainsFunc(v.imports(), func(rt string) bool {
+				target, err := bgp.ParseRouteTarget(rt)
+				return err == nil && permitRT(p.ImportRTs, rt) && slices.Contains(targets, target.String())
+			}) {
 				continue
 			}
 			switch ad := n.RouteTypeData.(type) {

@@ -32,6 +32,8 @@ bgp:
     listenPort: 179
     activeOnly: false
     ribSyncSeconds: 60
+    # Secret names in the Helm release namespace.
+    authSecrets: null
 vxlan:
   auxiliaryPortMin: 20000
   auxiliaryPortMax: 20999
