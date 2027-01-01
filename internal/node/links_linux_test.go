@@ -15,6 +15,7 @@ import (
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
+	"github.com/kubeovn/kube-ovn/v2/test"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
@@ -201,7 +202,10 @@ func TestSandboxLinks(t *testing.T) {
 	if _, err := h.LinkByName(req.IfName); err == nil {
 		t.Fatal("pod link survived DEL")
 	}
-	t.Run("Lifecycle", func(t *testing.T) { testLifecycle(t, t.TempDir(), fd.Name()) })
+	t.Run("Lifecycle", func(t *testing.T) {
+		test.RequireNamespaceType(t, int(fd.Fd()))
+		testLifecycle(t, t.TempDir(), fd.Name())
+	})
 	foreign := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: "other"}
 	if err := netlink.LinkAdd(foreign); err != nil {
 		t.Fatal(err)

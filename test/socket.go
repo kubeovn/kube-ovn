@@ -2,13 +2,24 @@ package test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
+	"golang.org/x/sys/unix"
 )
+
+func RequireNamespaceType(t *testing.T, fd int) {
+	t.Helper()
+	if _, err := unix.IoctlRetInt(fd, unix.NS_GET_NSTYPE); errors.Is(err, unix.ENOTTY) {
+		t.Skip("requires NS_GET_NSTYPE on network namespace descriptors")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Socket starts a CNI server and drains all request handlers before cleanup.
 func Socket(t *testing.T, handler wire.Handler) string {

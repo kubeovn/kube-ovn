@@ -33,17 +33,13 @@ func owned(link nl.Link, master nl.Link) (nl.Link, error) {
 	current, err := nl.LinkByName(name)
 	var missing nl.LinkNotFoundError
 	if errors.As(err, &missing) {
-		link.Attrs().Alias = alias
 		if err = nl.LinkAdd(link); err != nil {
 			return nil, fmt.Errorf("create %s: %w", name, err)
 		}
-		current, err = nl.LinkByName(name)
-		if err == nil && current.Attrs().Alias != alias {
-			if err = nl.LinkSetAlias(current, alias); err != nil {
-				return nil, err
-			}
-			current, err = nl.LinkByName(name)
+		if err = nl.LinkSetAlias(link, alias); err != nil {
+			return nil, errors.Join(err, nl.LinkDel(link))
 		}
+		current, err = nl.LinkByIndex(link.Attrs().Index)
 	}
 	if err != nil {
 		return nil, err

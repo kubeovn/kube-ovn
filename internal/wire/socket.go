@@ -264,16 +264,5 @@ func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, 
 
 func isNetworkNamespace(fd int) bool {
 	kind, err := unix.IoctlRetInt(fd, unix.NS_GET_NSTYPE)
-	if !errors.Is(err, unix.ENOTTY) {
-		return err == nil && kind == unix.CLONE_NEWNET
-	}
-	// Procfs-backed namespaces may not implement NS_GET_NSTYPE. Verify
-	// the received descriptor itself, never a path supplied by the caller.
-	var fs unix.Statfs_t
-	var stat unix.Stat_t
-	if unix.Fstatfs(fd, &fs) != nil || (fs.Type != unix.NSFS_MAGIC && fs.Type != unix.PROC_SUPER_MAGIC) || unix.Fstat(fd, &stat) != nil {
-		return false
-	}
-	name, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
-	return err == nil && name == fmt.Sprintf("net:[%d]", stat.Ino)
+	return err == nil && kind == unix.CLONE_NEWNET
 }

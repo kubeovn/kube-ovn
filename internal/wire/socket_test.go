@@ -142,6 +142,9 @@ func TestReceiveSandbox(t *testing.T) {
 		{"check", `{"Command":"CHECK"}`, []int{netfd, route}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.fds) == 2 && tc.fds[0] == netfd {
+				test.RequireNamespaceType(t, netfd)
+			}
 			c, err := net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: path, Net: "unixpacket"})
 			if err != nil {
 				t.Fatal(err)

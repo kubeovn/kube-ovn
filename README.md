@@ -135,9 +135,10 @@ uses IPv4 VTEPs and checks both address families on L2, L3 and ClusterIP paths.
 
 Choose dedicated workers. The kernel must support OVS, VXLAN, bridges, VRFs,
 conntrack, and nftables NAT. Enable forwarding for each address family in use.
-The container runtime must support Pod network namespaces. Allow `hostNetwork`,
-`hostPath`, and the Linux capabilities listed below. The datapath requires
-exclusive use of local OVS and `br-int` on each worker.
+The agent requires `NS_GET_NSTYPE` to validate Pod network namespace descriptors
+from the CNI plugin. Allow `hostNetwork`, `hostPath`, and the Linux capabilities
+listed below. The datapath requires exclusive use of local OVS and `br-int` on
+each worker.
 
 Check the kubelet plugin directories, the CNI paths used by the CRI runtime, and
 the order in which the runtime loads CNI configurations. See

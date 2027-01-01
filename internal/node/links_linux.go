@@ -230,7 +230,7 @@ func wireLinks(ctx context.Context, ovs portManager, snapshot model.Snapshot, po
 
 func (e endpoint) createPair(target netns.NsHandle) (netlink.Link, error) {
 	pair := &netlink.Veth{
-		LinkAttrs:        netlink.LinkAttrs{Name: e.host, Alias: e.alias, MTU: e.port.MTU},
+		LinkAttrs:        netlink.LinkAttrs{Name: e.host, MTU: e.port.MTU},
 		PeerName:         e.port.Interface,
 		PeerHardwareAddr: e.mac,
 		PeerMTU:          uint32(e.port.MTU),
@@ -239,15 +239,12 @@ func (e endpoint) createPair(target netns.NsHandle) (netlink.Link, error) {
 	if err := netlink.LinkAdd(pair); err != nil {
 		return nil, err
 	}
-	host, err := netlink.LinkByName(e.host)
-	if err != nil {
+	if err := netlink.LinkSetAlias(pair, e.alias); err != nil {
 		return nil, errors.Join(err, netlink.LinkDel(pair))
 	}
-	// Some kernels ignore IFLA_IFALIAS during veth creation.
-	if host.Attrs().Alias != e.alias {
-		if err := netlink.LinkSetAlias(host, e.alias); err != nil {
-			return nil, errors.Join(err, netlink.LinkDel(host))
-		}
+	host, err := netlink.LinkByIndex(pair.Index)
+	if err != nil {
+		return nil, errors.Join(err, netlink.LinkDel(pair))
 	}
 	return host, nil
 }
