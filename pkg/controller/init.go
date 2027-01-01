@@ -573,7 +573,12 @@ func (c *Controller) InitIPAM() error {
 	}
 	for _, eip := range eips {
 		externalNetwork := util.GetExternalNetwork(eip.Spec.ExternalSubnet)
-		if _, _, _, err = c.ipam.GetStaticAddress(eip.Name, eip.Name, eip.Status.IP, &eip.Spec.MacAddress, externalNetwork, true); err != nil {
+		ip := util.AllocatedIptablesEipIP(eip)
+		if ip == "" {
+			continue
+		}
+		portName := ovs.PodNameToPortName(eip.Name, eip.Namespace, subnetProviderMaps[externalNetwork])
+		if _, _, _, err = c.ipam.GetStaticAddress(eip.Name, portName, ip, &eip.Spec.MacAddress, externalNetwork, true); err != nil {
 			klog.Errorf("failed to init ipam from iptables eip cr %s: %v", eip.Name, err)
 		}
 	}
@@ -1118,7 +1123,7 @@ func (c *Controller) syncFinalizers() error {
 		klog.Errorf("failed to sync vip finalizer: %v", err)
 		return err
 	}
-	if err := c.syncIptablesEipFinalizer(cl); err != nil {
+	if err := c.syncIptablesEipFinalizer(); err != nil {
 		klog.Errorf("failed to sync iptables eip finalizer: %v", err)
 		return err
 	}

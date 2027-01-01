@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -31,6 +32,20 @@ const (
 	// To keep controller-revision-hash valid, statefulset name must not exceed 52 chars.
 	NatGwStatefulSetNameMaxLength = validation.LabelValueMaxLength - statefulSetRevisionHashSuffixLength
 )
+
+// AllocatedIptablesEipIP returns the address recorded before the gateway
+// install, even if spec.v4ip was edited before status was published.
+func AllocatedIptablesEipIP(eip *kubeovnv1.IptablesEIP) string {
+	if eip.Status.IP != "" {
+		return eip.Status.IP
+	}
+	if slices.Contains(eip.Finalizers, KubeOVNControllerFinalizer) && eip.Spec.MacAddress != "" &&
+		eip.Labels[SubnetNameLabel] == GetExternalNetwork(eip.Spec.ExternalSubnet) &&
+		eip.Labels[VpcNatGatewayNameLabel] == eip.Spec.NatGwDp {
+		return eip.Labels[EipV4IpLabel]
+	}
+	return ""
+}
 
 // NftableLbSvcOwnerKey returns the owning Service key (namespace/name) encoded in an nftable
 // LB Service accounting record, or "" for an object that is not a valid record. It is the
