@@ -1,0 +1,121 @@
+name: Fabric CI
+
+on:
+  push:
+    branches:
+      - draft/v2
+  pull_request:
+    branches:
+      - draft/v2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check dependencies and formatting
+        run: |
+          go mod download
+          go mod verify
+          go mod tidy -diff
+          go run mvdan.cc/gofumpt@v0.12.0 -l . > "$RUNNER_TEMP/gofumpt.txt"
+          if [[ -s "$RUNNER_TEMP/gofumpt.txt" ]]; then
+            cat "$RUNNER_TEMP/gofumpt.txt"
+            exit 1
+          fi
+          shellcheck test/control-plane.sh
+      - name: Check generated OVSDB models
+        run: |
+          go generate ./internal/db
+          git diff --exit-code -- go.mod go.sum internal/db
+          test -z "$(git ls-files --others --exclude-standard -- internal/db)"
+      - name: Vet Go and lint both BGP backends
+        run: |
+          make lint
+          helm lint charts/fabric --strict --kube-version 1.37.0 -f test/chart-values.yaml
+      - name: Build Linux binaries and package the chart
+        run: |
+          make build
+          CNI_COMMAND=VERSION ./bin/fabric-cni | jq -e '.supportedVersions == ["1.0.0", "1.1.0"]'
+          tar -C bin -czf bin/fabric-linux-amd64.tar.gz fabric fabric-cni
+          helm package charts/fabric -d bin
+      - name: Save binaries and chart
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fabric-linux-amd64
+          path: |
+            bin/fabric-linux-amd64.tar.gz
+            bin/kubeovn-runtime-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  unit:
+    name: Go unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: make test
+
+  race:
+    name: Go race detector
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race -count=1 ./...
+
+  image:
+    name: Runtime image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      IMAGE: fabric:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make image
+      - name: Check the CNI plugin and database utilities
+        run: |
+          docker run --rm --network none --entrypoint /fabric-cni -e CNI_COMMAND=VERSION "$IMAGE" |
+            jq -e '.supportedVersions == ["1.0.0", "1.1.0"]'
+          docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -ec '
+            test "$(id -u)" -ne 0
+            test -x /fabric
+            for tool in ovs-vsctl ovn-nbctl ovn-sbctl ovsdb-server ovs-vswitchd ovn-controller ovn-northd; do
+              "$tool" --version
+            done
+            for db in ovs nb sb; do
+              ovsdb-tool db-version "/usr/share/fabric/templates/$db.db"
+            done
+          '

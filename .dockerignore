@@ -1,6 +1,7 @@
 *
 !go.mod
 !go.sum
+!Makefile
 !api
 !cmd
 !internal

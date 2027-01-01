@@ -1,0 +1,101 @@
+name: Fabric integration
+
+on:
+  push:
+    branches:
+      - draft/v2
+  pull_request:
+    branches:
+      - draft/v2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+# The test targets create private user and network namespaces with unshare -Urn.
+jobs:
+  linux:
+    name: Kubernetes 1.37 and Linux networking
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check namespace isolation
+        run: unshare -Urn ip link set lo up
+      - name: Test sandbox links and nftables
+        run: |
+          go test -count=1 -v -run '^TestSandboxLinks$' ./internal/node
+          make test-nft
+      - name: Install Kubernetes and etcd test binaries
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p control-plane
+          cd control-plane
+          for binary in kube-apiserver kube-scheduler kubectl; do
+            curl --fail --silent --show-error --location --retry 4 -O \
+              "https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/$binary"
+          done
+          curl --fail --silent --show-error --location --retry 4 -o etcd.tar.gz \
+            https://github.com/etcd-io/etcd/releases/download/v3.6.9/etcd-v3.6.9-linux-amd64.tar.gz
+          sha256sum --check <<'CHECKSUMS'
+          e577946745b75dde78963ea034a0bc5928226af7be96523cc6ce1e0bac134715  kube-apiserver
+          16d7e088a0ddf345e9552251d637a2d0b40006a5ad20b37991779adcbaff6fb6  kube-scheduler
+          dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8  kubectl
+          633136f13fcadac52e5c0ddcb97912643af6fcb9cb362e75774d0f96f7666396  etcd.tar.gz
+          CHECKSUMS
+          tar -xzf etcd.tar.gz --strip-components=1 etcd-v3.6.9-linux-amd64/etcd
+          chmod +x kube-apiserver kube-scheduler kubectl
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Test CRDs, chart overrides, admission, scheduling and node identity
+        run: make test-api
+
+  ovn:
+    name: OVS and OVN datapath
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ovn-org/ovn
+          ref: da7afdb1bffa5ff752f2e8ae50ffd7aecd2907f3 # v26.09.0
+          path: .ovn
+          submodules: true
+          persist-credentials: false
+      - name: Check schemas against the pinned OVN and OVS sources
+        run: |
+          cmp internal/db/vswitch.ovsschema .ovn/ovs/vswitchd/vswitch.ovsschema
+          cmp internal/db/ovn-nb.ovsschema .ovn/ovn-nb.ovsschema
+          cmp internal/db/ovn-sb.ovsschema .ovn/ovn-sb.ovsschema
+      - name: Build the daemons for the dummy datapath
+        working-directory: .ovn
+        run: |
+          for source in ovs .; do
+            (
+              cd "$source"
+              ./boot.sh
+              ./configure --disable-ssl --prefix=/usr
+              make -j4
+            )
+          done
+          printf '%s\n' "$PWD/ovs/ovsdb" "$PWD/ovs/vswitchd" "$PWD/controller" "$PWD/northd" >> "$GITHUB_PATH"
+      - name: Test local switch and northbound transactions
+        run: make test-ovn OVS_SCHEMA_DIR=.ovn/ovs/vswitchd OVN_SCHEMA_DIR=.ovn
