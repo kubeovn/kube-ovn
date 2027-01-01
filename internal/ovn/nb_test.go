@@ -5,16 +5,51 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func nbRows[T any](t *testing.T, d *db.Databases) []*T {
+	t.Helper()
+	rows, err := db.List[T](t.Context(), d, db.NB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func oneNB[T any](t *testing.T, d *db.Databases, match func(*T) bool) *T {
+	t.Helper()
+	var result *T
+	for _, m := range nbRows[T](t, d) {
+		if match != nil && !match(m) {
+			continue
+		}
+		if result != nil {
+			t.Fatalf("multiple matching %T rows", m)
+		}
+		result = m
+	}
+	if result == nil {
+		t.Fatalf("no matching %T row", result)
+	}
+	return result
+}
+
+func emptyNB[T any](t *testing.T, d *db.Databases) {
+	t.Helper()
+	if rows := nbRows[T](t, d); len(rows) != 0 {
+		t.Fatalf("stale %T: %+v", rows[0], *rows[0])
+	}
+}
 
 // FABRIC_OVN_TEST requires ovn-controller, northd, OVS, schemas, and a
 // private network namespace. Use dummy switches exclusively.
@@ -47,24 +82,7 @@ func TestNorthbound(t *testing.T) {
 			break
 		}
 	}
-	rows := func(table string, conditions ...ovsdb.Condition) []ovsdb.Row {
-		t.Helper()
-		selectRows := db.Select(table)
-		selectRows.Where = conditions
-		result, err := c.DB.Transact(ctx, db.NB, selectRows)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result[0].Rows
-	}
-	one := func(table string, conditions ...ovsdb.Condition) ovsdb.Row {
-		t.Helper()
-		got := rows(table, conditions...)
-		if len(got) != 1 {
-			t.Fatalf("%s: expected one row, got %d", table, len(got))
-		}
-		return got[0]
-	}
+	database := c.DB
 	seg := model.Segment{UID: "sub1", Switch: "ls-x", GatewayMAC: "02:00:00:00:01:01", HostMAC: "02:00:00:00:01:02", NetworkUID: "test", HostName: "kh0", Router: "lr-x", Prefixes: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")}, Gateways: []netip.Addr{netip.MustParseAddr("10.20.0.1")}, Hosts: []netip.Addr{netip.MustParseAddr("10.20.0.2")}, MTU: 1400, Spec: api.SubnetSpec{Type: "L3", DHCP: &api.DHCP{IPv4: &api.DHCPIPv4{Mode: "OVNNative"}}}, Routes: []model.Route{{Dst: "0.0.0.0/0", Via: "10.20.0.2", Out: "rp-ls-x", Table: "ls-x"}}}
 	plan := model.Snapshot{Host: model.Host{UID: uid}, Segments: []model.Segment{seg, {Switch: "ls-y", VNI: 11001, NetworkUID: "test", Spec: api.SubnetSpec{Type: "L2", AddressMode: "MACOnly", AllowedEtherTypes: []string{"0x88b5"}}}}, Services: []model.VIP{{Address: "172.16.1.1:80", Backends: []string{"10.20.0.3:80"}, Protocol: "tcp", Switch: "ls-x"}}, Policies: []model.ACL{{Switch: "ls-x", Direction: "from-lport", Match: "ip4", Action: "allow-related", Priority: 2000, Tier: 1}}}
 	var previous model.Snapshot
@@ -91,21 +109,22 @@ func TestNorthbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	previous = plan
-	vip := one("Load_Balancer")
-	if db.StringMap(vip["vips"])["172.16.1.1:80"] != plan.APIServer.String() {
+	policyACL := func(m *nb.ACL) bool { return m.Priority == 2000 }
+	vip := oneNB[nb.LoadBalancer](t, database, nil)
+	if vip.Vips["172.16.1.1:80"] != plan.APIServer.String() {
 		t.Fatal(vip)
 	}
-	acl := one("ACL", db.Equal("priority", 2000))
-	if acl["tier"] != float64(1) || db.StringMap(acl["options"])["apply-after-lb"] != "true" {
+	acl := oneNB(t, database, policyACL)
+	if acl.Tier != 1 || acl.Options["apply-after-lb"] != "true" {
 		t.Fatal(acl)
 	}
-	discard := one("Logical_Router_Static_Route", db.Equal("nexthop", "discard"))
-	if discard["route_table"] != seg.Switch {
+	discard := oneNB(t, database, func(m *nb.LogicalRouterStaticRoute) bool { return m.Nexthop == "discard" })
+	if discard.RouteTable != seg.Switch {
 		t.Fatal(discard)
 	}
 	// Force a server-side constraint error after planning a VIP removal.
 	// The previous ACLs, VIP and generation must survive the failed commit.
-	before := one("NB_Global")["nb_cfg"]
+	before := oneNB[nb.NBGlobal](t, database, nil).NbCfg
 	bad := plan
 	bad.Services = nil
 	bad.Policies = []model.ACL{{Switch: seg.Switch, Direction: "from-lport", Priority: -1, Match: "ip4", Action: "drop"}}
@@ -116,7 +135,7 @@ func TestNorthbound(t *testing.T) {
 	if err = c.commit(ctx, invalid, previous); err == nil {
 		t.Fatal("accepted invalid priority")
 	}
-	if one("NB_Global")["nb_cfg"] != before || db.ID(one("Load_Balancer")) != db.ID(vip) || db.ID(one("ACL", db.Equal("priority", 2000))) != db.ID(acl) {
+	if oneNB[nb.NBGlobal](t, database, nil).NbCfg != before || oneNB[nb.LoadBalancer](t, database, nil).UUID != vip.UUID || oneNB(t, database, policyACL).UUID != acl.UUID {
 		t.Fatal("partial northbound commit")
 	}
 	port := model.Port{Name: "p1", Switch: "ls-x", MAC: "02:00:00:00:01:03", Addresses: []netip.Prefix{
@@ -132,13 +151,14 @@ func TestNorthbound(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(rows("DHCP_Options")) != 2 {
+	if len(nbRows[nb.DHCPOptions](t, database)) != 2 {
 		t.Fatal("expected one lease per family")
 	}
-	p := one("Logical_Switch_Port", db.Equal("name", port.Name))
-	for col, cidr := range map[string]string{"dhcpv4_options": "10.20.0.0/24", "dhcpv6_options": "fd00::/64"} {
-		lease := one("DHCP_Options", db.Equal("cidr", cidr))
-		if p[col] != lease["_uuid"] || db.StringMap(lease["external_ids"])["port"] != port.Name {
+	portNamed := func(m *nb.LogicalSwitchPort) bool { return m.Name == port.Name }
+	p := oneNB(t, database, portNamed)
+	for cidr, ref := range map[string]*string{"10.20.0.0/24": p.Dhcpv4Options, "fd00::/64": p.Dhcpv6Options} {
+		lease := oneNB(t, database, func(m *nb.DHCPOptions) bool { return m.Cidr == cidr })
+		if ref == nil || *ref != lease.UUID || lease.ExternalIDs["port"] != port.Name {
 			t.Fatal(p, lease)
 		}
 	}
@@ -153,8 +173,8 @@ func TestNorthbound(t *testing.T) {
 	if err := c.commit(ctx, b, previous); err != nil {
 		t.Fatal(err)
 	}
-	after := one("Logical_Switch_Port", db.Equal("name", port.Name))
-	if db.ID(after) != db.ID(p) || len(db.IDs(after["dhcpv6_options"])) != 0 || len(rows("DHCP_Options")) != 1 {
+	after := oneNB(t, database, portNamed)
+	if after.UUID != p.UUID || after.Dhcpv6Options != nil || len(nbRows[nb.DHCPOptions](t, database)) != 1 {
 		t.Fatal(after)
 	}
 	if err := c.Check(ctx, "veth1", port.Name); err != nil {
@@ -165,7 +185,7 @@ func TestNorthbound(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(rows("DHCP_Options")) != 0 || len(rows("Logical_Switch_Port", db.Equal("name", port.Name))) != 0 {
+	if len(nbRows[nb.DHCPOptions](t, database)) != 0 || slices.ContainsFunc(nbRows[nb.LogicalSwitchPort](t, database), portNamed) {
 		t.Fatal("workload rows survived DEL")
 	}
 	// Simulate the subnet being withdrawn before the DEL request.
@@ -211,18 +231,23 @@ func TestNorthbound(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(next.Segments) > 0 && next.Segments[0].Egress == seg.Egress {
-			nat := one("NAT")
-			if nat["external_ip"] != "203.0.113.20" || nat["logical_ip"] != "10.20.0.0/16" || nat["type"] != "snat" {
+			nat := oneNB[nb.NAT](t, database, nil)
+			if nat.ExternalIP != "203.0.113.20" || nat.LogicalIP != "10.20.0.0/16" || nat.Type != "snat" {
 				t.Fatal(nat)
 			}
 		}
 		previous = next
 	}
-	for _, table := range []string{"Logical_Switch", "Logical_Router", "Logical_Switch_Port", "Logical_Router_Port", "ACL", "Logical_Router_Static_Route", "Logical_Router_Policy", "NAT", "Load_Balancer", "DHCP_Options"} {
-		if got := rows(table); len(got) > 0 {
-			t.Fatalf("stale %s rows: %v", table, got)
-		}
-	}
+	emptyNB[nb.LogicalSwitch](t, database)
+	emptyNB[nb.LogicalRouter](t, database)
+	emptyNB[nb.LogicalSwitchPort](t, database)
+	emptyNB[nb.LogicalRouterPort](t, database)
+	emptyNB[nb.ACL](t, database)
+	emptyNB[nb.LogicalRouterStaticRoute](t, database)
+	emptyNB[nb.LogicalRouterPolicy](t, database)
+	emptyNB[nb.NAT](t, database)
+	emptyNB[nb.LoadBalancer](t, database)
+	emptyNB[nb.DHCPOptions](t, database)
 	cancel()
 	if err := <-stop; err != nil {
 		t.Fatal(err)

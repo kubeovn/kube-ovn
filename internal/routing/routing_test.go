@@ -1,17 +1,19 @@
 package routing
 
 import (
-	"context"
 	"net"
 	"net/netip"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -120,9 +122,16 @@ func TestPeerPublishAndWithdraw(t *testing.T) {
 }
 
 func TestFRRReconcile(t *testing.T) {
-	c := fake.NewClientBuilder().Build()
+	scheme := runtime.NewScheme()
+	if err := frrv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&frrv1beta1.FRRNodeState{}, &frrv1beta1.BGPSessionState{}).Build()
 	plan := Plan{Domains: []Domain{testDomain()}}
-	ctx := context.Background()
+	peer := &plan.Domains[0].Peers[0]
+	peer.BFDProfile = "fast"
+	peer.AuthSecretRef = &SecretRef{Name: "peer-password", Namespace: "frr", Key: "password"}
+	ctx := t.Context()
 	apply := func(plan Plan) bool {
 		t.Helper()
 		ready, err := ReconcileFRR(ctx, c, "frr", "worker", "node1", plan)
@@ -134,31 +143,56 @@ func TestFRRReconcile(t *testing.T) {
 	if apply(plan) {
 		t.Fatal("ready before reload")
 	}
-	cfg, err := FRRConfiguration("frr", "node1", plan)
-	if err != nil {
+	cfg := &frrv1beta1.FRRConfiguration{}
+	key := client.ObjectKey{Name: "kubeovn-node1", Namespace: "frr"}
+	if err := c.Get(ctx, key, cfg); err != nil {
 		t.Fatal(err)
 	}
-	routers, _, _ := unstructured.NestedSlice(cfg.Object, "spec", "bgp", "routers")
-	router := routers[0].(map[string]any)
-	n := router["neighbors"].([]any)[0].(map[string]any)
-	allowed, _, _ := unstructured.NestedSlice(n, "toAdvertise", "allowed", "prefixes")
-	if n["port"] != int64(1179) || !reflect.DeepEqual(allowed, []any{"10.42.1.0/24", "2001:db8:1::/64"}) {
-		t.Fatalf("bad neighbor: %v", n)
+	if cfg.Spec.NodeSelector.MatchLabels[nodeUIDLabel] != "node1" || cfg.Labels[nodeUIDLabel] != "node1" {
+		t.Fatal("missing node selector or ownership label")
 	}
-	state := &unstructured.Unstructured{Object: map[string]any{"status": map[string]any{
-		"lastConversionResult": "success", "lastReloadResult": "success",
-		"runningConfig": "neighbor 127.0.0.12 remote-as 65000\nvni 11001\nrd 65000:11\nnetwork 10.42.1.0/24\nnetwork 2001:db8:1::/64\nnetwork 10.100.1.0/24",
-	}}}
-	state.SetGroupVersionKind(frrGV.WithKind("FRRNodeState"))
-	state.SetName("worker")
+	router := cfg.Spec.BGP.Routers[0]
+	n := router.Neighbors[0]
+	if n.Port == nil || *n.Port != 1179 || n.HoldTime.Duration != 180*time.Second || n.KeepaliveTime.Duration != 60*time.Second ||
+		n.BFDProfile != "fast" || n.PasswordSecret != (frrv1beta1.SecretReference{Name: "peer-password", Namespace: "frr"}) {
+		t.Fatalf("bad neighbor: %+v", n)
+	}
+	if !n.DualStackAddressFamily || !slices.Equal(n.AddressFamilies, []frrv1beta1.AddressFamily{frrv1beta1.AddressFamilyEVPN, frrv1beta1.AddressFamilyUnicast}) ||
+		!slices.Equal(n.ToAdvertise.Allowed.Prefixes, []string{"10.42.1.0/24", "2001:db8:1::/64"}) ||
+		n.ToAdvertise.NextHop != (frrv1beta1.NextHop{IPv4: "192.0.2.11", IPv6: "2001:db8::11"}) ||
+		!slices.Equal(n.ToReceive.Allowed.Prefixes, []frrv1beta1.PrefixSelector{{Prefix: "10.42.0.0/16", LE: 32}, {Prefix: "2001:db8::/32", LE: 128}}) {
+		t.Fatalf("bad prefix filters: %+v", n)
+	}
+	vni := router.EVPN.L2VNIs[0]
+	if *router.EVPN.AdvertiseVNIs != frrv1beta1.VNIAdvertisementAll || vni.VNI != 11001 || vni.RD != "65000:11" ||
+		!slices.Equal(vni.ImportRTs, []frrv1beta1.ImportRouteTarget{"65000:11001"}) ||
+		!slices.Equal(vni.ExportRTs, []frrv1beta1.ExportRouteTarget{"65000:11001"}) {
+		t.Fatalf("bad EVPN: %+v", router.EVPN)
+	}
+	state := &frrv1beta1.FRRNodeState{ObjectMeta: metav1.ObjectMeta{Name: "worker"}}
 	if err := c.Create(ctx, state); err != nil {
 		t.Fatal(err)
 	}
-	session := &unstructured.Unstructured{Object: map[string]any{"status": map[string]any{"node": "worker", "peer": "127.0.0.12", "bgpStatus": "Established"}}}
-	session.SetGroupVersionKind(frrGV.WithKind("BGPSessionState"))
-	session.SetName("peer")
-	session.SetNamespace("frr")
+	state.Status = frrv1beta1.FRRNodeStateStatus{
+		LastConversionResult: "success", LastReloadResult: "success",
+		RunningConfig: "neighbor 127.0.0.12 remote-as 65000\nvni 11001\nrd 65000:11\nnetwork 10.42.1.0/24\nnetwork 2001:db8:1::/64\nnetwork 10.100.1.0/24",
+	}
+	if err := c.Status().Update(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	session := &frrv1beta1.BGPSessionState{ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: "frr"}}
 	if err := c.Create(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	session.Status = frrv1beta1.BGPSessionStateStatus{Node: "worker", Peer: peer.Address, VRF: "default", BGPStatus: "Established", BFDStatus: "down"}
+	if err := c.Status().Update(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	if apply(plan) {
+		t.Fatal("ready before BFD is up")
+	}
+	session.Status.BFDStatus = "up"
+	if err := c.Status().Update(ctx, session); err != nil {
 		t.Fatal(err)
 	}
 	if !apply(plan) {
@@ -168,19 +202,40 @@ func TestFRRReconcile(t *testing.T) {
 	if apply(plan) {
 		t.Fatal("ready during reload")
 	}
-	if err := c.Get(ctx, client.ObjectKeyFromObject(cfg), cfg); err != nil {
+	updated := &frrv1beta1.FRRConfiguration{}
+	if err := c.Get(ctx, key, updated); err != nil {
 		t.Fatal(err)
 	}
-	routers, _, _ = unstructured.NestedSlice(cfg.Object, "spec", "bgp", "routers")
-	if _, found := routers[0].(map[string]any)["prefixes"]; found {
-		t.Fatal("prefix withdrawal failed")
+	router = updated.Spec.BGP.Routers[0]
+	n = router.Neighbors[0]
+	if len(router.Prefixes) != 0 || n.ToAdvertise.Allowed.Mode != frrv1beta1.AllowRestricted ||
+		len(n.ToAdvertise.Allowed.Prefixes) != 0 || n.ToAdvertise.NextHop != (frrv1beta1.NextHop{}) || !apply(plan) {
+		t.Fatal("prefix withdrawal failed to converge")
 	}
 	apply(Plan{})
 	if !apply(Plan{}) {
 		t.Fatal("configuration still present")
 	}
-	plan.Domains[0].Peers[0].RemotePort = 20179
+	peer.BFDProfile = ""
+	peer.RemotePort = 20179
 	if Validate(plan, "frr-k8s") == nil || Validate(plan, "gobgp") != nil {
 		t.Fatal("wrong port limits")
+	}
+}
+
+func TestFRRSelectorConflict(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := frrv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node1", Labels: map[string]string{"zone": "east"}}}
+	other := &frrv1beta1.FRRConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "site", Namespace: "frr"}}
+	other.Spec.NodeSelector.MatchExpressions = []metav1.LabelSelectorRequirement{{Key: "zone", Operator: metav1.LabelSelectorOpIn, Values: []string{"east"}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node, other).Build()
+	if _, err := ReconcileFRR(t.Context(), c, "frr", node.Name, string(node.UID), Plan{Domains: []Domain{testDomain()}}); err == nil {
+		t.Fatal("accepted an overlapping site selector")
 	}
 }

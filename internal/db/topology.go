@@ -3,7 +3,7 @@ package db
 import (
 	"fmt"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 )
 
 // Topology describes the switch and router configuration reconciled as
@@ -16,27 +16,17 @@ type Topology struct {
 type Switch struct {
 	Network   string
 	Config    map[string]string
-	Ports     map[string]*SwitchPort
-	ACLs      []ovsdb.Row
-	Balancers map[string]ovsdb.Row
+	Ports     map[string]*nb.LogicalSwitchPort
+	ACLs      []nb.ACL
+	Balancers map[string]nb.LoadBalancer
 }
 
 type Router struct {
-	Options               map[string]string
-	Ports                 map[string]*RouterPort
-	Routes, Policies, NAT []ovsdb.Row
-}
-
-type SwitchPort struct {
-	Type, Addresses, Security string
-	Options                   map[string]string
-	VLAN                      int64
-}
-
-type RouterPort struct {
-	MAC      string
-	Networks []string
 	Options  map[string]string
+	Ports    map[string]*nb.LogicalRouterPort
+	Routes   []nb.LogicalRouterStaticRoute
+	Policies []nb.LogicalRouterPolicy
+	NAT      []nb.NAT
 }
 
 func NewTopology() *Topology {
@@ -45,48 +35,56 @@ func NewTopology() *Topology {
 
 func (t *Topology) Switch(name string) *Switch {
 	if t.Switches[name] == nil {
-		t.Switches[name] = &Switch{Config: map[string]string{}, Ports: map[string]*SwitchPort{}, Balancers: map[string]ovsdb.Row{}}
+		t.Switches[name] = &Switch{Config: map[string]string{}, Ports: map[string]*nb.LogicalSwitchPort{}, Balancers: map[string]nb.LoadBalancer{}}
 	}
 	return t.Switches[name]
 }
 
 func (t *Topology) Router(name string) *Router {
 	if t.Routers[name] == nil {
-		t.Routers[name] = &Router{Options: map[string]string{}, Ports: map[string]*RouterPort{}}
+		t.Routers[name] = &Router{Options: map[string]string{}, Ports: map[string]*nb.LogicalRouterPort{}}
 	}
 	return t.Routers[name]
 }
 
 func (t *Topology) Connect(router, sw, lrp, lsp, mac string, networks []string) {
-	t.Router(router).Ports[lrp] = &RouterPort{MAC: mac, Networks: networks, Options: map[string]string{}}
-	t.Switch(sw).Ports[lsp] = &SwitchPort{Type: "router", Addresses: "router", Options: map[string]string{"router-port": lrp}}
+	t.Router(router).Ports[lrp] = &nb.LogicalRouterPort{MAC: mac, Networks: networks, Options: map[string]string{}}
+	t.Switch(sw).Ports[lsp] = &nb.LogicalSwitchPort{Type: "router", Addresses: []string{"router"}, Options: map[string]string{"router-port": lrp}}
 }
 
 func (s *Switch) Localnet(name, physnet string, vlan int64) {
-	s.Ports[name] = &SwitchPort{Type: "localnet", Addresses: "unknown", Options: map[string]string{"network_name": physnet}, VLAN: vlan}
+	port := &nb.LogicalSwitchPort{Type: "localnet", Addresses: []string{"unknown"}, Options: map[string]string{"network_name": physnet}}
+	if vlan > 0 {
+		port.TagRequest = new(int(vlan))
+	}
+	s.Ports[name] = port
 }
 
 func (s *Switch) ACL(direction string, priority int, match, action string, tier int, afterLB bool) {
-	rule := ovsdb.Row{"direction": direction, "priority": priority, "match": match, "action": action, "tier": tier}
+	rule := nb.ACL{Direction: direction, Priority: priority, Match: match, Action: action, Tier: tier}
 	if afterLB {
-		rule["options"] = Map(map[string]string{"apply-after-lb": "true"})
+		rule.Options = map[string]string{"apply-after-lb": "true"}
 	}
 	s.ACLs = append(s.ACLs, rule)
 }
 
 // ECMP paths are separate rows with a shared table, prefix and policy.
 func (r *Router) Route(table, dst, via, out string) {
-	row := ovsdb.Row{"route_table": table, "ip_prefix": dst, "nexthop": via, "policy": "dst-ip"}
+	route := nb.LogicalRouterStaticRoute{RouteTable: table, IPPrefix: dst, Nexthop: via, Policy: new(nb.LogicalRouterStaticRoutePolicyDstIP)}
 	if out != "" {
-		row["output_port"] = out
+		route.OutputPort = &out
 	}
-	r.Routes = append(r.Routes, row)
+	r.Routes = append(r.Routes, route)
 }
 
 func (r *Router) Reroute(priority int, match, next string) {
-	r.Policies = append(r.Policies, ovsdb.Row{"priority": priority, "match": match, "action": "reroute", "nexthops": Set(next)})
+	r.Policies = append(r.Policies, nb.LogicalRouterPolicy{
+		Priority: priority, Match: match, Action: nb.LogicalRouterPolicyActionReroute, Nexthops: []string{next},
+	})
 }
 
 func (r *Router) SNAT(external, logical, out string) {
-	r.NAT = append(r.NAT, ovsdb.Row{"type": "snat", "external_ip": external, "logical_ip": logical, "priority": 100, "match": fmt.Sprintf("outport == %q", out)})
+	r.NAT = append(r.NAT, nb.NAT{
+		Type: nb.NATTypeSNAT, ExternalIP: external, LogicalIP: logical, Priority: 100, Match: fmt.Sprintf("outport == %q", out),
+	})
 }

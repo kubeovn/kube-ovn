@@ -4,12 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
 )
 
 // Use a private network namespace and dummy datapath, like TestNorthbound.
@@ -67,29 +68,45 @@ func TestSwitch(t *testing.T) {
 		t.Fatal("moved host port onto uplink bridge")
 	}
 	check(d.CheckPort(ctx, host.Name, host.IfaceID))
-	results, err := d.Transact(ctx, db.OVS,
-		ovsdb.Operation{Op: ovsdb.OperationSelect, Table: "Port", Where: []ovsdb.Condition{db.Equal("name", "uplink")}, Columns: []string{"trunks", "vlan_mode"}},
-		ovsdb.Operation{Op: ovsdb.OperationSelect, Table: "Interface", Where: []ovsdb.Condition{db.Equal("name", host.Name)}, Columns: []string{"type", "mac", "mtu_request"}})
-	check(err)
-	if row := results[0].Rows[0]; row["vlan_mode"] != "trunk" || row["trunks"] != float64(101) {
-		t.Fatalf("uplink: %v", row)
+
+	uplink := func() *ovs.Port {
+		t.Helper()
+		ports, err := db.List[ovs.Port](ctx, d, db.OVS)
+		check(err)
+		for _, port := range ports {
+			if port.Name == "uplink" {
+				return port
+			}
+		}
+		t.Fatal("missing uplink")
+		return nil
 	}
-	if row := results[1].Rows[0]; row["type"] != "internal" || row["mac"] != host.MAC || row["mtu_request"] != float64(host.MTU) {
-		t.Fatalf("internal interface: %v", row)
+	if port := uplink(); port.VLANMode == nil || *port.VLANMode != ovs.PortVLANModeTrunk || !slices.Equal(port.Trunks, []int{101}) {
+		t.Fatalf("uplink: %+v", port)
+	}
+	ifaces, err := db.List[ovs.Interface](ctx, d, db.OVS)
+	check(err)
+	i := slices.IndexFunc(ifaces, func(iface *ovs.Interface) bool { return iface.Name == host.Name })
+	if i < 0 {
+		t.Fatalf("missing internal interface %s", host.Name)
+	}
+	iface := ifaces[i]
+	if iface.Type != "internal" || iface.MAC == nil || *iface.MAC != host.MAC || iface.MTURequest == nil || *iface.MTURequest != host.MTU {
+		t.Fatalf("internal interface: %+v", iface)
 	}
 	check(d.EnsureBridge(ctx, bridge, "uplink", 0))
-	results, err = d.Transact(ctx, db.OVS, ovsdb.Operation{Op: ovsdb.OperationSelect, Table: "Port", Where: []ovsdb.Condition{db.Equal("name", "uplink")}, Columns: []string{"trunks", "vlan_mode"}})
-	check(err)
-	for _, col := range []string{"trunks", "vlan_mode"} {
-		if set, ok := results[0].Rows[0][col].(ovsdb.OvsSet); !ok || len(set.GoSet) != 0 {
-			t.Fatal("stale VLAN", results[0].Rows)
-		}
+	if port := uplink(); port.VLANMode != nil || len(port.Trunks) != 0 {
+		t.Fatalf("stale VLAN: %+v", port)
 	}
 	check(d.ConfigureEVPN(ctx, []string{"4789"}, []string{"101-192.0.2.1"}, []string{"site:kb-edge", "managed:" + bridge}))
 	check(d.ConfigureEVPN(ctx, nil, nil, nil))
-	results, err = d.Transact(ctx, db.OVS, db.Select("Open_vSwitch", "external_ids"))
+
+	roots, err := db.List[ovs.OpenvSwitch](ctx, d, db.OVS)
 	check(err)
-	ids := db.StringMap(results[0].Rows[0]["external_ids"])
+	if len(roots) != 1 {
+		t.Fatalf("expected Open_vSwitch singleton, got %d", len(roots))
+	}
+	ids := roots[0].ExternalIDs
 	if ids["ovn-bridge-mappings"] != "site:kb-edge" || ids["system-id"] != uid || ids["ovn-evpn-local-ip"] != "" {
 		t.Fatalf("bridge mappings: %v", ids)
 	}

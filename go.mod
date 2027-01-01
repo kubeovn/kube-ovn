@@ -8,6 +8,7 @@ require (
 	github.com/evanphx/json-patch/v5 v5.9.11
 	github.com/go-logr/logr v1.4.4
 	github.com/google/uuid v1.6.0
+	github.com/metallb/frr-k8s v0.0.27
 	github.com/osrg/gobgp/v4 v4.12.0
 	github.com/ovn-kubernetes/libovsdb v0.9.1
 	github.com/vishvananda/netlink v1.3.2-0.20261218072138-649861d2f56e
@@ -107,7 +108,7 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.54.0 // indirect
-	gomodules.xyz/jsonpatch/v2 v2.4.0 // indirect
+	gomodules.xyz/jsonpatch/v2 v2.5.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972 // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
@@ -126,3 +127,5 @@ require (
 )
 
 replace github.com/ovn-kubernetes/libovsdb => github.com/kubeovn/libovsdb v0.0.0-20270101150136-2f792d75e04c
+
+tool github.com/ovn-kubernetes/libovsdb/cmd/modelgen

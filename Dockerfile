@@ -20,10 +20,10 @@ WORKDIR /src/ovn/ovs
 RUN ./boot.sh && ./configure --disable-ssl --prefix=/usr && make -j${JOBS}
 WORKDIR /src/ovn
 RUN ./boot.sh && ./configure --disable-ssl --prefix=/usr && make -j${JOBS}
-RUN install -D -t /out/bin ovs/ovsdb/ovsdb-server \
-      ovs/ovsdb/ovsdb-tool ovs/vswitchd/ovs-vswitchd \
-      ovs/utilities/ovs-appctl ovs/utilities/ovs-ofctl \
-      controller/ovn-controller northd/ovn-northd && \
+RUN install -D -t /out/bin ovs/ovsdb/ovsdb-server ovs/ovsdb/ovsdb-client \
+      ovs/ovsdb/ovsdb-tool ovs/utilities/ovs-vsctl ovs/vswitchd/ovs-vswitchd \
+      ovs/utilities/ovs-appctl ovs/utilities/ovs-ofctl utilities/ovn-nbctl \
+      utilities/ovn-sbctl controller/ovn-controller northd/ovn-northd && \
     install -D -m644 -t /out/share/openvswitch ovs/vswitchd/vswitch.ovsschema && \
     install -D -m644 -t /out/share/ovn ovn-nb.ovsschema ovn-sb.ovsschema
 

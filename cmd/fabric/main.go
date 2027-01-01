@@ -27,6 +27,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
+	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -151,6 +152,9 @@ func serve(ctx context.Context, role string, c *control.Controller, health int) 
 		return err
 	}
 	if err := api.AddToScheme(s); err != nil {
+		return err
+	}
+	if err := frrv1beta1.AddToScheme(s); err != nil {
 		return err
 	}
 	config, err := ctrl.GetConfig()

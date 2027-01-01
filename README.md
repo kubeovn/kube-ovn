@@ -31,7 +31,19 @@ make image IMAGE=registry.example.net/network/fabric:v2alpha1
 docker push registry.example.net/network/fabric:v2alpha1
 ```
 
-构建使用 Go 1.27.5，镜像从 OVN 26.09.0 和它引用的 OVS 源码编译。将示例镜像名换成可访问的仓库。默认镜像名只作为 Helm 配置值。另有两组隔离测试。
+构建使用 Go 1.27.5，镜像从 OVN 26.09.0 和它引用的 OVS 源码编译。将示例镜像名换成可访问的仓库。默认镜像名只作为 Helm 配置值。
+
+升级 OVN 时，将对应源码中的 `ovs/vswitchd/vswitch.ovsschema`、`ovn-nb.ovsschema` 和 `ovn-sb.ovsschema` 复制到 `internal/db/`。在仓库根目录运行 `go generate ./internal/db`，由 go.mod 锁定的 libovsdb modelgen 重新生成 `ovs`、`nb` 和 `sb` 三个包。
+
+镜像包含 `ovsdb-client`、`ovs-appctl`、`ovs-ofctl` 和三个数据库的调试工具。使用默认运行目录时，可在节点数据面容器中执行以下查询。
+
+```bash
+ovs-vsctl --no-wait --db=unix:/run/kubeovn/ovs.sock show
+ovn-nbctl --db=unix:/run/kubeovn/nb.sock show
+ovn-sbctl --db=unix:/run/kubeovn/sb.sock show
+```
+
+### 隔离测试
 
 - `make test-api` 需要 Linux 用户和网络命名空间、etcd、kube-apiserver、kube-scheduler、kubectl、Helm、OpenSSL、curl、jq 和 iproute2。将 Kubernetes 1.37 的二进制放入 PATH。脚本在隔离网络内创建临时 API、RBAC、准入 webhook 与调度器。测试创建两台 Node 对象，调用控制器方法模拟 kubelet 的准备和释放。另启动实际控制器，验证 HTTPS、TokenReview、绑定到节点代理 Pod 的令牌和节点身份校验。该临时 API 允许特权 Pod，关闭了 ServiceAccount 准入插件。
 - `make test-ovn` 需要在 PATH 中提供镜像内的 OVS/OVN 工具，并设置 `OVS_SCHEMA_DIR` 和 `OVN_SCHEMA_DIR` 指向对应 schema 目录。测试使用真实守护进程和 dummy datapath 验证三库初始化、网桥和端口、北向事务回滚、双栈 DHCP 和资源回收。节点包的 `TestSandboxLinks` 使用内存端口实现，在隔离网络中验证 veth、双栈、多地址和路由。

@@ -2,7 +2,6 @@ package egress
 
 import (
 	"net/netip"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -46,7 +45,7 @@ func TestOVN(t *testing.T) {
 	}
 	outside := topo.Switches[g.outside]
 	uplink := outside.Ports["uplink-"+g.outside]
-	if len(outside.Ports) != 2 || uplink == nil || uplink.Options["network_name"] != "internet" || uplink.VLAN != 330 {
+	if len(outside.Ports) != 2 || uplink == nil || uplink.Options["network_name"] != "internet" || uplink.TagRequest == nil || *uplink.TagRequest != 330 {
 		t.Fatalf("bad uplink: %+v", outside)
 	}
 	if len(gateway.NAT) != 2 || len(tenant.Routes) != 2 || len(tenant.Policies) != 2 {
@@ -54,7 +53,7 @@ func TestOVN(t *testing.T) {
 	}
 	for i, seg := range s.Segments[:2] {
 		nat, route, policy := gateway.NAT[i], tenant.Routes[i], tenant.Policies[i]
-		if nat["type"] != "snat" || nat["external_ip"] != "203.0.113.21" || nat["logical_ip"] != seg.Spec.CIDRs[0] || route["route_table"] != seg.Switch || route["output_port"] != g.port || !strings.Contains(policy["match"].(string), `inport == "rp-tr-fast"`) {
+		if nat.Type != "snat" || nat.ExternalIP != "203.0.113.21" || nat.LogicalIP != seg.Spec.CIDRs[0] || route.RouteTable != seg.Switch || route.OutputPort == nil || *route.OutputPort != g.port || !strings.Contains(policy.Match, `inport == "rp-tr-fast"`) {
 			t.Fatal(nat, route, policy)
 		}
 	}
@@ -172,7 +171,7 @@ func TestAPIServerForwarding(t *testing.T) {
 		t.Fatal(err)
 	}
 	policies := topo.Routers[seg.Router].Policies
-	if len(policies) != 1 || policies[0]["priority"] != 16000 || policies[0]["match"] != `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443` || policies[0]["action"] != "reroute" || !reflect.DeepEqual(policies[0]["nexthops"], db.Set("10.40.2.2")) {
+	if len(policies) != 1 || policies[0].Priority != 16000 || policies[0].Match != `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443` || policies[0].Action != "reroute" || !slices.Equal(policies[0].Nexthops, []string{"10.40.2.2"}) {
 		t.Fatal(policies)
 	}
 	b, err := compile(s, nil)

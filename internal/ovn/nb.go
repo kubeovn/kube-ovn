@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 )
 
 type Client struct {
@@ -71,10 +71,10 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 				addrs = append(addrs, ip.String())
 			}
 			addresses := strings.Join(addrs, " ")
-			host := &db.SwitchPort{Addresses: addresses, Security: addresses}
+			host := &nb.LogicalSwitchPort{Addresses: []string{addresses}, PortSecurity: []string{addresses}}
 			if seg.Spec.Type == "L3" || seg.Transit {
 				// The trusted host port forwards packets with off-link source IPs.
-				host.Security = seg.HostMAC
+				host.PortSecurity = []string{seg.HostMAC}
 			}
 			sw.Ports["host-"+ls] = host
 		}
@@ -118,7 +118,11 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 		if v.AffinityTimeout > 0 {
 			options["affinity_timeout"] = strconv.Itoa(v.AffinityTimeout)
 		}
-		sw.Balancers[lbName(v)] = ovsdb.Row{"protocol": v.Protocol, "vips": db.Map(map[string]string{v.Address: strings.Join(v.Backends, ",")}), "options": db.Map(options)}
+		sw.Balancers[lbName(v)] = nb.LoadBalancer{
+			Protocol: &v.Protocol,
+			Vips:     map[string]string{v.Address: strings.Join(v.Backends, ",")},
+			Options:  options,
+		}
 	}
 	return t, nil
 }
@@ -187,17 +191,17 @@ func (c Client) PutPort(ctx context.Context, p model.Port, seg model.Segment) er
 	return c.DB.PutWorkload(ctx, port)
 }
 
-func lease(seg model.Segment, pfx netip.Prefix) (ovsdb.Row, error) {
+func lease(seg model.Segment, pfx netip.Prefix) (*nb.DHCPOptions, error) {
 	d := seg.Spec.DHCP
 	if d == nil {
 		return nil, nil
 	}
-	row := ovsdb.Row{"cidr": pfx.Masked().String()}
+	row := &nb.DHCPOptions{Cidr: pfx.Masked().String()}
 	if pfx.Addr().Is6() {
 		if d.IPv6 == nil || d.IPv6.Mode != "OVNNative" {
 			return nil, nil
 		}
-		row["options"] = db.Map(map[string]string{"server_id": seg.GatewayMAC})
+		row.Options = map[string]string{"server_id": seg.GatewayMAC}
 		return row, nil
 	}
 	if d.IPv4 == nil || d.IPv4.Mode == "Disabled" {
@@ -228,7 +232,7 @@ func lease(seg model.Segment, pfx netip.Prefix) (ovsdb.Row, error) {
 	if gw.IsValid() {
 		options["router"] = gw.String()
 	}
-	row["options"] = db.Map(options)
+	row.Options = options
 	return row, nil
 }
 

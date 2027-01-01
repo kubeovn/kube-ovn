@@ -3,87 +3,64 @@ package db
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"time"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
+	"github.com/ovn-kubernetes/libovsdb/model"
 )
 
 const (
-	logicalSwitch  = "Logical_Switch"
-	logicalRouter  = "Logical_Router"
-	switchPort     = "Logical_Switch_Port"
-	routerPort     = "Logical_Router_Port"
-	balancer       = "Load_Balancer"
-	dhcp           = "DHCP_Options"
 	owner          = "kubeovn.io/owner"
 	infrastructure = "fabric-topology"
 )
 
-type nbTxn struct {
-	global ovsdb.Row
-	ops    []ovsdb.Operation
-}
-
-// Every writer reads nb_cfg and its working set from the same snapshot.
-// A concurrent commit aborts the write before any references are changed.
-func (d *Databases) begin(ctx context.Context, reads ...ovsdb.Operation) (*nbTxn, []ovsdb.OperationResult, error) {
-	results, err := d.Transact(ctx, NB, append(reads, Select("NB_Global", "_uuid", "nb_cfg"))...)
-	if err != nil {
-		return nil, nil, err
+// Read nb_cfg in the same transaction as the working set. Every CNI and
+// topology writer checks this revision before modifying any references.
+func (tx *transaction) snapshot(ctx context.Context, targets ...any) (*nb.NBGlobal, error) {
+	var global nb.NBGlobal
+	var rows []*nb.NBGlobal
+	tx.add(tx.Select(&global, &global.NbCfg))
+	if err := tx.run(ctx, append(targets, &rows)...); err != nil {
+		return nil, err
 	}
-	rows := results[len(reads)].Rows
 	if len(rows) != 1 {
-		return nil, nil, fmt.Errorf("expected one NB_Global, found %d", len(rows))
+		return nil, fmt.Errorf("expected one NB_Global, found %d", len(rows))
 	}
-	g := rows[0]
-	guard := verifyColumn("NB_Global", g, "nb_cfg")
-	return &nbTxn{global: g, ops: []ovsdb.Operation{guard}}, results[:len(reads)], nil
+	tx.verify(rows[0], &rows[0].NbCfg)
+	return rows[0], nil
 }
 
-func (tx *nbTxn) put(table string, old, row ovsdb.Row) ovsdb.UUID {
-	if old == nil {
-		name := "row" + strconv.Itoa(len(tx.ops))
-		tx.ops = append(tx.ops, ovsdb.Operation{Op: ovsdb.OperationInsert, Table: table, UUIDName: name, Row: row})
-		return UUID(name)
-	}
-	tx.ops = append(tx.ops, ovsdb.Operation{Op: ovsdb.OperationUpdate, Table: table, Where: byID(old), Row: row})
-	return UUID(ID(old))
-}
-
-func (tx *nbTxn) delete(table string, row ovsdb.Row) {
-	tx.ops = append(tx.ops, ovsdb.Operation{Op: ovsdb.OperationDelete, Table: table, Where: byID(row)})
-}
-
-// Replacing the parent's strong references lets OVSDB garbage-collect
-// old ACL, policy, route and NAT rows in the same commit.
-func (tx *nbTxn) children(table string, rows []ovsdb.Row) ovsdb.OvsSet {
-	refs := Set()
-	for _, row := range rows {
-		refs.GoSet = append(refs.GoSet, tx.put(table, nil, row))
-	}
-	return refs
-}
-
-func (d *Databases) commit(ctx context.Context, tx *nbTxn) error {
-	if len(tx.ops) == 1 {
+func (tx *transaction) commitNB(ctx context.Context, global *nb.NBGlobal) error {
+	if len(tx.ops) == 1 && tx.err == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	goal := int64(tx.global["nb_cfg"].(float64)) + 1
-	tx.put("NB_Global", tx.global, ovsdb.Row{"nb_cfg": goal})
-	if _, err := d.Transact(ctx, NB, tx.ops...); err != nil {
+	global.NbCfg++
+	tx.add(tx.Where(global).Update(global, &global.NbCfg))
+	if err := tx.run(ctx); err != nil {
 		return err
 	}
-	// Wait for northd and the local chassis to apply this exact revision or later.
-	wait := waitConfig("NB_Global", tx.global, "hv_cfg", goal, 15000)
-	if _, err := d.Transact(ctx, NB, wait); err != nil {
-		return fmt.Errorf("waiting for OVN hv_cfg >= %d: %w", goal, err)
+	// Wait for northd and the local chassis to apply this revision or later.
+	tx.waitConfig(global, &global.UUID, &global.HvCfg, global.NbCfg, 15000)
+	if err := tx.run(ctx); err != nil {
+		return fmt.Errorf("waiting for OVN hv_cfg >= %d: %w", global.NbCfg, err)
 	}
 	return nil
+}
+
+// New objects receive a transaction-local name so their parents can
+// reference them immediately. Explicit update fields also clear old values.
+func (tx *transaction) put(m model.Model, id *string, fields ...any) string {
+	if *id == "" {
+		*id = "row" + strconv.Itoa(len(tx.ops))
+		tx.add(tx.Create(m))
+	} else {
+		tx.add(tx.Where(m).Update(m, fields...))
+	}
+	return *id
 }
 
 // PreviousObjects identifies rows created before ownership tags were added.
@@ -91,121 +68,135 @@ type PreviousObjects struct {
 	Switches, Routers, Balancers []string
 }
 
-type index map[string]ovsdb.Row
+type index[T any] map[string]*T
 
-func (idx index) take(name string) ovsdb.Row {
-	row := idx[name]
-	delete(idx, name)
-	return row
-}
-
-func (tx *nbTxn) retire(table string, unused index, previous []string, workloads map[string]string) {
-	for name, row := range unused {
-		if StringMap(row["external_ids"])[owner] != infrastructure && !slices.Contains(previous, name) {
-			continue
+func byName[T any](rows []*T, name func(*T) string) (index[T], error) {
+	idx := make(index[T], len(rows))
+	for _, row := range rows {
+		key := name(row)
+		if idx[key] != nil {
+			return nil, fmt.Errorf("ambiguous %T %q", row, key)
 		}
-		// Retiring a switch garbage-collects its ports, but DHCP_Options
-		// is a root table and must be explicitly retired with the workload.
-		if table == logicalSwitch {
-			for _, id := range IDs(row["ports"]) {
-				if port := workloads[id]; port != "" {
-					tx.clearLeases(port)
-				}
-			}
-		}
-		tx.delete(table, row)
+		idx[key] = row
 	}
+	return idx, nil
 }
 
-func managed(old ovsdb.Row, network string) ovsdb.OvsMap {
-	ids := StringMap(old["external_ids"])
+func (idx index[T]) take(name string) T {
+	if old := idx[name]; old != nil {
+		delete(idx, name)
+		return *old
+	}
+	var empty T
+	return empty
+}
+
+func managed(ids map[string]string, network string) map[string]string {
+	if ids == nil {
+		ids = make(map[string]string)
+	}
 	ids[owner] = infrastructure
 	if network != "" {
 		ids["network"] = network
 	}
-	return Map(ids)
+	return ids
 }
 
-func (p *SwitchPort) row(name string) ovsdb.Row {
-	row := ovsdb.Row{"name": name, "type": p.Type, "addresses": Set(p.Addresses), "options": Map(p.Options), "port_security": Set(), "tag_request": Set()}
-	if p.Security != "" {
-		row["port_security"] = Set(p.Security)
+// Replacing strong references lets OVSDB collect old routes, policies,
+// NAT rules and ACLs in the same commit.
+func (tx *transaction) router(name string, r *Router, lr nb.LogicalRouter, ports index[nb.LogicalRouterPort]) {
+	lr.Name = name
+	lr.Options = r.Options
+	lr.ExternalIDs = managed(lr.ExternalIDs, "")
+	for port, spec := range r.Ports {
+		p := *spec
+		p.Name = port
+		p.UUID = ports.take(port).UUID
+		lr.Ports = append(lr.Ports, tx.put(&p, &p.UUID, &p.MAC, &p.Networks, &p.Options))
 	}
-	if p.VLAN > 0 {
-		row["tag_request"] = p.VLAN
+	for _, route := range r.Routes {
+		lr.StaticRoutes = append(lr.StaticRoutes, tx.put(&route, &route.UUID))
 	}
-	return row
+	for _, policy := range r.Policies {
+		lr.Policies = append(lr.Policies, tx.put(&policy, &policy.UUID))
+	}
+	for _, nat := range r.NAT {
+		lr.Nat = append(lr.Nat, tx.put(&nat, &nat.UUID))
+	}
+	tx.put(&lr, &lr.UUID, &lr.Ports, &lr.ExternalIDs, &lr.Options, &lr.StaticRoutes, &lr.Policies, &lr.Nat)
 }
 
-func (tx *nbTxn) router(name string, r *Router, old ovsdb.Row, ports index) {
-	refs := Set()
-	for port, p := range r.Ports {
-		networks := Set()
-		for _, cidr := range p.Networks {
-			networks.GoSet = append(networks.GoSet, cidr)
-		}
-		row := ovsdb.Row{"name": port, "mac": p.MAC, "networks": networks, "options": Map(p.Options)}
-		refs.GoSet = append(refs.GoSet, tx.put(routerPort, ports.take(port), row))
+func (tx *transaction) logicalSwitch(name string, s *Switch, ls nb.LogicalSwitch, ports index[nb.LogicalSwitchPort], lbs index[nb.LoadBalancer], workloads map[string]string) {
+	ls.Name = name
+	ls.ExternalIDs = managed(ls.ExternalIDs, s.Network)
+	ls.OtherConfig = s.Config
+	ls.Ports = slices.DeleteFunc(ls.Ports, func(id string) bool { return workloads[id] == "" })
+	for port, spec := range s.Ports {
+		old := ports.take(port)
+		p := *spec
+		p.UUID = old.UUID
+		p.Name = port
+		p.ExternalIDs = managed(old.ExternalIDs, "")
+		ls.Ports = append(ls.Ports, tx.put(&p, &p.UUID, &p.Type, &p.Addresses, &p.Options, &p.PortSecurity, &p.TagRequest, &p.ExternalIDs))
 	}
-	tx.put(logicalRouter, old, ovsdb.Row{
-		"name": name, "ports": refs, "external_ids": managed(old, ""), "options": Map(r.Options),
-		"static_routes": tx.children("Logical_Router_Static_Route", r.Routes),
-		"policies":      tx.children("Logical_Router_Policy", r.Policies), "nat": tx.children("NAT", r.NAT),
-	})
-}
-
-func (tx *nbTxn) logicalSwitch(name string, s *Switch, old ovsdb.Row, ports, lbs index, workloads map[string]string) {
-	refs := Set()
-	for _, id := range IDs(old["ports"]) {
-		if workloads[id] != "" {
-			refs.GoSet = append(refs.GoSet, UUID(id))
-		}
+	for name, lb := range s.Balancers {
+		old := lbs.take(name)
+		lb.Name = name
+		lb.UUID = old.UUID
+		lb.ExternalIDs = managed(old.ExternalIDs, "")
+		ls.LoadBalancer = append(ls.LoadBalancer, tx.put(&lb, &lb.UUID, &lb.ExternalIDs, &lb.Protocol, &lb.Vips, &lb.Options))
 	}
-	for port, p := range s.Ports {
-		before := ports.take(port)
-		row := p.row(port)
-		row["external_ids"] = managed(before, "")
-		refs.GoSet = append(refs.GoSet, tx.put(switchPort, before, row))
+	for _, acl := range s.ACLs {
+		ls.ACLs = append(ls.ACLs, tx.put(&acl, &acl.UUID))
 	}
-	services := Set()
-	for lb, spec := range s.Balancers {
-		row := maps.Clone(spec)
-		before := lbs.take(lb)
-		row["name"] = lb
-		row["external_ids"] = managed(before, "")
-		services.GoSet = append(services.GoSet, tx.put(balancer, before, row))
-	}
-	tx.put(logicalSwitch, old, ovsdb.Row{
-		"name": name, "external_ids": managed(old, s.Network), "other_config": Map(s.Config),
-		"ports": refs, "acls": tx.children("ACL", s.ACLs), "load_balancer": services,
-	})
+	tx.put(&ls, &ls.UUID, &ls.ExternalIDs, &ls.OtherConfig, &ls.Ports, &ls.ACLs, &ls.LoadBalancer)
 }
 
 func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous PreviousObjects) error {
-	reads := []ovsdb.Operation{
-		Select(logicalSwitch, "_uuid", "name", "ports", "external_ids"),
-		Select(logicalRouter, "_uuid", "name", "external_ids"),
-		Select(switchPort, "_uuid", "name", "type", "external_ids"),
-		Select(routerPort, "_uuid", "name"),
-		Select(balancer, "_uuid", "name", "external_ids"),
-	}
-	tx, results, err := d.begin(ctx, reads...)
+	tx, err := d.transaction(ctx, NB)
 	if err != nil {
 		return err
 	}
-	tables := map[string]index{}
-	for i, result := range results {
-		table := reads[i].Table
-		rows := index{}
-		for _, row := range result.Rows {
-			name := row["name"].(string)
-			if rows[name] != nil {
-				return fmt.Errorf("ambiguous %s %q", table, name)
-			}
-			rows[name] = row
-		}
-		tables[table] = rows
+	var ls nb.LogicalSwitch
+	var lr nb.LogicalRouter
+	var lsp nb.LogicalSwitchPort
+	var lrp nb.LogicalRouterPort
+	var lb nb.LoadBalancer
+	tx.add(tx.Select(&ls, &ls.Name, &ls.Ports, &ls.ExternalIDs))
+	tx.add(tx.Select(&lr, &lr.Name, &lr.ExternalIDs))
+	tx.add(tx.Select(&lsp, &lsp.Name, &lsp.Type, &lsp.ExternalIDs))
+	tx.add(tx.Select(&lrp, &lrp.Name))
+	tx.add(tx.Select(&lb, &lb.Name, &lb.ExternalIDs))
+	var switches []*nb.LogicalSwitch
+	var routers []*nb.LogicalRouter
+	var switchPorts []*nb.LogicalSwitchPort
+	var routerPorts []*nb.LogicalRouterPort
+	var balancers []*nb.LoadBalancer
+	global, err := tx.snapshot(ctx, &switches, &routers, &switchPorts, &routerPorts, &balancers)
+	if err != nil {
+		return err
 	}
+	lsByName, err := byName(switches, func(m *nb.LogicalSwitch) string { return m.Name })
+	if err != nil {
+		return err
+	}
+	lrByName, err := byName(routers, func(m *nb.LogicalRouter) string { return m.Name })
+	if err != nil {
+		return err
+	}
+	lspByName, err := byName(switchPorts, func(m *nb.LogicalSwitchPort) string { return m.Name })
+	if err != nil {
+		return err
+	}
+	lrpByName, err := byName(routerPorts, func(m *nb.LogicalRouterPort) string { return m.Name })
+	if err != nil {
+		return err
+	}
+	lbByName, err := byName(balancers, func(m *nb.LoadBalancer) string { return m.Name })
+	if err != nil {
+		return err
+	}
+
 	// Pre-tag host ports used the exact host-<switch> name. Router and
 	// localnet ports can be identified by their OVN type on upgrade.
 	hosts := map[string]bool{}
@@ -216,19 +207,38 @@ func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous Previou
 		hosts["host-"+sw] = true
 	}
 	workloads := map[string]string{}
-	for name, row := range tables[switchPort] {
-		if row["type"] == "" && StringMap(row["external_ids"])[owner] != infrastructure && !hosts[name] {
-			workloads[ID(row)] = name
+	for _, p := range switchPorts {
+		if p.Type == "" && p.ExternalIDs[owner] != infrastructure && !hosts[p.Name] {
+			workloads[p.UUID] = p.Name
 		}
 	}
 	for name, r := range t.Routers {
-		tx.router(name, r, tables[logicalRouter].take(name), tables[routerPort])
+		tx.router(name, r, lrByName.take(name), lrpByName)
 	}
 	for name, s := range t.Switches {
-		tx.logicalSwitch(name, s, tables[logicalSwitch].take(name), tables[switchPort], tables[balancer], workloads)
+		tx.logicalSwitch(name, s, lsByName.take(name), lspByName, lbByName, workloads)
 	}
-	tx.retire(logicalSwitch, tables[logicalSwitch], previous.Switches, workloads)
-	tx.retire(logicalRouter, tables[logicalRouter], previous.Routers, nil)
-	tx.retire(balancer, tables[balancer], previous.Balancers, nil)
-	return d.commit(ctx, tx)
+	for name, sw := range lsByName {
+		if sw.ExternalIDs[owner] != infrastructure && !slices.Contains(previous.Switches, name) {
+			continue
+		}
+		// DHCP_Options is a root table and must be retired explicitly.
+		for _, id := range sw.Ports {
+			if port := workloads[id]; port != "" {
+				tx.clearLeases(port)
+			}
+		}
+		tx.add(tx.Where(sw).Delete())
+	}
+	for name, r := range lrByName {
+		if r.ExternalIDs[owner] == infrastructure || slices.Contains(previous.Routers, name) {
+			tx.add(tx.Where(r).Delete())
+		}
+	}
+	for name, lb := range lbByName {
+		if lb.ExternalIDs[owner] == infrastructure || slices.Contains(previous.Balancers, name) {
+			tx.add(tx.Where(lb).Delete())
+		}
+	}
+	return tx.commitNB(ctx, global)
 }
