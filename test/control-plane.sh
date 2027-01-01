@@ -81,10 +81,10 @@ KUBECONFIG="$run/webhook.conf" "$1/fabric" admission --namespace=fabric-system \
     --bgp-backend=gobgp --listen=:20443 --tls-dir="$run" > "$run/admission.log" 2>&1 &
 pids+=("$!")
 for _ in {1..40}; do
-    if "$1/fabric" probe admission ready --tls-dir="$run" --port=20443 >/dev/null 2>&1; then break; fi
+    if curl -fsS --cacert "$run/tls.crt" https://127.0.0.1:20443/healthz >/dev/null 2>&1; then break; fi
     sleep .25
 done
-"$1/fabric" probe admission ready --tls-dir="$run" --port=20443
+curl -fsS --cacert "$run/tls.crt" https://127.0.0.1:20443/healthz
 "${chart[@]}" --set admission.register=true --set-file admission.caPEM="$run/tls.crt" \
     --set admission.address=127.0.0.1 -s templates/webhooks.yaml | kubectl create -f -
 sleep 1

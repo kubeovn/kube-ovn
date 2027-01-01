@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
@@ -137,15 +140,16 @@ func TestHostRoutes(t *testing.T) {
 	if err != nil || len(b.errors) > 0 {
 		t.Fatal(err, b)
 	}
-	script := b.String()
-	for _, want := range []string{`iifname "uplink" oifname "eg-c" ip saddr { 10.42.0.0/24 } ip daddr 10.40.2.0/24 accept`, "ct zone set", "meta mark set meta mark | 0x00010000", "tcp dport { 443 }", "snat ip to 203.0.113.31", "masquerade", "ct status snat", "oifname \"wan-c\" rt ip nexthop 203.0.113.1", "ip saddr { 10.40.2.10 }"} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("missing %s in %s", want, script)
-		}
-	}
-	denyMoreSpecific := strings.Index(script, "ip daddr 198.18.4.0/24 counter drop")
-	if denyMoreSpecific < 0 || denyMoreSpecific >= strings.Index(script, "snat ip to") {
-		t.Fatal("longest prefix handling", script)
+	checkRule(t, b, classifyChain, input("uplink"), output("eg-c"), matchPrefix(sourceAddress, netip.MustParsePrefix("10.42.0.0/24")), matchPrefix(destinationAddress, s.Segments[0].Prefixes[0]), accept())
+	checkRule(t, b, ingressZoneChain, setZone(b.external[replyKey{"wan-c", netip.MustParseAddr("203.0.113.31")}]))
+	checkRule(t, b, restoreChain, expressions{bitwise(^replyMark, replyMark), &expr.Meta{Key: expr.MetaKeyMARK, Register: register, SourceRegister: true}})
+	checkRule(t, b, translateChain, expressions{&expr.Immediate{Register: register, Data: netip.MustParseAddr("203.0.113.31").AsSlice()}, &expr.NAT{Type: expr.NATTypeSourceNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: register}})
+	checkRule(t, b, translateChain, expressions{&expr.Masq{}})
+	checkRule(t, b, verifyChain, expressions{ct(expr.CtKeySTATUS), bitwise(ctSourceNAT, 0), different(native32(0))})
+	denyMoreSpecific := checkRule(t, b, classifyChain, matchPrefix(destinationAddress, netip.MustParsePrefix("198.18.4.0/24")), deny())
+	fixed := checkRule(t, b, classifyChain, output("wan-c"), nextHop(netip.MustParseAddr("203.0.113.1")), matchAddress(sourceAddress, netip.MustParseAddr("10.40.2.10")), b.transport(unix.IPPROTO_TCP, []uint16{443}))
+	if denyMoreSpecific >= fixed {
+		t.Fatal("longest prefix handling")
 	}
 	topo := db.NewTopology()
 	if err := OVN(s, topo); err != nil || len(topo.Routers) != 0 || len(topo.Switches) != 0 {
@@ -153,9 +157,10 @@ func TestHostRoutes(t *testing.T) {
 	}
 	snat.NodePolicies = slices.Concat(snat.NodePolicies, snat.NodePolicies)
 	b, err = compile(s, lookup)
-	if err != nil || len(b.errors) == 0 || !strings.Contains(b.String(), "iifname \"eg-c\" counter drop") {
+	if err != nil || len(b.errors) == 0 {
 		t.Fatal("failed to block ambiguity", err, b)
 	}
+	checkRule(t, b, classifyChain, input("eg-c"), deny())
 }
 
 func TestAPIServerForwarding(t *testing.T) {
@@ -175,15 +180,16 @@ func TestAPIServerForwarding(t *testing.T) {
 		t.Fatal(policies)
 	}
 	b, err := compile(s, nil)
-	if err != nil || !b.hasAPI || !strings.Contains(b.String(), `iifname "kh0" ip saddr 10.40.2.0/24 ip daddr 192.0.2.240 tcp dport 17443 masquerade`) {
-		t.Fatal(b, err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	checkRule(t, b, translateChain, input("kh0"), matchPrefix(sourceAddress, seg.Prefixes[0]), matchAddress(destinationAddress, server.Addr()), b.transport(unix.IPPROTO_TCP, []uint16{17443}), expressions{&expr.Masq{}})
 	s.Segments[0].VRF = "tenant"
 	topo = db.NewTopology()
 	if err = OVN(s, topo); err != nil || len(topo.Routers) != 0 {
 		t.Fatal(topo, err)
 	}
-	if b, err = compile(s, nil); err != nil || b.hasAPI {
+	if b, err = compile(s, nil); err != nil || len(b.rules) != 0 {
 		t.Fatal(b, err)
 	}
 }

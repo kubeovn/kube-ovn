@@ -13,7 +13,7 @@ import (
 )
 
 func TestPrepare(t *testing.T) {
-	s := datapath.Supervisor{Run: t.TempDir(), Data: t.TempDir()}
+	s := datapath.Config{Run: t.TempDir(), Data: t.TempDir()}
 	for range 2 {
 		if err := s.Prepare(); err != nil {
 			t.Fatal(err)
@@ -31,46 +31,48 @@ func TestPrepare(t *testing.T) {
 	}
 }
 
-func TestServerStartup(t *testing.T) {
-	bin := t.TempDir()
-	t.Setenv("PATH", bin)
-	s := datapath.Supervisor{Run: t.TempDir(), Data: t.TempDir(), OVSSchemaDir: "/ovs", OVNSchemaDir: "/ovn"}
-	if err := s.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "create ") {
-		t.Fatalf("missing ovsdb-tool: %v", err)
+func TestSeed(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	s := datapath.Config{Data: t.TempDir(), Templates: t.TempDir()}
+	if err := s.Seed(); !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
-	write := func(name, script string) {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+	names := []string{"ovs.db", "nb.db", "sb.db"}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(s.Templates, name), []byte(name), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("ovsdb-tool", `
-[ "$1" = create ] || exit 1
-echo "$3" > "$2"
-`)
-	write("ovsdb-server", "exit 1")
 	for range 2 {
-		if err := s.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "stopped unexpectedly") {
-			t.Fatalf("server failure: %v", err)
+		if err := s.Seed(); err != nil {
+			t.Fatal(err)
 		}
-		for name, schema := range map[string]string{"ovs": "/ovs/vswitch.ovsschema", "nb": "/ovn/ovn-nb.ovsschema", "sb": "/ovn/ovn-sb.ovsschema"} {
-			data, err := os.ReadFile(filepath.Join(s.Data, name+".db"))
-			if err != nil || strings.TrimSpace(string(data)) != schema {
-				t.Fatalf("%s schema: %q, %v", name, data, err)
+		for _, name := range names {
+			path := filepath.Join(s.Data, name)
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != name {
+				t.Fatalf("%s: %s %v", path, data, err)
 			}
 		}
-		write("ovsdb-tool", "exit 1")
+		s.Templates = t.TempDir()
+	}
+	if err := os.Truncate(filepath.Join(s.Data, "nb.db"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Seed(); err == nil || !strings.Contains(err.Error(), "invalid database") {
+		t.Fatal(err)
 	}
 }
 
 func TestSwitchNodeIdentity(t *testing.T) {
-	run, _ := test.Databases(t)
-	s := datapath.Supervisor{Run: run, Data: t.TempDir()}
+	run, databases := test.Databases(t)
+	s := datapath.Config{Run: run, Data: t.TempDir()}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := datapath.Probe(ctx, run, false); err != nil {
+	if err := databases.Probe(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := datapath.Probe(ctx, run, true); !os.IsNotExist(err) {
+	if err := datapath.Ready(ctx, databases, run); !os.IsNotExist(err) {
 		t.Fatalf("missing node identity: %v", err)
 	}
 	for dir, uid := range map[string]string{run: "new-node\n", s.Data: "previous-node"} {
@@ -84,7 +86,7 @@ func TestSwitchNodeIdentity(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(s.Data, "node-id")); err != nil || string(data) != "previous-node" {
 		t.Fatalf("replaced identity: %q, %v", data, err)
 	}
-	if err := datapath.Probe(ctx, run, true); err == nil {
+	if err := datapath.Ready(ctx, databases, run); err == nil {
 		t.Fatal("ready without a chassis")
 	}
 }

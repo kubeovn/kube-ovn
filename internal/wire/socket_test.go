@@ -51,6 +51,40 @@ func TestConcurrentCalls(t *testing.T) {
 	}
 }
 
+func TestProbeCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	path := test.Socket(t, func(context.Context, wire.Request, *wire.Sandbox) (*current.Result, error) {
+		close(started)
+		<-release
+		return nil, nil
+	})
+	defer close(release)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := wire.CallContext(ctx, path, wire.Request{Command: wire.CommandPing})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("probe ended before reaching handler: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe never reached handler")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("canceled probe succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe ignored cancellation")
+	}
+}
+
 func TestMultiPacketResult(t *testing.T) {
 	const count = 4096
 	result := &current.Result{CNIVersion: "1.1.0"}

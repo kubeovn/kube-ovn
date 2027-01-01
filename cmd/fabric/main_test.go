@@ -2,15 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/pem"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
@@ -21,9 +20,9 @@ import (
 func TestInvalidFlags(t *testing.T) {
 	for _, tc := range []struct{ args, want string }{
 		{"", "expected controller"},
-		{"probe agent", "expected target"},
+
 		{"other", "unknown component"},
-		{"probe other ready", "unknown probe target"},
+
 		{"agent extra", "unexpected positional"},
 		{"controller --window=0", "invalid port range"},
 		{"agent --rib-sync-seconds=-1", "invalid port range"},
@@ -40,72 +39,75 @@ func TestInvalidFlags(t *testing.T) {
 	}
 }
 
-func TestAgentAndInstallerProbes(t *testing.T) {
-	path := test.Socket(t, func(_ context.Context, r wire.Request, _ *wire.Sandbox) (*current.Result, error) {
-		switch r.Command {
-		case "STATUS":
-			return nil, errors.New("waiting for topology")
-		case "PING":
-			return nil, nil
-		default:
-			return nil, errors.New("unexpected probe command")
-		}
-	})
-	dir := filepath.Dir(path)
-	for _, target := range []string{"agent", "installer"} {
-		if err := run(t.Context(), []string{"probe", target, "live", "--run", dir, "--bgp-backend=gobgp", "--bgp-peer-port=65535", "--bgp-listen-port=1"}); err != nil {
-			t.Fatal(err)
-		}
-		if target == "installer" {
-			if err := probe(t.Context(), target, "ready", 0, dir, ""); !os.IsNotExist(err) {
-				t.Fatalf("missing marker: %v", err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "installed"), nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := probe(t.Context(), target, "ready", 0, dir, ""); err == nil || err.Error() != "waiting for topology" {
-			t.Fatalf("%s readiness: %v", target, err)
-		}
+func checkStatus(t *testing.T, h http.Handler, path string, want int) {
+	t.Helper()
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, path, nil))
+	if resp.Code != want {
+		t.Errorf("%s: %d, want %d", path, resp.Code, want)
 	}
 }
 
-func TestHTTPProbes(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
-	plain := httptest.NewServer(mux)
-	defer plain.Close()
-	port := plain.Listener.Addr().(*net.TCPAddr).Port
-	if err := run(t.Context(), []string{"probe", "controller", "live", "--port", strconv.Itoa(port)}); err != nil {
+func TestAgentAndInstallerProbes(t *testing.T) {
+	var ready atomic.Bool
+	path := test.Socket(t, func(_ context.Context, r wire.Request, _ *wire.Sandbox) (*current.Result, error) {
+		switch r.Command {
+		case wire.CommandStatus:
+			if !ready.Load() {
+				return nil, errors.New("waiting for topology")
+			}
+		case wire.CommandPing:
+		default:
+			return nil, errors.New("unexpected command")
+		}
+		return nil, nil
+	})
+	dir := filepath.Dir(path)
+	agent, installer := nodeHealth(roleAgent, dir), nodeHealth(roleInstaller, dir)
+	for _, h := range []http.Handler{agent, installer} {
+		checkStatus(t, h, "/healthz", 200)
+		checkStatus(t, h, "/readyz", 503)
+	}
+	ready.Store(true)
+	checkStatus(t, agent, "/readyz", 200)
+	checkStatus(t, installer, "/readyz", 503)
+	if err := os.WriteFile(filepath.Join(dir, "installed"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := probe(t.Context(), "controller", "ready", port, "", ""); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("ready: %v", err)
+	checkStatus(t, installer, "/readyz", 200)
+}
+
+func TestDatapathProbes(t *testing.T) {
+	dir, databases := test.Databases(t)
+	h := datapathHealth(dir, databases)
+	for _, path := range []string{"/healthz", "/healthz/ovs", "/healthz/nb", "/healthz/sb"} {
+		checkStatus(t, h, path, 200)
 	}
-	server := httptest.NewTLSServer(mux)
-	defer server.Close()
-	dir := t.TempDir()
-	check := func() error {
-		return probe(t.Context(), "admission", "ready", server.Listener.Addr().(*net.TCPAddr).Port, "", dir)
+	for _, path := range []string{"/healthz/controller", "/healthz/northd", "/healthz/vswitchd", "/readyz"} {
+		checkStatus(t, h, path, 503)
 	}
-	if err := check(); !os.IsNotExist(err) {
-		t.Fatalf("missing certificate: %v", err)
+	checkStatus(t, h, "/healthz/unknown", 404)
+}
+
+func TestHealthListenerLifecycle(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		cert []byte
-		want string
-	}{
-		{[]byte("invalid"), "invalid certificate"},
-		{pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("other")}), "wrong probe certificate"},
-		{pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), ""},
-	} {
-		if err := os.WriteFile(filepath.Join(dir, "tls.crt"), tc.cert, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := check(); (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("TLS probe: %v, want %q", err, tc.want)
-		}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	h := http.NotFoundHandler()
+	if err := serveHealth(t.Context(), port, h, func(context.Context) error { t.Error("component launched without its own health socket"); return nil }); err == nil {
+		t.Fatal("occupied port accepted")
+	}
+	failed := errors.New("startup failed")
+	if err := serveHealth(t.Context(), 0, h, func(context.Context) error { return failed }); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := serveHealth(ctx, 0, h, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 

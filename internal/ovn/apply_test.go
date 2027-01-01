@@ -1,6 +1,7 @@
 package ovn
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -13,9 +14,7 @@ import (
 )
 
 func TestIsolatedSwitchReconciliation(t *testing.T) {
-	// A standalone L2 switch needs no host networking. Hide nft so the
-	// unused egress table is never touched outside the test.
-	t.Setenv("PATH", t.TempDir())
+	applyEgress := func(context.Context, model.Snapshot) error { return nil }
 	_, d := test.Databases(t)
 	ctx := t.Context()
 	client := Client{DB: d}
@@ -23,7 +22,7 @@ func TestIsolatedSwitchReconciliation(t *testing.T) {
 	s := model.Snapshot{Segments: []model.Segment{seg}}
 	var previous model.Snapshot
 	for range 2 {
-		if err := client.Apply(ctx, s, previous); err != nil {
+		if err := client.apply(ctx, s, previous, applyEgress); err != nil {
 			t.Fatal(err)
 		}
 		previous = s
@@ -34,11 +33,11 @@ func TestIsolatedSwitchReconciliation(t *testing.T) {
 	}
 	bad := seg
 	bad.Spec.AddressMode = "MACOnly"
-	if err := client.Apply(ctx, model.Snapshot{Segments: []model.Segment{bad}}, previous); err == nil {
+	if err := client.apply(ctx, model.Snapshot{Segments: []model.Segment{bad}}, previous, applyEgress); err == nil {
 		t.Fatal("accepted invalid plan")
 	}
 	oneNB[nb.LogicalSwitch](t, d, func(sw *nb.LogicalSwitch) bool { return sw.UUID == row.UUID })
-	if err := client.Apply(ctx, model.Snapshot{}, previous); err != nil {
+	if err := client.apply(ctx, model.Snapshot{}, previous, applyEgress); err != nil {
 		t.Fatal(err)
 	}
 	emptyNB[nb.LogicalSwitch](t, d)

@@ -1,4 +1,4 @@
-// Package datapath supervises one independent OVS and OVN installation.
+// Package datapath initializes and checks one independent OVS and OVN installation.
 package datapath
 
 import (
@@ -6,34 +6,31 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/state"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
-	RunSubdir          = db.OVSBase
-	NodeIDFile         = "node-id"
-	databaseSuffix     = ".db"
-	runtimeDirMode     = 0o770 | os.ModeSticky
-	shutdownDelay      = 5 * time.Second
+	RunSubdir      = db.OVSBase
+	NodeIDFile     = "node-id"
+	databaseSuffix = ".db"
+	runtimeDirMode = 0o770 | os.ModeSticky
+
 	nodeIDPollInterval = 250 * time.Millisecond
 	probeTimeout       = 2 * time.Second
 )
 
-type Supervisor struct {
-	Run, Data, OVSSchemaDir, OVNSchemaDir string
+type Config struct {
+	Run, Data, Templates string
 }
 
 // Prepare is the short-lived root init container. The two mounts are
 // dedicated to this datapath. Keep their parent host directories untouched.
-func (s Supervisor) Prepare() error {
+func (s Config) Prepare() error {
 	for _, dir := range []string{s.Run, s.Data} {
 		// DirectoryOrCreate gives us root-owned directories. The owner
 		// can assign its own primary group without CAP_CHOWN.
@@ -47,47 +44,36 @@ func (s Supervisor) Prepare() error {
 	return nil
 }
 
-// Start runs the three local databases as one sidecar. If any server
-// exits, stop its siblings before Kubernetes restarts the container.
-func (s Supervisor) Start(ctx context.Context) error {
-	schemas := map[string]string{
-		db.OVSBase: filepath.Join(s.OVSSchemaDir, "vswitch.ovsschema"),
-		db.NBBase:  filepath.Join(s.OVNSchemaDir, "ovn-nb.ovsschema"),
-		db.SBBase:  filepath.Join(s.OVNSchemaDir, "ovn-sb.ovsschema"),
-	}
-	for name, schema := range schemas {
-		path := filepath.Join(s.Data, name+databaseSuffix)
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			cmd := exec.CommandContext(ctx, "ovsdb-tool", "create", path, schema)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("create %s: %s: %w", path, out, err)
+// Seed installs empty standalone databases from the image. Concurrent starts
+// and retries must never replace a live database.
+func (s Config) Seed() error {
+	for _, base := range []string{db.OVSBase, db.NBBase, db.SBBase} {
+		name := base + databaseSuffix
+		path := filepath.Join(s.Data, name)
+		if info, err := os.Lstat(path); err == nil {
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				return fmt.Errorf("invalid database %s", path)
 			}
-		} else if err != nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		data, err := os.ReadFile(filepath.Join(s.Templates, name))
+		if err != nil {
+			return err
+		}
+		if len(data) == 0 {
+			return fmt.Errorf("empty database template %s", name)
+		}
+		if err := state.Create(path, data, state.PrivateFileMode); err != nil && !os.IsExist(err) {
 			return err
 		}
 	}
-	group, ctx := errgroup.WithContext(ctx)
-	for name := range schemas {
-		group.Go(func() error {
-			cmd := exec.CommandContext(ctx, "ovsdb-server",
-				"--unixctl="+filepath.Join(s.Run, name+".ctl"),
-				"--remote=punix:"+filepath.Join(s.Run, name+db.SocketSuffix),
-				filepath.Join(s.Data, name+databaseSuffix))
-			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-			cmd.WaitDelay = shutdownDelay
-			err := cmd.Run()
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("ovsdb-server %s stopped unexpectedly: %v", name, err)
-		})
-	}
-	return group.Wait()
+	return nil
 }
 
 // InitSwitch runs after the database and vswitchd sidecars are up.
-func (s Supervisor) InitSwitch(ctx context.Context) error {
+func (s Config) InitSwitch(ctx context.Context) error {
 	databases := db.New(s.Run)
 	defer databases.Close()
 	if err := databases.Init(ctx); err != nil {
@@ -119,12 +105,10 @@ func (s Supervisor) InitSwitch(ctx context.Context) error {
 	return databases.InitSwitch(ctx, uid, db.SocketEndpoint(s.Run, db.SBBase))
 }
 
-func Probe(ctx context.Context, run string, ready bool) error {
+func Ready(ctx context.Context, databases *db.Databases, run string) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	databases := db.New(run)
-	defer databases.Close()
-	if err := databases.Probe(ctx); err != nil || !ready {
+	if err := databases.Probe(ctx); err != nil {
 		return err
 	}
 	id, err := os.ReadFile(filepath.Join(run, NodeIDFile))

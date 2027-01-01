@@ -1,11 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,8 +25,6 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
-	"golang.org/x/sys/unix"
-	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -48,12 +42,10 @@ const (
 	roleController      = "controller"
 	roleAdmission       = "admission"
 	roleAgent           = "agent"
-	roleOVSDB           = "ovsdb"
+	roleDatapath        = "datapath"
 	roleInstaller       = "installer"
 	rolePrepareDatapath = "prepare-datapath"
 	roleInitSwitch      = "init-switch"
-	roleProbe           = "probe"
-	targetDatapath      = "datapath"
 
 	probeReady   = "ready"
 	probeLive    = "live"
@@ -62,24 +54,25 @@ const (
 	validatePath = "/validate"
 	loopback     = "127.0.0.1:"
 
-	defaultNamespace      = metav1.NamespaceSystem
-	defaultFRRNamespace   = "frr-k8s-system"
-	defaultListen         = ":19444"
-	defaultTLSDir         = "/etc/fabric/tls"
-	defaultStateDir       = "/var/lib/kubeovn/state"
-	defaultDBDir          = "/var/lib/kubeovn/db"
-	defaultKubeletRoot    = "/var/lib/kubelet"
-	defaultCNIBin         = "/opt/cni/bin"
-	defaultCNIConf        = "/etc/cni/net.d"
-	defaultConflist       = "10-fabric.conflist"
-	defaultOVSSchemaDir   = "/usr/share/openvswitch"
-	defaultOVNSchemaDir   = "/usr/share/ovn"
-	defaultWindow         = 256
-	defaultHealthPort     = 18081
-	defaultRIBSyncSeconds = 60
-	defaultAuxMin         = 20000
-	defaultAuxMax         = 20999
-	ovsdbUmask            = 0o007
+	defaultNamespace           = metav1.NamespaceSystem
+	defaultFRRNamespace        = "frr-k8s-system"
+	defaultListen              = ":19444"
+	defaultTLSDir              = "/etc/fabric/tls"
+	defaultStateDir            = "/var/lib/kubeovn/state"
+	defaultDBDir               = "/var/lib/kubeovn/db"
+	defaultKubeletRoot         = "/var/lib/kubelet"
+	defaultCNIBin              = "/opt/cni/bin"
+	defaultCNIConf             = "/etc/cni/net.d"
+	defaultConflist            = "10-fabric.conflist"
+	defaultTemplates           = "/usr/share/fabric/templates"
+	defaultWindow              = 256
+	defaultHealthPort          = 18081
+	defaultAgentHealthPort     = 18082
+	defaultInstallerHealthPort = 18083
+	defaultDatapathHealthPort  = 18084
+	defaultRIBSyncSeconds      = 60
+	defaultAuxMin              = 20000
+	defaultAuxMax              = 20999
 
 	clientQPS    = 100
 	clientBurst  = 200
@@ -96,22 +89,15 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("expected controller, admission, agent, ovsdb, prepare-datapath, init-switch, installer or probe")
+		return errors.New("expected controller, admission, agent, datapath, prepare-datapath, init-switch or installer")
 	}
 	role, args := args[0], args[1:]
-	var target, kind string
-	if role == roleProbe {
-		if len(args) < 2 {
-			return errors.New("expected target and probe type")
-		}
-		target, kind, args = args[0], args[1], args[2:]
-	}
 	f := flag.NewFlagSet(role, flag.ContinueOnError)
 	var controller control.Controller
 	var cfg node.Config
 	var ins installer.Config
 	var ovs ovn.Client
-	var dp datapath.Supervisor
+	var dp datapath.Config
 	f.StringVar(&controller.Namespace, "namespace", defaultNamespace, "component namespace")
 	f.StringVar(&controller.Backend, "bgp-backend", routing.BackendFRRK8s, "frr-k8s or gobgp")
 	f.StringVar(&controller.FRRNamespace, "frr-namespace", defaultFRRNamespace, "FRR-K8s namespace")
@@ -120,8 +106,17 @@ func run(ctx context.Context, args []string) error {
 	f.IntVar(&controller.PeerPort, "bgp-peer-port", routing.DefaultBGPPort, "default remote TCP port")
 	f.BoolVar(&controller.CNP, "cluster-network-policy", false, "enable ClusterNetworkPolicy")
 	f.IntVar(&controller.Window, "window", defaultWindow, "initial address window per family")
-	port := f.Int("port", 0, "probe target")
-	health := f.Int("health-port", defaultHealthPort, "controller health port")
+
+	healthPort := defaultHealthPort
+	switch role {
+	case roleAgent:
+		healthPort = defaultAgentHealthPort
+	case roleInstaller:
+		healthPort = defaultInstallerHealthPort
+	case roleDatapath:
+		healthPort = defaultDatapathHealthPort
+	}
+	health := f.Int("health-port", healthPort, "loopback health port")
 	bgp := f.Int("bgp-listen-port", routing.DefaultBGPPort, "GoBGP TCP port")
 	active := f.Bool("bgp-active-only", false, "initiate BGP connections only")
 	interval := f.Int("rib-sync-seconds", defaultRIBSyncSeconds, "BGP resync interval")
@@ -135,8 +130,7 @@ func run(ctx context.Context, args []string) error {
 	f.StringVar(&ins.Conf, "conf", defaultCNIConf, "CNI configurations")
 	f.StringVar(&ins.Name, "conflist", defaultConflist, "CNI config filename")
 	f.StringVar(&dp.Data, "db", defaultDBDir, "OVSDB state")
-	f.StringVar(&dp.OVSSchemaDir, "ovs-schema-dir", defaultOVSSchemaDir, "OVS schema directory")
-	f.StringVar(&dp.OVNSchemaDir, "ovn-schema-dir", defaultOVNSchemaDir, "OVN schema directory")
+	f.StringVar(&dp.Templates, "db-templates", defaultTemplates, "empty database templates")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -160,15 +154,16 @@ func run(ctx context.Context, args []string) error {
 		return dp.Prepare()
 	case roleInitSwitch:
 		return dp.InitSwitch(ctx)
-	case roleOVSDB:
-		// Allow the switch and the agent to connect through the shared group.
-		unix.Umask(ovsdbUmask)
-		return dp.Start(ctx)
+	case roleDatapath:
+		if err := dp.Seed(); err != nil {
+			return err
+		}
+		databases := db.New(dp.Run)
+		defer databases.Close()
+		return serveHealth(ctx, *health, datapathHealth(dp.Run, databases), nil)
 	case roleInstaller:
 		ins.Run = cfg.Run
-		return ins.Start(ctx)
-	case roleProbe:
-		return probe(ctx, target, kind, *port, cfg.Run, controller.TLSDir)
+		return serveHealth(ctx, *health, nodeHealth(role, cfg.Run), ins.Start)
 	case roleAgent:
 		cfg.Name = os.Getenv("NODE_NAME")
 		cfg.Backend = controller.Backend
@@ -190,7 +185,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return cfg.Start(ctx, k)
+		return serveHealth(ctx, *health, nodeHealth(role, cfg.Run), func(ctx context.Context) error { return cfg.Start(ctx, k) })
 	case roleController, roleAdmission:
 		return serve(ctx, role, &controller, *health)
 	default:
@@ -261,62 +256,4 @@ func serve(ctx context.Context, role string, c *control.Controller, health int) 
 		return err
 	}
 	return mgr.Start(ctx)
-}
-
-func probe(ctx context.Context, target, kind string, port int, run, tlsDir string) error {
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	switch target {
-	case roleAgent, roleInstaller:
-		cmd := wire.CommandPing
-		if kind == probeReady {
-			cmd = wire.CommandStatus
-			if target == roleInstaller {
-				if _, err := os.Stat(filepath.Join(run, installer.MarkerFile)); err != nil {
-					return err
-				}
-			}
-		}
-		_, err := wire.Call(filepath.Join(run, wire.SocketName), wire.Request{Command: cmd})
-		return err
-	case targetDatapath:
-		return datapath.Probe(ctx, filepath.Join(run, datapath.RunSubdir), kind == probeReady)
-	case roleController, roleAdmission:
-		url := "http://" + loopback + strconv.Itoa(port) + healthPath
-		hc := http.Client{}
-		if target == roleAdmission {
-			data, err := os.ReadFile(filepath.Join(tlsDir, core.TLSCertKey))
-			if err != nil {
-				return err
-			}
-			block, _ := pem.Decode(data)
-			if block == nil {
-				return errors.New("invalid certificate")
-			}
-			// The service certificate names the VIP. Pin its leaf for loopback probes.
-			hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-				if len(raw) == 0 || !bytes.Equal(raw[0], block.Bytes) {
-					return errors.New("wrong probe certificate")
-				}
-				return nil
-			}}}
-			url = "https://" + loopback + strconv.Itoa(port) + healthPath
-		} else if kind == probeReady {
-			url = "http://" + loopback + strconv.Itoa(port) + control.ReadyPath
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return err
-		}
-		resp, err := hc.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return errors.New(resp.Status)
-		}
-		return nil
-	}
-	return errors.New("unknown probe target")
 }

@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
@@ -54,8 +57,6 @@ func (b *batch) controlPlane(s model.Snapshot) {
 }
 
 func (b *batch) apiMasquerade(iface string, source netip.Prefix, server netip.AddrPort) {
-	ip := field(server.Addr())
-	b.rule(translateChain, fmt.Sprintf("iifname %q %s saddr %s %s daddr %s tcp dport %d masquerade",
-		iface, ip, source, ip, server.Addr(), server.Port()))
-	b.hasAPI = true
+	b.rule(translateChain, input(iface), matchPrefix(sourceAddress, source), matchAddress(destinationAddress, server.Addr()),
+		b.transport(unix.IPPROTO_TCP, []uint16{server.Port()}), expressions{&expr.Masq{}})
 }

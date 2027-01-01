@@ -36,6 +36,7 @@ spec:
             - /fabric
           args:
             - agent
+            - --health-port={{ .Values.node.agentHealthPort }}
             - --bgp-backend={{ .Values.bgp.backend }}
             - --bgp-peer-port={{ .Values.bgp.peerPort }}
             - --run={{ .Values.paths.run }}
@@ -62,7 +63,7 @@ spec:
                 - ALL
               add:
                 - NET_ADMIN
-{{- if and (eq .Values.bgp.backend "gobgp") (not .Values.bgp.gobgp.activeOnly) (lt (int .Values.bgp.gobgp.listenPort) 1024) }}
+{{- if or (lt (int .Values.node.agentHealthPort) 1024) (and (eq .Values.bgp.backend "gobgp") (not .Values.bgp.gobgp.activeOnly) (lt (int .Values.bgp.gobgp.listenPort) 1024)) }}
                 - NET_BIND_SERVICE
 {{- end }}
           resources:
@@ -97,37 +98,13 @@ spec:
               mountPath: "{{ .Values.paths.data }}/state"
               readOnly: false
           startupProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - agent
-                - startup
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" .Values.node.agentHealthPort "path" "/healthz") | nindent 12 }}
             failureThreshold: 60
           livenessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - agent
-                - live
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" .Values.node.agentHealthPort "path" "/healthz") | nindent 12 }}
             failureThreshold: 3
           readinessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - agent
-                - ready
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" .Values.node.agentHealthPort "path" "/readyz") | nindent 12 }}
             failureThreshold: 3
           env:
             - name: KUBERNETES_SERVICE_HOST
@@ -144,6 +121,7 @@ spec:
             - /fabric
           args:
             - installer
+            - --health-port={{ .Values.node.installerHealthPort }}
             - --bin={{ .Values.paths.cniBin }}
             - --conf={{ .Values.paths.cniConf }}
             - --run={{ .Values.paths.run }}
@@ -157,6 +135,10 @@ spec:
             capabilities:
               drop:
                 - ALL
+{{- if lt (int .Values.node.installerHealthPort) 1024 }}
+              add:
+                - NET_BIND_SERVICE
+{{- end }}
             seccompProfile:
               type: RuntimeDefault
           resources:
@@ -172,37 +154,13 @@ spec:
               mountPath: "{{ .Values.paths.cniConf }}"
               readOnly: false
           startupProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - installer
-                - startup
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" .Values.node.installerHealthPort "path" "/healthz") | nindent 12 }}
             failureThreshold: 60
           livenessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - installer
-                - live
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" .Values.node.installerHealthPort "path" "/healthz") | nindent 12 }}
             failureThreshold: 3
           readinessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - installer
-                - ready
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" .Values.node.installerHealthPort "path" "/readyz") | nindent 12 }}
             failureThreshold: 3
       volumes:
         - name: run

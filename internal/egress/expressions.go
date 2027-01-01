@@ -1,0 +1,201 @@
+package egress
+
+import (
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	register              = unix.NFT_REG_1
+	ipv4SourceOffset      = 12
+	ipv4DestinationOffset = 16
+	ipv6SourceOffset      = 8
+	ipv6DestinationOffset = 24
+	destinationPortOffset = 2
+	ctOriginal            = 0
+	ctReply               = 1
+	ctSourceNAT           = 1 << 4 // IPS_SRC_NAT
+)
+
+// Each expression group consumes register 1 before the next group reuses it.
+// Conntrack and metadata integers use host byte order. Payloads use network order.
+type expressions = []expr.Any
+
+func native32(value uint32) []byte { return binary.NativeEndian.AppendUint32(nil, value) }
+func equal(data []byte) *expr.Cmp  { return &expr.Cmp{Register: register, Op: expr.CmpOpEq, Data: data} }
+
+func different(data []byte) *expr.Cmp {
+	return &expr.Cmp{Register: register, Op: expr.CmpOpNeq, Data: data}
+}
+
+func bitwise(mask, xor uint32) *expr.Bitwise {
+	return &expr.Bitwise{SourceRegister: register, DestRegister: register, Len: 4, Mask: native32(mask), Xor: native32(xor)}
+}
+
+func meta(key expr.MetaKey, data []byte) expressions {
+	return expressions{&expr.Meta{Key: key, Register: register}, equal(data)}
+}
+func input(name string) expressions  { return meta(expr.MetaKeyIIFNAME, append([]byte(name), 0)) }
+func output(name string) expressions { return meta(expr.MetaKeyOIFNAME, append([]byte(name), 0)) }
+func nfproto(ip netip.Addr) byte {
+	if ip.Is4() {
+		return unix.NFPROTO_IPV4
+	}
+	return unix.NFPROTO_IPV6
+}
+
+func matchFamily(ip netip.Addr) expressions { return meta(expr.MetaKeyNFPROTO, []byte{nfproto(ip)}) }
+
+type addressField uint8
+
+const (
+	sourceAddress addressField = iota
+	destinationAddress
+)
+
+func payload(field addressField, ip netip.Addr) *expr.Payload {
+	offsets := [2]uint32{ipv4SourceOffset, ipv4DestinationOffset}
+	if ip.Is6() {
+		offsets = [2]uint32{ipv6SourceOffset, ipv6DestinationOffset}
+	}
+	return &expr.Payload{DestRegister: register, Base: expr.PayloadBaseNetworkHeader, Offset: offsets[field], Len: uint32(ip.BitLen() / 8)}
+}
+
+func matchAddress(field addressField, ip netip.Addr) expressions {
+	return append(matchFamily(ip), payload(field, ip), equal(ip.AsSlice()))
+}
+
+func matchPrefix(field addressField, prefix netip.Prefix) expressions {
+	ip := prefix.Masked().Addr()
+	if prefix.Bits() == 0 {
+		return matchFamily(ip)
+	}
+	if prefix.Bits() == ip.BitLen() {
+		return matchAddress(field, ip)
+	}
+	mask := net.CIDRMask(prefix.Bits(), ip.BitLen())
+	return append(matchFamily(ip), payload(field, ip), &expr.Bitwise{SourceRegister: register, DestRegister: register, Len: uint32(len(mask)), Mask: mask, Xor: make([]byte, len(mask))}, equal(ip.AsSlice()))
+}
+
+func nextHop(ip netip.Addr) expressions {
+	key := expr.RtNexthop4
+	if ip.Is6() {
+		key = expr.RtNexthop6
+	}
+	return expressions{&expr.Rt{Register: register, Key: key}, equal(ip.AsSlice())}
+}
+func ct(key expr.CtKey) *expr.Ct { return &expr.Ct{Key: key, Register: register} }
+func storeCT(key expr.CtKey) *expr.Ct {
+	return &expr.Ct{Key: key, Register: register, SourceRegister: true}
+}
+
+func direction(value byte) expressions {
+	return expressions{ct(expr.CtKeyDIRECTION), equal([]byte{value})}
+}
+
+func states(mask uint32) expressions {
+	return expressions{ct(expr.CtKeySTATE), bitwise(mask, 0), different(native32(0))}
+}
+func zoneBytes(zone int) []byte { return binary.NativeEndian.AppendUint16(nil, uint16(zone)) }
+func setZone(zone int) expressions {
+	return expressions{&expr.Immediate{Register: register, Data: zoneBytes(zone)}, storeCT(expr.CtKeyZONE)}
+}
+func accept() expressions { return expressions{&expr.Verdict{Kind: expr.VerdictAccept}} }
+func deny() expressions   { return expressions{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictDrop}} }
+
+type lookupSet struct {
+	set      *nftables.Set
+	elements []nftables.SetElement
+}
+
+// Named sets can be reused by all routes matching the same source list.
+// Assign transaction-local IDs instead of using a process-wide allocator.
+func (b *batch) lookup(kind nftables.SetDatatype, interval bool, values []nftables.SetElement) *expr.Lookup {
+	key := model.ID(kind.Name, interval, values)
+	item, ok := b.sets[key]
+	if !ok {
+		id := uint32(len(b.sets) + 1)
+		item = lookupSet{&nftables.Set{ID: id, Name: "match_" + strconv.Itoa(int(id)), KeyType: kind, Interval: interval}, values}
+		b.sets[key] = item
+	}
+	return &expr.Lookup{SourceRegister: register, SetName: item.set.Name, SetID: item.set.ID}
+}
+
+func addrType(ip netip.Addr) nftables.SetDatatype {
+	if ip.Is4() {
+		return nftables.TypeIPAddr
+	}
+	return nftables.TypeIP6Addr
+}
+
+func (b *batch) sources(ips []netip.Addr) expressions {
+	if len(ips) == 1 {
+		return matchAddress(sourceAddress, ips[0])
+	}
+	slices.SortFunc(ips, netip.Addr.Compare)
+	var elements []nftables.SetElement
+	for _, ip := range slices.Compact(ips) {
+		elements = append(elements, nftables.SetElement{Key: ip.AsSlice()})
+	}
+	ip := ips[0]
+	return append(matchFamily(ip), payload(sourceAddress, ip), b.lookup(addrType(ip), false, elements))
+}
+
+// Interval sets use an exclusive upper bound. Merge overlapping and adjacent
+// prefixes before encoding so each boundary has exactly one meaning.
+func (b *batch) prefixes(field addressField, prefixes []netip.Prefix) expressions {
+	if len(prefixes) == 1 {
+		return matchPrefix(field, prefixes[0])
+	}
+	var ranges []ipam.Range
+	for _, p := range prefixes {
+		ranges = append(ranges, ipam.RangeOf(p))
+	}
+	slices.SortFunc(ranges, func(a, c ipam.Range) int { return a.First.Compare(c.First) })
+	var elements []nftables.SetElement
+	for len(ranges) > 0 {
+		r := ranges[0]
+		ranges = ranges[1:]
+		for len(ranges) > 0 && (r.Contains(ranges[0].First) || r.Last.Next() == ranges[0].First) {
+			if r.Last.Less(ranges[0].Last) {
+				r.Last = ranges[0].Last
+			}
+			ranges = ranges[1:]
+		}
+		elements = append(elements, nftables.SetElement{Key: r.First.AsSlice()})
+		if end := r.Last.Next(); end.IsValid() {
+			elements = append(elements, nftables.SetElement{Key: end.AsSlice(), IntervalEnd: true})
+		}
+	}
+	ip := prefixes[0].Addr()
+	return append(matchFamily(ip), payload(field, ip), b.lookup(addrType(ip), true, elements))
+}
+
+func (b *batch) transport(proto byte, ports []uint16) expressions {
+	if proto == 0 {
+		return nil
+	}
+	match := meta(expr.MetaKeyL4PROTO, []byte{proto})
+	if len(ports) == 0 {
+		return match
+	}
+	match = append(match, &expr.Payload{Base: expr.PayloadBaseTransportHeader, Offset: destinationPortOffset, Len: 2, DestRegister: register})
+	slices.Sort(ports)
+	var elements []nftables.SetElement
+	for _, port := range slices.Compact(ports) {
+		elements = append(elements, nftables.SetElement{Key: binary.BigEndian.AppendUint16(nil, port)})
+	}
+	if len(elements) == 1 {
+		return append(match, equal(elements[0].Key))
+	}
+	return append(match, b.lookup(nftables.TypeInetService, false, elements))
+}

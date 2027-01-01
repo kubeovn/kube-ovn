@@ -196,10 +196,17 @@ func List[T any](ctx context.Context, d *Databases, name string) ([]*T, error) {
 	return rows, nil
 }
 
-func (d *Databases) Probe(ctx context.Context) error {
+func (d *Databases) Probe(ctx context.Context, names ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, transactionTimeout)
 	defer cancel()
-	for name, conn := range d.connections {
+	if len(names) == 0 {
+		names = []string{OVS, NB, SB}
+	}
+	for _, name := range names {
+		conn := d.connections[name]
+		if conn == nil {
+			return fmt.Errorf("unknown database %q", name)
+		}
 		cl, err := conn.get(ctx)
 		if err != nil {
 			return fmt.Errorf("connect %s: %w", name, err)

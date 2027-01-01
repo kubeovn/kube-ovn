@@ -76,37 +76,13 @@ spec:
               mountPath: /etc/fabric/tls
               readOnly: true
           startupProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - admission
-                - startup
-                - --port={{ $listenPort }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" $listenPort "path" "/healthz" "scheme" "HTTPS") | nindent 12 }}
             failureThreshold: 60
           livenessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - admission
-                - live
-                - --port={{ $listenPort }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" $listenPort "path" "/healthz" "scheme" "HTTPS") | nindent 12 }}
             failureThreshold: 3
           readinessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - admission
-                - ready
-                - --port={{ $listenPort }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" $listenPort "path" "/healthz" "scheme" "HTTPS") | nindent 12 }}
             failureThreshold: 3
           env:
             - name: KUBERNETES_SERVICE_HOST

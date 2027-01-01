@@ -269,72 +269,74 @@ func (d domain) translation(r api.SNATRule, p path) (translation, error) {
 	return translation{}, err
 }
 
-func trafficMatch(m *api.FlowMatch, seg model.Segment, p path) (string, bool, error) {
+type flow struct {
+	sources      []netip.Addr
+	destinations []netip.Prefix
+	protocol     byte
+	ports        []uint16
+}
+
+func trafficMatch(m *api.FlowMatch, seg model.Segment, p path) (flow, bool, error) {
 	if m == nil {
 		m = &api.FlowMatch{}
 	}
-	ip := field(p.prefix.Addr())
+	var match flow
 	var sourcePrefixes []netip.Prefix
 	for _, raw := range m.SourceCIDRs {
 		prefix, err := netip.ParsePrefix(raw)
 		if err != nil {
-			return "", false, err
+			return flow{}, false, err
 		}
 		sourcePrefixes = append(sourcePrefixes, prefix)
 	}
-	var sources, dests []string
+
 	for _, source := range seg.EgressSources {
-		if field(source.IP) != ip || !model.Match(m.SourceNodeSelector, source.Labels) {
+		if source.IP.BitLen() != p.prefix.Addr().BitLen() || !model.Match(m.SourceNodeSelector, source.Labels) {
 			continue
 		}
 		if len(sourcePrefixes) == 0 || slices.ContainsFunc(sourcePrefixes, func(prefix netip.Prefix) bool { return prefix.Contains(source.IP) }) {
-			sources = append(sources, source.IP.String())
+			match.sources = append(match.sources, source.IP)
 		}
 	}
-	if len(sources) == 0 {
-		return "", false, nil
+	if len(match.sources) == 0 {
+		return flow{}, false, nil
 	}
-	match := ip + " saddr " + set(sources)
+
 	for _, raw := range m.DestinationCIDRs {
 		prefix, err := netip.ParsePrefix(raw)
 		if err != nil {
-			return "", false, err
+			return flow{}, false, err
 		}
 		if prefix.Overlaps(p.prefix) {
-			dests = append(dests, prefix.Masked().String())
+			match.destinations = append(match.destinations, prefix.Masked())
 		}
 	}
-	if len(m.DestinationCIDRs) > 0 {
-		if len(dests) == 0 {
-			return "", false, nil
-		}
-		match += " " + ip + " daddr " + set(dests)
+	if len(m.DestinationCIDRs) > 0 && len(match.destinations) == 0 {
+		return flow{}, false, nil
 	}
-	proto := strings.ToLower(m.Protocol)
-	switch proto {
-	case protocolTCP, protocolUDP, protocolSCTP:
-	case protocolICMP, protocolICMPv6, nftICMPv6, "":
-		if len(m.DestinationPorts) != 0 {
-			return "", false, errors.New("ports require TCP, UDP or SCTP")
-		}
-		if proto == protocolICMPv6 {
-			proto = nftICMPv6
-		}
+	switch strings.ToLower(m.Protocol) {
+	case protocolTCP:
+		match.protocol = unix.IPPROTO_TCP
+	case protocolUDP:
+		match.protocol = unix.IPPROTO_UDP
+	case protocolSCTP:
+		match.protocol = unix.IPPROTO_SCTP
+	case protocolICMP:
+		match.protocol = unix.IPPROTO_ICMP
+	case protocolICMPv6, nftICMPv6:
+		match.protocol = unix.IPPROTO_ICMPV6
+	case "":
 	default:
-		return "", false, fmt.Errorf("unsupported transport %q", m.Protocol)
+		return flow{}, false, fmt.Errorf("unsupported transport %q", m.Protocol)
 	}
-	if proto != "" {
-		match += " meta l4proto " + proto
+	if len(m.DestinationPorts) > 0 && match.protocol != unix.IPPROTO_TCP && match.protocol != unix.IPPROTO_UDP && match.protocol != unix.IPPROTO_SCTP {
+		return flow{}, false, errors.New("ports require TCP, UDP or SCTP")
 	}
-	if len(m.DestinationPorts) > 0 {
-		var ports []string
-		for _, n := range m.DestinationPorts {
-			if n < 1 || n > math.MaxUint16 {
-				return "", false, fmt.Errorf("bad destination port %d", n)
-			}
-			ports = append(ports, strconv.FormatInt(n, 10))
+	for _, n := range m.DestinationPorts {
+		if n < 1 || n > math.MaxUint16 {
+			return flow{}, false, fmt.Errorf("bad destination port %d", n)
 		}
-		match += " " + proto + " dport " + set(ports)
+		match.ports = append(match.ports, uint16(n))
 	}
 	return match, true, nil
 }

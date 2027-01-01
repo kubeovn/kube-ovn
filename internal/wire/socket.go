@@ -36,6 +36,7 @@ const (
 	socketNetwork     = "unixpacket"
 	socketMode        = 0o600
 	maxPacket         = 192 << 10
+	responseChunk     = 16 << 10
 	maxResponse       = 8 << 20
 	sandboxFDCount    = 2 // Network namespace and route socket.
 
@@ -60,12 +61,25 @@ type Response struct {
 }
 
 func Call(path string, req Request) (*current.Result, error) {
-	c, err := net.DialUnix(socketNetwork, nil, &net.UnixAddr{Name: path, Net: socketNetwork})
+	return CallContext(context.Background(), path, req)
+}
+
+func CallContext(ctx context.Context, path string, req Request) (*current.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, clientTimeout)
+	defer cancel()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, socketNetwork, path)
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(clientTimeout))
+	defer conn.Close()
+	c := conn.(*net.UnixConn)
+	deadline, _ := ctx.Deadline()
+	if err := c.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
 	var rights []byte
 	if req.Command == CommandAdd || req.Command == CommandCheck {
 		file, err := os.Open(req.Netns)
@@ -92,7 +106,7 @@ func Call(path string, req Request) (*current.Result, error) {
 	if _, _, err = c.WriteMsgUnix(data, rights, nil); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, maxPacket)
+	buf := make([]byte, responseChunk)
 	var response []byte
 	for {
 		n, _, flags, _, err := c.ReadMsgUnix(buf, nil)
@@ -187,7 +201,7 @@ func sendResponse(c *net.UnixConn, reply Response) error {
 			return err
 		}
 	}
-	for packet := range slices.Chunk(append(data, '\n'), maxPacket) {
+	for packet := range slices.Chunk(append(data, '\n'), responseChunk) {
 		if _, err := c.Write(packet); err != nil {
 			return err
 		}

@@ -23,6 +23,10 @@ admission:
   register: false
   caPEM: ""
   timeoutSeconds: 5
+node:
+  agentHealthPort: 18082
+  installerHealthPort: 18083
+  datapathHealthPort: 18084
 bgp:
   # Exactly one of frr-k8s and gobgp.
   backend: frr-k8s
@@ -45,7 +49,7 @@ paths:
   conflist: 10-fabric.conflist
   run: /run/kubeovn
   data: /var/lib/kubeovn
-# Per-container budgets. ovsdb-server covers the three local databases.
+# Per-container budgets.
 resources:
   controller:
     requests:
@@ -89,13 +93,34 @@ resources:
     limits:
       cpu: "500m"
       memory: 256Mi
-  ovsdb-server:
+  datapath:
     requests:
-      cpu: 100m
-      memory: 128Mi
+      cpu: 10m
+      memory: 32Mi
     limits:
-      cpu: "2"
-      memory: 1Gi
+      cpu: 250m
+      memory: 128Mi
+  ovsdb-ovs:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 400m
+      memory: 192Mi
+  ovsdb-nb:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 600m
+      memory: 320Mi
+  ovsdb-sb:
+    requests:
+      cpu: 40m
+      memory: 32Mi
+    limits:
+      cpu: 750m
+      memory: 384Mi
   ovs-vswitchd:
     requests:
       cpu: 100m

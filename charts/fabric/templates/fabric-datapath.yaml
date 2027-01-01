@@ -1,5 +1,6 @@
 {{- $run := printf "%s/ovs" .Values.paths.run -}}
 {{- $db := printf "%s/db" .Values.paths.data -}}
+{{- $health := .Values.node.datapathHealthPort -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -50,57 +51,54 @@ spec:
             - name: db
               mountPath: {{ $db | quote }}
         # Native sidecars keep the databases and switch alive through OVN shutdown.
-        - name: ovsdb-server
+        - name: datapath
           restartPolicy: Always
           image: {{ .Values.image | quote }}
           command:
             - /fabric
           args:
-            - ovsdb
+            - datapath
             - --run={{ .Values.paths.run }}
             - --db={{ $db }}
+            - --health-port={{ $health }}
+          securityContext:
+            {{- include "fabric.datapathSecurity" "datapath" | nindent 12 }}
+{{- if lt (int $health) 1024 }}
+              add:
+                - NET_BIND_SERVICE
+{{- end }}
+          resources:
+            {{- toYaml .Values.resources.datapath | nindent 12 }}
+          volumeMounts:
+            - name: run
+              mountPath: {{ $run | quote }}
+              readOnly: true
+            - name: db
+              mountPath: {{ $db | quote }}
+          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz") | nindent 10 }}
+{{- range $base := list "ovs" "nb" "sb" }}
+        - name: ovsdb-{{ $base }}
+          restartPolicy: Always
+          image: {{ $.Values.image | quote }}
+          {{- include "fabric.socketDaemon" "ovsdb-server" | nindent 10 }}
+            - --unixctl={{ $run }}/{{ $base }}.ctl
+            - --remote=punix:{{ $run }}/{{ $base }}.sock
+            - {{ $db }}/{{ $base }}.db
           securityContext:
             {{- include "fabric.datapathSecurity" "ovsdb-server" | nindent 12 }}
           resources:
-            {{- toYaml (index .Values.resources "ovsdb-server") | nindent 12 }}
+            {{- toYaml (index $.Values.resources (printf "ovsdb-%s" $base)) | nindent 12 }}
           volumeMounts:
             - name: run
               mountPath: {{ $run | quote }}
             - name: db
               mountPath: {{ $db | quote }}
-          startupProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - datapath
-                - startup
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 2
-            timeoutSeconds: 3
-            failureThreshold: 60
-          livenessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - datapath
-                - live
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+          {{- include "fabric.daemonProbes" (dict "port" $health "path" (printf "/healthz/%s" $base) "period" 2) | nindent 10 }}
+{{- end }}
         - name: ovs-vswitchd
           restartPolicy: Always
           image: {{ .Values.image | quote }}
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 007
-              exec "$@"
-            - start-switch
-          args:
-            - /usr/bin/ovs-vswitchd
+          {{- include "fabric.socketDaemon" "ovs-vswitchd" | nindent 10 }}
             - --unixctl={{ $run }}/vswitchd.ctl
             - unix:{{ $run }}/ovs.sock
           env:
@@ -113,11 +111,7 @@ spec:
           volumeMounts:
             - name: run
               mountPath: {{ $run | quote }}
-          startupProbe:
-            {{- include "fabric.daemonProbe" (printf "%s/vswitchd.ctl" $run) | nindent 12 }}
-            failureThreshold: 60
-          livenessProbe:
-            {{- include "fabric.daemonProbe" (printf "%s/vswitchd.ctl" $run) | nindent 12 }}
+          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz/vswitchd") | nindent 10 }}
         - name: init-switch
           image: {{ .Values.image | quote }}
           command:
@@ -154,11 +148,7 @@ spec:
           volumeMounts:
             - name: run
               mountPath: {{ $run | quote }}
-          startupProbe:
-            {{- include "fabric.daemonProbe" (printf "%s/northd.ctl" $run) | nindent 12 }}
-            failureThreshold: 60
-          livenessProbe:
-            {{- include "fabric.daemonProbe" (printf "%s/northd.ctl" $run) | nindent 12 }}
+          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz/northd") | nindent 10 }}
         - name: ovn-controller
           image: {{ .Values.image | quote }}
           command:
@@ -178,21 +168,9 @@ spec:
           volumeMounts:
             - name: run
               mountPath: {{ $run | quote }}
-          startupProbe:
-            {{- include "fabric.daemonProbe" (printf "%s/controller.ctl" $run) | nindent 12 }}
-            failureThreshold: 60
-          livenessProbe:
-            {{- include "fabric.daemonProbe" (printf "%s/controller.ctl" $run) | nindent 12 }}
+          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz/controller") | nindent 10 }}
           readinessProbe:
-            exec:
-              command:
-                - /fabric
-                - probe
-                - datapath
-                - ready
-                - --run={{ .Values.paths.run }}
-            periodSeconds: 5
-            timeoutSeconds: 3
+            {{- include "fabric.httpProbe" (dict "port" $health "path" "/readyz") | nindent 12 }}
       volumes:
         - name: run
           hostPath:

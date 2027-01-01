@@ -51,7 +51,7 @@ func (c Config) installWhenReady(ctx context.Context, binary []byte) error {
 	}
 	socket := filepath.Join(c.Run, wire.SocketName)
 	for {
-		if _, err := wire.Call(socket, wire.Request{Command: wire.CommandStatus}); err == nil {
+		if _, err := wire.CallContext(ctx, socket, wire.Request{Command: wire.CommandStatus}); err == nil {
 			break
 		}
 		select {

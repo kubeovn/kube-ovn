@@ -48,6 +48,7 @@ ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
 ### 隔离测试
 
 - `make test-api` 需要 Linux 用户和网络命名空间、etcd、kube-apiserver、kube-scheduler、kubectl、Helm、OpenSSL、curl、jq 和 iproute2。将 Kubernetes 1.37 的二进制放入 PATH。脚本在隔离网络内创建临时 API、RBAC、准入 webhook 与调度器。测试创建两台 Node 对象，调用控制器方法模拟 kubelet 的准备和释放。另启动实际控制器，验证 HTTPS、TokenReview、绑定到节点代理 Pod 的令牌和节点身份校验。临时 API Server 设置 `--allow-privileged=false`，对数据面和控制面工作负载执行服务端校验。测试环境关闭了 ServiceAccount 准入插件。
+- `make test-nft` 在独立网络命名空间中验证双栈 nftables 事务、失败回滚、清理及 IPv4 SNAT 往返流量。需要支持 inet NAT、conntrack zone、FIB、路由下一跳及 veth 的 Linux 内核。
 - `make test-ovn` 需要在 PATH 中提供镜像内的 OVS/OVN 工具，并设置 `OVS_SCHEMA_DIR` 和 `OVN_SCHEMA_DIR` 指向对应 schema 目录。测试使用真实守护进程和 dummy datapath 验证三库初始化、网桥和端口、北向事务回滚、双栈 DHCP 和资源回收。节点包的 `TestSandboxLinks` 使用内存端口实现，在隔离网络中验证 veth、双栈、多地址和路由。
 
 ## 部署
@@ -61,13 +62,16 @@ ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
 | 容器 | UID | 附加能力及用途 |
 | --- | ---: | --- |
 | `controller`、`admission` | 65532 | 仅在本地监听端口低于 1024 时添加 `NET_BIND_SERVICE` |
-| `ovsdb-server`、`init-switch`、`ovn-northd`、`ovn-controller` | 65531 | 无，通过共享组访问数据库和 OpenFlow 套接字 |
+| `ovsdb-ovs`、`ovsdb-nb`、`ovsdb-sb`、`init-switch`、`ovn-northd`、`ovn-controller` | 65531 | 无，通过共享组访问数据库和 OpenFlow 套接字 |
+| `datapath` | 65531 | 安装空库并提供数据面健康检查，低端口时添加 `NET_BIND_SERVICE` |
 | `prepare-datapath` | 0 | 无，初始化宿主机创建的运行目录和数据库目录的属组与权限后退出 |
 | `ovs-vswitchd` | 0 | `NET_ADMIN`、`NET_RAW`，操作内核数据面和原始套接字 |
-| `agent` | 0 | 访问 kubelet 插件目录和节点凭据，通过 `NET_ADMIN` 管理网络。GoBGP 被动监听低端口时添加 `NET_BIND_SERVICE` |
-| `installer` | 0 | 无，向宿主机 root 管理的 CNI 目录原子写入插件与配置 |
+| `agent` | 0 | 访问 kubelet 插件目录和节点凭据，通过 `NET_ADMIN` 管理网络。GoBGP 或健康检查监听低端口时添加 `NET_BIND_SERVICE` |
+| `installer` | 0 | 向宿主机 root 管理的 CNI 目录原子写入插件与配置，健康检查监听低端口时添加 `NET_BIND_SERVICE` |
 
-`fabric-datapath` 依次启动两个常驻 sidecar。第一个容器 `ovsdb-server` 运行 OVS、NB 和 SB 三个数据库进程，共享一份资源预算。三库探针通过后启动 `ovs-vswitchd`。`init-switch` 读取 agent 写入的 Node UID 并初始化 `br-int`，随后启动 `ovn-northd` 和 `ovn-controller`。就绪探针检查 SB 中唯一的 Chassis 是否属于本节点。默认数据库文件位于 `/var/lib/kubeovn/db`，数据面套接字位于 `/run/kubeovn/ovs`，agent 的 `/run/kubeovn/cni.sock` 仅允许 root 访问。
+`fabric-datapath` 的 `datapath` 容器从镜像中原子安装缺失的空库，随后提供健康检查。kubelet 依次启动 OVS、NB、SB 三个独立的 `ovsdb-server` sidecar，各自配置资源预算并通过 libovsdb Echo 检查。三库就绪后启动 `ovs-vswitchd`。这些守护进程启动时通过 `umask 007` 保留 Unix 套接字的组写权限。`init-switch` 读取 agent 写入的 Node UID 并初始化 `br-int`，随后启动 `ovn-northd` 和 `ovn-controller`。就绪探针检查 SB 中唯一的 Chassis 是否属于本节点。默认数据库文件位于 `/var/lib/kubeovn/db`，数据面套接字位于 `/run/kubeovn/ovs`，agent 的 `/run/kubeovn/cni.sock` 仅允许 root 访问。
+
+kubelet 使用 HTTP(S) 探针。工作节点的 `node.agentHealthPort`、`node.installerHealthPort`、`node.datapathHealthPort` 分别默认为 18082、18083、18084，监听 `127.0.0.1`。节点探针通过 CNI Unix socket 检查 PING 和 STATUS。数据面探针通过 unixctl JSON-RPC 查询守护进程。主机出网规则通过 Netlink 原子更新 `inet kubeovn_egress` 表。
 
 ### 安装
 
@@ -162,4 +166,4 @@ OVN LB 从受管 Pod、附件和 EndpointSlice 计算后端。网络和子网的
 - 单节点 OVN 事务、调度和隔离网络测试可通过上述命令复现。真实 kubelet 与 CRI、物理交换机、多机 VRF、BGP 收敛、VXLAN 转发、nftables NAT 和 ECMP 故障切换仍需在目标集群联调。
 - DHCP 当前提供 OVN 原生选项，地址由 DRA 分配并由 CNI 直接配置。外部 DHCP 租约适配、跨节点三层组播、EVPN Type 5 边界和 GoBGP BFD 尚未实现。组播覆盖 L2 Flood、Snooping 和 L3 LocalRelay。跨节点 L2 与 Route 的混合 Service 需要额外代理。
 - 节点退役后，控制器检查原 Node、Pod 和 ResourceClaim 的 UID，三者均已消失才回收遗留的 IP 和 MAC 租约。缺少 Pod UID 标签且找不到关联地址租约的旧 PrimaryIP 记录会保留，需人工核对。
-- 节点以完整配置确认就绪。无效配置会影响该节点上新的分配。节点通过 libovsdb 连接本地 OVS、OVN 北向库和南向库。拓扑变更在单个北向事务内提交，等待本机 chassis 确认配置生效。仅首次创建数据库文件时调用 `ovsdb-tool create`。
+- 节点以完整配置确认就绪。无效配置会影响该节点上新的分配。节点通过 libovsdb 连接本地 OVS、OVN 北向库和南向库。拓扑变更在单个北向事务内提交，等待本机 chassis 确认配置生效。构建镜像时使用 `ovsdb-tool create` 生成与该版本 schema 对应的空库模板。

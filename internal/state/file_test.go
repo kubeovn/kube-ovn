@@ -65,3 +65,16 @@ func TestWriteFailedRename(t *testing.T) {
 		t.Fatalf("failed rename left %v: %v", entries, err)
 	}
 }
+
+func TestCreateDoesNotReplace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "database")
+	if err := Create(path, []byte("live"), PrivateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := Create(path, []byte("seed"), PrivateFileMode); !os.IsExist(err) {
+		t.Fatalf("expected existing file: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "live" {
+		t.Fatalf("existing data changed: %q %v", data, err)
+	}
+}

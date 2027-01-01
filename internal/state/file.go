@@ -12,6 +12,15 @@ const (
 )
 
 func Write(path string, data []byte, mode os.FileMode) error {
+	return publish(path, data, mode, os.Rename)
+}
+
+// Create publishes a complete file only if the destination is still absent.
+func Create(path string, data []byte, mode os.FileMode) error {
+	return publish(path, data, mode, os.Link)
+}
+
+func publish(path string, data []byte, mode os.FileMode, install func(string, string) error) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
@@ -35,7 +44,7 @@ func Write(path string, data []byte, mode os.FileMode) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(f.Name(), path); err != nil {
+	if err = install(f.Name(), path); err != nil {
 		return err
 	}
 	return dir.Sync()

@@ -3,8 +3,9 @@ package egress
 import (
 	"net/netip"
 	"slices"
-	"strings"
 	"testing"
+
+	"github.com/google/nftables/expr"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
@@ -87,7 +88,7 @@ func TestMatchRouteAndTraffic(t *testing.T) {
 	}
 	seg := testGateway().Segments[0]
 	match, ok, err := trafficMatch(m, seg, p)
-	if err != nil || !ok || match != "ip saddr { 10.40.2.10 } ip daddr { 198.18.1.0/24 } meta l4proto sctp sctp dport { 443 }" {
+	if err != nil || !ok || match.protocol != unix.IPPROTO_SCTP || !slices.Equal(match.ports, []uint16{443, 443}) || !slices.Equal(match.sources, []netip.Addr{netip.MustParseAddr("10.40.2.10")}) || !slices.Equal(match.destinations, []netip.Prefix{netip.MustParsePrefix("198.18.1.0/24")}) {
 		t.Fatal(match, ok, err)
 	}
 	m.DestinationCIDRs = []string{"192.0.2.0/24"}
@@ -109,7 +110,7 @@ func TestMatchRouteAndTraffic(t *testing.T) {
 	seg.EgressSources = []model.EgressSource{{IP: netip.MustParseAddr("fd00::4")}}
 	p.prefix = netip.MustParsePrefix("::/0")
 	match, ok, err = trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, seg, p)
-	if err != nil || !ok || match != "ip6 saddr { fd00::4 } meta l4proto ipv6-icmp" {
+	if err != nil || !ok || match.protocol != unix.IPPROTO_ICMPV6 || !slices.Equal(match.sources, []netip.Addr{netip.MustParseAddr("fd00::4")}) {
 		t.Fatal(match, ok, err)
 	}
 }
@@ -126,8 +127,8 @@ func TestReplyZoneIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if strings.Count(b.String(), "ct zone set") != 2 {
-		t.Fatalf("duplicate reply rules: %s", b.String())
+	if len(b.rules[ingressZoneChain]) != 1 || len(b.rules[localZoneChain]) != 1 {
+		t.Fatal("duplicate reply rules")
 	}
 	if err := b.mapReply(zone+1, "wan", addr); err == nil {
 		t.Fatal("shared reply address across zones")
@@ -150,12 +151,41 @@ func TestNoSNATGuards(t *testing.T) {
 	if err := b.segment(s, seg, testDomain()); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ip daddr 10.96.0.1 counter drop", "ip daddr 10.40.0.0/16 counter drop", "ct status != snat ip saddr { 10.40.2.10 } accept"} {
-		if !strings.Contains(b.String(), want) {
-			t.Errorf("missing %s", want)
-		}
+	for _, dst := range []netip.Prefix{netip.MustParsePrefix("10.96.0.1/32"), netip.MustParsePrefix("10.40.0.0/16")} {
+		checkRule(t, b, classifyChain, matchPrefix(destinationAddress, dst), deny())
 	}
-	if strings.Contains(b.String(), "snat ip to") || strings.Contains(b.String(), "masquerade") {
+	checkRule(t, b, verifyChain, expressions{ct(expr.CtKeySTATUS), bitwise(ctSourceNAT, 0), equal(native32(0))}, matchAddress(sourceAddress, netip.MustParseAddr("10.40.2.10")), accept())
+	if len(b.rules[translateChain]) != 0 {
 		t.Fatal("translated NoSNAT traffic")
+	}
+}
+
+func TestIntervalSets(t *testing.T) {
+	for _, tc := range []struct{ cidrs, keys []string }{
+		{[]string{"10.0.1.0/24", "10.0.0.0/24", "10.0.0.0/28", "10.0.4.0/24"}, []string{"10.0.0.0", "10.0.2.0", "10.0.4.0", "10.0.5.0"}},
+		{[]string{"ffff::/16", "2001:db8::/32", "2001:db8::/64"}, []string{"2001:db8::", "2001:db9::", "ffff::"}},
+	} {
+		b := startBatch()
+		var prefixes []netip.Prefix
+		for _, cidr := range tc.cidrs {
+			prefixes = append(prefixes, netip.MustParsePrefix(cidr))
+		}
+		b.prefixes(sourceAddress, prefixes)
+		slices.Reverse(prefixes)
+		b.prefixes(destinationAddress, prefixes)
+		if len(b.sets) != 1 {
+			t.Fatal("identical interval sets were not shared")
+		}
+		for _, set := range b.sets {
+			if len(set.elements) != len(tc.keys) || !set.set.Interval {
+				t.Fatalf("bad intervals %v", set.elements)
+			}
+			for i, e := range set.elements {
+				addr, ok := netip.AddrFromSlice(e.Key)
+				if !ok || addr.String() != tc.keys[i] || e.IntervalEnd != (i%2 == 1) {
+					t.Fatalf("boundary %d: %v %v", i, addr, e.IntervalEnd)
+				}
+			}
+		}
 	}
 }

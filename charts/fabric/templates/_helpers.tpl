@@ -26,15 +26,36 @@ capabilities:
 {{- end }}
 {{- end -}}
 
-{{- define "fabric.daemonProbe" -}}
-exec:
-  command:
-    - /usr/bin/ovs-appctl
-    - -t
-    - {{ . | quote }}
-    - version
-periodSeconds: 5
+{{- define "fabric.httpProbe" -}}
+httpGet:
+  host: 127.0.0.1
+  port: {{ .port }}
+  path: {{ .path }}
+  scheme: {{ .scheme | default "HTTP" }}
+periodSeconds: {{ .period | default 5 }}
 timeoutSeconds: 3
+{{- end -}}
+
+{{- define "fabric.daemonProbes" -}}
+startupProbe:
+  {{- include "fabric.httpProbe" . | nindent 2 }}
+  failureThreshold: 60
+livenessProbe:
+  {{- include "fabric.httpProbe" . | nindent 2 }}
+{{- end -}}
+
+{{/* The runtime umask can remove group write from the Unix sockets.
+     Set it once before replacing PID 1 with the foreground daemon. */}}
+{{- define "fabric.socketDaemon" -}}
+command:
+  - /bin/sh
+  - -ec
+  - |
+    umask 007
+    exec "$@"
+  - start-daemon
+args:
+  - /usr/bin/{{ . }}
 {{- end -}}
 
 {{- define "fabric.listenPort" -}}

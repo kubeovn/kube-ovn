@@ -6,9 +6,13 @@
 {{- $controllerPort := include "fabric.listenPort" .Values.controller -}}
 {{- $admissionPort := include "fabric.listenPort" .Values.admission -}}
 {{- $listeners := list $controllerPort .Values.controller.healthPort $admissionPort -}}
-{{- $ports := concat $listeners (list .Values.api.port .Values.controller.port .Values.admission.port $b.peerPort $vx.auxiliaryPortMin $vx.auxiliaryPortMax) -}}
+{{- $workerPorts := list .Values.node.agentHealthPort .Values.node.installerHealthPort .Values.node.datapathHealthPort -}}
+{{- $ports := concat $listeners $workerPorts (list .Values.api.port .Values.controller.port .Values.admission.port $b.peerPort $vx.auxiliaryPortMin $vx.auxiliaryPortMax) -}}
 {{- if eq $b.backend "gobgp" -}}
   {{- $ports = append $ports $b.gobgp.listenPort -}}
+  {{- if not $b.gobgp.activeOnly -}}
+    {{- $workerPorts = append $workerPorts $b.gobgp.listenPort -}}
+  {{- end -}}
   {{- if lt (int $b.gobgp.ribSyncSeconds) 1 -}}
     {{- fail "ribSyncSeconds must be positive" -}}
   {{- end -}}
@@ -21,6 +25,9 @@
   {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" (toString $p))) (gt (int $p) 65535) -}}
     {{- fail "ports must be integers between 1 and 65535" -}}
   {{- end -}}
+{{- end -}}
+{{- if ne (len (uniq (toStrings $workerPorts))) (len $workerPorts) -}}
+  {{- fail "worker listener ports must be distinct" -}}
 {{- end -}}
 {{- if ne (len (uniq (toStrings $listeners))) 3 -}}
   {{- fail "control host listener ports must be distinct" -}}
@@ -40,7 +47,7 @@
     {{- fail "host paths must be absolute and normalized" -}}
   {{- end -}}
 {{- end -}}
-{{- range $name := list "controller" "admission" "agent" "installer" "prepare-datapath" "init-switch" "ovsdb-server" "ovs-vswitchd" "ovn-northd" "ovn-controller" -}}
+{{- range $name := list "controller" "admission" "agent" "installer" "prepare-datapath" "init-switch" "datapath" "ovsdb-ovs" "ovsdb-nb" "ovsdb-sb" "ovs-vswitchd" "ovn-northd" "ovn-controller" -}}
   {{- $resources := index ($.Values.resources | default dict) $name | default dict -}}
   {{- range $resource := list "cpu" "memory" -}}
     {{- $limit := index ($resources.limits | default dict) $resource -}}

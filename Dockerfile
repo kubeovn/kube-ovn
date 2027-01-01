@@ -27,6 +27,11 @@ RUN install -D -t /out/bin ovs/ovsdb/ovsdb-server ovs/ovsdb/ovsdb-client \
     install -D -m644 -t /out/share/openvswitch ovs/vswitchd/vswitch.ovsschema && \
     install -D -m644 -t /out/share/ovn ovn-nb.ovsschema ovn-sb.ovsschema
 
+COPY Makefile /src/Makefile
+RUN PATH="/src/ovn/ovs/ovsdb:$PATH" make -f /src/Makefile db-templates \
+    OUT=/out/share/fabric OVS_SCHEMA_DIR=ovs/vswitchd OVN_SCHEMA_DIR=. && \
+    chmod 644 /out/share/fabric/templates/*.db
+
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates iproute2 libcap-ng0 nftables && rm -rf /var/lib/apt/lists/*

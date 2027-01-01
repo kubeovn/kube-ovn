@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -22,11 +23,12 @@ func StartDatapath(t *testing.T, ctx context.Context, uid string) string {
 	if err := os.WriteFile(filepath.Join(run, "node-id"), []byte(uid), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	sup := datapath.Supervisor{
-		Run: run, Data: t.TempDir(),
-		OVNSchemaDir: os.Getenv("OVN_SCHEMA_DIR"),
-		OVSSchemaDir: os.Getenv("OVS_SCHEMA_DIR"),
+	sup := datapath.Config{Run: run, Data: t.TempDir(), Templates: os.Getenv("FABRIC_DB_TEMPLATES")}
+	if err := sup.Seed(); err != nil {
+		t.Fatal(err)
 	}
+	databases := db.New(run)
+	t.Cleanup(databases.Close)
 	ctx, cancel := context.WithCancel(ctx)
 	group, ctx := errgroup.WithContext(ctx)
 	t.Cleanup(func() {
@@ -61,18 +63,23 @@ func StartDatapath(t *testing.T, ctx context.Context, uid string) string {
 			}
 		}
 	}
-	group.Go(func() error { return sup.Start(ctx) })
-	wait(func() error { return datapath.Probe(ctx, run, false) })
+	for _, base := range []string{db.OVSBase, db.NBBase, db.SBBase} {
+		daemon("ovsdb-server", base, "--remote=punix:"+filepath.Join(run, base+db.SocketSuffix), filepath.Join(sup.Data, base+".db"))
+	}
+	wait(func() error { return databases.Probe(ctx) })
 	ovs := "unix:" + filepath.Join(run, "ovs.sock")
 	daemon("ovs-vswitchd", "vswitchd", "--enable-dummy=system", ovs)
 	wait(func() error {
-		return exec.CommandContext(ctx, "ovs-appctl", "-t", filepath.Join(run, "vswitchd.ctl"), "version").Run()
+		return datapath.CheckDaemon(ctx, run, "vswitchd")
 	})
 	if err := sup.InitSwitch(ctx); err != nil {
 		t.Fatal(err)
 	}
 	daemon("ovn-northd", "northd", "--ovnnb-db=unix:"+filepath.Join(run, "nb.sock"), "--ovnsb-db=unix:"+filepath.Join(run, "sb.sock"))
 	daemon("ovn-controller", "controller", ovs)
-	wait(func() error { return datapath.Probe(ctx, run, true) })
+	for _, name := range []string{"northd", "controller"} {
+		wait(func() error { return datapath.CheckDaemon(ctx, run, name) })
+	}
+	wait(func() error { return datapath.Ready(ctx, databases, run) })
 	return run
 }

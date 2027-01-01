@@ -55,6 +55,10 @@ func (c Client) commit(ctx context.Context, t *db.Topology, previous model.Snaps
 }
 
 func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot) error {
+	return c.apply(ctx, plan, previous, egress.Apply)
+}
+
+func (c Client) apply(ctx context.Context, plan, previous model.Snapshot, applyEgress func(context.Context, model.Snapshot) error) error {
 	b, err := transaction(plan)
 	if err != nil {
 		return err
@@ -68,7 +72,7 @@ func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot) error 
 	if err = hostRoutes(plan, previous); err != nil {
 		return err
 	}
-	if err = egress.Apply(ctx, plan); err != nil {
+	if err = applyEgress(ctx, plan); err != nil {
 		return err
 	}
 	if err = c.commit(ctx, b, previous); err != nil {
