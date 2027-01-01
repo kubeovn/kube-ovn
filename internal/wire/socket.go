@@ -1,5 +1,5 @@
 // Package wire keeps the short lived CNI executable independent of Kubernetes.
-// A packet and its namespace descriptor are received as a single unit.
+// A request and its sandbox descriptors are received as a single unit.
 package wire
 
 import (
@@ -13,6 +13,8 @@ import (
 	"time"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/vishvananda/netlink/nl"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
 
@@ -45,7 +47,17 @@ func Call(path string, req Request) (*current.Result, error) {
 			return nil, err
 		}
 		defer file.Close()
-		rights = unix.UnixRights(int(file.Fd()))
+		if !isNetworkNamespace(int(file.Fd())) {
+			return nil, errors.New("invalid network namespace")
+		}
+		// The runtime invokes fabric-cni on the host. Open the route socket
+		// here so the long-running agent never needs setns (CAP_SYS_ADMIN).
+		route, err := nl.GetNetlinkSocketAt(netns.NsHandle(file.Fd()), netns.None(), unix.NETLINK_ROUTE)
+		if err != nil {
+			return nil, fmt.Errorf("open sandbox netlink: %w", err)
+		}
+		defer route.Close()
+		rights = unix.UnixRights(int(file.Fd()), route.GetFd())
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -72,7 +84,13 @@ func Call(path string, req Request) (*current.Result, error) {
 	return reply.Result, nil
 }
 
-type Handler func(context.Context, Request, *os.File) (*current.Result, error)
+// Sandbox borrows both descriptors for the duration of a single request.
+type Sandbox struct {
+	Namespace netns.NsHandle
+	RouteFD   int
+}
+
+type Handler func(context.Context, Request, *Sandbox) (*current.Result, error)
 
 func Serve(ctx context.Context, path string, handler Handler) error {
 	if info, err := os.Lstat(path); err == nil {
@@ -126,7 +144,7 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 
 func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, error) {
 	data := make([]byte, maxPacket)
-	oob := make([]byte, unix.CmsgSpace(4))
+	oob := make([]byte, unix.CmsgSpace(8))
 	n, m, flags, _, err := c.ReadMsgUnix(data, oob)
 	if err != nil {
 		return nil, err
@@ -135,17 +153,15 @@ func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, 
 	if err != nil {
 		return nil, err
 	}
-	var file *os.File
-	count := 0
+	var descriptors []int
 	for _, msg := range msgs {
 		fds, err := unix.ParseUnixRights(&msg)
 		if err != nil {
 			return nil, err
 		}
 		for _, fd := range fds {
-			count++
-			file = os.NewFile(uintptr(fd), "namespace")
-			defer file.Close()
+			defer unix.Close(fd)
+			descriptors = append(descriptors, fd)
 		}
 	}
 	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
@@ -156,16 +172,27 @@ func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, 
 		return nil, err
 	}
 	if req.Command == "ADD" || req.Command == "CHECK" {
-		if count != 1 {
-			return nil, errors.New("expected one network namespace")
+		if len(descriptors) != 2 {
+			return nil, errors.New("expected a network namespace and route socket")
 		}
-		if !isNetworkNamespace(int(file.Fd())) {
+		if !isNetworkNamespace(descriptors[0]) {
 			return nil, errors.New("invalid network namespace")
 		}
-	} else if count != 0 {
-		return nil, errors.New("unexpected network namespace")
+		fd := descriptors[1]
+		family, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DOMAIN)
+		if err != nil || family != unix.AF_NETLINK {
+			return nil, errors.New("invalid sandbox socket family")
+		}
+		protocol, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_PROTOCOL)
+		if err != nil || protocol != unix.NETLINK_ROUTE {
+			return nil, errors.New("invalid sandbox socket protocol")
+		}
+		return h(ctx, req, &Sandbox{Namespace: netns.NsHandle(descriptors[0]), RouteFD: fd})
 	}
-	return h(ctx, req, file)
+	if len(descriptors) != 0 {
+		return nil, errors.New("unexpected sandbox descriptors")
+	}
+	return h(ctx, req, nil)
 }
 
 func isNetworkNamespace(fd int) bool {

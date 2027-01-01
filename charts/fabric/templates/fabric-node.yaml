@@ -50,11 +50,23 @@ spec:
 {{- end }}
             - --control={{ include "fabric.endpoint" .Values.controller }}
           securityContext:
-            privileged: true
+            privileged: false
+            runAsUser: 0
+            runAsGroup: 65531
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_ADMIN
+{{- if and (eq .Values.bgp.backend "gobgp") (not .Values.bgp.gobgp.activeOnly) (lt (int .Values.bgp.gobgp.listenPort) 1024) }}
+                - NET_BIND_SERVICE
+{{- end }}
           resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
+            {{- toYaml (index .Values.resources "agent") | nindent 12 }}
           volumeMounts:
             - name: run
               mountPath: "{{ .Values.paths.run }}"
@@ -137,8 +149,9 @@ spec:
             - --run={{ .Values.paths.run }}
             - --conflist={{ .Values.paths.conflist }}
           securityContext:
-            runAsNonRoot: false
+            privileged: false
             runAsUser: 0
+            runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -147,9 +160,7 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
+            {{- toYaml (index .Values.resources "installer") | nindent 12 }}
           volumeMounts:
             - name: run
               mountPath: "{{ .Values.paths.run }}"

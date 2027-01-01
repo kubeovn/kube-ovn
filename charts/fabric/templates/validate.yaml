@@ -40,3 +40,12 @@
     {{- fail "host paths must be absolute and normalized" -}}
   {{- end -}}
 {{- end -}}
+{{- range $name := list "controller" "admission" "agent" "installer" "prepare-datapath" "init-switch" "ovsdb-server" "ovs-vswitchd" "ovn-northd" "ovn-controller" -}}
+  {{- $resources := index ($.Values.resources | default dict) $name | default dict -}}
+  {{- range $resource := list "cpu" "memory" -}}
+    {{- $limit := index ($resources.limits | default dict) $resource -}}
+    {{- if or (empty $limit) (not (regexMatch "^[+]?0*([.]0*)?[1-9]" (toString $limit))) -}}
+      {{- fail (printf "resources.%s.limits.%s must be positive" $name $resource) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}

@@ -32,4 +32,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates iproute2 libcap-ng0 nftables && rm -rf /var/lib/apt/lists/*
 COPY --from=ovn-build /out/ /usr/
 COPY --from=go-build /out/ /
+USER 65532:65532
 ENTRYPOINT ["/fabric"]

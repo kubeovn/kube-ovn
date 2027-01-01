@@ -6,7 +6,7 @@
 API server -> admission -> Pod + gate
 controller -> ResourceClaim + PodAttachment -> scheduler <- ResourceSlice
 kubelet -> DRA plugin -> Prepare -> IP/MAC leases
-CRI -> fabric-cni -> Unix socket + netns FD -> agent -> veth -> br-int
+CRI -> fabric-cni -> netns + rtnetlink FDs -> agent -> veth -> br-int
                                                             |
                  +------------------------------------------+
                  |
@@ -18,9 +18,11 @@ CRI -> fabric-cni -> Unix socket + netns FD -> agent -> veth -> br-int
                         +----------- main or tenant VRF -------+
 ```
 
-每台工作节点独立运行 OVSDB、OVN NB/SB、northd、ovs-vswitchd 和 ovn-controller。每套 SB 只注册当前 Node UID 对应的 Chassis。控制器使用 controller-runtime 选主、监听集群对象并通过 HTTPS 向节点返回配置。节点用绑定到 DaemonSet Pod 的令牌认证。CNI 通过本地 Unix socket 传递网络命名空间文件描述符。节点在磁盘记录准备、绑定和释放进度，支持重复调用和失败重试。
+每台工作节点独立运行 OVSDB、OVN NB/SB、northd、ovs-vswitchd 和 ovn-controller。每套 SB 只注册当前 Node UID 对应的 Chassis。控制器使用 controller-runtime 选主、监听集群对象并通过 HTTPS 向节点返回配置。节点用绑定到 DaemonSet Pod 的令牌认证。宿主机上的 `fabric-cni` 在 ADD 和 CHECK 时打开目标网络命名空间及其中的 rtnetlink 套接字，经本地 Unix socket 一次传给 agent。agent 通过这两个描述符创建 veth、配置地址和路由。节点在磁盘记录准备、绑定和释放进度，支持重复调用和失败重试。
 
 ## 构建和验证
+
+`draft/v2` 的后续变更按全新部署设计。API、配置、节点状态格式和组件间协议可以直接调整，CRD、Chart、镜像和宿主机 CNI 插件使用同一版本。
 
 ```bash
 make build
@@ -38,19 +40,36 @@ docker push registry.example.net/network/fabric:v2alpha1
 镜像包含 `ovsdb-client`、`ovs-appctl`、`ovs-ofctl` 和三个数据库的调试工具。使用默认运行目录时，可在节点数据面容器中执行以下查询。
 
 ```bash
-ovs-vsctl --no-wait --db=unix:/run/kubeovn/ovs.sock show
-ovn-nbctl --db=unix:/run/kubeovn/nb.sock show
-ovn-sbctl --db=unix:/run/kubeovn/sb.sock show
+ovs-vsctl --no-wait --db=unix:/run/kubeovn/ovs/ovs.sock show
+ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock show
+ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
 ```
 
 ### 隔离测试
 
-- `make test-api` 需要 Linux 用户和网络命名空间、etcd、kube-apiserver、kube-scheduler、kubectl、Helm、OpenSSL、curl、jq 和 iproute2。将 Kubernetes 1.37 的二进制放入 PATH。脚本在隔离网络内创建临时 API、RBAC、准入 webhook 与调度器。测试创建两台 Node 对象，调用控制器方法模拟 kubelet 的准备和释放。另启动实际控制器，验证 HTTPS、TokenReview、绑定到节点代理 Pod 的令牌和节点身份校验。该临时 API 允许特权 Pod，关闭了 ServiceAccount 准入插件。
+- `make test-api` 需要 Linux 用户和网络命名空间、etcd、kube-apiserver、kube-scheduler、kubectl、Helm、OpenSSL、curl、jq 和 iproute2。将 Kubernetes 1.37 的二进制放入 PATH。脚本在隔离网络内创建临时 API、RBAC、准入 webhook 与调度器。测试创建两台 Node 对象，调用控制器方法模拟 kubelet 的准备和释放。另启动实际控制器，验证 HTTPS、TokenReview、绑定到节点代理 Pod 的令牌和节点身份校验。临时 API Server 设置 `--allow-privileged=false`，对数据面和控制面工作负载执行服务端校验。测试环境关闭了 ServiceAccount 准入插件。
 - `make test-ovn` 需要在 PATH 中提供镜像内的 OVS/OVN 工具，并设置 `OVS_SCHEMA_DIR` 和 `OVN_SCHEMA_DIR` 指向对应 schema 目录。测试使用真实守护进程和 dummy datapath 验证三库初始化、网桥和端口、北向事务回滚、双栈 DHCP 和资源回收。节点包的 `TestSandboxLinks` 使用内存端口实现，在隔离网络中验证 veth、双栈、多地址和路由。
 
 ## 部署
 
-先选取专用工作节点。内核需要 OVS、VXLAN、bridge、VRF、conntrack、nftables NAT，开启相应地址族的转发。节点需要能创建网络命名空间和特权容器。工作节点上的本地 OVS 和 `br-int` 由这套数据面独占。确认 kubelet 插件目录、CRI 使用的 CNI 路径和配置优先级，默认见 [values.yaml](charts/fabric/values.yaml)。开启 DRA 并使用支持 DRA 的调度器。准入和控制器通过 hostNetwork 直接连接 API 地址。
+先选取专用工作节点。内核需要 OVS、VXLAN、bridge、VRF、conntrack、nftables NAT，开启相应地址族的转发。运行时需要能为 Pod 创建网络命名空间，集群需允许 Chart 使用 `hostNetwork`、`hostPath` 和下表列出的 Linux capabilities。工作节点上的本地 OVS 和 `br-int` 由这套数据面独占。确认 kubelet 插件目录、CRI 使用的 CNI 路径和配置优先级，默认见 [values.yaml](charts/fabric/values.yaml)。开启 DRA 并使用支持 DRA 的调度器。准入和控制器通过 hostNetwork 直接连接 API 地址。
+
+### 运行用户和资源
+
+所有容器都设置 `privileged: false`、`allowPrivilegeEscalation: false`、只读根文件系统和 `RuntimeDefault` seccomp。每个容器先丢弃全部 capabilities。镜像默认使用 UID/GID 65532。按容器名设置 `resources.<容器名>.requests` 和 `resources.<容器名>.limits`，Helm 要求 CPU 和内存上限均为正数。
+
+| 容器 | UID | 附加能力及用途 |
+| --- | ---: | --- |
+| `controller`、`admission` | 65532 | 仅在本地监听端口低于 1024 时添加 `NET_BIND_SERVICE` |
+| `ovsdb-server`、`init-switch`、`ovn-northd`、`ovn-controller` | 65531 | 无，通过共享组访问数据库和 OpenFlow 套接字 |
+| `prepare-datapath` | 0 | 无，初始化宿主机创建的运行目录和数据库目录的属组与权限后退出 |
+| `ovs-vswitchd` | 0 | `NET_ADMIN`、`NET_RAW`，操作内核数据面和原始套接字 |
+| `agent` | 0 | 访问 kubelet 插件目录和节点凭据，通过 `NET_ADMIN` 管理网络。GoBGP 被动监听低端口时添加 `NET_BIND_SERVICE` |
+| `installer` | 0 | 无，向宿主机 root 管理的 CNI 目录原子写入插件与配置 |
+
+`fabric-datapath` 依次启动两个常驻 sidecar。第一个容器 `ovsdb-server` 运行 OVS、NB 和 SB 三个数据库进程，共享一份资源预算。三库探针通过后启动 `ovs-vswitchd`。`init-switch` 读取 agent 写入的 Node UID 并初始化 `br-int`，随后启动 `ovn-northd` 和 `ovn-controller`。就绪探针检查 SB 中唯一的 Chassis 是否属于本节点。默认数据库文件位于 `/var/lib/kubeovn/db`，数据面套接字位于 `/run/kubeovn/ovs`，agent 的 `/run/kubeovn/cni.sock` 仅允许 root 访问。
+
+### 安装
 
 ```bash
 kubectl create namespace fabric-system
@@ -103,12 +122,13 @@ kubectl apply -f examples/network.yaml
 kubectl -n fabric-system get pods -o wide
 kubectl get nodenetworkstates,resourceslices
 kubectl -n fabric-system rollout status deployment/fabric-admission
-kubectl -n fabric-system rollout status daemonset/fabric-node
+kubectl -n fabric-system wait --timeout=5m --for=condition=Ready pod -l app.kubernetes.io/name=fabric-datapath
+kubectl -n fabric-system wait --timeout=5m --for=condition=Ready pod -l app.kubernetes.io/name=fabric-node
 helm upgrade fabric charts/fabric -n fabric-system -f site.yaml \
   --set admission.register=true --set-file admission.caPEM=admission-ca.crt
 ```
 
-确认准入地址对 API Server 可达后注册 webhook，注册后维持这两个 Helm 参数。先完成引导再创建普通工作负载。安装器在节点 agent 就绪后写入 `fabric-cni` 和 `10-fabric.conflist`。两个 DaemonSet 使用 OnDelete 更新策略，升级时逐节点排空后重建。更新已安装的 CRD 时单独应用 [CRD 清单](charts/fabric/crds/network.yaml)。
+确认准入地址对 API Server 可达后注册 webhook，注册后维持这两个 Helm 参数。先完成引导再创建普通工作负载。安装器在节点 agent 就绪后写入 `fabric-cni` 和 `10-fabric.conflist`。两个 DaemonSet 使用 `OnDelete` 更新策略。
 
 ## 网络、调度和路由
 

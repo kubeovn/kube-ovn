@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
+	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
+	"golang.org/x/sys/unix"
 	dra "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -75,7 +78,20 @@ func testLifecycle(t *testing.T, dir, netns string) {
 	ctx, cancel := context.WithCancel(t.Context())
 	socket := filepath.Join(dir, "cni.sock")
 	done := make(chan error, 1)
-	go func() { done <- wire.Serve(ctx, socket, a.handle) }()
+	// Only the host CNI process can call setns. Each request runs in a
+	// dedicated goroutine, so exit with its restricted OS thread locked.
+	handle := func(ctx context.Context, r wire.Request, sandbox *wire.Sandbox) (*current.Result, error) {
+		runtime.LockOSThread()
+		header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+		var caps [2]unix.CapUserData
+		caps[0].Effective = 1 << unix.CAP_NET_ADMIN
+		caps[0].Permitted = caps[0].Effective
+		if err := unix.Capset(&header, &caps[0]); err != nil {
+			return nil, err
+		}
+		return a.handle(ctx, r, sandbox)
+	}
+	go func() { done <- wire.Serve(ctx, socket, handle) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {

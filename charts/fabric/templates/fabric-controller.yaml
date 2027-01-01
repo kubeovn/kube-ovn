@@ -56,8 +56,10 @@ spec:
             - --listen=:{{ $listenPort }}
             - --tls-dir=/etc/fabric/tls
           securityContext:
+            privileged: false
             runAsNonRoot: true
             runAsUser: 65532
+            runAsGroup: 65532
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
@@ -70,9 +72,7 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
+            {{- toYaml (index .Values.resources "controller") | nindent 12 }}
           volumeMounts:
             - name: api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount

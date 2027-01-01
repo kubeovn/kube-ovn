@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"slices"
 	"strconv"
 	"time"
@@ -14,6 +13,8 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	nl "github.com/vishvananda/netlink"
+	rtnl "github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
 )
 
 const alias = "kubeovn.io/fabric"
@@ -162,12 +163,28 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 		}
 	}
 	if s.Spec.Type == "L3" || s.Transit {
-		path := "/proc/sys/net/ipv4/conf/" + s.HostName + "/rp_filter"
-		if err := os.WriteFile(path, []byte("0"), 0o644); err != nil {
-			return err
+		if err := disableRPFilter(link.Attrs().Index); err != nil {
+			return fmt.Errorf("disable rp_filter on %s: %w", s.HostName, err)
 		}
 	}
 	return nil
+}
+
+// Set only this interface's IPv4 rp_filter. Container runtimes mount
+// /proc/sys read-only, but RTM_SETLINK works with CAP_NET_ADMIN.
+func disableRPFilter(index int) error {
+	const ipv4DevconfRPFilter = 8 // IPV4_DEVCONF_RP_FILTER in linux/ip.h
+	req := rtnl.NewNetlinkRequest(unix.RTM_SETLINK, unix.NLM_F_ACK)
+	msg := rtnl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(index)
+	req.AddData(msg)
+	spec := rtnl.NewRtAttr(unix.IFLA_AF_SPEC, nil)
+	ipv4 := spec.AddRtAttr(unix.AF_INET, nil)
+	conf := ipv4.AddRtAttr(unix.IFLA_INET_CONF, nil)
+	conf.AddRtAttr(ipv4DevconfRPFilter, rtnl.Uint32Attr(0))
+	req.AddData(spec)
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 // A former external bridge can survive as an isolated EVPN anchor. Detach

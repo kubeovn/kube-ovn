@@ -9,92 +9,78 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/state"
+	"golang.org/x/sync/errgroup"
 )
 
 type Supervisor struct {
 	Run, Data, OVSSchemaDir, OVNSchemaDir string
-	Dummy                                 bool
 }
 
-func (s Supervisor) serve(ctx context.Context, wg *sync.WaitGroup, exit chan<- error, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "OVS_RUNDIR="+s.Run, "OVN_RUNDIR="+s.Run)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	wg.Go(func() { exit <- fmt.Errorf("%s stopped: %v", name, cmd.Wait()) })
-	return nil
-}
-
-func execTool(ctx context.Context, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %s: %w", name, out, err)
-	}
-	return nil
-}
-
-func (s Supervisor) Start(parent context.Context) error {
-	ctx, cancel := context.WithCancel(parent)
-	var wg sync.WaitGroup
-	defer func() { cancel(); wg.Wait() }()
-	for _, dir := range []string{s.Data, s.Run} {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
+// Prepare is the short-lived root init container. The two mounts are
+// dedicated to this datapath. Keep their parent host directories untouched.
+func (s Supervisor) Prepare() error {
+	for _, dir := range []string{s.Run, s.Data} {
+		// DirectoryOrCreate gives us root-owned directories. The owner
+		// can assign its own primary group without CAP_CHOWN.
+		if err := os.Chown(dir, -1, os.Getegid()); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, 0o770|os.ModeSticky); err != nil {
 			return err
 		}
 	}
-	exit := make(chan error, 6)
-	socket := func(name string) string { return filepath.Join(s.Run, name+".sock") }
-	endpoint := func(name string) string { return "unix:" + socket(name) }
-	ctl := func(name string) string { return "--unixctl=" + filepath.Join(s.Run, name+".ctl") }
-	for name, schema := range map[string]string{"ovs": filepath.Join(s.OVSSchemaDir, "vswitch.ovsschema"), "nb": filepath.Join(s.OVNSchemaDir, "ovn-nb.ovsschema"), "sb": filepath.Join(s.OVNSchemaDir, "ovn-sb.ovsschema")} {
+	return nil
+}
+
+// Start runs the three local databases as one sidecar. If any server
+// exits, stop its siblings before Kubernetes restarts the container.
+func (s Supervisor) Start(ctx context.Context) error {
+	schemas := map[string]string{
+		"ovs": filepath.Join(s.OVSSchemaDir, "vswitch.ovsschema"),
+		"nb":  filepath.Join(s.OVNSchemaDir, "ovn-nb.ovsschema"),
+		"sb":  filepath.Join(s.OVNSchemaDir, "ovn-sb.ovsschema"),
+	}
+	for name, schema := range schemas {
 		path := filepath.Join(s.Data, name+".db")
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if err = execTool(ctx, "ovsdb-tool", "create", path, schema); err != nil {
-				return err
+			cmd := exec.CommandContext(ctx, "ovsdb-tool", "create", path, schema)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("create %s: %s: %w", path, out, err)
 			}
 		} else if err != nil {
 			return err
 		}
-		if err := s.serve(ctx, &wg, exit, "ovsdb-server", ctl(name), "--remote=punix:"+socket(name), path); err != nil {
-			return err
-		}
 	}
+	group, ctx := errgroup.WithContext(ctx)
+	for name := range schemas {
+		group.Go(func() error {
+			cmd := exec.CommandContext(ctx, "ovsdb-server",
+				"--unixctl="+filepath.Join(s.Run, name+".ctl"),
+				"--remote=punix:"+filepath.Join(s.Run, name+".sock"),
+				filepath.Join(s.Data, name+".db"))
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+			cmd.WaitDelay = 5 * time.Second
+			err := cmd.Run()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("ovsdb-server %s stopped unexpectedly: %v", name, err)
+		})
+	}
+	return group.Wait()
+}
+
+// InitSwitch runs after the database and vswitchd sidecars are up.
+func (s Supervisor) InitSwitch(ctx context.Context) error {
 	databases := db.New(s.Run)
 	defer databases.Close()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-exit:
-			return err
-		case <-time.After(200 * time.Millisecond):
-		}
-		probeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
-		err := databases.Probe(probeCtx)
-		stop()
-		if err == nil {
-			break
-		}
-	}
 	if err := databases.Init(ctx); err != nil {
-		return err
-	}
-	args := []string{ctl("vswitchd"), endpoint("ovs")}
-	if s.Dummy {
-		args = append(args, "--enable-dummy=system")
-	}
-	if err := s.serve(ctx, &wg, exit, "ovs-vswitchd", args...); err != nil {
-		return err
-	}
-	if err := s.serve(ctx, &wg, exit, "ovn-northd", ctl("northd"), "--ovnnb-db="+endpoint("nb"), "--ovnsb-db="+endpoint("sb")); err != nil {
 		return err
 	}
 	// Only the authenticated node agent can supply the Kubernetes node UID.
@@ -102,9 +88,7 @@ func (s Supervisor) Start(parent context.Context) error {
 	for uid == "" {
 		select {
 		case <-ctx.Done():
-			return nil
-		case err := <-exit:
-			return err
+			return ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 			id, err := os.ReadFile(filepath.Join(s.Run, "node-id"))
 			if err != nil && !os.IsNotExist(err) {
@@ -122,18 +106,7 @@ func (s Supervisor) Start(parent context.Context) error {
 	if err := state.Write(path, []byte(uid), 0o600); err != nil {
 		return err
 	}
-	if err := databases.InitSwitch(ctx, uid, endpoint("sb")); err != nil {
-		return err
-	}
-	if err := s.serve(ctx, &wg, exit, "ovn-controller", ctl("controller"), endpoint("ovs")); err != nil {
-		return err
-	}
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-exit:
-		return err
-	}
+	return databases.InitSwitch(ctx, uid, "unix:"+filepath.Join(s.Run, "sb.sock"))
 }
 
 func Probe(ctx context.Context, run string, ready bool) error {

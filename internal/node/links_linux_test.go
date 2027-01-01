@@ -16,6 +16,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
@@ -130,9 +131,16 @@ func TestSandboxLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fd.Close()
+	target := netns.NsHandle(fd.Fd())
+	route, err := nl.GetNetlinkSocketAt(target, netns.None(), unix.NETLINK_ROUTE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer route.Close()
+	sandbox := &wire.Sandbox{Namespace: target, RouteFD: route.GetFd()}
 	ctx := t.Context()
 	ovs := &testPorts{hosts: map[string]string{}, failNextBind: "extra"}
-	_, bindErr := connect(ctx, ovs, snapshot, pod, req, fd)
+	_, bindErr := connect(ctx, ovs, snapshot, pod, req, sandbox)
 	if bindErr == nil || !strings.Contains(bindErr.Error(), "injected bind failure") {
 		t.Fatalf("expected bind failure, got %v", bindErr)
 	}
@@ -145,17 +153,17 @@ func TestSandboxLinks(t *testing.T) {
 			t.Fatalf("leaked veth: %v %v", link, err)
 		}
 	}
-	result, err := connect(ctx, ovs, snapshot, pod, req, fd)
+	result, err := connect(ctx, ovs, snapshot, pod, req, sandbox)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(result.Interfaces) != 4 || len(result.IPs) != 3 || len(result.Routes) != 3 || result.Interfaces[1].Name != req.IfName || result.Interfaces[3].Name != "net1" || *result.IPs[2].Interface != 1 || result.IPs[1].Gateway.String() != "fd00::1" || result.Routes[2].Priority != 8 {
 		t.Fatalf("unexpected CNI result: %+v", result)
 	}
-	if err := check(ctx, ovs, snapshot, pod, req, fd); err != nil {
+	if err := check(ctx, ovs, snapshot, pod, req, sandbox); err != nil {
 		t.Fatal(err)
 	}
-	h, err := netlink.NewHandleAt(netns.NsHandle(fd.Fd()), unix.NETLINK_ROUTE)
+	h, err := netlink.NewHandleAt(target, unix.NETLINK_ROUTE)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,18 +175,18 @@ func TestSandboxLinks(t *testing.T) {
 	if err := h.AddrDel(link, &netlink.Addr{IPNet: &result.IPs[2].Address}); err != nil {
 		t.Fatal(err)
 	}
-	if err := check(ctx, ovs, snapshot, pod, req, fd); err == nil || !strings.Contains(err.Error(), "missing address") {
+	if err := check(ctx, ovs, snapshot, pod, req, sandbox); err == nil || !strings.Contains(err.Error(), "missing address") {
 		t.Fatalf("undetected address drift: %v", err)
 	}
 	r := result.Routes[2]
 	if err := h.RouteDel(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: &r.Dst, Gw: r.GW, Priority: r.Priority}); err != nil {
 		t.Fatal(err)
 	}
-	retry, err := connect(ctx, ovs, snapshot, pod, req, fd)
+	retry, err := connect(ctx, ovs, snapshot, pod, req, sandbox)
 	if err != nil || !reflect.DeepEqual(result, retry) {
 		t.Fatalf("retry: %+v %v", retry, err)
 	}
-	if err := check(ctx, ovs, snapshot, pod, req, fd); err != nil {
+	if err := check(ctx, ovs, snapshot, pod, req, sandbox); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

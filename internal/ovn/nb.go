@@ -13,7 +13,6 @@ import (
 )
 
 type Client struct {
-	Run            string
 	AuxMin, AuxMax int
 	DB             *db.Databases
 }

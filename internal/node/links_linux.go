@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -123,21 +122,38 @@ func (e endpoint) appendResult(res *current.Result, host netlink.Link, sandbox s
 	res.Routes = append(res.Routes, e.routes...)
 }
 
-func connect(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File) (*current.Result, error) {
-	return wireLinks(ctx, ovs, snapshot, pod, req, fd, true)
+func connect(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, sandbox *wire.Sandbox) (*current.Result, error) {
+	return wireLinks(ctx, ovs, snapshot, pod, req, sandbox, true)
 }
 
-func check(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File) error {
-	_, err := wireLinks(ctx, ovs, snapshot, pod, req, fd, false)
+func check(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, sandbox *wire.Sandbox) error {
+	_, err := wireLinks(ctx, ovs, snapshot, pod, req, sandbox, false)
 	return err
 }
 
-func wireLinks(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File, add bool) (result *current.Result, err error) {
+func sandboxHandle(routeFD int) (*netlink.Handle, error) {
+	opts := netlink.HandleOptions{RetryInterrupted: true}
+	// The handle owns its socket. The wire receiver owns the original FD.
+	fd, err := unix.FcntlInt(uintptr(routeFD), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	sock, err := nl.NewNetlinkSocketFromFd(fd)
+	if err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	return netlink.NewHandleFromSockets(map[int]*nl.SocketHandle{
+		unix.NETLINK_ROUTE: {Socket: sock},
+	}, opts), nil
+}
+
+func wireLinks(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, sandbox *wire.Sandbox, add bool) (result *current.Result, err error) {
 	links, err := endpoints(snapshot, pod, req)
 	if err != nil {
 		return nil, err
 	}
-	target := netns.NsHandle(fd.Fd())
+	target := sandbox.Namespace
 	hostNS, err := netns.Get()
 	if err != nil {
 		return nil, err
@@ -146,7 +162,7 @@ func wireLinks(ctx context.Context, ovs portManager, snapshot model.Snapshot, po
 	if !target.IsOpen() || target.Equal(hostNS) {
 		return nil, errors.New("expected a separate pod network namespace")
 	}
-	h, err := netlink.NewHandleAt(target, unix.NETLINK_ROUTE)
+	h, err := sandboxHandle(sandbox.RouteFD)
 	if err != nil {
 		return nil, err
 	}

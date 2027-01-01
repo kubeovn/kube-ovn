@@ -32,10 +32,10 @@ import (
 )
 
 type Config struct {
-	Name, Backend, Control, Data, KubeletRoot string
-	OVS                                       ovn.Client
-	PeerPort                                  int
-	BGP                                       *routing.Agent
+	Name, Backend, Control, Data, KubeletRoot, Run string
+	OVS                                            ovn.Client
+	PeerPort                                       int
+	BGP                                            *routing.Agent
 }
 type entry struct {
 	Claim     model.Prepare
@@ -93,7 +93,7 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	}
 	registry := filepath.Join(cfg.KubeletRoot, "plugins_registry")
 	driver := filepath.Join(cfg.KubeletRoot, "plugins", model.Driver)
-	for _, dir := range []string{cfg.Data, cfg.OVS.Run, registry, driver} {
+	for _, dir := range []string{cfg.Data, cfg.Run, registry, driver} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
@@ -143,7 +143,7 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	if a.BGP != nil {
 		group.Go(func() error { return a.BGP.Start(ctx) })
 	}
-	group.Go(func() error { return wire.Serve(ctx, filepath.Join(cfg.OVS.Run, "cni.sock"), a.handle) })
+	group.Go(func() error { return wire.Serve(ctx, filepath.Join(cfg.Run, "cni.sock"), a.handle) })
 	group.Go(func() error {
 		for ctx.Err() == nil {
 			a.mu.Lock()
@@ -208,7 +208,7 @@ func (a *agent) sync(ctx context.Context) error {
 		return errors.New("unexpected controller plan identity")
 	}
 	if a.revision == "" {
-		if err = state.Write(filepath.Join(a.OVS.Run, "node-id"), []byte(s.Host.UID), 0o600); err != nil {
+		if err = state.Write(filepath.Join(a.Run, "ovs", "node-id"), []byte(s.Host.UID), 0o640); err != nil {
 			return err
 		}
 	}

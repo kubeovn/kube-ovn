@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"os"
 	"slices"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
@@ -160,7 +159,7 @@ func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 	return nil
 }
 
-func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*current.Result, error) {
+func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbox) (*current.Result, error) {
 	if r.Command == "PING" {
 		return nil, nil
 	}
@@ -194,7 +193,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 		}
 		return nil, errors.Join(errs...)
 	case "ADD", "CHECK":
-		if !a.ready() || r.ContainerID == "" || r.IfName == "" || r.Namespace == "" || r.Pod == "" || fd == nil {
+		if !a.ready() || r.ContainerID == "" || r.IfName == "" || r.Namespace == "" || r.Pod == "" || sandbox == nil {
 			return nil, errors.New("node unavailable or incomplete CNI arguments")
 		}
 	default:
@@ -227,7 +226,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 		if !e.Bound {
 			return nil, errors.New("sandbox not bound")
 		}
-		return nil, check(ctx, a.ports, a.plan, e.Pod, r, fd)
+		return nil, check(ctx, a.ports, a.plan, e.Pod, r, sandbox)
 	}
 	// Refresh policy after Prepare and before exposing the port to the workload.
 	if err := a.sync(ctx); err != nil {
@@ -243,7 +242,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 			return nil, err
 		}
 	}
-	result, err := connect(ctx, a.ports, a.plan, e.Pod, r, fd)
+	result, err := connect(ctx, a.ports, a.plan, e.Pod, r, sandbox)
 	if err != nil {
 		return nil, err
 	}

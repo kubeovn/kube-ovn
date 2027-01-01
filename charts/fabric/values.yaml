@@ -45,3 +45,75 @@ paths:
   conflist: 10-fabric.conflist
   run: /run/kubeovn
   data: /var/lib/kubeovn
+# Per-container budgets. ovsdb-server covers the three local databases.
+resources:
+  controller:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  admission:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  agent:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  installer:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: "250m"
+      memory: 128Mi
+  prepare-datapath:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: "250m"
+      memory: 128Mi
+  init-switch:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: "500m"
+      memory: 256Mi
+  ovsdb-server:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  ovs-vswitchd:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  ovn-northd:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  ovn-controller:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi

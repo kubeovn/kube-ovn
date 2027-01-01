@@ -3,14 +3,13 @@ package db_test
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
+	"github.com/kubeovn/kube-ovn/v2/test"
 )
 
 // Use a private network namespace and dummy datapath, like TestNorthbound.
@@ -18,38 +17,19 @@ func TestSwitch(t *testing.T) {
 	if os.Getenv("FABRIC_OVN_TEST") != "1" {
 		t.Skip("requires isolated OVN binaries")
 	}
-	run := t.TempDir()
-	sup := datapath.Supervisor{Run: run, Data: run, OVNSchemaDir: os.Getenv("OVN_SCHEMA_DIR"), OVSSchemaDir: os.Getenv("OVS_SCHEMA_DIR"), Dummy: true}
 	const uid = "70c3e8da-f775-465d-b0d4-392adfaf9369"
-	if err := os.WriteFile(filepath.Join(run, "node-id"), []byte(uid), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	stop := make(chan error, 1)
-	go func() { defer close(stop); stop <- sup.Start(ctx) }()
-	defer func() { cancel(); <-stop }()
+	defer cancel()
+	run := test.StartDatapath(t, ctx, uid)
 	d := db.New(run)
 	defer d.Close()
-	for {
-		select {
-		case err := <-stop:
-			t.Fatalf("supervisor: %v", err)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-time.After(250 * time.Millisecond):
-		}
-		if d.CheckChassis(ctx, uid) == nil {
-			break
-		}
-	}
-
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	check(datapath.Probe(ctx, run, true))
+	check(d.CheckChassis(ctx, uid))
 	if d.CheckChassis(ctx, "different-node") == nil {
 		t.Fatal("accepted foreign chassis")
 	}

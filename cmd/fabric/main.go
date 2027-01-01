@@ -28,6 +28,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
+	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -50,7 +51,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("expected controller, admission, agent, datapath, installer or probe")
+		return errors.New("expected controller, admission, agent, ovsdb, prepare-datapath, init-switch, installer or probe")
 	}
 	role, args := args[0], args[1:]
 	var target, kind string
@@ -79,7 +80,7 @@ func run(ctx context.Context, args []string) error {
 	bgp := f.Int("bgp-listen-port", 179, "GoBGP TCP port")
 	active := f.Bool("bgp-active-only", false, "initiate BGP connections only")
 	interval := f.Int("rib-sync-seconds", 60, "BGP resync interval")
-	f.StringVar(&ovs.Run, "run", "/run/kubeovn", "socket directory")
+	f.StringVar(&cfg.Run, "run", "/run/kubeovn", "socket directory")
 	f.IntVar(&ovs.AuxMin, "aux-port-min", 20000, "first auxiliary UDP port")
 	f.IntVar(&ovs.AuxMax, "aux-port-max", 20999, "last auxiliary UDP port")
 	f.StringVar(&cfg.Data, "data", "/var/lib/kubeovn/state", "node state")
@@ -108,20 +109,26 @@ func run(ctx context.Context, args []string) error {
 	if ovs.AuxMin > ovs.AuxMax || *interval < 1 || controller.Window < 1 {
 		return errors.New("invalid port range, sync interval or window")
 	}
+	dp.Run = filepath.Join(cfg.Run, "ovs")
 	switch role {
-	case "datapath":
-		dp.Run = ovs.Run
+	case "prepare-datapath":
+		return dp.Prepare()
+	case "init-switch":
+		return dp.InitSwitch(ctx)
+	case "ovsdb":
+		// Allow the switch and the agent to connect through the shared group.
+		unix.Umask(0o007)
 		return dp.Start(ctx)
 	case "installer":
-		ins.Run = ovs.Run
+		ins.Run = cfg.Run
 		return ins.Start(ctx)
 	case "probe":
-		return probe(ctx, target, kind, *port, ovs.Run, controller.TLSDir)
+		return probe(ctx, target, kind, *port, cfg.Run, controller.TLSDir)
 	case "agent":
 		cfg.Name = os.Getenv("NODE_NAME")
 		cfg.Backend = controller.Backend
 		cfg.PeerPort = controller.PeerPort
-		ovs.DB = db.New(ovs.Run)
+		ovs.DB = db.New(dp.Run)
 		defer ovs.DB.Close()
 		cfg.OVS = ovs
 		if cfg.Backend == "gobgp" {
@@ -215,7 +222,7 @@ func probe(ctx context.Context, target, kind string, port int, run, tlsDir strin
 		_, err := wire.Call(filepath.Join(run, "cni.sock"), wire.Request{Command: cmd})
 		return err
 	case "datapath":
-		return datapath.Probe(ctx, run, kind == "ready")
+		return datapath.Probe(ctx, filepath.Join(run, "ovs"), kind == "ready")
 	case "controller", "admission":
 		url := "http://127.0.0.1:" + strconv.Itoa(port) + "/healthz"
 		hc := http.Client{}

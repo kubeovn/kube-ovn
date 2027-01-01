@@ -47,7 +47,7 @@ pids+=("$!")
 kube-apiserver --etcd-servers=http://127.0.0.1:2379 --advertise-address=192.0.2.2 \
     --bind-address=127.0.0.1 --secure-port=6443 --cert-dir="$run" \
     --service-cluster-ip-range=10.96.0.0/12 --authorization-mode=RBAC \
-    --allow-privileged=true --anonymous-auth=false --token-auth-file="$run/auth.csv" \
+    --allow-privileged=false --anonymous-auth=false --token-auth-file="$run/auth.csv" \
     --service-account-issuer=https://kubernetes.default.svc \
     --service-account-key-file="$run/sa.key" --service-account-signing-key-file="$run/sa.key" \
     --disable-admission-plugins=ServiceAccount > "$run/api.log" 2>&1 &
@@ -102,6 +102,8 @@ for _ in {1..60}; do
     sleep .25
 done
 "${rpc[@]}" -f https://127.0.0.1:19444/readyz
+"${chart[@]}" -s templates/fabric-datapath.yaml -s templates/fabric-controller.yaml \
+    -s templates/fabric-admission.yaml | kubectl create --dry-run=server -f -
 "${chart[@]}" -s templates/fabric-node.yaml | kubectl create -f -
 ds_uid=$(kubectl -n fabric-system get ds fabric-node -o jsonpath='{.metadata.uid}')
 kubectl create -f - <<EOF
