@@ -83,9 +83,11 @@ func TestOverlayNodeOverride(t *testing.T) {
 			},
 		},
 	}
+	s.WorkloadPorts = map[string]string{"primary": "lan", "extra": "lan"}
 	pods := []Pod{{Ports: []Port{
-		{Switch: "lan", MAC: MAC("pod"), Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24"), netip.MustParsePrefix("fd00::3/64")}},
-		{Switch: "lan", MAC: MAC("mac-only")},
+		{Name: "primary", Switch: "lan", MAC: MAC("pod"), Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24"), netip.MustParsePrefix("fd00::3/64")}},
+		{Name: "extra", Switch: "lan", MAC: MAC("mac-only")},
+		{Name: "removed", Switch: "lan", MAC: MAC("stale")},
 		{Switch: "unknown", MAC: MAC("other")},
 	}}}
 	plan, err := s.BGP(1179, pods)

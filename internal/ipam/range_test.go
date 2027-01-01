@@ -42,6 +42,17 @@ func TestBlock(t *testing.T) {
 	}
 }
 
+func TestAutomaticBlockReservations(t *testing.T) {
+	seg := model.Segment{
+		Spec:     api.SubnetSpec{Type: "L3", CIDRs: []string{"10.40.0.0/16", "fd00::/48"}, NodePrefixLength: &api.NodePrefixLength{IPv4: 24, IPv6: 64}},
+		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.40.9.0/24"), netip.MustParsePrefix("fd00:0:0:5::/64")},
+	}
+	slots, err := Slots(seg, nil, 1)
+	if err != nil || len(slots) != 2 || slots[0].Address != "10.40.9.3" || slots[1].Address != "fd00:0:0:5::3" {
+		t.Fatal(slots, err)
+	}
+}
+
 func TestStaticBlockReservations(t *testing.T) {
 	pool, err := New(api.SubnetSpec{
 		Type: "L3", CIDRs: []string{"10.40.0.0/16", "fd00::/48"},

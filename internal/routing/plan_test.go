@@ -85,6 +85,24 @@ func TestMACMobility(t *testing.T) {
 	}
 }
 
+func TestStickyMACConflictIsOrderIndependent(t *testing.T) {
+	v := testDomain().VNIs[0]
+	a, b := netip.MustParseAddr("192.0.2.20"), netip.MustParseAddr("192.0.2.21")
+	for _, order := range [][]uint32{{1, 2}, {2, 1}, {1, 2, 3}, {3, 2, 1}, {2, 1, 3}, {3, 1, 2}} {
+		r := newRIB()
+		for _, seq := range order {
+			hop := a
+			if seq == 2 {
+				hop = b
+			}
+			r.bind(v, advertisement(1, "10.60.0.1"), hop, seq, seq == 1)
+		}
+		if entries, err := r.finish(); err == nil || len(entries) != 0 {
+			t.Fatalf("order %v: %v %v", order, entries, err)
+		}
+	}
+}
+
 func TestConflictingAdvertisements(t *testing.T) {
 	v := testDomain().VNIs[0]
 	a, b := netip.MustParseAddr("192.0.2.20"), netip.MustParseAddr("192.0.2.21")

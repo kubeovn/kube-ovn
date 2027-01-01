@@ -223,18 +223,22 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 		}
 		e = a.entries[e.Claim.UID]
 	}
-	if r.Command == wire.CommandCheck {
-		if !e.Bound {
-			return nil, errors.New("sandbox not bound")
+	if r.Command == wire.CommandAdd {
+		// Refresh policy after Prepare and before exposing the port to the workload.
+		if err := a.sync(ctx); err != nil {
+			return nil, err
 		}
+		if !a.ready() {
+			return nil, errors.New("network topology converging")
+		}
+	} else if !e.Bound {
+		return nil, errors.New("sandbox not bound")
+	}
+	if !a.portsReady(e.Pod) {
+		return nil, errors.New("missing workload port")
+	}
+	if r.Command == wire.CommandCheck {
 		return nil, check(ctx, a.ports, a.plan, e.Pod, r, sandbox)
-	}
-	// Refresh policy after Prepare and before exposing the port to the workload.
-	if err := a.sync(ctx); err != nil {
-		return nil, err
-	}
-	if !a.ready() {
-		return nil, errors.New("network topology converging")
 	}
 	wasBound := e.Bound
 	if !wasBound {

@@ -90,7 +90,7 @@ func (sw *switchPolicy) compileServices(idx serviceIndex, server netip.AddrPort)
 		if !ok || backend.network != sw.segment.NetworkUID || client.network != backend.network {
 			continue
 		}
-		if e.subnet != sw.segment.UID && !(client.acrossSubnets && backend.acrossSubnets) {
+		if e.subnet != sw.segment.UID && (!client.acrossSubnets || !backend.acrossSubnets) {
 			continue
 		}
 		if (client.route || backend.route) && e.pod.Spec.NodeName != sw.node && (client.l2 || backend.l2 || client.native != backend.native) {

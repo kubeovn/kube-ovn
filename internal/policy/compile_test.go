@@ -62,6 +62,60 @@ func fixture(t *testing.T, extra ...client.Object) (client.Client, *model.Snapsh
 		&model.Snapshot{Host: model.Host{Name: "a"}, Segments: []model.Segment{{NetworkUID: "blue", UID: "app", Switch: "ls-app"}}}
 }
 
+func TestPolicyPortLifetime(t *testing.T) {
+	meta := metav1.ObjectMeta{Namespace: "front", Name: "client"}
+	for _, object := range []client.Object{&core.Pod{ObjectMeta: meta}, &api.PodAttachment{ObjectMeta: meta}} {
+		c, plan := fixture(t)
+		ctx := t.Context()
+		if err := Compile(ctx, c, plan, false); err != nil {
+			t.Fatal(err)
+		}
+		name := model.PodPortPrefix + model.ID("client", "eth0")
+		if len(plan.WorkloadPorts) != 1 || plan.WorkloadPorts[name] != "ls-app" {
+			t.Fatalf("prepared ports: %v", plan.WorkloadPorts)
+		}
+		if err := c.Delete(ctx, object); err != nil {
+			t.Fatal(err)
+		}
+		if err := Compile(ctx, c, plan, false); err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.WorkloadPorts) != 0 {
+			t.Fatalf("port survived deletion of %T: %v", object, plan.WorkloadPorts)
+		}
+	}
+}
+
+func TestMACOnlyPortLifetime(t *testing.T) {
+	a := &api.PodAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "extra", Namespace: "front"},
+		Spec:       api.PodAttachmentSpec{PodUID: "client", NetworkUID: "blue", SubnetUID: "ether", InterfaceName: "net1", AddressMode: api.AddressModeMACOnly},
+		Status:     api.PodAttachmentStatus{Phase: api.PhaseBound, MAC: model.MAC("extra")},
+	}
+	c, plan := fixture(t, a)
+	plan.Segments = append(plan.Segments, model.Segment{UID: "ether", NetworkUID: "blue", Switch: "ls-extra", Spec: api.SubnetSpec{AddressMode: api.AddressModeMACOnly}})
+	name := model.PodPortPrefix + model.ID("client", "net1")
+	check := func(want string) {
+		t.Helper()
+		if err := Compile(t.Context(), c, plan, false); err != nil {
+			t.Fatal(err)
+		}
+		if plan.WorkloadPorts[name] != want || plan.WorkloadPorts[model.PodPortPrefix+model.ID("client", "eth0")] != "ls-app" {
+			t.Fatal(plan.WorkloadPorts)
+		}
+	}
+	check("ls-extra")
+	if err := c.Delete(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	a.ResourceVersion = ""
+	if err := c.Create(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	check("ls-extra")
+}
+
 func TestNativeRules(t *testing.T) {
 	named, start, end := intstr.FromString("https"), intstr.FromInt32(8000), int32(8100)
 	p := &networking.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow", Namespace: "front"}}

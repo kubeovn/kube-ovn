@@ -220,6 +220,12 @@ func normalize(a *api.Attachment, s api.SubnetSpec) (int, error) {
 	total := 0
 	for i := range a.AddressRequests {
 		q := &a.AddressRequests[i]
+		if q.Count < 0 || q.Count > dra.AllocationResultsMaxSize ||
+			(q.Mode != api.AddressRequestAuto && q.Mode != api.AddressRequestStatic) ||
+			(q.Mode == api.AddressRequestAuto && q.Address != "") ||
+			(q.Mode == api.AddressRequestStatic && q.Count > 1) {
+			return 0, errors.New("invalid address request mode, address or count")
+		}
 		cnt := int(max(q.Count, 1))
 		if !families[q.Family] {
 			return 0, fmt.Errorf("unavailable family %s", q.Family)

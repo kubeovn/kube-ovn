@@ -166,6 +166,21 @@ func TestNorthbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := oneNB(t, database, portNamed)
+	if after.Enabled == nil || *after.Enabled {
+		t.Fatal("workload still enabled after losing its policy")
+	}
+	plan.WorkloadPorts = map[string]string{port.Name: port.Switch}
+	restored, err := transaction(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.commit(ctx, restored, previous); err != nil {
+		t.Fatal(err)
+	}
+	after = oneNB(t, database, portNamed)
+	if after.Enabled == nil || !*after.Enabled {
+		t.Fatal("workload stayed disabled after policy recovery")
+	}
 	if after.UUID != p.UUID || after.Dhcpv6Options != nil || len(nbRows[nb.DHCPOptions](t, database)) != 1 {
 		t.Fatal(after)
 	}

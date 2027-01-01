@@ -149,8 +149,12 @@ func HasGate(p *core.Pod) bool {
 }
 
 func (h Handler) authorize(ctx context.Context, r wh.Request, sub string) error {
+	extra := make(map[string]auth.ExtraValue, len(r.UserInfo.Extra))
+	for key, values := range r.UserInfo.Extra {
+		extra[key] = auth.ExtraValue(values)
+	}
 	check := &auth.SubjectAccessReview{Spec: auth.SubjectAccessReviewSpec{
-		User: r.UserInfo.Username, Groups: r.UserInfo.Groups, UID: r.UserInfo.UID,
+		User: r.UserInfo.Username, Groups: r.UserInfo.Groups, UID: r.UserInfo.UID, Extra: extra,
 		ResourceAttributes: &auth.ResourceAttributes{Verb: "use", Group: api.GroupName, Resource: "subnets", Name: sub},
 	}}
 	if err := h.Writer.Create(ctx, check); err != nil {
@@ -275,6 +279,11 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 
 func (h Handler) validatePeers(peers []api.Peer) error {
 	for _, p := range peers {
+		if r := p.AuthSecretRef; r != nil {
+			if err := routing.ValidatePeerSecret(r.Namespace, r.Name, r.Key); err != nil {
+				return fmt.Errorf("peer %s: %w", p.Address, err)
+			}
+		}
 		if h.Backend == routing.BackendFRRK8s && p.RemotePort > routing.FRRMaxPeerPort {
 			return fmt.Errorf("peer %s: FRR-K8s neighbor port exceeds %d", p.Address, routing.FRRMaxPeerPort)
 		}

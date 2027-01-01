@@ -110,6 +110,29 @@ func TestPeerPublishAndWithdraw(t *testing.T) {
 		}
 	}
 	wait(5, 5)
+	// An unchanged RIB should reuse cached writes on events and heal
+	// missing entries on the periodic pass.
+	agent := NewAgent(0, true, 0)
+	agent.speakers[receiver.VRF] = b
+	kernel := forwarding{}
+	agent.kernel.write = func(k forwardingKey, v forwardingValue, add bool) error {
+		if add {
+			kernel[k] = v
+		} else {
+			delete(kernel, k)
+		}
+		return nil
+	}
+	if err := agent.refresh(ctx, false); err != nil || len(kernel) != 5 {
+		t.Fatal(kernel, err)
+	}
+	clear(kernel)
+	if err := agent.refresh(ctx, false); err != nil || len(kernel) != 0 {
+		t.Fatal(kernel, err)
+	}
+	if err := agent.refresh(ctx, true); err != nil || len(kernel) != 5 {
+		t.Fatal(kernel, err)
+	}
 	sender.VNIs[0].MACs[0].IPs = nil
 	if err := a.publish(sender); err != nil {
 		t.Fatal(err)
@@ -119,6 +142,29 @@ func TestPeerPublishAndWithdraw(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(0, 0)
+}
+
+func TestFRRRunningConfigScope(t *testing.T) {
+	d := testDomain()
+	d.VRF = "blue"
+	d.Prefixes = []Prefix{{CIDR: "10.0.0.0/2"}}
+	const header = "router bgp 65000 vrf blue\n neighbor 127.0.0.12 remote-as 65000\n"
+	const network = " network 10.0.0.0/2\n"
+	const vni = " vni 11001\n  rd 65000:11\n exit-vni\n"
+	if !d.matchesRunningConfig(header + network + vni + "exit\n") {
+		t.Fatal("expected matching VRF")
+	}
+	for _, config := range []string{
+		header + network + "router bgp 65000 vrf red\n" + vni,
+		header + " network 10.0.0.0/24\n" + vni,
+		header + network + " vni 110010\n rd 65000:11\n",
+		header + network + " vni 11001\n exit-vni\n vni 2\n rd 65000:11\n",
+		header + network + " vni 11001\n rd 65000:111\n",
+	} {
+		if d.matchesRunningConfig(config) {
+			t.Fatalf("matched incomplete config %q", config)
+		}
+	}
 }
 
 func TestFRRReconcile(t *testing.T) {
@@ -175,7 +221,7 @@ func TestFRRReconcile(t *testing.T) {
 	}
 	state.Status = frrv1beta1.FRRNodeStateStatus{
 		LastConversionResult: "success", LastReloadResult: "success",
-		RunningConfig: "neighbor 127.0.0.12 remote-as 65000\nvni 11001\nrd 65000:11\nnetwork 10.42.1.0/24\nnetwork 2001:db8:1::/64\nnetwork 10.100.1.0/24",
+		RunningConfig: "router bgp 65000\nneighbor 127.0.0.12 remote-as 65000\nvni 11001\nrd 65000:11\nnetwork 10.42.1.0/24\nnetwork 2001:db8:1::/64\nnetwork 10.100.1.0/24",
 	}
 	if err := c.Status().Update(ctx, state); err != nil {
 		t.Fatal(err)

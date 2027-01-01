@@ -112,6 +112,7 @@ type EgressSource struct {
 	Labels  map[string]string
 }
 type Segment struct {
+	SubnetGeneration               int64
 	NativeCIDRs                    []string
 	NativeSources                  []netip.Prefix
 	L2Destinations                 []netip.Prefix
@@ -183,8 +184,10 @@ type Snapshot struct {
 	Segments  []Segment
 	Profiles  map[string]api.FabricProfileSpec
 	Native    map[string]api.RouteNode
-	Policies  []ACL
-	Services  []VIP
+	// WorkloadPorts maps each active local workload port to its switch.
+	WorkloadPorts map[string]string
+	Policies      []ACL
+	Services      []VIP
 }
 type ACL struct {
 	Tier                             int

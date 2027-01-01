@@ -186,8 +186,8 @@ type translation struct {
 }
 
 var (
-	unavailable   = errors.New("AddressUnavailable")
-	missingSource = errors.New("NoPreferredSource")
+	errAddressUnavailable = errors.New("AddressUnavailable")
+	errMissingSource      = errors.New("NoPreferredSource")
 )
 
 func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
@@ -201,7 +201,7 @@ func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 	case api.SNATSourceRoutePreferred:
 		want = p.preferred
 		if !want.IsValid() {
-			return translation{}, missingSource
+			return translation{}, errMissingSource
 		}
 	case api.SNATSourceInterfaceAddress:
 		if source.Interface != "" {
@@ -233,7 +233,7 @@ func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 		}
 	}
 	if len(choices) == 0 {
-		return translation{}, unavailable
+		return translation{}, errAddressUnavailable
 	}
 	slices.SortFunc(choices, netip.Addr.Compare)
 	if source.Type == api.SNATSourceMasquerade {
@@ -258,11 +258,11 @@ func (d domain) translation(r api.SNATRule, p path) (translation, error) {
 	var err error
 	for i, source := range append([]api.SNATSource{*r.Source}, r.FallbackSources...) {
 		if source.Type == api.SNATSourceMasquerade && i != len(r.FallbackSources) {
-			return translation{}, errors.New("Masquerade must be last")
+			return translation{}, errors.New("masquerade must be last")
 		}
 		var t translation
 		t, err = d.resolve(source, p)
-		if err == nil || err != unavailable && err != missingSource {
+		if err == nil || err != errAddressUnavailable && err != errMissingSource {
 			return t, err
 		}
 	}

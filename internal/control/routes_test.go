@@ -12,6 +12,7 @@ import (
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -37,7 +38,7 @@ func podRoutes(t *testing.T, policies ...client.Object) ([]model.Port, error) {
 		{Name: "lan", Network: "red", Switch: "lan", Gateways: []netip.Addr{netip.MustParseAddr("192.0.2.1")}},
 	}}
 	ports := []model.Port{
-		{Switch: "app", Interface: "eth0", Primary: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24"), netip.MustParsePrefix("fd00::3/64")}},
+		{Switch: "app", Interface: "eth0", Primary: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24"), netip.MustParsePrefix("10.0.0.4/24"), netip.MustParsePrefix("fd00::3/64")}},
 		{Switch: "lan", Interface: "net1", Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/24")}},
 	}
 	return ports, c.routesForPod(t.Context(), pod, plan, ports)
@@ -52,7 +53,7 @@ func TestPodRoutesScopeAndReplacement(t *testing.T) {
 				PodRef: &api.PodRef{Namespace: "ns", Name: "db-0", UID: "pod"}, WorkloadRef: &api.WorkloadRef{Kind: "StatefulSet", APIVersion: "apps/v1", Name: "db"},
 			},
 			Priority: 10, Routes: []api.RouteRule{
-				{Action: "Add", Dst: "10.10.0.0/16", Via: "SubnetGateway", Metric: 20},
+				{Action: "Add", Dst: "10.10.0.0/16", Via: "SubnetGateway", Metric: ptr.To(int64(20))},
 				{Action: "Add", Dst: "2001:db8::/32", Via: "SubnetGateway"},
 			},
 		},
@@ -84,6 +85,12 @@ func TestPodRoutesScopeAndReplacement(t *testing.T) {
 	if !slices.Equal(ports[1].Routes, want) {
 		t.Fatalf("secondary routes: %+v", ports[1].Routes)
 	}
+	local.Spec.Routes[0].Metric = ptr.To(int64(0))
+	ports, err = podRoutes(t, local, global)
+	requireSuccess(t, err)
+	if ports[0].Routes[0].Metric != 0 {
+		t.Fatal("explicit zero inherited previous metric")
+	}
 	local.Spec.Priority = 10
 	if _, err := podRoutes(t, local, global); err == nil || !strings.Contains(err.Error(), "route conflict") {
 		t.Fatalf("equal priority: %v", err)
@@ -114,6 +121,27 @@ func TestPodRouteTargetMismatch(t *testing.T) {
 	}
 }
 
+func TestLinkLocalGateway(t *testing.T) {
+	addrs := []netip.Prefix{netip.MustParsePrefix("fe80::2/64")}
+	if !reachableGateway(netip.MustParseAddr("fe80::1"), addrs) || reachableGateway(netip.MustParseAddr("fe80::1%eth0"), addrs) {
+		t.Fatal("expected only the unzoned on-link gateway")
+	}
+}
+
+func TestEqualPriorityDefaultReplacement(t *testing.T) {
+	for _, gateways := range [][]string{{"10.0.0.1", "10.0.0.7"}, {"10.0.0.7", "10.0.0.1"}} {
+		a := &api.PodRoutePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns", UID: "a"},
+			Spec:       api.PodRoutePolicySpec{Routes: []api.RouteRule{{Action: "Replace", Dst: "0.0.0.0/0", Via: gateways[0]}}},
+		}
+		b := a.DeepCopy()
+		b.Name, b.UID, b.Spec.Routes[0].Via = "b", "b", gateways[1]
+		if _, err := podRoutes(t, a, b); err == nil || !strings.Contains(err.Error(), "route conflict") {
+			t.Fatalf("gateways %v: %v", gateways, err)
+		}
+	}
+}
+
 func TestPodRouteRejection(t *testing.T) {
 	for _, tt := range []struct{ name, dst, via, action, problem string }{
 		{"connected", "192.0.2.0/24", "SubnetGateway", "Add", "protected"},
@@ -122,6 +150,9 @@ func TestPodRouteRejection(t *testing.T) {
 		{"link local", "fe80::/64", "SubnetGateway", "Add", "protected"},
 		{"wrong family", "10.20.0.0/16", "fd00::1", "Add", "unreachable"},
 		{"self", "10.20.0.0/16", "10.0.0.3", "Add", "unreachable"},
+		{"secondary IP", "10.20.0.0/16", "10.0.0.4", "Add", "unreachable"},
+		{"network", "10.20.0.0/16", "10.0.0.0", "Add", "unreachable"},
+		{"broadcast", "10.20.0.0/16", "10.0.0.255", "Add", "unreachable"},
 		{"wrong subnet", "10.20.0.0/16", "192.0.2.1", "Add", "unreachable"},
 		{"absent", "10.20.0.0/16", "SubnetGateway", "Replace", "absent"},
 		{"default conflict", "0.0.0.0/0", "10.0.0.7", "Add", "conflict"},

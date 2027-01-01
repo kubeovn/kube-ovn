@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/kubeovn/kube-ovn/v2/test"
@@ -47,6 +48,22 @@ func TestConcurrentCalls(t *testing.T) {
 		if _, err := wire.Call(path, wire.Request{Command: "ADD", Netns: ns}); err == nil {
 			t.Errorf("accepted %s", ns)
 		}
+	}
+}
+
+func TestMultiPacketResult(t *testing.T) {
+	const count = 4096
+	result := &current.Result{CNIVersion: "1.1.0"}
+	for i := range count {
+		dst := net.IPNet{IP: net.IPv4(10, 1, byte(i>>8), byte(i)), Mask: net.CIDRMask(32, 32)}
+		result.Routes = append(result.Routes, &types.Route{Dst: dst, GW: net.IPv4(10, 0, 0, 1), Priority: i})
+	}
+	path := test.Socket(t, func(context.Context, wire.Request, *wire.Sandbox) (*current.Result, error) {
+		return result, nil
+	})
+	got, err := wire.Call(path, wire.Request{Command: "DEL"})
+	if err != nil || len(got.Routes) != count || got.Routes[count-1].Priority != count-1 {
+		t.Fatalf("incomplete route response: %v", err)
 	}
 }
 

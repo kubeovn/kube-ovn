@@ -44,13 +44,14 @@ type topology struct {
 	ordinals  map[string]int
 	egressIDs map[string]string
 	sources   map[string][]model.EgressSource
+	leasedIPs map[string][]netip.Addr
 	client.Client
 	nodes       []core.Node
 	networks    []api.Network
 	subnets     []api.Subnet
 	profiles    map[string]api.FabricProfileSpec
 	egress      map[string]api.EgressPolicySpec
-	allocations map[string]api.FabricAllocationSpec
+	allocations map[string]api.FabricAllocation
 	blocks      map[string]api.NodeSubnetBlock
 }
 
@@ -62,8 +63,9 @@ func (t *topology) load(ctx context.Context) error {
 	var policies api.EgressPolicyList
 	var ports api.PodAttachmentList
 	var allocations api.FabricAllocationList
+	var leases api.AddressLeaseList
 	var blocks api.NodeSubnetBlockList
-	for _, list := range []client.ObjectList{&nodes, &networks, &subnets, &profiles, &policies, &ports, &allocations, &blocks} {
+	for _, list := range []client.ObjectList{&nodes, &networks, &subnets, &profiles, &policies, &ports, &allocations, &blocks, &leases} {
 		if err := t.List(ctx, list); err != nil {
 			return err
 		}
@@ -77,7 +79,19 @@ func (t *topology) load(ctx context.Context) error {
 	t.egress = map[string]api.EgressPolicySpec{}
 	t.egressIDs = map[string]string{}
 	t.sources = map[string][]model.EgressSource{}
-	t.allocations = map[string]api.FabricAllocationSpec{}
+	t.leasedIPs = map[string][]netip.Addr{}
+	for _, lease := range leases.Items {
+		if lease.Status.Phase == api.PhaseReleased {
+			continue
+		}
+		addr, err := netip.ParseAddr(lease.Spec.Address)
+		if err != nil {
+			return err
+		}
+		uid := lease.Spec.SubnetUID
+		t.leasedIPs[uid] = append(t.leasedIPs[uid], addr)
+	}
+	t.allocations = map[string]api.FabricAllocation{}
 	t.blocks = map[string]api.NodeSubnetBlock{}
 	for _, n := range nodes.Items {
 		if n.Labels[model.RuntimeLabel] == model.WorkerRuntime && n.DeletionTimestamp == nil {
@@ -93,7 +107,7 @@ func (t *topology) load(ctx context.Context) error {
 		t.egressIDs[p.Name] = string(p.UID)
 	}
 	for _, a := range allocations.Items {
-		t.allocations[a.Name] = a.Spec
+		t.allocations[a.Name] = a
 	}
 	for _, b := range blocks.Items {
 		t.blocks[b.Name] = b
@@ -146,6 +160,13 @@ func (t *topology) validate() error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", s.Name, err)
 		}
+		uid := string(s.UID)
+		for _, system := range pool.System {
+			if slices.ContainsFunc(t.leasedIPs[uid], system.Contains) ||
+				slices.ContainsFunc(t.sources[uid], func(src model.EgressSource) bool { return system.Contains(src.IP) }) {
+				return fmt.Errorf("subnet %s system range %v overlaps an active Pod address", s.Name, system)
+			}
+		}
 		add := func(r ipam.Range, primary bool) error {
 			for _, o := range ranges {
 				if o.name != s.Name && o.primary == primary && (primary || o.network == s.Spec.NetworkRef) && r.Overlaps(o.r) {
@@ -180,20 +201,24 @@ func (t *topology) validate() error {
 func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose string) error {
 	name := allocationPrefix + model.ID(domain, key)
 	spec := api.FabricAllocationSpec{Domain: domain, Key: key, OwnerUID: owner, Purpose: purpose, Epoch: 1}
-	if prior, ok := t.allocations[name]; ok {
-		if prior != spec {
-			return fmt.Errorf("%s %q owned by %s", domain, key, prior.OwnerUID)
+	a, exists := t.allocations[name]
+	if exists {
+		if a.Spec != spec || a.DeletionTimestamp != nil {
+			return fmt.Errorf("%s %q owned by %s", domain, key, a.Spec.OwnerUID)
 		}
-		return nil
+	} else {
+		a = api.FabricAllocation{ObjectMeta: reservation(name, t.ownership.owner(spec)), Spec: spec}
+		if err := t.Create(ctx, &a); err != nil {
+			return err
+		}
 	}
-	a := &api.FabricAllocation{ObjectMeta: reservation(name, t.ownership.owner(spec)), Spec: spec}
-	if err := t.Create(ctx, a); err != nil {
+	// A leader may have stopped after creating the reservation but before
+	// committing its status. Repeat the status check on recovered objects.
+	if err := leasePhase(ctx, t.Client, &a, api.PhaseCommitted); err != nil {
 		return err
 	}
-	t.allocations[name] = spec
-	a.Status.Phase = api.PhaseCommitted
-	a.Status.ObservedGeneration = a.Generation
-	return t.Status().Update(ctx, a)
+	t.allocations[name] = a
+	return nil
 }
 
 func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) {
@@ -201,7 +226,8 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 	// Reclaiming a lower slot must not renumber a surviving worker.
 	if t.ordinals == nil {
 		t.ordinals = map[string]int{}
-		for _, a := range t.allocations {
+		for _, allocation := range t.allocations {
+			a := allocation.Spec
 			if a.Domain != api.DomainSystemAddress || a.Purpose != nodeIndexPurpose {
 				continue
 			}
@@ -222,11 +248,11 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 	}
 	assignment := scope + "/" + uid
 	if i, ok := t.ordinals[assignment]; ok {
-		return i, nil
+		return i, t.reserve(ctx, api.DomainSystemAddress, scope+"/"+strconv.Itoa(i), uid, nodeIndexPurpose)
 	}
 	for i := 0; i < nodeIndexCount; i++ {
 		key := scope + "/" + strconv.Itoa(i)
-		if a, ok := t.allocations[allocationPrefix+model.ID(api.DomainSystemAddress, key)]; ok && a.OwnerUID != uid {
+		if a, ok := t.allocations[allocationPrefix+model.ID(api.DomainSystemAddress, key)]; ok && a.Spec.OwnerUID != uid {
 			continue
 		}
 		if err := t.reserve(ctx, api.DomainSystemAddress, key, uid, nodeIndexPurpose); err != nil {
@@ -240,7 +266,7 @@ func (t *topology) ordinal(ctx context.Context, scope, uid string) (int, error) 
 
 func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid string) ([]netip.Prefix, error) {
 	name := blockPrefix + model.ID(s.UID, uid)
-	prior, ok := t.blocks[name]
+	block, exists := t.blocks[name]
 	index := 0
 	if s.Spec.Type == api.SubnetTypeL3 {
 		if s.Spec.NodePrefixLength == nil {
@@ -273,31 +299,27 @@ func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid
 		prefixes = append(prefixes, p)
 	}
 	if s.Spec.Type == api.SubnetTypeL3 {
-		if ok {
-			if !slices.Equal(cidrs, prior.Spec.CIDRs) || prior.Spec.NetworkUID != string(n.UID) {
+		if exists {
+			if block.DeletionTimestamp != nil || block.Spec.NodeUID != uid || block.Spec.SubnetUID != string(s.UID) ||
+				!slices.Equal(cidrs, block.Spec.CIDRs) || block.Spec.NetworkUID != string(n.UID) {
 				return nil, fmt.Errorf("node block %s must be drained before changing prefixes", name)
 			}
 		} else {
-			b := api.NodeSubnetBlock{
+			block = api.NodeSubnetBlock{
 				ObjectMeta: reservation(name, topologyOwner(api.KindSubnet, s.Name, string(s.UID))),
 				Spec: api.NodeSubnetBlockSpec{
-					NetworkUID: string(n.UID),
-					SubnetUID:  string(s.UID),
-					NodeUID:    uid,
-					Epoch:      1,
-					CIDRs:      cidrs,
+					NetworkUID: string(n.UID), SubnetUID: string(s.UID), NodeUID: uid,
+					Epoch: 1, CIDRs: cidrs,
 				},
 			}
-			if err := t.Create(ctx, &b); err != nil {
+			if err := t.Create(ctx, &block); err != nil {
 				return nil, err
 			}
-			b.Status.Phase = api.PhaseCommitted
-			b.Status.ObservedGeneration = b.Generation
-			if err := t.Status().Update(ctx, &b); err != nil {
-				return nil, err
-			}
-			t.blocks[name] = b
 		}
+		if err := leasePhase(ctx, t.Client, &block, api.PhaseCommitted); err != nil {
+			return nil, err
+		}
+		t.blocks[name] = block
 	}
 	return prefixes, nil
 }
@@ -358,7 +380,7 @@ func (t *topology) domain(ctx context.Context, n api.Network) (string, int, erro
 		} else {
 			for table = firstVRFTable; ; table++ {
 				v, ok := t.allocations[allocationPrefix+model.ID(api.DomainTable, strconv.Itoa(table))]
-				if !ok || v.OwnerUID == uid {
+				if !ok || v.Spec.OwnerUID == uid {
 					break
 				}
 			}

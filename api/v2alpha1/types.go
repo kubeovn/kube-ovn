@@ -636,7 +636,7 @@ type RouteRule struct {
 	Action string `json:"action"`
 	Dst    string `json:"dst"`
 	Via    string `json:"via"`
-	Metric int64  `json:"metric,omitempty"`
+	Metric *int64 `json:"metric,omitempty"`
 }
 
 type ClusterPodRoutePolicySpec struct {

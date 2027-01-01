@@ -28,12 +28,8 @@ rules:
       - ''
     resources:
       - namespaces
-      - nodes
-      - pods
     verbs:
       - get
-      - list
-      - watch
   - apiGroups:
       - apps
     resources:
@@ -43,8 +39,6 @@ rules:
       - daemonsets
     verbs:
       - get
-      - list
-      - watch
   - apiGroups:
       - batch
     resources:
@@ -52,39 +46,20 @@ rules:
       - cronjobs
     verbs:
       - get
-      - list
-      - watch
-  - apiGroups:
-      - resource.k8s.io
-    resources:
-      - deviceclasses
-      - resourceclaims
-      - resourceclaimtemplates
-      - resourceslices
-    verbs:
-      - get
-      - list
-      - watch
   - apiGroups:
       - kubeovn.io
     resources:
       - networks
       - subnets
-      - fabricprofiles
-      - networkbindings
-      - egresspolicies
-      - clusterpodroutepolicies
-      - podroutepolicies
-      - fabricallocations
-      - nodesubnetblocks
-      - nodenetworkstates
-      - podattachments
-      - addressleases
-      - macleases
     verbs:
       - get
+  - apiGroups:
+      - kubeovn.io
+    resources:
+      - networks
+      - networkbindings
+    verbs:
       - list
-      - watch
   - apiGroups:
       - authorization.k8s.io
     resources:

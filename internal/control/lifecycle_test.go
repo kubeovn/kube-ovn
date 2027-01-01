@@ -157,7 +157,7 @@ func TestLifecycle(t *testing.T) {
 				t.Fatalf("invalid secondary port %+v", port)
 			}
 		}
-		if len(allocation.Ports) == 0 || len(allocation.Ports[0].Routes) != 1 {
+		if len(allocation.Ports) == 0 || len(allocation.Ports[0].Routes) == 0 || allocation.Ports[0].Routes[0].Dst != "0.0.0.0/0" {
 			t.Fatalf("invalid allocation %+v", allocation)
 		}
 	}

@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	admissionv1 "k8s.io/api/admission/v1"
 	apps "k8s.io/api/apps/v1"
+	authentication "k8s.io/api/authentication/v1"
 	auth "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -123,6 +125,9 @@ func TestNormalizeAddresses(t *testing.T) {
 		{"duplicate", []api.AddressRequest{primary, primary}, false, 0},
 		{"excluded", []api.AddressRequest{{Family: "IPv4", Mode: "Static", Address: "10.0.0.10", Primary: true}}, false, 0},
 		{"primary count", []api.AddressRequest{{Family: "IPv4", Mode: "Auto", Primary: true, Count: 2}}, false, 0},
+		{"automatic with address", []api.AddressRequest{{Family: "IPv4", Mode: "Auto", Primary: true, Address: "10.0.0.9"}}, false, 0},
+		{"invalid mode", []api.AddressRequest{{Family: "IPv4", Mode: "Other", Primary: true}}, false, 0},
+		{"static count", []api.AddressRequest{primary, {Family: "IPv4", Mode: "Static", Count: 2, Address: "10.0.0.11"}}, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := spec
@@ -153,6 +158,9 @@ func TestPodAdmissionRoundTrip(t *testing.T) {
 	w := interceptor.NewClient(r, interceptor.Funcs{Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 		review := obj.(*auth.SubjectAccessReview)
 		attrs := review.Spec.ResourceAttributes
+		if !slices.Equal(review.Spec.Extra["tenant"], auth.ExtraValue{"blue", "green"}) {
+			t.Fatalf("incomplete user identity: %v", review.Spec.Extra)
+		}
 		if attrs.Name != "primary" || attrs.Resource != "subnets" || attrs.Verb != "use" || review.Spec.User != "alice" {
 			t.Fatalf("incorrect authorization: %+v", review.Spec)
 		}
@@ -165,6 +173,7 @@ func TestPodAdmissionRoundTrip(t *testing.T) {
 	req.Operation = admissionv1.Create
 	req.Namespace = "lab"
 	req.UserInfo.Username = "alice"
+	req.UserInfo.Extra = map[string]authentication.ExtraValue{"tenant": {"blue", "green"}}
 	req.UID = "admission-id"
 	raw := func(obj any) []byte {
 		data, err := json.Marshal(obj)

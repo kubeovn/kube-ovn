@@ -27,11 +27,13 @@ type Topology struct {
 }
 
 type Switch struct {
-	Network   string
-	Config    map[string]string
-	Ports     map[string]*nb.LogicalSwitchPort
-	ACLs      []nb.ACL
-	Balancers map[string]nb.LoadBalancer
+	// A non-nil set fences workload ports missing from the latest policy snapshot.
+	WorkloadPorts map[string]bool
+	Network       string
+	Config        map[string]string
+	Ports         map[string]*nb.LogicalSwitchPort
+	ACLs          []nb.ACL
+	Balancers     map[string]nb.LoadBalancer
 }
 
 type Router struct {

@@ -130,7 +130,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		}
 		for _, pod := range pods {
 			for _, port := range pod.Ports {
-				if port.Switch == seg.Switch {
+				if port.Switch == seg.Switch && s.WorkloadPorts[port.Name] == seg.Switch {
 					var ips []netip.Addr
 					for _, a := range port.Addresses {
 						ips = append(ips, a.Addr())

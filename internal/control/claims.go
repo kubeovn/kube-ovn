@@ -24,6 +24,19 @@ import (
 )
 
 func attachmentName(uid, name string) string { return attachmentPrefix + model.ID(uid, name) }
+
+func attachmentSpec(podUID, claimUID string, a model.Selection) api.PodAttachmentSpec {
+	mode := api.AddressModeManaged
+	if len(a.AddressRequests) == 0 {
+		mode = api.AddressModeMACOnly
+	}
+	return api.PodAttachmentSpec{
+		PodUID: podUID, ClaimUID: claimUID, Primary: a.Primary,
+		NetworkUID: a.NetworkUID, SubnetUID: a.SubnetUID, InterfaceName: a.InterfaceName,
+		AddressMode: mode, MAC: a.MAC, AddressRequests: a.AddressRequests,
+	}
+}
+
 func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) error {
 	owner := []metav1.OwnerReference{*metav1.NewControllerRef(p, core.SchemeGroupVersion.WithKind(model.PodKind))}
 	owner[0].BlockOwnerDeletion = nil
@@ -43,11 +56,7 @@ func (c *Controller) claim(ctx context.Context, p *core.Pod, in model.Intent) er
 		claim = &current
 	}
 	for _, a := range in.Interfaces {
-		mode := api.AddressModeManaged
-		if len(a.AddressRequests) == 0 {
-			mode = api.AddressModeMACOnly
-		}
-		spec := api.PodAttachmentSpec{PodUID: string(p.UID), ClaimUID: string(claim.UID), Primary: a.Primary, NetworkUID: a.NetworkUID, SubnetUID: a.SubnetUID, InterfaceName: a.InterfaceName, AddressMode: mode, MAC: a.MAC, AddressRequests: a.AddressRequests}
+		spec := attachmentSpec(string(p.UID), string(claim.UID), a)
 		obj := &api.PodAttachment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:            attachmentName(spec.PodUID, a.InterfaceName),
@@ -153,6 +162,19 @@ func (c *Controller) publish(ctx context.Context) error {
 	if err := c.List(ctx, &nodes); err != nil {
 		return err
 	}
+	// Nodes report independently. A stale node must not overwrite a shared
+	// L2 pool or reintroduce addresses excluded by a newer subnet generation.
+	var subnets api.SubnetList
+	if err := c.List(ctx, &subnets); err != nil {
+		return err
+	}
+	generations := make(map[string]int64, len(subnets.Items))
+	for _, subnet := range subnets.Items {
+		if subnet.DeletionTimestamp == nil {
+			generations[string(subnet.UID)] = subnet.Generation
+		}
+	}
+	published := map[string]bool{}
 	slots := map[string]ipam.Slot{}
 	for _, n := range nodes.Items {
 		original := n.DeepCopy()
@@ -167,12 +189,17 @@ func (c *Controller) publish(ctx context.Context) error {
 		st := c.states[n.Name]
 		if n.DeletionTimestamp == nil && n.Labels[model.RuntimeLabel] == model.WorkerRuntime && st != nil && st.plan.Host.UID == string(n.UID) && st.ready && time.Since(st.seen) < model.NodeReadinessTTL {
 			for _, s := range st.plan.Segments {
-				if s.Transit {
+				generation, active := generations[s.UID]
+				if s.Transit || !active || s.SubnetGeneration != generation {
 					continue
 				}
-				pool := ipam.PoolName(s)
-				delete(pools, pool)
 				n.Labels[ipam.ReadyKey(s.UID)] = ipam.ReadyValue
+				pool := ipam.PoolName(s)
+				if published[pool] {
+					continue
+				}
+				published[pool] = true
+				delete(pools, pool)
 				window := max(c.Window, 1)
 				size := window * (1 + demand[s.UID]/window)
 				addresses := slices.Concat(requested[s.UID], candidates[pool])

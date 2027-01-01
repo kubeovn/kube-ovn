@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
@@ -59,35 +60,49 @@ func (c *Controller) prepare(ctx context.Context, node string, req model.Prepare
 	}
 	out = model.Pod{Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID), ClaimUID: req.UID}
 	var attachments []*api.PodAttachment
-	seen := map[string]string{}
+	// Primary requests must precede additional IPs in the CNI result.
+	ordered := slices.Clone(allocs)
+	slices.SortStableFunc(ordered, func(a, b ipam.Allocation) int {
+		if a.Request.Address.Primary == b.Request.Address.Primary {
+			return 0
+		}
+		if a.Request.Address.Primary {
+			return -1
+		}
+		return 1
+	})
+	seen := map[netip.Prefix]string{}
 	for i, a := range intent.Interfaces {
 		pos := slices.IndexFunc(st.plan.Segments, func(s model.Segment) bool { return s.UID == a.SubnetUID && s.NetworkUID == a.NetworkUID })
 		if pos < 0 {
 			return out, fmt.Errorf("subnet %s not present on node", a.SubnetRef)
 		}
 		seg := st.plan.Segments[pos]
+		var subnet api.Subnet
+		if err := c.Get(ctx, client.ObjectKey{Name: seg.Name}, &subnet); err != nil {
+			return out, err
+		}
+		if subnet.DeletionTimestamp != nil || string(subnet.UID) != seg.UID || subnet.Generation != seg.SubnetGeneration {
+			return out, fmt.Errorf("stale subnet plan for %s", seg.Name)
+		}
 		pa := &api.PodAttachment{}
 		if err := c.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: attachmentName(out.UID, a.InterfaceName)}, pa); err != nil {
 			return out, err
 		}
-		if pa.Spec.ClaimUID != req.UID || pa.Spec.PodUID != out.UID || pa.Spec.SubnetUID != seg.UID || pa.Spec.NetworkUID != seg.NetworkUID || pa.DeletionTimestamp != nil || !metav1.IsControlledBy(pa, &pod) {
+		if !reflect.DeepEqual(pa.Spec, attachmentSpec(out.UID, req.UID, a)) || pa.Labels[model.ClaimLabel] != req.UID || pa.DeletionTimestamp != nil || !metav1.IsControlledBy(pa, &pod) {
 			return out, errors.New("stale attachment")
 		}
 		if pa.Status.NodeUID != "" && pa.Status.NodeUID != st.plan.Host.UID {
 			return out, errors.New("attachment belongs to a different node")
 		}
+		if seg.Transit || (seg.Spec.AddressMode == api.AddressModeMACOnly) != (pa.Spec.AddressMode == api.AddressModeMACOnly) || a.Primary && !ipam.Eligible(seg.Spec) {
+			return out, errors.New("subnet no longer eligible for attachment")
+		}
+		pool, err := ipam.New(seg.Spec)
+		if err != nil {
+			return out, err
+		}
 		nic := model.Port{Interface: a.InterfaceName, Switch: seg.Switch, Name: model.PodPortPrefix + model.ID(out.UID, a.InterfaceName), MTU: seg.MTU, Primary: a.Primary, MAC: a.MAC}
-		// Primary requests must precede additional IPs in the CNI result.
-		ordered := slices.Clone(allocs)
-		slices.SortStableFunc(ordered, func(a, b ipam.Allocation) int {
-			if a.Request.Address.Primary == b.Request.Address.Primary {
-				return 0
-			}
-			if a.Request.Address.Primary {
-				return -1
-			}
-			return 1
-		})
 		for _, d := range ordered {
 			if d.Request.Interface != i {
 				continue
@@ -100,30 +115,41 @@ func (c *Controller) prepare(ctx context.Context, node string, req model.Prepare
 			if err != nil {
 				return out, err
 			}
+			// A ResourceSlice can outlive a subnet IPAM update.
+			if !pool.Allowed(addr, d.Request.Address.Address == "") || slices.Contains(seg.Gateways, addr) || slices.Contains(seg.Hosts, addr) {
+				return out, fmt.Errorf("address %s no longer available on %s", addr, seg.Name)
+			}
 			prefix, err := seg.Prefix(addr)
 			if err != nil {
 				return out, err
 			}
-			for cidr, other := range seen {
-				p, _ := netip.ParsePrefix(cidr)
+			for p, other := range seen {
 				if p.Overlaps(prefix) && other != nic.Interface {
 					return out, errors.New("overlapping Pod routes")
 				}
 			}
-			seen[prefix.Masked().String()] = nic.Interface
+			seen[prefix.Masked()] = nic.Interface
 			nic.Addresses = append(nic.Addresses, prefix)
 		}
 		if nic.MAC == "" {
 			nic.MAC = model.MAC(out.UID, nic.Interface)
 		}
+		if nic.MAC == seg.HostMAC || nic.MAC == seg.GatewayMAC || seg.Spec.Multicast != nil && strings.EqualFold(nic.MAC, seg.Spec.Multicast.QuerierMAC) {
+			return out, fmt.Errorf("MAC %s reserved for subnet infrastructure", nic.MAC)
+		}
 		out.Ports = append(out.Ports, nic)
 		attachments = append(attachments, pa)
 	}
-	if err := c.routesForPod(ctx, &pod, st.plan, out.Ports); err != nil {
-		return out, err
-	}
-	for i, pa := range attachments {
-		if pa.Status.MAC != "" {
+	// Routes may move between interfaces. Never combine a partial write
+	// from a previous attempt with routes compiled from newer policies.
+	if slices.ContainsFunc(attachments, func(pa *api.PodAttachment) bool {
+		return pa.Status.Phase != api.PhasePrepared && pa.Status.Phase != api.PhaseBound
+	}) {
+		if err := c.routesForPod(ctx, &pod, st.plan, out.Ports); err != nil {
+			return out, err
+		}
+	} else {
+		for i, pa := range attachments {
 			out.Ports[i].Routes = pa.Status.Routes
 		}
 	}
@@ -245,8 +271,13 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 		if err := c.List(ctx, &items, client.InNamespace(sig.Namespace), client.MatchingLabels{model.ClaimLabel: sig.ClaimUID}); err != nil {
 			return err
 		}
+		owned := false
 		for _, item := range items.Items {
-			if item.Spec.ClaimUID != sig.ClaimUID || item.Status.NodeUID != st.plan.Host.UID || item.Status.Phase == api.PhaseReleased {
+			if item.Spec.ClaimUID != sig.ClaimUID || item.Status.NodeUID != st.plan.Host.UID {
+				continue
+			}
+			owned = true
+			if item.Status.Phase == api.PhaseReleased {
 				continue
 			}
 			item.Status.Phase = api.PhaseReleased
@@ -259,7 +290,7 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 			if client.IgnoreNotFound(err) != nil {
 				return err
 			}
-		} else if string(claim.UID) == sig.ClaimUID && len(items.Items) > 0 && items.Items[0].Status.NodeUID == st.plan.Host.UID && len(claim.Status.Devices) > 0 {
+		} else if string(claim.UID) == sig.ClaimUID && owned && len(claim.Status.Devices) > 0 {
 			claim.Status.Devices = nil
 			if err := client.IgnoreNotFound(c.Status().Update(ctx, &claim)); err != nil {
 				return err
@@ -304,11 +335,23 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 	if err := json.Unmarshal([]byte(pod.Annotations[model.IntentKey]), &intent); err != nil {
 		return err
 	}
-	byName := map[string]api.PodAttachmentStatus{}
+	if len(attachments.Items) != len(intent.Interfaces) || len(intent.Interfaces) == 0 {
+		return errors.New("incomplete attachments")
+	}
+	expected := make(map[string]api.PodAttachmentSpec, len(intent.Interfaces))
+	for _, nic := range intent.Interfaces {
+		expected[nic.InterfaceName] = attachmentSpec(sig.PodUID, sig.ClaimUID, nic)
+	}
 	for _, pa := range attachments.Items {
-		if pa.Status.NodeUID != st.plan.Host.UID || pa.Spec.PodUID != sig.PodUID || pa.Spec.ClaimUID != sig.ClaimUID || pa.Status.Phase == api.PhaseReleased {
+		spec, ok := expected[pa.Spec.InterfaceName]
+		if !ok || !reflect.DeepEqual(pa.Spec, spec) || !metav1.IsControlledBy(&pa, &pod) || pa.Status.NodeUID != st.plan.Host.UID ||
+			(pa.Status.Phase != api.PhasePrepared && pa.Status.Phase != api.PhaseBound) {
 			return errors.New("wrong device owner")
 		}
+		delete(expected, pa.Spec.InterfaceName)
+	}
+	byName := map[string]api.PodAttachmentStatus{}
+	for _, pa := range attachments.Items {
 		actual := pa.Spec.InterfaceName
 		if pa.Spec.Primary && sig.Phase == api.PhaseBound && sig.IfName != "" {
 			actual = sig.IfName
@@ -321,9 +364,6 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 			}
 		}
 		byName[pa.Spec.InterfaceName] = pa.Status
-	}
-	if len(byName) != len(intent.Interfaces) {
-		return errors.New("incomplete attachments")
 	}
 	var ips api.AddressLeaseList
 	var macs api.MACLeaseList
@@ -345,8 +385,9 @@ func (c *Controller) signal(ctx context.Context, node string, sig model.Signal) 
 	}
 	var devices []dra.AllocatedDeviceStatus
 	if sig.Phase == api.PhaseBound {
+		requests := ipam.Requests(intent)
 		for _, d := range claim.Status.Allocation.Devices.Results {
-			for _, q := range ipam.Requests(intent) {
+			for _, q := range requests {
 				if q.Name != d.Request {
 					continue
 				}
@@ -404,6 +445,8 @@ func leasePhase(ctx context.Context, c client.Client, obj client.Object, phase s
 	case *api.AddressLease:
 		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase
 	case *api.MACLease:
+		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase
+	case *api.NodeSubnetBlock:
 		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase
 	case *api.FabricAllocation:
 		generation, current = &v.Status.ObservedGeneration, &v.Status.Phase

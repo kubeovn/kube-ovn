@@ -256,7 +256,11 @@ func Slots(seg model.Segment, requested []string, limit int) ([]Slot, error) {
 		for _, ip := range append(slices.Clone(seg.Gateways), seg.Hosts...) {
 			blocked = append(blocked, Range{ip, ip})
 		}
-		blocked = append(blocked, Range{block.First, block.First})
+		lastReserved := block.First
+		if p.layer3 {
+			lastReserved = block.First.Next().Next()
+		}
+		blocked = append(blocked, Range{block.First, lastReserved})
 		if block.First.Is4() {
 			blocked = append(blocked, Range{block.Last, block.Last})
 		}

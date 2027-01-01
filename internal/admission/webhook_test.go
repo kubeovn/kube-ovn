@@ -35,6 +35,9 @@ func TestNetworkAdmission(t *testing.T) {
 	}
 
 	peer := api.Peer{Address: "192.0.2.1", RemoteASN: 64512, Families: []string{"evpn"}}
+	bad := peer
+	bad.AuthSecretRef = &api.PeerAuthSecretRef{Namespace: "system", Name: "peer", Key: "nested/key"}
+	check("gobgp", "FabricProfile", api.FabricProfile{Spec: api.FabricProfileSpec{Peers: []api.Peer{bad}}}, "invalid peer secret path")
 	profile := api.FabricProfile{Spec: api.FabricProfileSpec{
 		LocalASN: 64513, Peers: []api.Peer{peer},
 		Overrides: []api.FabricProfileSpecOverride{{NodeName: "node-a", Peers: []api.Peer{peer}}},

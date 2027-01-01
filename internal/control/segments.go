@@ -59,6 +59,7 @@ func (t *topology) plan(ctx context.Context, h model.Host, backend string) (mode
 			seg := base
 			seg.Name = s.Name
 			seg.UID = string(s.UID)
+			seg.SubnetGeneration = s.Generation
 			seg.Switch = switchPrefix + model.ID(s.UID)
 			seg.Spec = s.Spec
 			if seg.Spec.ServiceScope == "" {

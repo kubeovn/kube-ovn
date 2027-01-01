@@ -127,6 +127,9 @@ func TestLayerTwoModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	sw = topo.Switches["lan"]
+	if sw.WorkloadPorts == nil || len(sw.WorkloadPorts) != 0 {
+		t.Fatal("empty MAC-only switch must disable stale workload ports")
+	}
 	if sw.Ports["ln-lan"].Options["network_name"] != "anchor-lan" {
 		t.Fatal(sw.Ports)
 	}

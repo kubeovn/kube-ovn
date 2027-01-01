@@ -10,6 +10,7 @@ import (
 
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -270,6 +271,16 @@ func ValidatePrefixFilters(imports, exports []string) error {
 	return nil
 }
 
+func ValidatePeerSecret(namespace, name, key string) error {
+	if namespace == "" || name == "" || key == "" {
+		return fmt.Errorf("incomplete authentication reference")
+	}
+	if len(validation.IsDNS1123Label(namespace)) > 0 || len(validation.IsDNS1123Subdomain(name)) > 0 || len(validation.IsConfigMapKey(key)) > 0 {
+		return fmt.Errorf("invalid peer secret path")
+	}
+	return nil
+}
+
 func (p Peer) validate(backend string, d Domain) error {
 	if len(p.Families) == 0 || len(p.Families) > 2 {
 		return fmt.Errorf("invalid address families")
@@ -288,8 +299,10 @@ func (p Peer) validate(backend string, d Domain) error {
 	if err := ValidateRouteTargets(p.ImportRTs, p.ExportRTs); err != nil {
 		return err
 	}
-	if r := p.AuthSecretRef; r != nil && (r.Name == "" || r.Namespace == "" || r.Key == "") {
-		return fmt.Errorf("incomplete authentication reference")
+	if r := p.AuthSecretRef; r != nil {
+		if err := ValidatePeerSecret(r.Namespace, r.Name, r.Key); err != nil {
+			return err
+		}
 	}
 	if backend == BackendGoBGP {
 		// GoBGP matches any permitted RT and sends the whole path. A

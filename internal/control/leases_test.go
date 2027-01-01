@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -79,7 +80,12 @@ func scheduledClaim(t *testing.T) (*Controller, model.Prepare) {
 		},
 		{UID: "lan", NetworkUID: "blue", Node: worker.Name, Switch: "ls-lan", MTU: 1500, Spec: api.SubnetSpec{Type: "L2", AddressMode: "MACOnly"}},
 	}}
-	c := &Controller{Client: controlClient(t, ns, worker, pod), Window: 2, states: map[string]*nodeState{
+	objects := []client.Object{ns, worker, pod}
+	for i, seg := range plan.Segments {
+		plan.Segments[i].Name = seg.UID
+		objects = append(objects, &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: seg.UID, UID: types.UID(seg.UID)}, Spec: seg.Spec})
+	}
+	c := &Controller{Client: controlClient(t, objects...), Window: 2, states: map[string]*nodeState{
 		worker.Name: {plan: plan, ready: true, seen: time.Now()},
 	}}
 	result, err := c.Reconcile(ctx, ctrl.Request{})
@@ -215,6 +221,99 @@ func TestClaimLeaseLifecycle(t *testing.T) {
 	sig.Phase = "Bound"
 	if err := c.signal(ctx, "worker", sig); err == nil {
 		t.Fatal("accepted late bind for released claim")
+	}
+}
+
+func TestPrepareRejectsInfrastructureMAC(t *testing.T) {
+	for _, host := range []bool{true, false} {
+		c, req := scheduledClaim(t)
+		seg := &c.states["worker"].plan.Segments[1]
+		const requested = "02:00:00:00:02:01"
+		if host {
+			seg.HostMAC = requested
+		} else {
+			seg.GatewayMAC = requested
+		}
+		if _, err := c.prepare(t.Context(), "worker", req); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("infrastructure MAC accepted: %v", err)
+		}
+	}
+}
+
+func TestPrepareRevalidatesPublishedSlots(t *testing.T) {
+	c, req := scheduledClaim(t)
+	spec := &c.states["worker"].plan.Segments[0].Spec
+	spec.IPAM = &api.IPAM{Excluded: []string{"10.0.0.80"}}
+	if _, err := c.prepare(t.Context(), "worker", req); err == nil {
+		t.Fatal("allocated excluded address from an old ResourceSlice")
+	}
+	spec.IPAM = &api.IPAM{Reserved: []string{"10.0.0.80"}}
+	_, err := c.prepare(t.Context(), "worker", req)
+	requireSuccess(t, err)
+}
+
+func TestIncompleteSignalDoesNotBindOtherPorts(t *testing.T) {
+	c, req := scheduledClaim(t)
+	ctx := t.Context()
+	pod, err := c.prepare(ctx, "worker", req)
+	requireSuccess(t, err)
+	var attachments api.PodAttachmentList
+	requireSuccess(t, c.List(ctx, &attachments))
+	requireSuccess(t, c.Delete(ctx, &attachments.Items[1]))
+	sig := model.Signal{Namespace: req.Namespace, Claim: req.Claim, ClaimUID: req.UID, PodUID: pod.UID, Phase: "Bound"}
+	if err := c.signal(ctx, "worker", sig); err == nil {
+		t.Fatal("accepted partial attachment set")
+	}
+	var remaining api.PodAttachment
+	requireSuccess(t, c.Get(ctx, client.ObjectKeyFromObject(&attachments.Items[0]), &remaining))
+	if remaining.Status.Phase != api.PhasePrepared {
+		t.Fatalf("partially bound claim: %s", remaining.Status.Phase)
+	}
+}
+
+func TestPrepareRetriesPartialRouteSnapshot(t *testing.T) {
+	c, req := scheduledClaim(t)
+	ctx := t.Context()
+	conflict := errors.New("concurrent status update")
+	writes := 0
+	c.Client = interceptor.NewClient(c.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, k client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*api.PodAttachment); ok {
+				writes++
+				if writes == 2 {
+					return conflict
+				}
+			}
+			return k.SubResource(name).Update(ctx, obj, opts...)
+		},
+	})
+	if _, err := c.prepare(ctx, "worker", req); !errors.Is(err, conflict) {
+		t.Fatalf("expected failure on second attachment: %v", err)
+	}
+	requireSuccess(t, c.Create(ctx, &api.PodRoutePolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: "new-gateway"},
+		Spec:       api.PodRoutePolicySpec{Routes: []api.RouteRule{{Action: "Replace", Dst: "0.0.0.0/0", Via: "10.0.0.7"}}},
+	}))
+	pod, err := c.prepare(ctx, "worker", req)
+	requireSuccess(t, err)
+	if len(pod.Ports[0].Routes) != 1 || pod.Ports[0].Routes[0].Via != "10.0.0.7" {
+		t.Fatalf("mixed policy snapshots: %+v", pod.Ports)
+	}
+}
+
+func TestPreparedRoutesSurvivePolicyConflict(t *testing.T) {
+	c, req := scheduledClaim(t)
+	ctx := t.Context()
+	first, err := c.prepare(ctx, "worker", req)
+	requireSuccess(t, err)
+	requireSuccess(t, c.Create(ctx, &api.PodRoutePolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: "conflict"},
+		Spec:       api.PodRoutePolicySpec{Routes: []api.RouteRule{{Action: "Add", Dst: "0.0.0.0/0", Via: "10.0.0.7"}}},
+	}))
+	retry, err := c.prepare(ctx, "worker", req)
+	requireSuccess(t, err)
+	if !reflect.DeepEqual(first, retry) {
+		t.Fatalf("changed prepared routes: %+v", retry)
 	}
 }
 

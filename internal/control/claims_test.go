@@ -12,6 +12,7 @@ import (
 	dra "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -38,6 +39,7 @@ func TestPublishBeforeFirstPrepare(t *testing.T) {
 	objects := []client.Object{worker, claim}
 	var pinned []ipam.Slot
 	for _, seg := range segments {
+		objects = append(objects, &api.Subnet{ObjectMeta: metav1.ObjectMeta{Name: seg.UID, UID: types.UID(seg.UID)}, Spec: seg.Spec})
 		devices, err := ipam.Slots(seg, nil, 160)
 		must(err)
 		for _, s := range ipam.Slices(devices, 1) {
@@ -79,4 +81,31 @@ func TestPublishBeforeFirstPrepare(t *testing.T) {
 	if len(c.slots) != 4 {
 		t.Fatalf("released devices persisted: %v", c.slots)
 	}
+}
+
+func TestSharedPoolSkipsStaleNodePlans(t *testing.T) {
+	ctx := t.Context()
+	c, req := scheduledClaim(t)
+	var subnet api.Subnet
+	requireSuccess(t, c.Get(ctx, client.ObjectKey{Name: "lan"}, &subnet))
+	subnet.Generation++
+	requireSuccess(t, c.Update(ctx, &subnet))
+	if _, err := c.prepare(ctx, "worker", req); err == nil {
+		t.Fatal("prepared stale subnet plan")
+	}
+	requireSuccess(t, c.publish(ctx))
+	for _, slot := range c.slots {
+		if slot.SubnetUID == "lan" {
+			t.Fatal("published stale L2 device")
+		}
+	}
+	var worker core.Node
+	requireSuccess(t, c.Get(ctx, client.ObjectKey{Name: "worker"}, &worker))
+	if worker.Labels[ipam.ReadyKey("lan")] != "" || worker.Labels[ipam.ReadyKey("app")] != ipam.ReadyValue {
+		t.Fatalf("unexpected node readiness: %v", worker.Labels)
+	}
+	c.states["worker"].plan.Segments[1].SubnetGeneration = subnet.Generation
+	requireSuccess(t, c.publish(ctx))
+	_, err := c.prepare(ctx, "worker", req)
+	requireSuccess(t, err)
 }

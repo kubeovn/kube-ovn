@@ -55,8 +55,8 @@ func (t *topology) serviceGateways(ctx context.Context, seg *model.Segment, n ap
 	return nil
 }
 
-// Reserve the cluster's ServiceCIDRs on L2 primary interfaces even when
-// their default gateway is external. New Services then require no Pod churn.
+// Keep ServiceCIDRs on the primary interface even when a policy moves
+// the default route to another network.
 func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error {
 	var ranges networking.ServiceCIDRList
 	if err := t.List(ctx, &ranges); err != nil {
@@ -87,9 +87,7 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 				return fmt.Errorf("ServiceCIDR %s overlaps %s", dst, seg.Name)
 			}
 			seg.Routes = append(seg.Routes, model.Route{Dst: dst.String(), Via: model.DiscardNextHop, Table: seg.Switch, Service: true})
-			if seg.Spec.Type == api.SubnetTypeL2 {
-				seg.ServiceRoutes = append(seg.ServiceRoutes, dst)
-			}
+			seg.ServiceRoutes = append(seg.ServiceRoutes, dst)
 		}
 		if seg.Spec.ServiceScope != api.ServiceScopeNetwork {
 			continue

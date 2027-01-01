@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -204,6 +205,67 @@ func ReconcileFRR(ctx context.Context, c client.Client, ns, nodeName, nodeUID st
 	return frrReady(ctx, c, ns, nodeName, plan)
 }
 
+// Read only commands within this BGP instance. An RD belongs to the
+// enclosing VNI, even when another VNI has an identical import policy.
+func (d Domain) matchesRunningConfig(config string) bool {
+	header := fmt.Sprintf("router bgp %d", d.ASN)
+	if d.VRF != "" {
+		header += " vrf " + d.VRF
+	}
+	peers := map[string]bool{}
+	networks := map[string]bool{}
+	rds := map[string]string{}
+	active, found := false, false
+	vni := ""
+	for line := range strings.SplitSeq(config, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "router":
+			active = strings.Join(fields, " ") == header
+			found = found || active
+			vni = ""
+		case "exit":
+			active = false
+		case "exit-vni", "exit-address-family":
+			vni = ""
+		}
+		if !active || len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "neighbor":
+			peers[fields[1]] = true
+		case "network":
+			networks[fields[1]] = true
+		case "vni":
+			vni = fields[1]
+		case "rd":
+			if vni != "" {
+				rds[vni] = fields[1]
+			}
+		}
+	}
+	for _, p := range d.Peers {
+		if !peers[p.Address] {
+			return false
+		}
+	}
+	for _, p := range d.Prefixes {
+		if !networks[p.CIDR] {
+			return false
+		}
+	}
+	for _, v := range d.VNIs {
+		if rds[strconv.FormatUint(uint64(v.ID), 10)] != v.RD {
+			return false
+		}
+	}
+	return found
+}
+
 func frrReady(ctx context.Context, c client.Client, ns, nodeName string, plan Plan) (bool, error) {
 	state := &frrv1beta1.FRRNodeState{}
 	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, state); err != nil {
@@ -231,19 +293,12 @@ func frrReady(ctx context.Context, c client.Client, ns, nodeName string, plan Pl
 		up[session{vrf, status.Peer}] = strings.EqualFold(status.BFDStatus, bfdUp)
 	}
 	for _, d := range plan.Domains {
+		if !d.matchesRunningConfig(running) {
+			return false, nil
+		}
 		for _, p := range d.Peers {
 			bfd, ok := up[session{d.VRF, p.Address}]
-			if !ok || (p.BFDProfile != "" && !bfd) || !strings.Contains(running, "neighbor "+p.Address+" ") {
-				return false, nil
-			}
-		}
-		for _, p := range d.Prefixes {
-			if !strings.Contains(running, "network "+p.CIDR) {
-				return false, nil
-			}
-		}
-		for _, v := range d.VNIs {
-			if !strings.Contains(running, fmt.Sprintf("vni %d", v.ID)) || !strings.Contains(running, "rd "+v.RD) {
+			if !ok || (p.BFDProfile != "" && !bfd) {
 				return false, nil
 			}
 		}

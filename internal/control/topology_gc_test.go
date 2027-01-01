@@ -103,6 +103,7 @@ func TestTopologyIdentitiesRecreatedWithNewUIDs(t *testing.T) {
 		Type: "L2", NetworkRef: n.Name, CIDRs: []string{"10.2.0.0/16"}, VNI: 1234,
 	}}
 	lease := &api.AddressLease{ObjectMeta: metav1.ObjectMeta{Name: "ip"}, Spec: api.AddressLeaseSpec{
+		Address:    "10.2.0.10",
 		NetworkUID: "old", SubnetUID: "s", NodeUID: "worker",
 	}}
 	k := topologyClient(t, main, n, s, lease, &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "worker"}})

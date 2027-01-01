@@ -131,6 +131,18 @@ func (tx *transaction) logicalSwitch(name string, s *Switch, ls nb.LogicalSwitch
 	ls.ExternalIDs = managed(ls.ExternalIDs, s.Network)
 	ls.OtherConfig = s.Config
 	ls.Ports = slices.DeleteFunc(ls.Ports, func(id string) bool { return workloads[id] == "" })
+	// CNI DEL owns removal. Disable orphaned ports in the same transaction
+	// that removes their ACLs and restore them if the API view recovers.
+	if s.WorkloadPorts != nil {
+		for _, id := range ls.Ports {
+			port := ports[workloads[id]]
+			enabled := s.WorkloadPorts[port.Name]
+			if enabled != (port.Enabled == nil || *port.Enabled) {
+				port.Enabled = &enabled
+				tx.put(port, &port.UUID, &port.Enabled)
+			}
+		}
+	}
 	for port, spec := range s.Ports {
 		old := ports.take(port)
 		p := *spec
@@ -164,7 +176,7 @@ func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous Previou
 	var lb nb.LoadBalancer
 	tx.add(tx.Select(&ls, &ls.Name, &ls.Ports, &ls.ExternalIDs))
 	tx.add(tx.Select(&lr, &lr.Name, &lr.ExternalIDs))
-	tx.add(tx.Select(&lsp, &lsp.Name, &lsp.Type, &lsp.ExternalIDs))
+	tx.add(tx.Select(&lsp, &lsp.Name, &lsp.Type, &lsp.ExternalIDs, &lsp.Enabled))
 	tx.add(tx.Select(&lrp, &lrp.Name))
 	tx.add(tx.Select(&lb, &lb.Name, &lb.ExternalIDs))
 	var switches []*nb.LogicalSwitch

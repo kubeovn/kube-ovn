@@ -168,6 +168,34 @@ func TestJournalWriteFailure(t *testing.T) {
 	}
 }
 
+func TestMissingWorkloadPort(t *testing.T) {
+	a, c, claim := claimFixture(t)
+	if err := a.prepare(t.Context(), claim); err != nil {
+		t.Fatal(err)
+	}
+	delete(c.plan.WorkloadPorts, "primary")
+	req := wire.Request{Command: "ADD", Namespace: claim.Namespace, Pod: c.pod.Name, UID: c.pod.UID, ContainerID: "sandbox", IfName: "eth0"}
+	if _, err := a.handle(t.Context(), req, &wire.Sandbox{}); err == nil || !strings.Contains(err.Error(), "missing workload port") {
+		t.Fatalf("stale ADD: %v", err)
+	}
+	if e := a.entries[string(claim.UID)]; e.Request.ContainerID != "" || e.Bound {
+		t.Fatalf("stale ADD changed journal: %+v", e)
+	}
+	c.plan.WorkloadPorts["primary"] = "ether"
+	if a.portsReady(c.pod) {
+		t.Fatal("accepted policy for another switch")
+	}
+	c.plan.WorkloadPorts["primary"] = "ip"
+	delete(c.plan.WorkloadPorts, "extra")
+	if a.portsReady(c.pod) {
+		t.Fatal("accepted deleted MAC-only attachment")
+	}
+	c.plan.WorkloadPorts["extra"] = "ether"
+	if !a.portsReady(c.pod) {
+		t.Fatal("failed to recover MAC-only attachment")
+	}
+}
+
 func TestSandboxOwnership(t *testing.T) {
 	a, c, claim := claimFixture(t)
 	ctx := t.Context()

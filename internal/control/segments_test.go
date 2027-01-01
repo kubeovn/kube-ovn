@@ -115,6 +115,97 @@ func segmentNamed(t *testing.T, plan model.Snapshot, name string) model.Segment 
 	return model.Segment{}
 }
 
+func TestSystemRangeConflictWithLiveLease(t *testing.T) {
+	ctx := t.Context()
+	for _, phase := range []string{api.PhasePrepared, api.PhaseBound} {
+		top, _ := overlayTopology(t)
+		lease := &api.AddressLease{
+			ObjectMeta: metav1.ObjectMeta{Name: "active"},
+			Spec:       api.AddressLeaseSpec{SubnetUID: "lan", Address: "10.1.0.10"},
+		}
+		requireSuccess(t, top.Create(ctx, lease))
+		lease.Status.Phase = phase
+		requireSuccess(t, top.Status().Update(ctx, lease))
+		if err := top.load(ctx); err == nil || !strings.Contains(err.Error(), "active Pod address") {
+			t.Fatalf("system address overlaps %s lease: %v", phase, err)
+		}
+		requireSuccess(t, top.Delete(ctx, lease))
+		requireSuccess(t, top.load(ctx))
+	}
+}
+
+func TestL3ServiceRoutesStayOnPrimary(t *testing.T) {
+	top, host := overlayTopology(t)
+	ctx := t.Context()
+	plan, err := top.plan(ctx, host, "gobgp")
+	requireSuccess(t, err)
+	app := segmentNamed(t, plan, "app")
+	lan := segmentNamed(t, plan, "lan")
+	c := Controller{Client: top.Client}
+	requireSuccess(t, c.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}))
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "demo"}}
+	for _, cidr := range []string{"10.96.0.4/24", "fd04::4/120"} {
+		ports := []model.Port{
+			{Switch: app.Switch, Interface: "eth0", Primary: true, Addresses: app.Prefixes},
+			{Switch: lan.Switch, Interface: "net1", Addresses: []netip.Prefix{netip.MustParsePrefix(cidr)}},
+		}
+		if err := c.routesForPod(ctx, pod, plan, ports); err == nil || !strings.Contains(err.Error(), "overlaps ServiceCIDR") {
+			t.Fatalf("secondary subnet %s intercepted Service traffic: %v", cidr, err)
+		}
+	}
+	for _, rule := range []api.RouteRule{
+		{Action: "Add", Dst: "10.96.0.1/32", Via: "10.1.0.1"},
+		{Action: "Add", Dst: "fd04::1/128", Via: "fd01::1"},
+	} {
+		policy := &api.PodRoutePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "redirect", Namespace: "ns"},
+			Spec:       api.PodRoutePolicySpec{Target: &api.RouteTarget{InterfaceName: "net1"}, Routes: []api.RouteRule{rule}},
+		}
+		requireSuccess(t, c.Create(ctx, policy))
+		ports := []model.Port{
+			{Switch: app.Switch, Interface: "eth0", Primary: true, Addresses: app.Prefixes},
+			{Switch: lan.Switch, Interface: "net1", Addresses: lan.Prefixes},
+		}
+		if err := c.routesForPod(ctx, pod, plan, ports); err == nil || !strings.Contains(err.Error(), "protected route") {
+			t.Fatalf("redirect %s: %v", rule.Dst, err)
+		}
+		requireSuccess(t, c.Delete(ctx, policy))
+	}
+}
+
+func TestRecoverTopologyStatus(t *testing.T) {
+	top, host := overlayTopology(t)
+	ctx := t.Context()
+	_, err := top.plan(ctx, host, "gobgp")
+	requireSuccess(t, err)
+	if len(top.allocations) == 0 || len(top.blocks) == 0 {
+		t.Fatal("missing reservations")
+	}
+	// Reproduce a restart between Create and the status subresource update.
+	for _, a := range top.allocations {
+		a.Status.Phase = ""
+		requireSuccess(t, top.Status().Update(ctx, &a))
+	}
+	for _, b := range top.blocks {
+		b.Status.Phase = ""
+		requireSuccess(t, top.Status().Update(ctx, &b))
+	}
+	requireSuccess(t, top.load(ctx))
+	_, err = top.plan(ctx, host, "gobgp")
+	requireSuccess(t, err)
+	requireSuccess(t, top.load(ctx))
+	for _, a := range top.allocations {
+		if a.Status.Phase != api.PhaseCommitted {
+			t.Fatalf("uncommitted reservation: %+v", a.Spec)
+		}
+	}
+	for _, b := range top.blocks {
+		if b.Status.Phase != api.PhaseCommitted {
+			t.Fatalf("uncommitted block: %+v", b.Spec)
+		}
+	}
+}
+
 func TestOverlayTopology(t *testing.T) {
 	top, host := overlayTopology(t)
 	ctx := t.Context()

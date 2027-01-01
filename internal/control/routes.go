@@ -10,8 +10,10 @@ import (
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/admission"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	core "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -24,6 +26,29 @@ type routePolicy struct {
 	gen, priority int64
 	target        *api.RouteTarget
 	rules         []api.RouteRule
+}
+
+func reachableGateway(via netip.Addr, addresses []netip.Prefix) bool {
+	if (!via.IsGlobalUnicast() && !via.IsLinkLocalUnicast()) || via.Is4In6() || via.Zone() != "" {
+		return false
+	}
+	reachable := false
+	for _, addr := range addresses {
+		if via == addr.Addr() {
+			return false
+		}
+		if !addr.Contains(via) {
+			continue
+		}
+		if via.Is4() {
+			block := ipam.RangeOf(addr)
+			if via == block.First || via == block.Last {
+				return false
+			}
+		}
+		reachable = true
+	}
+	return reachable
 }
 
 func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.Snapshot, ports []model.Port) error {
@@ -78,16 +103,27 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 			continue
 		}
 		seg := segments[port.Switch]
+		gateways := seg.ServiceGateways
+		if seg.Spec.Type == api.SubnetTypeL3 {
+			gateways = seg.Gateways
+		}
 		for _, prefix := range seg.ServiceRoutes {
+			protected = append(protected, prefix)
 			if slices.ContainsFunc(connected, prefix.Overlaps) {
+				// An L2 peer subnet may already be directly connected. A
+				// ServiceCIDR must never point at a secondary interface.
+				if slices.ContainsFunc(seg.Routes, func(route model.Route) bool {
+					return route.Service && route.Via == model.DiscardNextHop && route.Dst == prefix.String()
+				}) {
+					return fmt.Errorf("connected Pod route overlaps ServiceCIDR %s", prefix)
+				}
 				continue
 			}
-			for _, via := range seg.ServiceGateways {
+			for _, via := range gateways {
 				if via.BitLen() != prefix.Addr().BitLen() || !slices.ContainsFunc(port.Addresses, func(a netip.Prefix) bool { return a.Contains(via) }) {
 					continue
 				}
 				routes[prefix.String()] = api.AttachedRoute{Dst: prefix.String(), Via: via.String(), InterfaceName: port.Interface}
-				protected = append(protected, prefix)
 			}
 		}
 	}
@@ -141,19 +177,19 @@ func (c *Controller) routesForPod(ctx context.Context, p *core.Pod, plan model.S
 			} else if err != nil {
 				return err
 			}
-			if !via.IsValid() || via.BitLen() != prefix.Addr().BitLen() || !slices.ContainsFunc(port.Addresses, func(p netip.Prefix) bool { return p.Contains(via) && p.Addr() != via }) {
+			if via.BitLen() != prefix.Addr().BitLen() || !reachableGateway(via, port.Addresses) {
 				return fmt.Errorf("unreachable gateway %s", via)
 			}
 			key := prefix.String()
-			r := api.AttachedRoute{Dst: key, Via: via.String(), Metric: rule.Metric, InterfaceName: port.Interface, PolicyUID: policy.uid, PolicyGeneration: policy.gen}
+			r := api.AttachedRoute{Dst: key, Via: via.String(), Metric: ptr.Deref(rule.Metric, 0), InterfaceName: port.Interface, PolicyUID: policy.uid, PolicyGeneration: policy.gen}
 			if old, ok := routes[key]; ok {
-				if rule.Action == api.RouteActionReplace && rule.Metric == 0 {
+				if rule.Action == api.RouteActionReplace && rule.Metric == nil {
 					r.Metric = old.Metric
 				}
-				if old.Via == r.Via && old.InterfaceName == r.InterfaceName && old.Metric == r.Metric {
-					continue
-				}
-				if rule.Action != api.RouteActionReplace || old.PolicyUID != "" && precedence[key] == policy.priority {
+				// An explicit rule identical to the default still owns its priority.
+				priority, explicit := precedence[key]
+				changed := old.Via != r.Via || old.InterfaceName != r.InterfaceName || old.Metric != r.Metric
+				if changed && (rule.Action != api.RouteActionReplace || explicit && priority == policy.priority) {
 					return fmt.Errorf("route conflict for %s", key)
 				}
 			} else if rule.Action == api.RouteActionReplace {

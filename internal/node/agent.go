@@ -237,6 +237,7 @@ func (a *agent) sync(ctx context.Context) error {
 		}
 		a.plan = s
 		if err = a.save(planJournal, s); err != nil {
+			a.readyUntil.Store(0)
 			return err
 		}
 		a.applied = time.Now()
@@ -259,6 +260,15 @@ func hasRoutes(s model.Snapshot) bool {
 		}
 	}
 	return false
+}
+
+func (a *agent) portsReady(pod model.Pod) bool {
+	for _, p := range pod.Ports {
+		if p.Switch == "" || a.plan.WorkloadPorts[p.Name] != p.Switch {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *agent) advertise(ctx context.Context) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -70,9 +71,22 @@ func TestPeerSecretPath(t *testing.T) {
 	if a.port != 179 {
 		t.Fatalf("default port %d", a.port)
 	}
+	a = NewAgent(0, true, 0)
+	defer a.clear()
 	d := testDomain()
+	if err := a.Apply(t.Context(), Plan{Domains: []Domain{d}}); err != nil {
+		t.Fatal(err)
+	}
+	a.ready.Store(true)
+	a.kernel.write = func(forwardingKey, forwardingValue, bool) error { return nil }
+	if err := a.kernel.reconcile(forwarding{{kind: route, dst: "10.1.0.0/16"}: {hop: netip.MustParseAddr("192.0.2.1")}}); err != nil {
+		t.Fatal(err)
+	}
 	d.Peers[0].AuthSecretRef = &SecretRef{Namespace: "ns", Name: "peer", Key: "../invalid"}
 	if err := a.Apply(t.Context(), Plan{Domains: []Domain{d}}); err == nil || !strings.Contains(err.Error(), "invalid peer secret path") {
 		t.Fatal(err)
+	}
+	if a.Ready() || len(a.speakers) != 0 || len(a.kernel.owned) != 0 {
+		t.Fatal("invalid secret left old routing state active")
 	}
 }

@@ -22,7 +22,7 @@ import (
 )
 
 func linkFixture() (model.Snapshot, model.Pod, wire.Request) {
-	snapshot := model.Snapshot{Segments: []model.Segment{
+	snapshot := model.Snapshot{WorkloadPorts: map[string]string{"primary": "ip", "extra": "ether"}, Segments: []model.Segment{
 		{Switch: "ip"},
 		{Switch: "ether", Spec: api.SubnetSpec{AddressMode: "MACOnly", AllowedEtherTypes: []string{"0x88b5"}}},
 	}}

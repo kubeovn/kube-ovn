@@ -69,6 +69,9 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 				sw.ACL(dir, etherTypeDropPriority, "1", nb.ACLActionDrop, 0, false)
 			}
 		}
+		if !seg.Transit {
+			sw.WorkloadPorts = map[string]bool{}
+		}
 		for _, dir := range []string{nb.ACLDirectionFromLport, nb.ACLDirectionToLport} {
 			sw.ACL(dir, controlTrafficPriority, "nd || igmp || mldv1 || mldv2", nb.ACLActionAllowStateless, 0, false)
 		}
@@ -113,6 +116,11 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 			sw.Localnet(localnetPrefix+ls, seg.Spec.Bridge.Physnet, seg.Spec.Bridge.VLAN)
 		case seg.VNI > 0:
 			sw.Localnet(localnetPrefix+ls, anchorPrefix+ls, 0)
+		}
+	}
+	for port, name := range s.WorkloadPorts {
+		if sw := t.Switches[name]; sw != nil && sw.WorkloadPorts != nil {
+			sw.WorkloadPorts[port] = true
 		}
 	}
 	returns := map[string]bool{}

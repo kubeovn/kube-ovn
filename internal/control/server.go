@@ -266,10 +266,11 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 	} else if c.Backend == routing.BackendGoBGP {
 		ready = ready && req.Ready
 	}
-	c.states[n.Name] = &nodeState{plan: plan, ready: ready, seen: time.Now()}
 	if err = c.record(ctx, plan, ready, t.blocks); err != nil {
+		delete(c.states, n.Name)
 		return reply, err
 	}
+	c.states[n.Name] = &nodeState{plan: plan, ready: ready, seen: time.Now()}
 	reply = model.Reply{Snapshot: plan, Revision: rev, Ready: ready}
 	return reply, nil
 }

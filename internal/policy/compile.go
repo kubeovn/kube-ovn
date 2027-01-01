@@ -42,7 +42,7 @@ type inventory struct {
 	slices      discovery.EndpointSliceList
 }
 
-// Compile replaces both outputs together. In particular, failing to read the
+// Compile replaces ports, ACLs and services together. Failing to read the
 // optional API must never look like the deletion of all cluster policies.
 func Compile(ctx context.Context, r client.Reader, s *model.Snapshot, cnp bool) error {
 	var data inventory
@@ -59,7 +59,8 @@ func Compile(ctx context.Context, r client.Reader, s *model.Snapshot, cnp bool) 
 			return fmt.Errorf("PolicyNotReady: %w", err)
 		}
 	}
-	switches, err := data.switches(s)
+	ports := map[string]string{}
+	switches, err := data.switches(s, ports)
 	if err != nil {
 		return err
 	}
@@ -88,12 +89,13 @@ func Compile(ctx context.Context, r client.Reader, s *model.Snapshot, cnp bool) 
 	slices.SortFunc(vips, func(a, b model.VIP) int {
 		return cmp.Or(cmp.Compare(a.Switch, b.Switch), cmp.Compare(a.Address, b.Address), cmp.Compare(a.Protocol, b.Protocol))
 	})
+	s.WorkloadPorts = ports
 	s.Policies = slices.CompactFunc(acls, func(a, b model.ACL) bool { return compare(a, b) == 0 })
 	s.Services = vips
 	return nil
 }
 
-func (data *inventory) switches(s *model.Snapshot) (map[string]*switchPolicy, error) {
+func (data *inventory) switches(s *model.Snapshot, ports map[string]string) (map[string]*switchPolicy, error) {
 	pods := map[string]*core.Pod{}
 	for i := range data.pods.Items {
 		p := &data.pods.Items[i]
@@ -123,12 +125,21 @@ func (data *inventory) switches(s *model.Snapshot) (map[string]*switchPolicy, er
 			continue
 		}
 		p := pods[a.Spec.PodUID]
-		if p == nil || a.Namespace != p.Namespace || a.Spec.AddressMode == api.AddressModeMACOnly {
+		if p == nil || a.Namespace != p.Namespace || a.DeletionTimestamp != nil {
 			continue
 		}
 		e := &endpoint{
 			pod: p, namespaceLabels: namespaces[p.Namespace], subnet: a.Spec.SubnetUID,
 			port: model.PodPortPrefix + model.ID(a.Spec.PodUID, a.Spec.InterfaceName),
+		}
+		sw := switches[e.subnet]
+		local := sw != nil && sw.segment.NetworkUID == a.Spec.NetworkUID &&
+			p.Spec.NodeName == s.Host.Name && a.Status.NodeUID == s.Host.UID
+		if a.Spec.AddressMode == api.AddressModeMACOnly {
+			if local && sw.segment.Spec.AddressMode == api.AddressModeMACOnly && a.Status.MAC != "" {
+				ports[e.port] = sw.segment.Switch
+			}
+			continue
 		}
 		for _, item := range a.Status.Addresses {
 			ip, err := netip.ParseAddr(item.Address)
@@ -141,7 +152,7 @@ func (data *inventory) switches(s *model.Snapshot) (map[string]*switchPolicy, er
 			}
 			owners[k] = a.Name
 			e.addresses = append(e.addresses, ip)
-			if item.Primary && a.Spec.Primary && a.Status.Phase == api.PhaseBound && a.DeletionTimestamp == nil {
+			if item.Primary && a.Spec.Primary && a.Status.Phase == api.PhaseBound {
 				e.primary = append(e.primary, ip)
 			}
 		}
@@ -149,9 +160,8 @@ func (data *inventory) switches(s *model.Snapshot) (map[string]*switchPolicy, er
 			continue
 		}
 		peers[a.Spec.NetworkUID] = append(peers[a.Spec.NetworkUID], e)
-		sw := switches[e.subnet]
-		if sw != nil && sw.segment.NetworkUID == a.Spec.NetworkUID && p.Spec.NodeName == s.Host.Name &&
-			(a.Status.NodeUID == "" || s.Host.UID == "" || a.Status.NodeUID == s.Host.UID) {
+		if local && sw.segment.Spec.AddressMode != api.AddressModeMACOnly {
+			ports[e.port] = sw.segment.Switch
 			sw.local = append(sw.local, e)
 		}
 	}

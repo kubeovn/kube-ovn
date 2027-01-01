@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +36,7 @@ const (
 	socketNetwork     = "unixpacket"
 	socketMode        = 0o600
 	maxPacket         = 192 << 10
+	maxResponse       = 8 << 20
 	sandboxFDCount    = 2 // Network namespace and route socket.
 
 	// Allow time for the handler to return an error and for the peer to read it.
@@ -90,15 +93,22 @@ func Call(path string, req Request) (*current.Result, error) {
 		return nil, err
 	}
 	buf := make([]byte, maxPacket)
-	n, _, flags, _, err := c.ReadMsgUnix(buf, nil)
-	if err != nil {
-		return nil, err
-	}
-	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
-		return nil, errors.New("truncated CNI response")
+	var response []byte
+	for {
+		n, _, flags, _, err := c.ReadMsgUnix(buf, nil)
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 || flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 || len(response)+n > maxResponse {
+			return nil, errors.New("invalid or oversized CNI response")
+		}
+		response = append(response, buf[:n]...)
+		if buf[n-1] == '\n' {
+			break
+		}
 	}
 	var reply Response
-	if err = json.Unmarshal(buf[:n], &reply); err != nil {
+	if err = json.Unmarshal(response, &reply); err != nil {
 		return nil, err
 	}
 	if reply.Error != "" {
@@ -160,9 +170,29 @@ func Serve(ctx context.Context, path string, handler Handler) error {
 			if err != nil {
 				reply.Error = err.Error()
 			}
-			_ = json.NewEncoder(c).Encode(reply)
+			if err := sendResponse(c, reply); err != nil && ctx.Err() == nil {
+				slog.Warn("send CNI response", "error", err)
+			}
 		})
 	}
+}
+
+// Multi-interface results can exceed a Unix packet. Only the request
+// carries descriptors and must remain a single packet.
+func sendResponse(c *net.UnixConn, reply Response) error {
+	data, err := json.Marshal(reply)
+	if err != nil || len(data) >= maxResponse {
+		data, err = json.Marshal(Response{Error: "invalid or oversized CNI response"})
+		if err != nil {
+			return err
+		}
+	}
+	for packet := range slices.Chunk(append(data, '\n'), maxPacket) {
+		if _, err := c.Write(packet); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func receive(ctx context.Context, c *net.UnixConn, h Handler) (*current.Result, error) {

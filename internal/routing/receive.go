@@ -40,11 +40,13 @@ type forwardingValue struct {
 type forwarding map[forwardingKey]forwardingValue
 
 type macBinding struct {
-	vni      VNI
-	remote   netip.Addr
-	sequence uint32
-	ips      map[netip.Addr]bool
-	conflict bool
+	vni          VNI
+	remote       netip.Addr
+	sequence     uint32
+	ips          map[netip.Addr]bool
+	conflict     bool
+	sticky       bool
+	multipleHops bool
 }
 
 type rib struct {
@@ -60,7 +62,7 @@ func (r *rib) finish() (forwarding, error) {
 	var problems []error
 	conflicts := map[forwardingKey]bool{}
 	for key, b := range r.bindings {
-		if b.conflict {
+		if b.conflict || b.sticky && b.multipleHops {
 			problems = append(problems, fmt.Errorf("conflicting MAC %s on %s", key.dst, key.device))
 			continue
 		}
@@ -173,11 +175,19 @@ func (r *rib) learn(d Domain, p Peer, path *apiutil.Path) {
 func (r *rib) bind(v VNI, ad *bgp.EVPNMacIPAdvertisementRoute, hop netip.Addr, seq uint32, sticky bool) {
 	key := forwardingKey{kind: fdb, device: v.VXLAN, dst: ad.MacAddress.String()}
 	b := r.bindings[key]
-	if b == nil || seq > b.sequence {
+	if b == nil {
 		b = &macBinding{vni: v, remote: hop, sequence: seq, ips: map[netip.Addr]bool{}}
 		r.bindings[key] = b
 	}
-	if b.remote != hop && (seq == b.sequence || sticky) {
+	// Sticky ownership spans all sequences in this RIB snapshot. Ordinary
+	// mobility conflicts only apply at the highest sequence.
+	b.sticky = b.sticky || sticky
+	b.multipleHops = b.multipleHops || b.remote != hop
+	if seq > b.sequence {
+		b.remote, b.sequence, b.conflict = hop, seq, false
+		clear(b.ips)
+	}
+	if b.remote != hop && seq == b.sequence {
 		b.conflict = true
 	}
 	if seq != b.sequence || b.conflict {

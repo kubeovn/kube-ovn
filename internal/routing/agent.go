@@ -72,6 +72,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	ticker := time.NewTicker(a.interval)
 	defer ticker.Stop()
 	for {
+		fullSync := false
 		select {
 		case <-ctx.Done():
 			a.mu.Lock()
@@ -79,10 +80,11 @@ func (a *Agent) Start(ctx context.Context) error {
 			a.closed = true
 			return a.clear()
 		case <-ticker.C:
+			fullSync = true
 		case <-a.wake:
 		}
 		a.mu.Lock()
-		err := a.refresh(ctx)
+		err := a.refresh(ctx, fullSync)
 		a.mu.Unlock()
 		if err != nil && ctx.Err() == nil {
 			slog.Error("BGP route reconciliation failed", "error", err)
@@ -204,11 +206,7 @@ func (a *Agent) Apply(ctx context.Context, plan Plan) error {
 		for i := range d.Peers {
 			peer := &d.Peers[i]
 			if ref := peer.AuthSecretRef; ref != nil && peer.Password == "" {
-				path := filepath.Join(ref.Namespace, ref.Name, ref.Key)
-				if !filepath.IsLocal(path) || path != ref.Namespace+"/"+ref.Name+"/"+ref.Key {
-					return fmt.Errorf("invalid peer secret path")
-				}
-				key, err := os.ReadFile(filepath.Join(secretDir, path))
+				key, err := os.ReadFile(filepath.Join(secretDir, ref.Namespace, ref.Name, ref.Key))
 				if err != nil || len(key) == 0 || len(key) > unix.TCP_MD5SIG_MAXKEYLEN {
 					return errors.Join(fmt.Errorf("unavailable or invalid BGP secret for %s", peer.Address), a.clear())
 				}
@@ -238,10 +236,10 @@ func (a *Agent) Apply(ctx context.Context, plan Plan) error {
 		}
 		s.domain = snapshot(d)
 	}
-	return a.refresh(ctx)
+	return a.refresh(ctx, false)
 }
 
-func (a *Agent) refresh(ctx context.Context) error {
+func (a *Agent) refresh(ctx context.Context, fullSync bool) error {
 	rib := newRIB()
 	ready := len(a.speakers) > 0
 	for _, s := range a.speakers {
@@ -261,6 +259,11 @@ func (a *Agent) refresh(ctx context.Context) error {
 		ready = ready && established == len(s.domain.Peers)
 	}
 	entries, err := rib.finish()
+	if fullSync {
+		// An interface may have been recreated or a kernel entry flushed
+		// without a BGP event. Replay once per periodic reconciliation.
+		clear(a.kernel.installed)
+	}
 	err = errors.Join(err, a.kernel.reconcile(entries))
 	a.ready.Store(ready && err == nil)
 	return err

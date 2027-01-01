@@ -64,6 +64,15 @@ FABRIC_TEST_KUBECONFIG="$KUBECONFIG" "$1/control.test" -test.v -test.run '^TestC
 kubectl create -f charts/fabric/templates/deviceclass.yaml
 chart=(helm template fabric charts/fabric --namespace fabric-system --kube-version 1.37.0 --set bgp.backend=gobgp)
 "${chart[@]}" -s templates/rbac.yaml | kubectl create -f -
+admission_user=system:serviceaccount:fabric-system:fabric-admission
+kubectl auth can-i --as="$admission_user" list networkbindings.kubeovn.io -n research
+kubectl auth can-i --as="$admission_user" create subjectaccessreviews.authorization.k8s.io
+for resource in pods nodes resourceclaims.resource.k8s.io addressleases.kubeovn.io; do
+    if kubectl auth can-i --as="$admission_user" list "$resource" -A; then
+        echo "unexpected admission access to $resource" >&2
+        exit 1
+    fi
+done
 
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$run/tls.key" -out "$run/tls.crt" \
     -subj /CN=localhost -days 1 -addext subjectAltName=IP:127.0.0.1 2>/dev/null
