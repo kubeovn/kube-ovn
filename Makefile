@@ -1,11 +1,14 @@
 IMAGE ?= kubeovn/fabric:v2alpha1
 OUT ?= bin
-.PHONY: build test test-api test-ovn test-nft db-templates image lint
+.PHONY: build test test-e2e test-api test-ovn test-nft db-templates image lint
 build:
 	CGO_ENABLED=0 go build -trimpath -o $(OUT)/ ./cmd/...
 
 test:
 	go test ./...
+
+test-e2e:
+	bash test/e2e.sh "$(IMAGE)"
 
 test-api: build
 	go test -c -o $(OUT)/control.test ./internal/control

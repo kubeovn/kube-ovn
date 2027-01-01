@@ -42,7 +42,7 @@ jobs:
             cat "$RUNNER_TEMP/gofumpt.txt"
             exit 1
           fi
-          shellcheck test/control-plane.sh
+          shellcheck test/*.sh
       - name: Check generated OVSDB models
         run: |
           go generate ./internal/db
@@ -95,7 +95,7 @@ jobs:
       - run: go test -race -count=1 ./...
 
   image:
-    name: Runtime image
+    name: Runtime image and multi-node E2E
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -104,7 +104,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: make image
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          tags: ${{ env.IMAGE }}
+          load: true
+          cache-from: type=gha,scope=fabric
+          cache-to: type=gha,scope=fabric,mode=max
       - name: Check the CNI plugin and database utilities
         run: |
           docker run --rm --network none --entrypoint /fabric-cni -e CNI_COMMAND=VERSION "$IMAGE" |
@@ -119,3 +126,13 @@ jobs:
               ovsdb-tool db-version "/usr/share/fabric/templates/$db.db"
             done
           '
+      - name: Install kind and load kernel modules
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 4 -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum -c -
+          chmod +x kind
+          echo "$PWD" >> "$GITHUB_PATH"
+          sudo modprobe -a openvswitch vxlan
+      - name: Test Fabric on Kubernetes 1.37 with two workers
+        run: make test-e2e
