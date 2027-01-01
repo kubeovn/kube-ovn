@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,11 +55,17 @@ type Config struct {
 }
 type entry struct {
 	Claim     model.Prepare
+	OwnerUID  string
 	Pod       model.Pod
 	Request   wire.Request
 	Bound     bool
 	Releasing bool
 }
+type planRecord struct {
+	model.Snapshot
+	Pending map[string]model.Segment `json:",omitempty"`
+}
+
 type agent struct {
 	Config
 	ports      portManager
@@ -67,6 +75,7 @@ type agent struct {
 	mu         sync.Mutex
 	entries    map[string]entry
 	plan       model.Snapshot
+	pending    map[string]model.Segment
 	revision   string
 	applied    time.Time
 	readyUntil atomic.Int64
@@ -132,7 +141,8 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
-	for name, to := range map[string]any{claimsJournal: &a.entries, planJournal: &a.plan} {
+	var record planRecord
+	for name, to := range map[string]any{claimsJournal: &a.entries, planJournal: &record} {
 		data, err := os.ReadFile(filepath.Join(cfg.Data, name))
 		if os.IsNotExist(err) {
 			continue
@@ -144,6 +154,7 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 			return fmt.Errorf("read %s: %w", name, err)
 		}
 	}
+	a.plan, a.pending = record.Snapshot, record.Pending
 	if a.entries == nil {
 		return errors.New("invalid claims journal")
 	}
@@ -159,6 +170,7 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	}
 	group.Go(func() error { return wire.Serve(ctx, filepath.Join(cfg.Run, wire.SocketName), a.handle) })
 	group.Go(func() error {
+		var nextGC time.Time
 		for ctx.Err() == nil {
 			a.mu.Lock()
 			err := a.sync(ctx)
@@ -167,6 +179,12 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 				if !a.ready() && a.BGP != nil && time.Since(a.applied) > model.NodeReadinessTTL {
 					_ = a.BGP.Apply(ctx, routing.Plan{})
 				}
+			}
+			if time.Now().After(nextGC) {
+				if err := a.collectClaims(ctx); err != nil {
+					slog.Error("collect orphan claims", "error", err)
+				}
+				nextGC = time.Now().Add(fullSyncInterval)
 			}
 			a.mu.Unlock()
 			select {
@@ -231,12 +249,7 @@ func (a *agent) sync(ctx context.Context) error {
 	}
 	if a.revision != reply.Revision || model.ID(s) != model.ID(a.plan) || time.Since(a.applied) > fullSyncInterval {
 		a.revision = ""
-		if err = a.OVS.Apply(ctx, s, a.plan); err != nil {
-			a.readyUntil.Store(0)
-			return err
-		}
-		a.plan = s
-		if err = a.save(planJournal, s); err != nil {
+		if err = a.applyPlan(ctx, s, a.OVS.Apply); err != nil {
 			a.readyUntil.Store(0)
 			return err
 		}
@@ -250,6 +263,30 @@ func (a *agent) sync(ctx context.Context) error {
 	if reply.Ready {
 		a.readyUntil.Store(time.Now().Add(model.NodeReadinessTTL).Unix())
 	}
+	return nil
+}
+
+// OVS and netlink updates can succeed before a later step fails. Keep
+// cleanup identities from every attempt until the new plan is durable.
+// Never advertise or acknowledge a partially installed snapshot.
+func (a *agent) applyPlan(ctx context.Context, next model.Snapshot, apply func(context.Context, model.Snapshot, model.Snapshot, []model.Segment) error) error {
+	previous := slices.Collect(maps.Values(a.pending))
+	pending := ovn.CleanupInventory(next, a.pending)
+	record := planRecord{Snapshot: a.plan, Pending: pending}
+	if record.Host.UID == "" {
+		record.Host = next.Host
+	}
+	if err := a.save(planJournal, record); err != nil {
+		return err
+	}
+	a.pending = pending
+	if err := apply(ctx, next, a.plan, previous); err != nil {
+		return err
+	}
+	if err := a.save(planJournal, planRecord{Snapshot: next}); err != nil {
+		return err
+	}
+	a.plan, a.pending = next, nil
 	return nil
 }
 

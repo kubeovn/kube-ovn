@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -41,6 +42,7 @@ const (
 
 type topology struct {
 	ownership ownership
+	reserved  map[types.UID]bool
 	ordinals  map[string]int
 	egressIDs map[string]string
 	sources   map[string][]model.EgressSource
@@ -218,6 +220,9 @@ func (t *topology) reserve(ctx context.Context, domain, key, owner, purpose stri
 		return err
 	}
 	t.allocations[name] = a
+	if t.reserved != nil {
+		t.reserved[a.UID] = true
+	}
 	return nil
 }
 
@@ -320,6 +325,9 @@ func (t *topology) block(ctx context.Context, n *api.Network, s *api.Subnet, uid
 			return nil, err
 		}
 		t.blocks[name] = block
+		if t.reserved != nil {
+			t.reserved[block.UID] = true
+		}
 	}
 	return prefixes, nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	dra "k8s.io/api/resource/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
 )
@@ -75,6 +76,11 @@ func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 	e, found := a.entries[req.UID]
 	if !found {
 		e.Claim = req
+		owner := metav1.GetControllerOf(c)
+		if owner == nil || owner.Kind != model.PodKind || owner.UID == "" {
+			return errors.New("missing Pod owner for claim")
+		}
+		e.OwnerUID = string(owner.UID)
 		if err := a.store(e, false); err != nil {
 			return err
 		}
@@ -91,7 +97,7 @@ func (a *agent) prepare(ctx context.Context, c *dra.ResourceClaim) error {
 	if pod.ClaimUID != req.UID || pod.UID == "" || pod.Namespace != req.Namespace || len(pod.Ports) == 0 {
 		return errors.New("invalid controller allocation")
 	}
-	if e.Pod.UID != "" && model.ID(e.Pod) != model.ID(pod) {
+	if e.OwnerUID != pod.UID || e.Pod.UID != "" && model.ID(e.Pod) != model.ID(pod) {
 		return errors.New("prepared allocation changed")
 	}
 	e.Pod = pod
@@ -158,6 +164,50 @@ func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 		return a.store(e, true)
 	}
 	return nil
+}
+
+// collectClaims runs under the same lock as Prepare, Unprepare and CNI.
+// A missing port is only a hint. Never detach an allocation on the basis
+// of a policy snapshot, elapsed time, or an unsuccessful controller read.
+func (a *agent) collectClaims(ctx context.Context) error {
+	// Bound the entire sweep while it shares the CNI and kubelet lock.
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	candidates := map[string]string{}
+	var errs []error
+	for uid, e := range a.entries {
+		if ctx.Err() != nil {
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		if e.Claim.UID != uid || uid == "" {
+			continue
+		}
+		switch {
+		case e.Releasing:
+			errs = append(errs, a.detach(ctx, e, true))
+		case e.Pod.UID == "" && e.Request.ContainerID == "" && !e.Bound:
+			// Prepare may have committed before the response was lost.
+			candidates[uid] = e.OwnerUID
+		case e.Pod.UID != "" && !a.portsReady(e.Pod):
+			candidates[uid] = e.Pod.UID
+		}
+	}
+	if len(candidates) > 0 {
+		reply, err := a.post(ctx, model.GCPath, candidates)
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		for _, uid := range reply.OrphanClaims {
+			if ctx.Err() != nil {
+				return errors.Join(append(errs, ctx.Err())...)
+			}
+			if _, ok := candidates[uid]; ok {
+				delete(candidates, uid)
+				errs = append(errs, a.detach(ctx, a.entries[uid], true))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbox) (*current.Result, error) {

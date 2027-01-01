@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
@@ -114,6 +115,45 @@ func (o ownership) retired(a api.FabricAllocationSpec, nodes map[string]bool) bo
 	return false
 }
 
+// Record only the exact objects observed while building an acknowledged
+// plan. Another worker can reserve new remote blocks between reports.
+func (t *topology) unusedReservations(nodeUID string) map[types.UID]bool {
+	unused := map[types.UID]bool{}
+	for _, a := range t.allocations {
+		if t.reserved[a.UID] || a.UID == "" {
+			continue
+		}
+		switch a.Spec.Domain {
+		case api.DomainSystemAddress:
+			if a.Spec.Purpose == nodeIndexPurpose && a.Spec.OwnerUID == nodeUID {
+				unused[a.UID] = true
+			}
+		case api.DomainNodeVNI:
+			if strings.HasPrefix(a.Spec.Key, nodeUID+"/") {
+				unused[a.UID] = true
+			}
+		}
+	}
+	for _, b := range t.blocks {
+		if b.UID != "" && b.Spec.NodeUID == nodeUID && !t.reserved[b.UID] {
+			unused[b.UID] = true
+		}
+	}
+	return unused
+}
+
+// A worker can reuse another node's block or transit address while the
+// node is being reselected, before the node itself reports again.
+func (c *Controller) retainReservations(reserved map[types.UID]bool) {
+	for _, st := range c.states {
+		for uid := range st.unused {
+			if reserved[uid] {
+				delete(st.unused, uid)
+			}
+		}
+	}
+}
+
 func (c *Controller) collectTopology(ctx context.Context) error {
 	var allocations api.FabricAllocationList
 	var ips api.AddressLeaseList
@@ -136,6 +176,25 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 	for _, n := range nodes.Items {
 		live[string(n.UID)] = true
 	}
+	unused := map[types.UID]bool{}
+	applied := map[string]map[string]bool{}
+	for name, st := range c.states {
+		if st == nil || !live[st.plan.Host.UID] {
+			delete(c.states, name)
+			continue
+		}
+		if !st.ready || time.Since(st.seen) >= model.NodeReadinessTTL {
+			continue
+		}
+		for uid := range st.unused {
+			unused[uid] = true
+		}
+		networks := map[string]bool{}
+		for _, seg := range st.plan.Segments {
+			networks[seg.NetworkUID] = true
+		}
+		applied[st.plan.Host.UID] = networks
+	}
 	if err := c.collectLostLeases(ctx, live, ips.Items, macs.Items, allocations.Items); err != nil {
 		return err
 	}
@@ -144,7 +203,9 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 	var retired []retiredObject
 	for i := range states.Items {
 		s := &states.Items[i]
-		if s.Name == nodeStatePrefix+model.ID(s.Spec.NetworkUID, s.Spec.NodeUID) && (!live[s.Spec.NodeUID] || o.owners[s.Spec.NetworkUID].UID == "") {
+		networks, ack := applied[s.Spec.NodeUID]
+		if s.Name == nodeStatePrefix+model.ID(s.Spec.NetworkUID, s.Spec.NodeUID) &&
+			(!live[s.Spec.NodeUID] || o.owners[s.Spec.NetworkUID].UID == "" || ack && !networks[s.Spec.NetworkUID]) {
 			retired = append(retired, retiredObject{s, s.Spec.NodeUID + "/" + s.Spec.NetworkUID})
 		}
 	}
@@ -154,14 +215,14 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 		if b.Name != blockPrefix+model.ID(spec.SubnetUID, spec.NodeUID) {
 			continue
 		}
-		if !live[spec.NodeUID] || o.owners[spec.SubnetUID].UID == "" || o.owners[spec.NetworkUID].UID == "" {
+		if finishingRelease(b) || unused[b.UID] || !live[spec.NodeUID] || o.owners[spec.SubnetUID].UID == "" || o.owners[spec.NetworkUID].UID == "" {
 			retired = append(retired, retiredObject{b, spec.NodeUID + "/" + spec.SubnetUID})
 		}
 	}
 	for i := range allocations.Items {
 		a := &allocations.Items[i]
 		spec := a.Spec
-		if a.Name != allocationPrefix+model.ID(spec.Domain, spec.Key) || !o.retired(spec, live) {
+		if a.Name != allocationPrefix+model.ID(spec.Domain, spec.Key) || !finishingRelease(a) && !unused[a.UID] && !o.retired(spec, live) {
 			continue
 		}
 		dependency := spec.OwnerUID
@@ -224,6 +285,13 @@ func (c *Controller) collectTopology(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// A leader can stop between Delete and finalizer removal. A terminating
+// reservation cannot be acquired again, even if its node is reselected.
+// The attachment and lease checks above still apply to every retry.
+func finishingRelease(obj client.Object) bool {
+	return obj.GetDeletionTimestamp() != nil && slices.Contains(obj.GetFinalizers(), topologyProtection)
 }
 
 func (c *Controller) releaseTopology(ctx context.Context, obj client.Object) error {

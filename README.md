@@ -34,7 +34,17 @@ rtnetlink socket inside it. The plugin passes both file descriptors to the agent
 in a single message over a local Unix socket. The agent uses them to create the
 veth pair and configure addresses and routes. The node records progress on disk
 during preparation, binding, and release so it can handle repeated calls and
-retry failed operations.
+retry failed operations. Before updating OVS and host networking, the agent
+journals the resources it may create. A successful reconciliation clears the
+pending inventory after cleaning up obsolete ports, bridges, links and routes.
+
+Once a minute, the agent checks incomplete preparations and missing workload
+ports with the controller. When both the Pod and ResourceClaim UIDs are gone,
+it withdraws advertisements and removes local ports before releasing leases.
+It also resumes interrupted releases. After a selector change, the controller
+waits for the node to acknowledge its new topology and for attachments and
+leases to drain before reclaiming unused node reservations. FRR configurations
+belong to the Node UID and follow Kubernetes owner-reference garbage collection.
 
 ## Build and verify
 

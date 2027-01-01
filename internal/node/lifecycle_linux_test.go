@@ -24,10 +24,12 @@ import (
 )
 
 type testController struct {
-	plan model.Snapshot
-	pod  model.Pod
-	fail string
-	last model.Signal
+	plan       model.Snapshot
+	pod        model.Pod
+	fail       string
+	last       model.Signal
+	orphans    []string
+	candidates map[string]string
 }
 
 func (c *testController) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -38,6 +40,15 @@ func (c *testController) RoundTrip(r *http.Request) (*http.Response, error) {
 		reply = model.Reply{Snapshot: c.plan, Revision: "v1", Ready: true}
 	case "/prepare":
 		reply.Pod = c.pod
+	case "/gc":
+		if c.fail == "GC" {
+			return nil, errors.New("identity check failed")
+		}
+		c.candidates = nil
+		if err := json.NewDecoder(r.Body).Decode(&c.candidates); err != nil {
+			return nil, err
+		}
+		reply.OrphanClaims = c.orphans
 	case "/signal":
 		var signal model.Signal
 		if err := json.NewDecoder(r.Body).Decode(&signal); err != nil {
@@ -108,6 +119,7 @@ func testLifecycle(t *testing.T, dir, netns string) {
 		time.Sleep(time.Millisecond)
 	}
 	claim := &dra.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: "claim", UID: types.UID(pod.ClaimUID)}}
+	claim.OwnerReferences = []metav1.OwnerReference{{Kind: model.PodKind, UID: types.UID(pod.UID), Controller: new(true)}}
 	claim.Status.Allocation = &dra.AllocationResult{Devices: dra.DeviceAllocationResult{Results: []dra.DeviceRequestAllocationResult{
 		{Request: "nic", Driver: model.Driver, Pool: "pool", Device: "device"},
 	}}}

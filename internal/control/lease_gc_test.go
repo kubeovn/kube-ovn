@@ -63,3 +63,36 @@ func TestLostNodeLeaseRecovery(t *testing.T) {
 	check(false)
 	check(false)
 }
+
+func TestConfirmOrphanClaims(t *testing.T) {
+	ctx := t.Context()
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "ns", UID: "pod"}}
+	claim := &dra.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "ns", UID: "claim", Finalizers: []string{"keep"}}}
+	c := &Controller{Client: controlClient(t, pod, claim)}
+	check := func(want int) {
+		t.Helper()
+		reply, err := c.orphanClaims(ctx, map[string]string{"claim": "pod", "unknown": ""})
+		if err != nil || len(reply.OrphanClaims) != want || want == 1 && reply.OrphanClaims[0] != "claim" {
+			t.Fatalf("got %v, %v", reply.OrphanClaims, err)
+		}
+	}
+	reply, err := c.orphanClaims(ctx, map[string]string{"gone": "pod"})
+	requireSuccess(t, err)
+	if len(reply.OrphanClaims) != 0 {
+		t.Fatal("ignored live Pod")
+	}
+	requireSuccess(t, c.Delete(ctx, claim))
+	requireSuccess(t, c.Delete(ctx, pod))
+	check(0)
+	requireSuccess(t, c.Get(ctx, client.ObjectKeyFromObject(claim), claim))
+	claim.Finalizers = nil
+	requireSuccess(t, c.Update(ctx, claim))
+	reply, err = c.orphanClaims(ctx, map[string]string{"gone": "pod"})
+	requireSuccess(t, err)
+	if len(reply.OrphanClaims) != 1 {
+		t.Fatal("missing orphan after Pod deletion")
+	}
+	pod.UID, pod.ResourceVersion = "replacement", ""
+	requireSuccess(t, c.Create(ctx, pod))
+	check(1)
+}

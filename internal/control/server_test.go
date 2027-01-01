@@ -128,6 +128,10 @@ func TestNodeAPI(t *testing.T) {
 	if !send().Ready || !c.states[node.Name].ready {
 		t.Fatal("acknowledged topology unavailable")
 	}
+	gc := call(http.MethodPost, "/gc", "valid", []byte(`{"orphan":"absent","active":"agent"}`), http.StatusOK)
+	if !slices.Equal(gc.OrphanClaims, []string{"orphan"}) {
+		t.Fatalf("unexpected GC response: %v", gc.OrphanClaims)
+	}
 	report.Revision = "stale"
 	if send().Ready || c.states[node.Name].ready {
 		t.Fatal("obsolete revision accepted")

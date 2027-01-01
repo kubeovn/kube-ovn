@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -54,22 +56,41 @@ func (c Client) commit(ctx context.Context, t *db.Topology, previous model.Snaps
 	return c.DB.Reconcile(ctx, t, objects)
 }
 
-func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot) error {
-	return c.apply(ctx, plan, previous, egress.Apply)
+// CleanupInventory merges the host resources a plan can create with
+// previous incomplete attempts. Repeated failures retain one copy of each
+// cleanup identity, independent of policy and endpoint churn.
+func CleanupInventory(plan model.Snapshot, previous map[string]model.Segment) map[string]model.Segment {
+	pending := make(map[string]model.Segment, len(previous)+len(plan.Segments))
+	maps.Copy(pending, previous)
+	for _, seg := range plan.Segments {
+		item := model.Segment{
+			UID: seg.UID, Switch: seg.Switch, VRF: seg.VRF, Table: seg.Table,
+			VNI: seg.VNI, HostName: seg.HostName, BridgeActive: seg.BridgeActive,
+			Gateways: seg.Gateways, Routes: seg.Routes,
+		}
+		item.Spec.Type, item.Spec.Bridge = seg.Spec.Type, seg.Spec.Bridge
+		pending[model.ID(item)] = item
+	}
+	return pending
 }
 
-func (c Client) apply(ctx context.Context, plan, previous model.Snapshot, applyEgress func(context.Context, model.Snapshot) error) error {
+func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot, pending []model.Segment) error {
+	return c.apply(ctx, plan, previous, pending, egress.Apply)
+}
+
+func (c Client) apply(ctx context.Context, plan, previous model.Snapshot, pending []model.Segment, applyEgress func(context.Context, model.Snapshot) error) error {
 	b, err := transaction(plan)
 	if err != nil {
 		return err
 	}
-	if err = c.detachUplinks(ctx, plan, previous); err != nil {
+	old := model.Snapshot{Segments: slices.Concat(previous.Segments, pending)}
+	if err = c.detachUplinks(ctx, plan, old); err != nil {
 		return err
 	}
 	if err = c.linux(ctx, plan); err != nil {
 		return err
 	}
-	if err = hostRoutes(plan, previous); err != nil {
+	if err = hostRoutes(plan, old); err != nil {
 		return err
 	}
 	if err = applyEgress(ctx, plan); err != nil {
@@ -78,7 +99,7 @@ func (c Client) apply(ctx context.Context, plan, previous model.Snapshot, applyE
 	if err = c.commit(ctx, b, previous); err != nil {
 		return err
 	}
-	return c.cleanup(ctx, plan, previous)
+	return c.cleanup(ctx, plan, old)
 }
 
 func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
@@ -95,12 +116,12 @@ func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
 	}
 	for _, s := range old.Segments {
 		if s.HostName != "" && !used[s.HostName] {
-			if err := c.DB.DeletePort(ctx, db.IntegrationBridge, s.HostName, db.HostPortPrefix+s.Switch); err != nil {
+			if err := c.DB.DeletePort(ctx, db.IntegrationBridge, s.HostName, db.HostPortPrefix+s.Switch); err != nil && !errors.Is(err, db.ErrForeign) {
 				return err
 			}
 		}
 		if br := bridgeName(s.UID); (s.BridgeActive || s.VNI > 0) && !used[br] {
-			if err := c.DB.DeleteBridge(ctx, br); err != nil {
+			if err := c.DB.DeleteBridge(ctx, br); err != nil && !errors.Is(err, db.ErrForeign) {
 				return err
 			}
 		}
@@ -132,7 +153,8 @@ func removeLink(name string) error {
 		return err
 	}
 	if link.Attrs().Alias != alias {
-		return fmt.Errorf("refusing to delete foreign link %s", name)
+		// A failed attempt may have encountered a name already in use.
+		return nil
 	}
 	return nl.LinkDel(link)
 }
@@ -193,12 +215,16 @@ func hostRoutes(plan, previous model.Snapshot) error {
 			return fmt.Errorf("host return path %s: %w", key, err)
 		}
 	}
-	for key, r := range returnRoutes(previous) {
-		if _, found := desired[key]; found {
-			continue
-		}
-		if err := nl.RouteDel(&r); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return err
+	// Interrupted replacements can leave either gateway installed for a
+	// destination. Delete each exact candidate with the managed protocol.
+	for _, seg := range previous.Segments {
+		for key, r := range returnRoutes(model.Snapshot{Segments: []model.Segment{seg}}) {
+			if _, found := desired[key]; found {
+				continue
+			}
+			if err := nl.RouteDel(&r); err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.ENOENT) {
+				return err
+			}
 		}
 	}
 	return nil

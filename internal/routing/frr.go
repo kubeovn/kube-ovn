@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -171,6 +172,11 @@ func ReconcileFRR(ctx context.Context, c client.Client, ns, nodeName, nodeUID st
 	if err != nil {
 		return false, err
 	}
+	// This configuration has exactly one consumer. Kubernetes can retire
+	// it by UID even when the node never sends another report.
+	want.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: corev1.SchemeGroupVersion.String(), Kind: "Node", Name: nodeName, UID: types.UID(nodeUID),
+	}}
 	configs := &frrv1beta1.FRRConfigurationList{}
 	if err := c.List(ctx, configs, client.InNamespace(ns)); err != nil {
 		return false, err
@@ -179,7 +185,7 @@ func ReconcileFRR(ctx context.Context, c client.Client, ns, nodeName, nodeUID st
 	for i := range configs.Items {
 		item := &configs.Items[i]
 		if item.Name == want.Name {
-			if item.Labels[nodeUIDLabel] != nodeUID {
+			if item.Labels[nodeUIDLabel] != nodeUID || !equality.Semantic.DeepEqual(item.OwnerReferences, want.OwnerReferences) {
 				return false, fmt.Errorf("foreign configuration %s", item.Name)
 			}
 			current = item
@@ -189,8 +195,8 @@ func ReconcileFRR(ctx context.Context, c client.Client, ns, nodeName, nodeUID st
 		if current == nil {
 			return true, nil
 		}
-		uid := current.UID
-		return false, client.IgnoreNotFound(c.Delete(ctx, current, client.Preconditions{UID: &uid}))
+		uid, rv := current.UID, current.ResourceVersion
+		return false, client.IgnoreNotFound(c.Delete(ctx, current, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
 	}
 	if err := checkSelectors(ctx, c, configs.Items, nodeName, nodeUID); err != nil {
 		return false, err

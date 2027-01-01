@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -34,6 +35,10 @@ const (
 	FabricBridgePrefix   = "kb"
 	FabricBridgeIDLength = 10
 )
+
+// ErrForeign distinguishes an ownership mismatch from a failed database
+// read. An attempted topology change may never have created this object.
+var ErrForeign = errors.New("foreign OVS object")
 
 type Port struct {
 	Bridge, Name, IfaceID string
@@ -68,7 +73,7 @@ func (d *Databases) readOVS(ctx context.Context, bridge, name string) (*ovsState
 	} else {
 		tx.add(tx.Select(root, &root.UUID))
 		br := &ovs.Bridge{Name: bridge}
-		tx.add(tx.Where(br).Select(br, &br.UUID, &br.Ports))
+		tx.add(tx.Where(br).Select(br, &br.UUID, &br.Ports, &br.ExternalIDs))
 		out = append(out, &bridges)
 		if name != "" {
 			port := &ovs.Port{Name: name}
@@ -94,7 +99,7 @@ func (s *ovsState) checkOwner(p Port) error {
 	if s.iface == nil || len(s.port.Interfaces) != 1 || s.port.Interfaces[0] != s.iface.UUID {
 		return fmt.Errorf("unexpected interfaces on port %s", p.Name)
 	}
-	if s.iface.ExternalIDs[ifaceIDKey] != p.IfaceID {
+	if s.iface.ExternalIDs[owner] != infrastructure || s.iface.ExternalIDs[ifaceIDKey] != p.IfaceID {
 		return fmt.Errorf("wrong OVS binding for %s", p.Name)
 	}
 	return nil
@@ -182,8 +187,9 @@ func (s *ovsState) portOps(p Port) error {
 		port.Trunks = []int{int(p.VLAN)}
 	}
 	if s.port == nil && s.iface == nil {
+		iface.ExternalIDs = map[string]string{owner: infrastructure}
 		if p.IfaceID != "" {
-			iface.ExternalIDs = map[string]string{ifaceIDKey: p.IfaceID}
+			iface.ExternalIDs[ifaceIDKey] = p.IfaceID
 		}
 		tx.add(tx.Create(iface))
 		tx.add(tx.Create(port))
@@ -244,6 +250,9 @@ func (d *Databases) ensureBridge(ctx context.Context, p Port, ids map[string]str
 		return err
 	}
 
+	if ids == nil && s.bridge != nil && s.bridge.ExternalIDs[owner] != infrastructure {
+		return fmt.Errorf("foreign OVS bridge %s", p.Bridge)
+	}
 	tx, root := s.tx, s.root
 	if p.Name != "" {
 		if err := s.portOps(p); err != nil {
@@ -254,6 +263,8 @@ func (d *Databases) ensureBridge(ctx context.Context, p Port, ids map[string]str
 	if ids != nil {
 		s.replaceExternalIDs(ids)
 		bridge.FailMode = new(ovs.BridgeFailModeSecure)
+	} else {
+		bridge.ExternalIDs = managed(nil, "")
 	}
 	if s.bridge == nil {
 		// As with add-br, the local port is an internal interface named after
@@ -285,7 +296,7 @@ func (d *Databases) DeletePort(ctx context.Context, bridge, name, ifaceID string
 		return err
 	}
 	if err = s.checkOwner(Port{Bridge: bridge, Name: name, IfaceID: ifaceID}); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrForeign, err)
 	}
 	s.verifyOwner()
 	br := s.bridge
@@ -299,11 +310,20 @@ func (d *Databases) DeleteBridge(ctx context.Context, bridge string) error {
 	if !fabricBridge.MatchString(bridge) {
 		return fmt.Errorf("refusing to remove unmanaged OVS bridge %s", bridge)
 	}
-	s, err := d.readOVS(ctx, bridge, "")
+	s, err := d.readOVS(ctx, bridge, bridge)
 	if err != nil || s.bridge == nil {
 		return err
 	}
 
+	if s.bridge.ExternalIDs[owner] != infrastructure {
+		return fmt.Errorf("%w: bridge %s", ErrForeign, bridge)
+	}
+	// Deleting the bridge also drops every port's strong reference.
+	// Wait for ovn-controller to detach its patch and protect site ports.
+	if s.port == nil || len(s.bridge.Ports) != 1 || s.bridge.Ports[0] != s.port.UUID {
+		return fmt.Errorf("bridge %s still has external ports or lacks its local port", bridge)
+	}
+	s.tx.verify(s.bridge, &s.bridge.ExternalIDs, &s.bridge.Ports)
 	root := s.root
 	s.tx.add(s.tx.Where(root).Mutate(root, model.Mutation{Field: &root.Bridges, Mutator: ovsdb.MutateOperationDelete, Value: []string{s.bridge.UUID}}))
 	return s.commit(ctx, "")

@@ -46,6 +46,7 @@ const (
 	PlanPath         = "/plan"
 	PreparePath      = "/prepare"
 	SignalPath       = "/signal"
+	GCPath           = "/gc"
 	NodeReadinessTTL = 30 * time.Second
 
 	PodPortPrefix    = "pod-"
@@ -222,8 +223,9 @@ type (
 )
 
 type Reply struct {
-	Snapshot Snapshot
-	Revision string
-	Ready    bool
-	Pod      Pod
+	OrphanClaims []string `json:",omitempty"`
+	Snapshot     Snapshot
+	Revision     string
+	Ready        bool
+	Pod          Pod
 }

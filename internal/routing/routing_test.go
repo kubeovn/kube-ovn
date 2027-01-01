@@ -197,6 +197,9 @@ func TestFRRReconcile(t *testing.T) {
 	if cfg.Spec.NodeSelector.MatchLabels[nodeUIDLabel] != "node1" || cfg.Labels[nodeUIDLabel] != "node1" {
 		t.Fatal("missing node selector or ownership label")
 	}
+	if len(cfg.OwnerReferences) != 1 || cfg.OwnerReferences[0].Kind != "Node" || cfg.OwnerReferences[0].UID != "node1" || cfg.OwnerReferences[0].Name != "worker" {
+		t.Fatalf("missing node owner: %v", cfg.OwnerReferences)
+	}
 	router := cfg.Spec.BGP.Routers[0]
 	n := router.Neighbors[0]
 	if n.Port == nil || *n.Port != 1179 || n.HoldTime.Duration != 180*time.Second || n.KeepaliveTime.Duration != 60*time.Second ||
@@ -261,6 +264,21 @@ func TestFRRReconcile(t *testing.T) {
 	apply(Plan{})
 	if !apply(Plan{}) {
 		t.Fatal("configuration still present")
+	}
+	foreign, err := FRRConfiguration("frr", "node1", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range []Plan{plan, {}} {
+		if _, err := ReconcileFRR(ctx, c, "frr", "worker", "node1", attempt); err == nil {
+			t.Fatal("accepted an ownerless FRR configuration")
+		}
+	}
+	if err := c.Get(ctx, key, foreign); err != nil || len(foreign.OwnerReferences) != 0 {
+		t.Fatalf("foreign configuration changed: %+v, %v", foreign, err)
 	}
 	peer.BFDProfile = ""
 	peer.RemotePort = 20179

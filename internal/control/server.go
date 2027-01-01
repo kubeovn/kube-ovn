@@ -25,6 +25,7 @@ import (
 	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -45,9 +46,10 @@ const (
 )
 
 type nodeState struct {
-	plan  model.Snapshot
-	ready bool
-	seen  time.Time
+	plan   model.Snapshot
+	unused map[types.UID]bool
+	ready  bool
+	seen   time.Time
 }
 type Controller struct {
 	client.Client
@@ -206,6 +208,12 @@ func (c *Controller) handleNode(ctx context.Context, node *core.Node, path strin
 		}
 		pod, err := c.prepare(ctx, node.Name, req)
 		return model.Reply{Pod: pod}, err
+	case model.GCPath:
+		var candidates map[string]string
+		if err := json.Unmarshal(body, &candidates); err != nil {
+			return reply, err
+		}
+		return c.orphanClaims(ctx, candidates)
 	case model.SignalPath:
 		var sig model.Signal
 		if err := json.Unmarshal(body, &sig); err != nil {
@@ -228,6 +236,10 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 		if err := c.Patch(ctx, n, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{})); err != nil {
 			return reply, err
 		}
+	}
+	if old := c.states[n.Name]; old != nil {
+		// A failed replacement plan cannot acknowledge a drain.
+		old.ready = false
 	}
 	t := topology{Client: c.Client}
 	if err := t.load(ctx); err != nil {
@@ -270,7 +282,12 @@ func (c *Controller) report(ctx context.Context, n *core.Node, req model.Report)
 		delete(c.states, n.Name)
 		return reply, err
 	}
-	c.states[n.Name] = &nodeState{plan: plan, ready: ready, seen: time.Now()}
+	c.retainReservations(t.reserved)
+	st := &nodeState{plan: plan, ready: ready, seen: time.Now()}
+	if ready {
+		st.unused = t.unusedReservations(h.UID)
+	}
+	c.states[n.Name] = st
 	reply = model.Reply{Snapshot: plan, Revision: rev, Ready: ready}
 	return reply, nil
 }

@@ -2,6 +2,9 @@ package control
 
 import (
 	"testing"
+	"time"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	core "k8s.io/api/core/v1"
@@ -143,4 +146,116 @@ func TestTopologyIdentitiesRecreatedWithNewUIDs(t *testing.T) {
 	must(k.Delete(ctx, lease))
 	must(c.collectTopology(ctx))
 	reserve()
+}
+
+func TestCollectDrainedTopology(t *testing.T) {
+	top, host := overlayTopology(t)
+	ctx := t.Context()
+	c := &Controller{Client: top.Client, states: map[string]*nodeState{}}
+	report := func(ready bool) {
+		t.Helper()
+		requireSuccess(t, top.load(ctx))
+		plan, err := top.plan(ctx, host, "gobgp")
+		requireSuccess(t, err)
+		requireSuccess(t, c.record(ctx, plan, ready, top.blocks))
+		c.states[host.Name] = &nodeState{plan: plan, ready: ready, seen: time.Now(), unused: top.unusedReservations(host.UID)}
+	}
+	check := func(wantBlocks, wantLocal, wantStates int) {
+		t.Helper()
+		requireSuccess(t, c.collectTopology(ctx))
+		var states api.NodeNetworkStateList
+		var blocks api.NodeSubnetBlockList
+		var allocations api.FabricAllocationList
+		requireSuccess(t, c.List(ctx, &states))
+		requireSuccess(t, c.List(ctx, &blocks))
+		requireSuccess(t, c.List(ctx, &allocations))
+		var local, remote, shared int
+		for _, a := range allocations.Items {
+			switch a.Spec.Domain {
+			case api.DomainSystemAddress:
+				if a.Spec.OwnerUID == host.UID {
+					local++
+				}
+			case api.DomainNodeVNI:
+				local++
+			case api.DomainFabricVNI:
+				shared++
+			}
+		}
+		for _, b := range blocks.Items {
+			if b.Spec.NodeUID != host.UID {
+				remote++
+			}
+		}
+		if remote != 2 || shared != 2 || len(blocks.Items)-remote != wantBlocks || local != wantLocal || len(states.Items) != wantStates {
+			t.Fatalf("blocks %d remote %d local %d shared %d states %d", len(blocks.Items), remote, local, shared, len(states.Items))
+		}
+	}
+	report(true)
+	check(1, 7, 1)
+	lease := &api.MACLease{ObjectMeta: metav1.ObjectMeta{Name: "pin"}, Spec: api.MACLeaseSpec{NetworkUID: "network", SubnetUID: "lan", NodeUID: host.UID}}
+	requireSuccess(t, c.Create(ctx, lease))
+	delete(host.Labels, "lan")
+	report(false)
+	check(1, 7, 1)
+	report(true)
+	check(1, 7, 1)
+	requireSuccess(t, c.Delete(ctx, lease))
+	c.states[host.Name].seen = time.Now().Add(-2 * model.NodeReadinessTTL)
+	check(1, 7, 1)
+	report(true)
+	check(1, 3, 1)
+	delete(host.Labels, "site")
+	report(true)
+	// The other worker sees the node reselected before its next report.
+	peer := model.Host{Name: "b", UID: "b", Labels: map[string]string{"site": "east", "gateway": "yes"}, Addresses: host.Addresses}
+	requireSuccess(t, top.load(ctx))
+	_, err := top.plan(ctx, peer, "gobgp")
+	requireSuccess(t, err)
+	c.retainReservations(top.reserved)
+	// The peer has its own transit VNI, plus the local block and
+	// transit address that its routes still reference.
+	check(1, 3, 0)
+	report(true)
+	check(0, 1, 0)
+	check(0, 1, 0)
+	c.states["retired"] = &nodeState{plan: model.Snapshot{Host: model.Host{UID: "gone"}}}
+	check(0, 1, 0)
+	if c.states["retired"] != nil || c.states[host.Name] == nil {
+		t.Fatal("unexpected node report cache")
+	}
+}
+
+func TestResumeTopologyReleaseAfterLeaderChange(t *testing.T) {
+	ctx := t.Context()
+	top, host := overlayTopology(t)
+	_, err := top.plan(ctx, host, "gobgp")
+	requireSuccess(t, err)
+	block := top.blocks[blockPrefix+model.ID("app", host.UID)]
+	var ordinal api.FabricAllocation
+	for _, a := range top.allocations {
+		if a.Spec.OwnerUID == host.UID && a.Spec.Key == "block/app/0" {
+			ordinal = a
+		}
+	}
+	if ordinal.UID == "" || block.UID == "" {
+		t.Fatal("expected a local block and ordinal")
+	}
+	pin := &api.MACLease{ObjectMeta: metav1.ObjectMeta{Name: "pin"}, Spec: api.MACLeaseSpec{NetworkUID: "network", SubnetUID: "app", NodeUID: host.UID}}
+	requireSuccess(t, top.Create(ctx, pin))
+	requireSuccess(t, top.Delete(ctx, &block))
+	requireSuccess(t, top.Delete(ctx, &ordinal))
+	c := &Controller{Client: top.Client}
+	requireSuccess(t, c.collectTopology(ctx))
+	for _, obj := range []client.Object{&block, &ordinal} {
+		requireSuccess(t, c.Get(ctx, client.ObjectKeyFromObject(obj), obj))
+		if !finishingRelease(obj) {
+			t.Fatal("removed a pinned finalizer")
+		}
+	}
+	requireSuccess(t, top.Delete(ctx, pin))
+	requireSuccess(t, c.collectTopology(ctx))
+	requireSuccess(t, top.load(ctx))
+	_, err = top.plan(ctx, host, "gobgp")
+	requireSuccess(t, err)
 }

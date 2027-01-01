@@ -11,6 +11,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -30,6 +31,7 @@ const (
 )
 
 func (t *topology) plan(ctx context.Context, h model.Host, backend string) (model.Snapshot, error) {
+	t.reserved = map[types.UID]bool{}
 	plan := model.Snapshot{Host: h, Backend: backend, Profiles: map[string]api.FabricProfileSpec{}, Native: map[string]api.RouteNode{}}
 	for _, n := range t.networks {
 		if n.DeletionTimestamp != nil || !model.Match(n.Spec.NodeSelector, h.Labels) {

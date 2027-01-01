@@ -63,20 +63,9 @@ func (c *Controller) collectLostLeases(ctx context.Context, nodes map[string]boo
 	if len(lost) == 0 {
 		return nil
 	}
-	var pods core.PodList
-	var claims dra.ResourceClaimList
-	if err := c.List(ctx, &pods); err != nil {
+	live, err := c.liveIdentities(ctx)
+	if err != nil {
 		return err
-	}
-	if err := c.List(ctx, &claims); err != nil {
-		return err
-	}
-	live := map[string]bool{}
-	for _, p := range pods.Items {
-		live[string(p.UID)] = true
-	}
-	for _, q := range claims.Items {
-		live[string(q.UID)] = true
 	}
 	for _, l := range lost {
 		if live[l.pod] || live[l.claim] {
@@ -88,4 +77,44 @@ func (c *Controller) collectLostLeases(ctx context.Context, nodes map[string]boo
 		}
 	}
 	return nil
+}
+
+// Include terminating objects. A finalizer can keep a claim allocated even
+// after its Pod disappears. A name can already belong to a different UID.
+func (c *Controller) liveIdentities(ctx context.Context) (map[string]bool, error) {
+	var pods core.PodList
+	var claims dra.ResourceClaimList
+	if err := c.List(ctx, &pods); err != nil {
+		return nil, err
+	}
+	if err := c.List(ctx, &claims); err != nil {
+		return nil, err
+	}
+	live := map[string]bool{}
+	for _, p := range pods.Items {
+		live[string(p.UID)] = true
+	}
+	for _, q := range claims.Items {
+		live[string(q.UID)] = true
+	}
+	return live, nil
+}
+
+// The node still owns its ports. Only confirm which journal entries can
+// enter Unprepare. Leases stay reserved until the node reports Released.
+func (c *Controller) orphanClaims(ctx context.Context, candidates map[string]string) (model.Reply, error) {
+	var reply model.Reply
+	if len(candidates) == 0 {
+		return reply, nil
+	}
+	live, err := c.liveIdentities(ctx)
+	if err != nil {
+		return reply, err
+	}
+	for claim, pod := range candidates {
+		if claim != "" && pod != "" && !live[claim] && !live[pod] {
+			reply.OrphanClaims = append(reply.OrphanClaims, claim)
+		}
+	}
+	return reply, nil
 }

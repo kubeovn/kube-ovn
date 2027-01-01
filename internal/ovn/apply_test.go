@@ -22,7 +22,7 @@ func TestIsolatedSwitchReconciliation(t *testing.T) {
 	s := model.Snapshot{Segments: []model.Segment{seg}}
 	var previous model.Snapshot
 	for range 2 {
-		if err := client.apply(ctx, s, previous, applyEgress); err != nil {
+		if err := client.apply(ctx, s, previous, nil, applyEgress); err != nil {
 			t.Fatal(err)
 		}
 		previous = s
@@ -33,11 +33,11 @@ func TestIsolatedSwitchReconciliation(t *testing.T) {
 	}
 	bad := seg
 	bad.Spec.AddressMode = "MACOnly"
-	if err := client.apply(ctx, model.Snapshot{Segments: []model.Segment{bad}}, previous, applyEgress); err == nil {
+	if err := client.apply(ctx, model.Snapshot{Segments: []model.Segment{bad}}, previous, nil, applyEgress); err == nil {
 		t.Fatal("accepted invalid plan")
 	}
 	oneNB[nb.LogicalSwitch](t, d, func(sw *nb.LogicalSwitch) bool { return sw.UUID == row.UUID })
-	if err := client.apply(ctx, model.Snapshot{}, previous, applyEgress); err != nil {
+	if err := client.apply(ctx, model.Snapshot{}, previous, nil, applyEgress); err != nil {
 		t.Fatal(err)
 	}
 	emptyNB[nb.LogicalSwitch](t, d)
@@ -66,11 +66,17 @@ func TestDetachProviderUplink(t *testing.T) {
 		}
 	}
 	checkPorts(2)
+	if err := d.DeleteBridge(ctx, name); err == nil {
+		t.Fatal("deleted a bridge with an attached uplink")
+	}
+	checkPorts(2)
 	if err := client.detachUplinks(ctx, model.Snapshot{}, previous); err != nil {
 		t.Fatal(err)
 	}
 	checkPorts(1)
-	if err := client.cleanup(ctx, model.Snapshot{}, previous); err != nil {
+	// The failed bridge creation is absent from the last applied plan.
+	applyEgress := func(context.Context, model.Snapshot) error { return nil }
+	if err := client.apply(ctx, model.Snapshot{}, model.Snapshot{}, previous.Segments, applyEgress); err != nil {
 		t.Fatal(err)
 	}
 	if bridges, err := db.List[ovs.Bridge](ctx, d, db.OVS); err != nil || len(bridges) != 0 {
@@ -81,5 +87,26 @@ func TestDetachProviderUplink(t *testing.T) {
 	}
 	if err := client.Check(ctx, "veth", "lsp"); err == nil || !strings.Contains(err.Error(), "does not belong") {
 		t.Fatal(err)
+	}
+}
+
+func TestAbandonedPlanLeavesForeignPorts(t *testing.T) {
+	_, d := test.Databases(t)
+	ctx := t.Context()
+	client := Client{DB: d}
+	if err := d.InitSwitch(ctx, "worker", "unix:/sb.sock"); err == nil || !strings.Contains(err.Error(), "no valid ofport") {
+		t.Fatal(err)
+	}
+	port := db.Port{Bridge: db.IntegrationBridge, Name: "kh1", IfaceID: "other"}
+	if err := d.EnsurePort(ctx, port); err == nil || !strings.Contains(err.Error(), "no valid ofport") {
+		t.Fatal(err)
+	}
+	pending := []model.Segment{{HostName: port.Name, Switch: "ls-1"}}
+	noEgress := func(context.Context, model.Snapshot) error { return nil }
+	if err := client.apply(ctx, model.Snapshot{}, model.Snapshot{}, pending, noEgress); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CheckPort(ctx, port.Name, port.IfaceID); err == nil || !strings.Contains(err.Error(), "no valid ofport") {
+		t.Fatalf("foreign binding disappeared: %v", err)
 	}
 }

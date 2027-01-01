@@ -360,4 +360,23 @@ for family in "${families[@]}"; do
     eventually fetch "$url"
 done
 
+echo "Drain the second worker from the shared subnet and collect its reservations"
+worker_uid=$(kubectl get node "$cluster-worker2" -o jsonpath='{.metadata.uid}')
+lan_uid=$(kubectl get subnet shared -o jsonpath='{.metadata.uid}')
+lan_allocations() {
+    kubectl get fabricallocations -o json |
+        jq -e --arg worker "$worker_uid" --arg subnet "$lan_uid" --argjson count "$1" '
+            [.items[].spec | select(
+                (.domain == "NodeVNI" and .purpose == $subnet and (.key | startswith($worker + "/"))) or
+                (.domain == "SystemAddress" and .ownerUID == $worker and (.key | split("/")[1] == $subnet))
+            )] | length == $count'
+}
+lan_allocations 3
+"${app[@]}" delete pod lan-server --grace-period=1 --timeout=90s
+kubectl label node "$cluster-worker2" kubeovn.io/lan-
+eventually lan_allocations 0
+check_lan
+for url in "${services[@]}"; do
+    eventually fetch "$url"
+done
 echo "Fabric multi-node E2E passed ($stack)"

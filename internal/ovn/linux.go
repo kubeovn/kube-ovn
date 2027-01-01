@@ -210,7 +210,7 @@ func (c Client) detachUplinks(ctx context.Context, plan, previous model.Snapshot
 		}) {
 			continue
 		}
-		if err := c.DB.DeletePort(ctx, bridgeName(old.UID), before.Interface, ""); err != nil {
+		if err := c.DB.DeletePort(ctx, bridgeName(old.UID), before.Interface, ""); err != nil && !errors.Is(err, db.ErrForeign) {
 			return err
 		}
 	}

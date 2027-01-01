@@ -39,6 +39,7 @@ func claimFixture(t *testing.T) (*agent, *testController, *dra.ResourceClaim) {
 	}
 	a.readyUntil.Store(time.Now().Add(time.Minute).Unix())
 	claim := &dra.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: "claim", UID: types.UID(pod.ClaimUID)}}
+	claim.OwnerReferences = []metav1.OwnerReference{{Kind: model.PodKind, UID: types.UID(pod.UID), Controller: new(true)}}
 	claim.Status.Allocation = &dra.AllocationResult{Devices: dra.DeviceAllocationResult{Results: []dra.DeviceRequestAllocationResult{
 		{Request: "nic", Driver: model.Driver, Pool: "pool", Device: "ip"},
 		{Request: "extra", Driver: model.Driver, Pool: "lan", Device: "mac"},
@@ -357,5 +358,108 @@ func TestRouteReadiness(t *testing.T) {
 	s.Segments[0].Spec.L3Mode = "Route"
 	if !hasRoutes(s) {
 		t.Fatal("native routed segment ignored")
+	}
+}
+
+func TestCollectClaimsAfterMissedUnprepare(t *testing.T) {
+	a, c, claim := claimFixture(t)
+	ctx := t.Context()
+	ports := &testPorts{hosts: map[string]string{"extra": "wrong-owner"}}
+	a.ports = ports
+	if err := a.prepare(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	uid := string(claim.UID)
+	e := a.entries[uid]
+	e.Request = wire.Request{ContainerID: "unprepared", IfName: "eth0"}
+	e.Bound = true
+	a.entries[uid] = e
+	if err := a.collectClaims(ctx); err != nil || c.candidates != nil {
+		t.Fatalf("probed a healthy binding: %v %v", err, c.candidates)
+	}
+	delete(a.plan.WorkloadPorts, "primary")
+	c.fail = "GC"
+	if err := a.collectClaims(ctx); err == nil || !a.entries[uid].Bound {
+		t.Fatal("failed owner lookup changed binding")
+	}
+	c.fail = ""
+	c.orphans = []string{"unrequested"}
+	if err := a.collectClaims(ctx); err != nil || c.candidates[uid] != e.Pod.UID || !a.entries[uid].Bound {
+		t.Fatalf("unconfirmed claim: %v, %v", err, c.candidates)
+	}
+	c.orphans = []string{uid, uid}
+	if err := a.collectClaims(ctx); err == nil || !a.entries[uid].Releasing || c.last.Phase != "" {
+		t.Fatal("released a claim before port cleanup")
+	}
+	delete(ports.hosts, "extra")
+	c.fail = "Released"
+	if err := a.collectClaims(ctx); err == nil || a.entries[uid].Request.ContainerID != "" {
+		t.Fatal("lost cleanup fence")
+	}
+	c.fail = ""
+	if err := a.collectClaims(ctx); err != nil || len(a.entries) != 0 || c.last.ClaimUID != uid || c.last.Phase != "Released" {
+		t.Fatalf("retry: %v, %+v", err, c.last)
+	}
+	if err := a.collectClaims(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCollectPartialPrepare(t *testing.T) {
+	a, c, claim := claimFixture(t)
+	c.pod = model.Pod{}
+	if err := a.prepare(t.Context(), claim); err == nil {
+		t.Fatal("expected incomplete Prepare")
+	}
+	c.orphans = []string{string(claim.UID)}
+	if err := a.collectClaims(t.Context()); err != nil || len(a.entries) != 0 || c.candidates[string(claim.UID)] != "pod-1" || c.last.Phase != "Released" {
+		t.Fatalf("partial Prepare: %v, %v, %+v", err, c.candidates, c.last)
+	}
+}
+
+func TestPlanCleanupSurvivesRestart(t *testing.T) {
+	a, _, _ := claimFixture(t)
+	ctx := t.Context()
+	load := func() planRecord {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(a.Data, planJournal))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record planRecord
+		if err := json.Unmarshal(data, &record); err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	next := model.Snapshot{Host: a.plan.Host, Segments: []model.Segment{{UID: "partial", VNI: 11001, HostName: "kh1"}}}
+	fail := func(_ context.Context, _, _ model.Snapshot, _ []model.Segment) error {
+		if len(load().Pending) != 1 {
+			t.Fatal("missing intent before OVS update")
+		}
+		return errors.New("interrupted after OVS update")
+	}
+	for range 2 {
+		if err := a.applyPlan(ctx, next, fail); err == nil {
+			t.Fatal("accepted failed update")
+		}
+		record := load()
+		if model.ID(record.Snapshot) != model.ID(a.plan) {
+			t.Fatal("published an incomplete plan")
+		}
+		a.plan, a.pending = record.Snapshot, record.Pending
+	}
+	empty := model.Snapshot{Host: next.Host}
+	recoverPlan := func(_ context.Context, desired, previous model.Snapshot, pending []model.Segment) error {
+		if len(desired.Segments) != 0 || len(previous.Segments) == 0 || len(pending) != 1 || pending[0].VNI != 11001 || pending[0].HostName != "kh1" {
+			t.Fatalf("incomplete recovery inventory: %+v", pending)
+		}
+		return nil
+	}
+	if err := a.applyPlan(ctx, empty, recoverPlan); err != nil {
+		t.Fatal(err)
+	}
+	if record := load(); len(record.Pending) != 0 || len(record.Segments) != 0 || len(a.pending) != 0 {
+		t.Fatalf("uncollected state: %+v", record)
 	}
 }
