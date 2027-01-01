@@ -197,7 +197,9 @@ func testLifecycle(t *testing.T, dir, netns string) {
 	req.Valid = []wire.Attachment{{ContainerID: req.ContainerID, IfName: req.IfName}}
 	call("GC", false)
 	req.Valid = nil
+	call("GC", true)
 	call("CHECK", false)
+	req.Valid = []wire.Attachment{}
 	call("GC", false)
 	call("CHECK", true)
 	call("ADD", false)

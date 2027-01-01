@@ -63,11 +63,6 @@ func (tx *transaction) put(m model.Model, id *string, fields ...any) string {
 	return *id
 }
 
-// PreviousObjects identifies rows created before ownership tags were added.
-type PreviousObjects struct {
-	Switches, Routers, Balancers []string
-}
-
 type index[T any] map[string]*T
 
 func byName[T any](rows []*T, name func(*T) string) (index[T], error) {
@@ -91,11 +86,15 @@ func (idx index[T]) take(name string) T {
 	return empty
 }
 
-func managed(ids map[string]string, network string) map[string]string {
-	if ids == nil {
-		ids = make(map[string]string)
+func (tx *transaction) topologyIDs(uuid string, ids map[string]string, network string) map[string]string {
+	if uuid == "" {
+		ids = map[string]string{owner: infrastructure}
+	} else if ids[owner] != infrastructure {
+		if tx.err == nil {
+			tx.err = fmt.Errorf("refusing to adopt unmanaged OVN row %s", uuid)
+		}
+		return nil
 	}
-	ids[owner] = infrastructure
 	if network != "" {
 		ids["network"] = network
 	}
@@ -107,7 +106,7 @@ func managed(ids map[string]string, network string) map[string]string {
 func (tx *transaction) router(name string, r *Router, lr nb.LogicalRouter, ports index[nb.LogicalRouterPort]) {
 	lr.Name = name
 	lr.Options = r.Options
-	lr.ExternalIDs = managed(lr.ExternalIDs, "")
+	lr.ExternalIDs = tx.topologyIDs(lr.UUID, lr.ExternalIDs, "")
 	for port, spec := range r.Ports {
 		p := *spec
 		p.Name = port
@@ -128,7 +127,7 @@ func (tx *transaction) router(name string, r *Router, lr nb.LogicalRouter, ports
 
 func (tx *transaction) logicalSwitch(name string, s *Switch, ls nb.LogicalSwitch, ports index[nb.LogicalSwitchPort], lbs index[nb.LoadBalancer], workloads map[string]string) {
 	ls.Name = name
-	ls.ExternalIDs = managed(ls.ExternalIDs, s.Network)
+	ls.ExternalIDs = tx.topologyIDs(ls.UUID, ls.ExternalIDs, s.Network)
 	ls.OtherConfig = s.Config
 	ls.Ports = slices.DeleteFunc(ls.Ports, func(id string) bool { return workloads[id] == "" })
 	// CNI DEL owns removal. Disable orphaned ports in the same transaction
@@ -148,14 +147,14 @@ func (tx *transaction) logicalSwitch(name string, s *Switch, ls nb.LogicalSwitch
 		p := *spec
 		p.UUID = old.UUID
 		p.Name = port
-		p.ExternalIDs = managed(old.ExternalIDs, "")
+		p.ExternalIDs = tx.topologyIDs(old.UUID, old.ExternalIDs, "")
 		ls.Ports = append(ls.Ports, tx.put(&p, &p.UUID, &p.Type, &p.Addresses, &p.Options, &p.PortSecurity, &p.TagRequest, &p.ExternalIDs))
 	}
 	for name, lb := range s.Balancers {
 		old := lbs.take(name)
 		lb.Name = name
 		lb.UUID = old.UUID
-		lb.ExternalIDs = managed(old.ExternalIDs, "")
+		lb.ExternalIDs = tx.topologyIDs(old.UUID, old.ExternalIDs, "")
 		ls.LoadBalancer = append(ls.LoadBalancer, tx.put(&lb, &lb.UUID, &lb.ExternalIDs, &lb.Protocol, &lb.Vips, &lb.Options))
 	}
 	for _, acl := range s.ACLs {
@@ -164,7 +163,7 @@ func (tx *transaction) logicalSwitch(name string, s *Switch, ls nb.LogicalSwitch
 	tx.put(&ls, &ls.UUID, &ls.ExternalIDs, &ls.OtherConfig, &ls.Ports, &ls.ACLs, &ls.LoadBalancer)
 }
 
-func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous PreviousObjects) error {
+func (d *Databases) Reconcile(ctx context.Context, t *Topology) error {
 	tx, err := d.transaction(ctx, NB)
 	if err != nil {
 		return err
@@ -209,18 +208,9 @@ func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous Previou
 		return err
 	}
 
-	// Pre-tag host ports used the exact host-<switch> name. Router and
-	// localnet ports can be identified by their OVN type on upgrade.
-	hosts := map[string]bool{}
-	for sw := range t.Switches {
-		hosts[HostPortPrefix+sw] = true
-	}
-	for _, sw := range previous.Switches {
-		hosts[HostPortPrefix+sw] = true
-	}
 	workloads := map[string]string{}
 	for _, p := range switchPorts {
-		if p.Type == "" && p.ExternalIDs[owner] != infrastructure && !hosts[p.Name] {
+		if p.Type == "" && p.ExternalIDs[owner] != infrastructure {
 			workloads[p.UUID] = p.Name
 		}
 	}
@@ -230,8 +220,8 @@ func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous Previou
 	for name, s := range t.Switches {
 		tx.logicalSwitch(name, s, lsByName.take(name), lspByName, lbByName, workloads)
 	}
-	for name, sw := range lsByName {
-		if sw.ExternalIDs[owner] != infrastructure && !slices.Contains(previous.Switches, name) {
+	for _, sw := range lsByName {
+		if sw.ExternalIDs[owner] != infrastructure {
 			continue
 		}
 		// DHCP_Options is a root table and must be retired explicitly.
@@ -242,13 +232,13 @@ func (d *Databases) Reconcile(ctx context.Context, t *Topology, previous Previou
 		}
 		tx.add(tx.Where(sw).Delete())
 	}
-	for name, r := range lrByName {
-		if r.ExternalIDs[owner] == infrastructure || slices.Contains(previous.Routers, name) {
+	for _, r := range lrByName {
+		if r.ExternalIDs[owner] == infrastructure {
 			tx.add(tx.Where(r).Delete())
 		}
 	}
-	for name, lb := range lbByName {
-		if lb.ExternalIDs[owner] == infrastructure || slices.Contains(previous.Balancers, name) {
+	for _, lb := range lbByName {
+		if lb.ExternalIDs[owner] == infrastructure {
 			tx.add(tx.Where(lb).Delete())
 		}
 	}

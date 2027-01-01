@@ -56,7 +56,7 @@ func TestInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []map[string]string{{"type": "fabric-cni", "socket": filepath.Join(c.Run, "cni.sock")}}
-		if conf.Name != "fabric" || conf.CNIVersion != "1.0.0" || !reflect.DeepEqual(conf.CNIVersions, []string{"1.0.0", "1.1.0"}) || !reflect.DeepEqual(conf.Plugins, want) {
+		if conf.Name != "fabric" || conf.CNIVersion != "1.1.0" || !reflect.DeepEqual(conf.CNIVersions, []string{"1.0.0", "1.1.0"}) || !reflect.DeepEqual(conf.Plugins, want) {
 			t.Fatalf("conflist: %+v", conf)
 		}
 		c.Run = t.TempDir()

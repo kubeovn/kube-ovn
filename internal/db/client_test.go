@@ -71,7 +71,7 @@ func TestTopologyAndWorkloadLifetime(t *testing.T) {
 	router.Reroute(100, "ip4", "10.0.0.2")
 	router.SNAT("192.0.2.2", "10.0.0.0/24", "rp")
 	plan.Switch("other")
-	if err := d.Reconcile(ctx, plan, db.PreviousObjects{}); err != nil {
+	if err := d.Reconcile(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	pod := db.Workload{Switch: "lan", Name: "pod", Addresses: "02:00:00:00:00:02 10.0.0.3", DHCPv4: &nb.DHCPOptions{Cidr: "10.0.0.0/24"}}
@@ -79,7 +79,7 @@ func TestTopologyAndWorkloadLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := d.Reconcile(ctx, plan, db.PreviousObjects{}); err != nil {
+		if err := d.Reconcile(ctx, plan); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,12 +115,38 @@ func TestTopologyAndWorkloadLifetime(t *testing.T) {
 	if err != nil || len(leases) != 0 {
 		t.Fatalf("leaked leases %v: %v", leases, err)
 	}
-	if err := d.Reconcile(ctx, db.NewTopology(), db.PreviousObjects{}); err != nil {
+	if err := d.Reconcile(ctx, db.NewTopology()); err != nil {
 		t.Fatal(err)
 	}
 	switches, err := db.List[nb.LogicalSwitch](ctx, d, db.NB)
 	if err != nil || len(switches) != 0 {
 		t.Fatalf("leaked switches %v: %v", switches, err)
+	}
+}
+
+func TestTopologyPortOwnership(t *testing.T) {
+	_, d := test.Databases(t)
+	ctx := t.Context()
+	plan := db.NewTopology()
+	sw := plan.Switch("lan")
+	if err := d.Reconcile(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	// A name alone cannot identify a host port.
+	pod := db.Workload{Switch: "lan", Name: "host-lan", Addresses: "02:00:00:00:00:02"}
+	if err := d.PutWorkload(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Reconcile(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	sw.Ports[pod.Name] = &nb.LogicalSwitchPort{Addresses: []string{"02:00:00:00:00:03"}}
+	if err := d.Reconcile(ctx, plan); err == nil || !strings.Contains(err.Error(), "unmanaged OVN row") {
+		t.Fatalf("workload collision: %v", err)
+	}
+	ports, err := db.List[nb.LogicalSwitchPort](ctx, d, db.NB)
+	if err != nil || len(ports) != 1 || !slices.Equal(ports[0].Addresses, []string{pod.Addresses}) {
+		t.Fatalf("workload changed: %v, %v", ports, err)
 	}
 }
 

@@ -283,9 +283,13 @@ func TestFailedAddIntentAndGarbageCollection(t *testing.T) {
 	if e.Bound || e.Request.ContainerID != req.ContainerID || c.last.Phase != "" {
 		t.Fatalf("failed ADD: %+v, %+v", e, c.last)
 	}
+	gc := wire.Request{Command: "GC"}
+	if _, err := a.handle(ctx, gc, nil); err == nil || a.entries[id].Request.ContainerID != req.ContainerID {
+		t.Fatalf("GC accepted a missing attachment list: %v", err)
+	}
 	// Simulate a stale OVS binding. GC must retain its intent until cleanup succeeds.
 	ports.hosts["extra"] = "stale"
-	gc := wire.Request{Command: "GC"}
+	gc.Valid = []wire.Attachment{}
 	if _, err := a.handle(ctx, gc, nil); err == nil || a.entries[id].Request.ContainerID == "" {
 		t.Fatalf("lost cleanup intent: %v", err)
 	}

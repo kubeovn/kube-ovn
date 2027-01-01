@@ -112,11 +112,7 @@ func (sw *switchPolicy) compileServices(idx serviceIndex, server netip.AddrPort)
 		if svc.DeletionTimestamp != nil || svc.Spec.Type == core.ServiceTypeExternalName {
 			continue
 		}
-		clusterIPs := svc.Spec.ClusterIPs
-		if len(clusterIPs) == 0 {
-			clusterIPs = []string{svc.Spec.ClusterIP}
-		}
-		for _, raw := range clusterIPs {
+		for _, raw := range svc.Spec.ClusterIPs {
 			address, err := netip.ParseAddr(raw)
 			if err != nil || !families[address.Is4()] {
 				continue

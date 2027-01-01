@@ -77,16 +77,14 @@ func TestNorthbound(t *testing.T) {
 	database := c.DB
 	seg := model.Segment{UID: "sub1", Switch: "ls-x", GatewayMAC: "02:00:00:00:01:01", HostMAC: "02:00:00:00:01:02", NetworkUID: "test", HostName: "kh0", Router: "lr-x", Prefixes: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")}, Gateways: []netip.Addr{netip.MustParseAddr("10.20.0.1")}, Hosts: []netip.Addr{netip.MustParseAddr("10.20.0.2")}, MTU: 1400, Spec: api.SubnetSpec{Type: "L3", DHCP: &api.DHCP{IPv4: &api.DHCPIPv4{Mode: "OVNNative"}}}, Routes: []model.Route{{Dst: "0.0.0.0/0", Via: "10.20.0.2", Out: "rp-ls-x", Table: "ls-x"}}}
 	plan := model.Snapshot{Host: model.Host{UID: uid}, Segments: []model.Segment{seg, {Switch: "ls-y", VNI: 11001, NetworkUID: "test", Spec: api.SubnetSpec{Type: "L2", AddressMode: "MACOnly", AllowedEtherTypes: []string{"0x88b5"}}}}, Services: []model.VIP{{Address: "172.16.1.1:80", Backends: []string{"10.20.0.3:80"}, Protocol: "tcp", Switch: "ls-x"}}, Policies: []model.ACL{{Switch: "ls-x", Direction: "from-lport", Match: "ip4", Action: "allow-related", Priority: 2000, Tier: 1}}}
-	var previous model.Snapshot
 	for range 2 {
 		b, err := transaction(plan)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = c.commit(ctx, b, previous); err != nil {
+		if err = database.Reconcile(ctx, b); err != nil {
 			t.Fatal(err)
 		}
-		previous = plan
 	}
 	plan.Segments[0].Table = 254
 	plan.APIServer = netip.MustParseAddrPort("192.0.2.20:6443")
@@ -97,10 +95,9 @@ func TestNorthbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = c.commit(ctx, b, previous); err != nil {
+	if err = database.Reconcile(ctx, b); err != nil {
 		t.Fatal(err)
 	}
-	previous = plan
 	policyACL := func(m *nb.ACL) bool { return m.Priority == 2000 }
 	vip := oneNB[nb.LoadBalancer](t, database, nil)
 	if vip.Vips["172.16.1.1:80"] != plan.APIServer.String() {
@@ -124,7 +121,7 @@ func TestNorthbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = c.commit(ctx, invalid, previous); err == nil {
+	if err = database.Reconcile(ctx, invalid); err == nil {
 		t.Fatal("accepted invalid priority")
 	}
 	if oneNB[nb.NBGlobal](t, database, nil).NbCfg != before || oneNB[nb.LoadBalancer](t, database, nil).UUID != vip.UUID || oneNB(t, database, policyACL).UUID != acl.UUID {
@@ -162,7 +159,7 @@ func TestNorthbound(t *testing.T) {
 	if err := c.PutPort(ctx, port, seg); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.commit(ctx, b, previous); err != nil {
+	if err := database.Reconcile(ctx, b); err != nil {
 		t.Fatal(err)
 	}
 	after := oneNB(t, database, portNamed)
@@ -174,7 +171,7 @@ func TestNorthbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.commit(ctx, restored, previous); err != nil {
+	if err := database.Reconcile(ctx, restored); err != nil {
 		t.Fatal(err)
 	}
 	after = oneNB(t, database, portNamed)
@@ -234,7 +231,7 @@ func TestNorthbound(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = c.commit(ctx, b, previous); err != nil {
+		if err = database.Reconcile(ctx, b); err != nil {
 			t.Fatal(err)
 		}
 		if len(next.Segments) > 0 && next.Segments[0].Egress == seg.Egress {
@@ -243,7 +240,6 @@ func TestNorthbound(t *testing.T) {
 				t.Fatal(nat)
 			}
 		}
-		previous = next
 	}
 	emptyNB[nb.LogicalSwitch](t, database)
 	emptyNB[nb.LogicalRouter](t, database)

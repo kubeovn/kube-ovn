@@ -42,20 +42,6 @@ func transaction(plan model.Snapshot) (*db.Topology, error) {
 	return t, nil
 }
 
-func (c Client) commit(ctx context.Context, t *db.Topology, previous model.Snapshot) error {
-	objects := db.PreviousObjects{Switches: egress.Switches(previous), Routers: egress.Routers(previous)}
-	for _, seg := range previous.Segments {
-		objects.Switches = append(objects.Switches, seg.Switch)
-		if len(routerIPs(seg)) > 0 {
-			objects.Routers = append(objects.Routers, seg.Router)
-		}
-	}
-	for _, v := range previous.Services {
-		objects.Balancers = append(objects.Balancers, lbName(v))
-	}
-	return c.DB.Reconcile(ctx, t, objects)
-}
-
 // CleanupInventory merges the host resources a plan can create with
 // previous incomplete attempts. Repeated failures retain one copy of each
 // cleanup identity, independent of policy and endpoint churn.
@@ -96,7 +82,7 @@ func (c Client) apply(ctx context.Context, plan, previous model.Snapshot, pendin
 	if err = applyEgress(ctx, plan); err != nil {
 		return err
 	}
-	if err = c.commit(ctx, b, previous); err != nil {
+	if err = c.DB.Reconcile(ctx, b); err != nil {
 		return err
 	}
 	return c.cleanup(ctx, plan, old)

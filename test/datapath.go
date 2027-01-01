@@ -23,8 +23,8 @@ func StartDatapath(t *testing.T, ctx context.Context, uid string) string {
 	if err := os.WriteFile(filepath.Join(run, "node-id"), []byte(uid), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	sup := datapath.Config{Run: run, Data: t.TempDir(), Templates: os.Getenv("FABRIC_DB_TEMPLATES")}
-	if err := sup.Seed(); err != nil {
+	cfg := datapath.Config{Run: run, Data: t.TempDir(), Templates: os.Getenv("FABRIC_DB_TEMPLATES")}
+	if err := cfg.Seed(); err != nil {
 		t.Fatal(err)
 	}
 	databases := db.New(run)
@@ -64,7 +64,7 @@ func StartDatapath(t *testing.T, ctx context.Context, uid string) string {
 		}
 	}
 	for _, base := range []string{db.OVSBase, db.NBBase, db.SBBase} {
-		daemon("ovsdb-server", base, "--remote=punix:"+filepath.Join(run, base+db.SocketSuffix), filepath.Join(sup.Data, base+".db"))
+		daemon("ovsdb-server", base, "--remote=punix:"+filepath.Join(run, base+db.SocketSuffix), filepath.Join(cfg.Data, base+".db"))
 	}
 	wait(func() error { return databases.Probe(ctx) })
 	ovs := "unix:" + filepath.Join(run, "ovs.sock")
@@ -72,7 +72,7 @@ func StartDatapath(t *testing.T, ctx context.Context, uid string) string {
 	wait(func() error {
 		return datapath.CheckDaemon(ctx, run, "vswitchd")
 	})
-	if err := sup.InitSwitch(ctx); err != nil {
+	if err := cfg.InitSwitch(ctx); err != nil {
 		t.Fatal(err)
 	}
 	daemon("ovn-northd", "northd", "--ovnnb-db=unix:"+filepath.Join(run, "nb.sock"), "--ovnsb-db=unix:"+filepath.Join(run, "sb.sock"))

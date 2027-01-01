@@ -264,7 +264,7 @@ func (d *Databases) ensureBridge(ctx context.Context, p Port, ids map[string]str
 		s.replaceExternalIDs(ids)
 		bridge.FailMode = new(ovs.BridgeFailModeSecure)
 	} else {
-		bridge.ExternalIDs = managed(nil, "")
+		bridge.ExternalIDs = map[string]string{owner: infrastructure}
 	}
 	if s.bridge == nil {
 		// As with add-br, the local port is an internal interface named after

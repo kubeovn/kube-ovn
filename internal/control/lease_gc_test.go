@@ -31,7 +31,7 @@ func TestLostNodeLeaseRecovery(t *testing.T) {
 	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "app", UID: "p"}}
 	claim := &dra.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "app", UID: "c"}}
 	meta := func(name string) metav1.ObjectMeta {
-		return metav1.ObjectMeta{Name: name, Labels: map[string]string{model.Key + "claim": "c", model.Key + "node-uid": "original"}}
+		return metav1.ObjectMeta{Name: name, Labels: map[string]string{model.ClaimLabel: "c", api.NodeUIDLabel: "original", model.PodUIDLabel: "p"}}
 	}
 	ip := "10.0.1.5"
 	mac := "02:00:00:00:00:01"
@@ -62,6 +62,27 @@ func TestLostNodeLeaseRecovery(t *testing.T) {
 	must(c.Delete(ctx, claim))
 	check(false)
 	check(false)
+}
+
+func TestLostLeaseRequiresPodLabel(t *testing.T) {
+	ctx := t.Context()
+	const ip = "10.0.1.5"
+	meta := func(name string) metav1.ObjectMeta {
+		return metav1.ObjectMeta{Name: name, Labels: map[string]string{model.ClaimLabel: "c", api.NodeUIDLabel: "node"}}
+	}
+	address := &api.AddressLease{
+		ObjectMeta: meta(ipLeasePrefix + model.ID("n", ip)),
+		Spec:       api.AddressLeaseSpec{Address: ip, NetworkUID: "n", AttachmentUID: "a", ClaimUID: "c", NodeUID: "node", PodUID: "p", PrimaryInterface: true},
+	}
+	primary := &api.FabricAllocation{
+		ObjectMeta: meta(primaryIPPrefix + model.ID(ip)),
+		Spec:       api.FabricAllocationSpec{Domain: api.DomainPrimaryIP, Key: ip, OwnerUID: "a", Purpose: primaryIPPurpose},
+	}
+	c := Controller{Client: controlClient(t, address, primary)}
+	requireSuccess(t, c.collectTopology(ctx))
+	for _, obj := range []client.Object{address, primary} {
+		requireSuccess(t, c.Get(ctx, client.ObjectKeyFromObject(obj), obj))
+	}
 }
 
 func TestConfirmOrphanClaims(t *testing.T) {

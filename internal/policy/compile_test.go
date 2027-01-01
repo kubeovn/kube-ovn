@@ -198,7 +198,7 @@ func TestClusterRules(t *testing.T) {
 func TestServiceScopeAndLocality(t *testing.T) {
 	svc := &core.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "back", Name: "api", UID: "svc"},
-		Spec:       core.ServiceSpec{ClusterIP: "10.96.0.80", Ports: []core.ServicePort{{Name: "api", Port: 443}}, SessionAffinity: core.ServiceAffinityClientIP},
+		Spec:       core.ServiceSpec{ClusterIPs: []string{"10.96.0.80"}, Ports: []core.ServicePort{{Name: "api", Port: 443}}, SessionAffinity: core.ServiceAffinityClientIP},
 	}
 	controller, ready, terminating, name, number := true, false, true, "api", int32(8443)
 	es := &discovery.EndpointSlice{
@@ -310,7 +310,7 @@ func TestDualStackService(t *testing.T) {
 func TestBootstrapAPIService(t *testing.T) {
 	svc := &core.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes", UID: "svc"},
-		Spec:       core.ServiceSpec{ClusterIP: "10.96.0.1", Ports: []core.ServicePort{{Name: "https", Port: 443}}},
+		Spec:       core.ServiceSpec{ClusterIPs: []string{"10.96.0.1"}, Ports: []core.ServicePort{{Name: "https", Port: 443}}},
 	}
 	c, s := fixture(t, svc)
 	var network api.Network

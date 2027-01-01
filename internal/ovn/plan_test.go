@@ -247,7 +247,7 @@ func TestWorkloadPortSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.commit(ctx, plan, model.Snapshot{}); err != nil {
+	if err := d.Reconcile(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	p := model.Port{Name: "pod", Switch: seg.Switch, MAC: "02:00:00:00:00:04"}

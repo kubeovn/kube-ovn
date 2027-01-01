@@ -11,19 +11,6 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
-func TestGatewayCleanupObjects(t *testing.T) {
-	s := testGateway()
-	g := names(s, s.Segments[0])
-	s.Segments = append(s.Segments, s.Segments[0])
-	if !slices.Equal(Switches(s), []string{g.inside, g.outside}) || !slices.Equal(Routers(s), []string{g.router}) {
-		t.Fatalf("gateway cleanup: %v, %v", Switches(s), Routers(s))
-	}
-	s.Segments[0].Egress.SNAT.Backend = "Host"
-	if len(Switches(s))+len(Routers(s)) != 0 {
-		t.Fatal("host backend claimed OVN gateway objects")
-	}
-}
-
 func checkRule(t *testing.T, b *batch, chain string, parts ...expressions) int {
 	t.Helper()
 	want := slices.Concat(parts...)

@@ -227,6 +227,9 @@ func (a *agent) handle(ctx context.Context, r wire.Request, sandbox *wire.Sandbo
 	}
 	switch r.Command {
 	case wire.CommandDel, wire.CommandGC:
+		if r.Command == wire.CommandGC && r.Valid == nil {
+			return nil, errors.New("missing GC attachment list")
+		}
 		var errs []error
 		for _, e := range a.entries {
 			if e.Request.ContainerID == "" {

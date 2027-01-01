@@ -43,7 +43,7 @@ func TestCommand(t *testing.T) {
 		want   []wire.Attachment
 	}{
 		{`"cni.dev/valid-attachments":[{"containerID":"a","ifname":"net1"}]`, []wire.Attachment{{ContainerID: "a", IfName: "net1"}}},
-		{`"cni.dev/valid-attachments":[],"cni.dev/attachments":[{"containerID":"a","ifname":"net1"}]`, []wire.Attachment{}},
+		{`"cni.dev/valid-attachments":[]`, []wire.Attachment{}},
 	} {
 		conf := fmt.Sprintf(`{"cniVersion":"1.1.0","socket":%q,%s}`, path, tc.fields)
 		if err := command("GC")(&skel.CmdArgs{StdinData: []byte(conf)}); err != nil {
@@ -59,6 +59,8 @@ func TestRejectInvalidConfig(t *testing.T) {
 	for _, tc := range []struct{ conf, want string }{
 		{"{", "unexpected end"},
 		{`{"cniVersion":"0.4.0"}`, "unsupported CNI version"},
+		{`{"cniVersion":"1.1.0"}`, "GC requires"},
+		{`{"cniVersion":"1.1.0","cni.dev/valid-attachments":null}`, "GC requires"},
 		{`{"cniVersion":"1.1.0","cni.dev/valid-attachments":[{"containerID":"a"}]}`, "incomplete GC attachment"},
 		{`{"cniVersion":"1.1.0","cni.dev/valid-attachments":[{"ifname":"eth0"}]}`, "incomplete GC attachment"},
 	} {

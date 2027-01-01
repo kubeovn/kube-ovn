@@ -23,30 +23,17 @@ func (c *Controller) collectLostLeases(ctx context.Context, nodes map[string]boo
 		if node == "" || nodes[node] || pod == "" || claim == "" || labels[api.NodeUIDLabel] != node || labels[model.ClaimLabel] != claim {
 			return
 		}
-		if uid := labels[model.PodUIDLabel]; uid != "" && uid != pod {
+		if labels[model.PodUIDLabel] != pod {
 			return
 		}
 		lost = append(lost, lostLease{obj, pod, claim})
-	}
-	// Older primary reservations had no Pod label. Their owner is the
-	// attachment, so recover the Pod from its matching address lease.
-	owners := map[string]string{}
-	for i := range ips {
-		spec := ips[i].Spec
-		if !nodes[spec.NodeUID] && spec.PrimaryInterface {
-			owners[spec.AttachmentUID] = spec.PodUID
-		}
 	}
 	for i := range allocations {
 		a := &allocations[i]
 		if a.Spec.Domain != api.DomainPrimaryIP || a.Name != primaryIPPrefix+model.ID(a.Spec.Key) || a.Spec.Purpose != primaryIPPurpose {
 			continue
 		}
-		pod := owners[a.Spec.OwnerUID]
-		if pod == "" {
-			pod = a.Labels[model.PodUIDLabel]
-		}
-		add(a, a.Labels[api.NodeUIDLabel], pod, a.Labels[model.ClaimLabel])
+		add(a, a.Labels[api.NodeUIDLabel], a.Labels[model.PodUIDLabel], a.Labels[model.ClaimLabel])
 	}
 	for i := range ips {
 		l := &ips[i]

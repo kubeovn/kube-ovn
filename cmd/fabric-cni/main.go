@@ -20,10 +20,9 @@ const (
 func command(op string) func(*skel.CmdArgs) error {
 	return func(args *skel.CmdArgs) error {
 		var conf struct {
-			CNIVersion  string            `json:"cniVersion"`
-			Socket      string            `json:"socket"`
-			Valid       []wire.Attachment `json:"cni.dev/valid-attachments"`
-			Attachments []wire.Attachment `json:"cni.dev/attachments"`
+			CNIVersion string            `json:"cniVersion"`
+			Socket     string            `json:"socket"`
+			Valid      []wire.Attachment `json:"cni.dev/valid-attachments"`
 		}
 		if err := json.Unmarshal(args.StdinData, &conf); err != nil {
 			return err
@@ -35,9 +34,8 @@ func command(op string) func(*skel.CmdArgs) error {
 			conf.Socket = wire.DefaultSocketPath
 		}
 		if op == wire.CommandGC {
-			// Older runtimes use the original CNI 1.1 field name.
 			if conf.Valid == nil {
-				conf.Valid = conf.Attachments
+				return fmt.Errorf("GC requires a cni.dev/valid-attachments array")
 			}
 			for _, attachment := range conf.Valid {
 				if attachment.ContainerID == "" || attachment.IfName == "" {

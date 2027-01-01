@@ -68,7 +68,7 @@ func (c Config) installWhenReady(ctx context.Context, binary []byte) error {
 
 func (c Config) install(binary []byte) error {
 	config, err := json.MarshalIndent(map[string]any{
-		"name": networkName, "cniVersion": wire.Version100, "cniVersions": []string{wire.Version100, wire.Version110},
+		"name": networkName, "cniVersion": wire.Version110, "cniVersions": []string{wire.Version100, wire.Version110},
 		"plugins": []map[string]string{{"type": pluginName, "socket": filepath.Join(c.Run, wire.SocketName)}},
 	}, "", "  ")
 	if err != nil {

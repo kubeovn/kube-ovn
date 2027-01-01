@@ -54,25 +54,6 @@ func names(s model.Snapshot, seg model.Segment) gatewayNames {
 	return gatewayNames{gatewayRouterPrefix + id, insideSwitchPrefix + id, outsideSwitchPrefix + model.ID(u.Physnet, u.VLAN), gatewayPrefix + id}
 }
 
-func objects(s model.Snapshot, keys func(gatewayNames) []string) []string {
-	var out []string
-	for _, seg := range s.Segments {
-		if gateway(s, seg) && seg.Egress.SNAT.Backend != api.SNATBackendHost && seg.Egress.Uplink != nil {
-			out = append(out, keys(names(s, seg))...)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-func Switches(s model.Snapshot) []string {
-	return objects(s, func(g gatewayNames) []string { return []string{g.inside, g.outside} })
-}
-
-func Routers(s model.Snapshot) []string {
-	return objects(s, func(g gatewayNames) []string { return []string{g.router} })
-}
-
 type family struct {
 	field, defaultRoute         string
 	external                    netip.Prefix
