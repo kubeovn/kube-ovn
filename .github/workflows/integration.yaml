@@ -35,10 +35,10 @@ jobs:
           go-version-file: go.mod
       - name: Check namespace isolation
         run: unshare -Urn ip link set lo up
-      - name: Test sandbox links and nftables
+      - name: Test sandbox links, nftables and EVPN forwarding
         run: |
           go test -count=1 -v -run '^TestSandboxLinks$' ./internal/node
-          make test-nft
+          make test-nft test-evpn
       - name: Install Kubernetes and etcd test binaries
         working-directory: ${{ runner.temp }}
         run: |

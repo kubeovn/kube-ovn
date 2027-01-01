@@ -149,6 +149,8 @@ func writeFDB(index int, mac net.HardwareAddr, v forwardingValue, imet, add bool
 		mode = unix.NLM_F_APPEND
 		msg.State |= unix.NUD_PERMANENT
 	} else {
+		// VXLAN requires REACHABLE or PERMANENT even for static entries.
+		msg.State |= unix.NUD_REACHABLE
 		msg.Flags |= unix.NTF_EXT_LEARNED
 	}
 	op, flags := unix.RTM_DELNEIGH, unix.NLM_F_ACK

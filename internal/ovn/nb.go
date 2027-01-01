@@ -11,6 +11,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 )
 
 const (
@@ -58,7 +59,11 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 			sw.Config[dynamicBridge] = model.EVPNBridgePrefix + vni
 			sw.Config[dynamicVXLAN] = model.VXLANPrefix + vni
 			sw.Config[dynamicAdvertise] = model.AdvertisePrefix + vni
-			sw.Config[dynamicRedistribute] = "fdb,ip"
+			// GoBGP publishes local bindings directly from the node snapshot.
+			// Only FRR needs ovn-controller to export them through netlink.
+			if s.Backend == routing.BackendFRRK8s {
+				sw.Config[dynamicRedistribute] = "fdb,ip"
+			}
 		}
 		if seg.Spec.AddressMode == api.AddressModeMACOnly {
 			if len(seg.Spec.AllowedEtherTypes) == 0 {

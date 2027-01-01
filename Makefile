@@ -1,6 +1,6 @@
 IMAGE ?= kubeovn/fabric:v2alpha1
 OUT ?= bin
-.PHONY: build test test-e2e test-api test-ovn test-nft db-templates image lint
+.PHONY: build test test-e2e test-evpn test-api test-ovn test-nft db-templates image lint
 build:
 	CGO_ENABLED=0 go build -trimpath -o $(OUT)/ ./cmd/...
 
@@ -13,6 +13,10 @@ test-e2e:
 test-api: build
 	go test -c -o $(OUT)/control.test ./internal/control
 	unshare -Urn bash test/control-plane.sh $(OUT)
+
+test-evpn:
+	go test -c -o $(OUT)/routing.test ./internal/routing
+	FABRIC_EVPN_TEST=1 unshare -Urn $(OUT)/routing.test -test.v -test.run '^TestEVPNForwarding$$'
 
 test-nft:
 	go test -c -o $(OUT)/egress.test ./internal/egress

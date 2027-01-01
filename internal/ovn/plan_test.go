@@ -10,6 +10,7 @@ import (
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"github.com/kubeovn/kube-ovn/v2/test"
 )
 
@@ -20,6 +21,20 @@ func routedSegment() model.Segment {
 		GatewayMAC: "02:00:00:00:00:01", Gateways: []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")},
 		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd00::/64")},
 		HostName: "kh1", HostMAC: "02:00:00:00:00:02", Hosts: []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+	}
+}
+
+func TestEVPNRedistribution(t *testing.T) {
+	seg := model.Segment{Switch: "lan", VNI: 11001, Spec: api.SubnetSpec{Type: api.SubnetTypeL2}}
+	for backend, want := range map[string]string{routing.BackendGoBGP: "", routing.BackendFRRK8s: "fdb,ip"} {
+		topology, err := switches(model.Snapshot{Backend: backend, Segments: []model.Segment{seg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		config := topology.Switches[seg.Switch].Config
+		if config[dynamicRedistribute] != want || config[dynamicVXLAN] != model.VXLANPrefix+"11001" {
+			t.Errorf("%s EVPN configuration: %v", backend, config)
+		}
 	}
 }
 
