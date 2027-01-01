@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"regexp"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	admissionv1 "k8s.io/api/admission/v1"
 	auth "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
@@ -205,33 +207,99 @@ func (h Handler) validate(ctx context.Context, r wh.Request) error {
 		if err := json.Unmarshal(r.Object.Raw, &s); err != nil {
 			return err
 		}
-		_, err := ipam.New(s.Spec)
-		return err
-	case "FabricProfile", "Network":
-		var obj struct {
-			Spec struct {
-				Peers         []api.Peer
-				Overrides     []api.FabricProfileSpecOverride
-				RouteProfiles []api.RouteProfile
-			}
-		}
-		if err := json.Unmarshal(r.Object.Raw, &obj); err != nil {
+		if _, err := ipam.New(s.Spec); err != nil {
 			return err
 		}
-		peers := obj.Spec.Peers
-		for _, o := range obj.Spec.Overrides {
-			peers = append(peers, o.Peers...)
+		return routing.ValidateRouteTargets(s.Spec.ImportRTs, s.Spec.ExportRTs)
+	case "FabricProfile":
+		var profile api.FabricProfile
+		if err := json.Unmarshal(r.Object.Raw, &profile); err != nil {
+			return err
 		}
-		for _, p := range obj.Spec.RouteProfiles {
-			for _, node := range p.Nodes {
-				peers = append(peers, node.Peers...)
+		for _, override := range profile.Spec.Overrides {
+			if err := h.validatePeers(override.Peers); err != nil {
+				return fmt.Errorf("node %s: %w", override.NodeName, err)
 			}
 		}
-		for _, p := range peers {
-			if h.Backend == "frr-k8s" && p.RemotePort > 16384 {
-				return errors.New("FRR-K8s neighbor port exceeds 16384")
+		return h.validatePeers(profile.Spec.Peers)
+	case "Network":
+		var network api.Network
+		if err := json.Unmarshal(r.Object.Raw, &network); err != nil {
+			return err
+		}
+		for _, profile := range network.Spec.RouteProfiles {
+			for _, node := range profile.Nodes {
+				if err := h.validatePeers(node.Peers); err != nil {
+					return fmt.Errorf("profile %s node %s: %w", profile.Name, node.Node, err)
+				}
 			}
 		}
+		for _, transport := range network.Spec.Transports {
+			if tr := transport.Transit; tr != nil {
+				if err := routing.ValidateRouteTargets(tr.ImportRTs, tr.ExportRTs); err != nil {
+					return fmt.Errorf("transport %s: %w", transport.Name, err)
+				}
+			}
+		}
+		if boundary := network.Spec.Boundary; boundary != nil {
+			return routing.ValidateRouteTargets(boundary.ImportRTs, boundary.ExportRTs)
+		}
+	case "EgressPolicy":
+		var policy api.EgressPolicy
+		if err := json.Unmarshal(r.Object.Raw, &policy); err != nil {
+			return err
+		}
+		if u := policy.Spec.Uplink; u != nil {
+			if err := validateUplink(u.CIDR, u.NextHop, policy.Spec.SNAT.Pool); err != nil {
+				return err
+			}
+			if u.SecondaryCIDR != "" {
+				return validateUplink(u.SecondaryCIDR, u.SecondaryNextHop, policy.Spec.SNAT.SecondaryPool)
+			}
+		}
+	}
+	return nil
+}
+
+func (h Handler) validatePeers(peers []api.Peer) error {
+	for _, p := range peers {
+		if h.Backend == "frr-k8s" && p.RemotePort > 16384 {
+			return fmt.Errorf("peer %s: FRR-K8s neighbor port exceeds 16384", p.Address)
+		}
+		if h.Backend == "gobgp" && p.BfdProfile != "" {
+			return fmt.Errorf("peer %s: GoBGP has no BFD profile provider", p.Address)
+		}
+		if err := routing.ValidatePrefixFilters(p.ImportPrefixes, p.ExportPrefixes); err != nil {
+			return fmt.Errorf("peer %s: %w", p.Address, err)
+		}
+		if err := routing.ValidateRouteTargets(p.ImportRTs, p.ExportRTs); err != nil {
+			return fmt.Errorf("peer %s: %w", p.Address, err)
+		}
+	}
+	return nil
+}
+
+func validateUplink(cidr, hop, pool string) error {
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return err
+	}
+	link := ipam.RangeOf(prefix)
+	next, err := netip.ParseAddr(hop)
+	if err != nil || !prefix.Contains(next) || next == link.First || next.Is4() && next == link.Last {
+		return fmt.Errorf("unusable next hop %q for uplink %s", hop, cidr)
+	}
+	if pool == "" {
+		return nil
+	}
+	addresses, err := ipam.Parse(pool)
+	if err != nil {
+		return fmt.Errorf("invalid SNAT pool %q: %w", pool, err)
+	}
+	// Routed pools may be outside the uplink prefix.
+	if addresses.First.Is4() != next.Is4() || addresses.Contains(next) ||
+		addresses.Contains(link.First) || next.Is4() && addresses.Contains(link.Last) {
+		return fmt.Errorf("SNAT pool %q conflicts with uplink %s via %s", pool, cidr, hop)
 	}
 	return nil
 }

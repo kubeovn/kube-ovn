@@ -56,6 +56,9 @@ func RangeOf(p netip.Prefix) Range {
 }
 func Parse(value string) (Range, error) {
 	if prefix, err := netip.ParsePrefix(value); err == nil && !prefix.Addr().Is4In6() {
+		if prefix != prefix.Masked() {
+			return Range{}, fmt.Errorf("address pool %q has host bits set", value)
+		}
 		return RangeOf(prefix), nil
 	}
 	a, b, ok := strings.Cut(value, "-")
@@ -160,6 +163,16 @@ func New(spec api.SubnetSpec) (Pool, error) {
 	for _, r := range p.Reserved {
 		if slices.ContainsFunc(p.Excluded, r.Overlaps) || slices.ContainsFunc(p.System, r.Overlaps) {
 			return p, fmt.Errorf("reserved range %v overlaps an exclusion or system address", r)
+		}
+	}
+	for _, r := range p.System {
+		if slices.ContainsFunc(p.Excluded, r.Overlaps) {
+			return p, fmt.Errorf("system range %v overlaps an exclusion", r)
+		}
+		for _, subnet := range all {
+			if r.Contains(subnet.First) || subnet.Last.Is4() && r.Contains(subnet.Last) {
+				return p, fmt.Errorf("system range %v includes a network or broadcast address", r)
+			}
 		}
 	}
 	return p, nil

@@ -49,6 +49,8 @@ spec:
                   minLength: 1
                   maxLength: 45
                   x-kubernetes-validations:
+                    - rule: "!isIP(self) || (ip(self).family() == 4 && ip(self).isGlobalUnicast())"
+                      message: BGP routerID 必须为 IPv4 单播地址
                     - rule: isIP(self)
                       message: 请输入有效的 IP 地址
                   description: BGP 路由器标识，节点必须解析到唯一 IPv4 地址。
@@ -84,6 +86,8 @@ spec:
                         minLength: 1
                         maxLength: 45
                         x-kubernetes-validations:
+                          - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                            message: 必须使用单播地址
                           - rule: isIP(self)
                             message: 请输入有效的 IP 地址
                         description: BGP 对端地址。
@@ -117,6 +121,8 @@ spec:
                         minLength: 1
                         maxLength: 45
                         x-kubernetes-validations:
+                          - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                            message: 必须使用单播地址
                           - rule: isIP(self)
                             message: 请输入有效的 IP 地址
                         description: 本地 BGP 会话源地址。
@@ -228,6 +234,8 @@ spec:
                           minLength: 1
                           maxLength: 49
                           x-kubernetes-validations:
+                            - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                              message: CIDR 必须使用网络地址，主机位须为零
                             - rule: isCIDR(self)
                               message: 请输入有效的 CIDR
                         minItems: 1
@@ -241,6 +249,8 @@ spec:
                           minLength: 1
                           maxLength: 49
                           x-kubernetes-validations:
+                            - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                              message: CIDR 必须使用网络地址，主机位须为零
                             - rule: isCIDR(self)
                               message: 请输入有效的 CIDR
                         minItems: 1
@@ -253,6 +263,7 @@ spec:
                           type: string
                           minLength: 1
                           maxLength: 64
+                          pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                         minItems: 1
                         maxItems: 64
                         x-kubernetes-list-type: set
@@ -263,10 +274,20 @@ spec:
                           type: string
                           minLength: 1
                           maxLength: 64
+                          pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                         minItems: 1
                         maxItems: 64
                         x-kubernetes-list-type: set
                         description: 获准导出的 EVPN Route Target。
+                    x-kubernetes-validations:
+                      - rule: >-
+                          !has(self.sourceAddress) || (self.sourceAddress.contains(':') == self.address.contains(':')
+                          && !(ip(self.sourceAddress) == ip(self.address)))
+                        message: BGP 源地址和对端必须同族且不同
+                      - rule: >-
+                          !has(self.keepaliveSeconds) || self.keepaliveSeconds < (has(self.holdSeconds) ?
+                          self.holdSeconds : 180)
+                        message: keepaliveSeconds 必须小于 holdSeconds（默认 180 秒）
                   minItems: 1
                   maxItems: 128
                   x-kubernetes-list-type: atomic
@@ -289,6 +310,8 @@ spec:
                         minLength: 1
                         maxLength: 45
                         x-kubernetes-validations:
+                          - rule: "!isIP(self) || (ip(self).family() == 4 && ip(self).isGlobalUnicast())"
+                            message: BGP routerID 必须为 IPv4 单播地址
                           - rule: isIP(self)
                             message: 请输入有效的 IP 地址
                         description: BGP 路由器标识，节点必须解析到唯一 IPv4 地址。
@@ -312,6 +335,8 @@ spec:
                               minLength: 1
                               maxLength: 45
                               x-kubernetes-validations:
+                                - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                                  message: 必须使用单播地址
                                 - rule: isIP(self)
                                   message: 请输入有效的 IP 地址
                               description: BGP 对端地址。
@@ -345,6 +370,8 @@ spec:
                               minLength: 1
                               maxLength: 45
                               x-kubernetes-validations:
+                                - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                                  message: 必须使用单播地址
                                 - rule: isIP(self)
                                   message: 请输入有效的 IP 地址
                               description: 本地 BGP 会话源地址。
@@ -481,6 +508,7 @@ spec:
                                 type: string
                                 minLength: 1
                                 maxLength: 64
+                                pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                               minItems: 1
                               maxItems: 64
                               x-kubernetes-list-type: set
@@ -491,10 +519,20 @@ spec:
                                 type: string
                                 minLength: 1
                                 maxLength: 64
+                                pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                               minItems: 1
                               maxItems: 64
                               x-kubernetes-list-type: set
                               description: 获准导出的 EVPN Route Target。
+                          x-kubernetes-validations:
+                            - rule: >-
+                                !has(self.sourceAddress) || (self.sourceAddress.contains(':') ==
+                                self.address.contains(':') && !(ip(self.sourceAddress) == ip(self.address)))
+                              message: BGP 源地址和对端必须同族且不同
+                            - rule: >-
+                                !has(self.keepaliveSeconds) || self.keepaliveSeconds < (has(self.holdSeconds) ?
+                                self.holdSeconds : 180)
+                              message: keepaliveSeconds 必须小于 holdSeconds（默认 180 秒）
                         minItems: 1
                         maxItems: 16
                         x-kubernetes-list-type: atomic
@@ -841,6 +879,8 @@ spec:
                             minLength: 1
                             maxLength: 45
                             x-kubernetes-validations:
+                              - rule: "!isIP(self) || (ip.isCanonical(self) && ip(self).isGlobalUnicast())"
+                                message: 源地址必须为规范格式的全局单播地址
                               - rule: isIP(self)
                                 message: 请输入有效的 IP 地址
                             description: 单个 IP 地址，须与配置的地址族对应。
@@ -849,6 +889,8 @@ spec:
                             minLength: 1
                             maxLength: 49
                             x-kubernetes-validations:
+                              - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                message: CIDR 必须使用网络地址，主机位须为零
                               - rule: isCIDR(self)
                                 message: 请输入有效的 CIDR
                             description: 在本节点已授权的可用接口地址中按此网段筛选。
@@ -861,6 +903,11 @@ spec:
                               - IPv6
                             description: 地址族标识。
                         x-kubernetes-validations:
+                          - rule: >-
+                              !has(self.family) || ((!has(self.address) || self.address.contains(':') == (self.family
+                              == 'IPv6')) && (!has(self.addressCIDR) || self.addressCIDR.contains(':') == (self.family
+                              == 'IPv6')))
+                            message: 源地址或筛选网段与 family 必须同族
                           - rule: '!has(self.address) || !has(self.addressCIDR)'
                             message: 指定地址与筛选网段互斥
                         description: 选择该节点实际出接口及本地源地址。
@@ -887,6 +934,8 @@ spec:
                                   minLength: 1
                                   maxLength: 45
                                   x-kubernetes-validations:
+                                    - rule: "!isIP(self) || (ip.isCanonical(self) && ip(self).isGlobalUnicast())"
+                                      message: 源地址必须为规范格式的全局单播地址
                                     - rule: isIP(self)
                                       message: 请输入有效的 IP 地址
                                   description: 单个 IP 地址，须与配置的地址族对应。
@@ -895,6 +944,8 @@ spec:
                                   minLength: 1
                                   maxLength: 49
                                   x-kubernetes-validations:
+                                    - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                      message: CIDR 必须使用网络地址，主机位须为零
                                     - rule: isCIDR(self)
                                       message: 请输入有效的 CIDR
                                   description: 在本节点已授权的可用接口地址中按此网段筛选。
@@ -907,6 +958,11 @@ spec:
                                     - IPv6
                                   description: 地址族标识。
                               x-kubernetes-validations:
+                                - rule: >-
+                                    !has(self.family) || ((!has(self.address) || self.address.contains(':') ==
+                                    (self.family == 'IPv6')) && (!has(self.addressCIDR) ||
+                                    self.addressCIDR.contains(':') == (self.family == 'IPv6')))
+                                  message: 源地址或筛选网段与 family 必须同族
                                 - rule: '!has(self.address) || !has(self.addressCIDR)'
                                   message: 指定地址与筛选网段互斥
                               description: 选择该节点实际出接口及本地源地址。
@@ -999,6 +1055,10 @@ spec:
                             minLength: 1
                             maxLength: 49
                             x-kubernetes-validations:
+                              - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                message: CIDR 必须使用网络地址，主机位须为零
+                              - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                                message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                               - rule: isCIDR(self)
                                 message: 请输入有效的 CIDR
                             description: 本链路的主前缀，双栈时配合 secondaryCIDR。
@@ -1007,6 +1067,10 @@ spec:
                             minLength: 1
                             maxLength: 49
                             x-kubernetes-validations:
+                              - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                message: CIDR 必须使用网络地址，主机位须为零
+                              - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                                message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                               - rule: isCIDR(self)
                                 message: 请输入有效的 CIDR
                             description: 与主前缀配对的另一地址族前缀。
@@ -1016,6 +1080,7 @@ spec:
                               type: string
                               minLength: 1
                               maxLength: 64
+                              pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                             minItems: 1
                             maxItems: 64
                             x-kubernetes-list-type: set
@@ -1026,16 +1091,27 @@ spec:
                               type: string
                               minLength: 1
                               maxLength: 64
+                              pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                             minItems: 1
                             maxItems: 64
                             x-kubernetes-list-type: set
                             description: 获准导出的 EVPN Route Target。
+                        x-kubernetes-validations:
+                          - rule: >-
+                              !has(self.secondaryCIDR) || (has(self.cidr) && self.cidr.contains(':') !=
+                              self.secondaryCIDR.contains(':'))
+                            message: secondaryCIDR 和 cidr 必须分属 IPv4 和 IPv6
                         description: L3 VXLAN 及跨子网 Service 的路由中转。仅二层延伸可省略。
                   minItems: 1
                   maxItems: 64
                   x-kubernetes-list-type: map
                   x-kubernetes-list-map-keys:
                     - name
+                  x-kubernetes-validations:
+                    - rule: >-
+                        self.all(t, !has(t.transit) || self.filter(u, has(u.transit) && u.transit.vni ==
+                        t.transit.vni).size() == 1)
+                      message: 中转 VNI 在同一网络内必须唯一
                   description: 按名称匹配的 VXLAN 传输配置或本节点实际参数。
                 routeProfiles:
                   type: array
@@ -1057,6 +1133,10 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
+                          - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                            message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                         description: 按节点分配主机与路由器互联链路的地址池。
@@ -1065,6 +1145,10 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
+                          - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                            message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                         description: 另一地址族的原生路由链路池。
@@ -1100,6 +1184,8 @@ spec:
                                   minLength: 1
                                   maxLength: 45
                                   x-kubernetes-validations:
+                                    - rule: "!isIP(self) || (ip.isCanonical(self) && ip(self).isGlobalUnicast())"
+                                      message: 源地址必须为规范格式的全局单播地址
                                     - rule: isIP(self)
                                       message: 请输入有效的 IP 地址
                                   description: 单个 IP 地址，须与配置的地址族对应。
@@ -1108,6 +1194,8 @@ spec:
                                   minLength: 1
                                   maxLength: 49
                                   x-kubernetes-validations:
+                                    - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                      message: CIDR 必须使用网络地址，主机位须为零
                                     - rule: isCIDR(self)
                                       message: 请输入有效的 CIDR
                                   description: 在本节点已授权的可用接口地址中按此网段筛选。
@@ -1120,6 +1208,11 @@ spec:
                                     - IPv6
                                   description: 地址族标识。
                               x-kubernetes-validations:
+                                - rule: >-
+                                    !has(self.family) || ((!has(self.address) || self.address.contains(':') ==
+                                    (self.family == 'IPv6')) && (!has(self.addressCIDR) ||
+                                    self.addressCIDR.contains(':') == (self.family == 'IPv6')))
+                                  message: 源地址或筛选网段与 family 必须同族
                                 - rule: '!has(self.address) || !has(self.addressCIDR)'
                                   message: 指定地址与筛选网段互斥
                               description: 选择该节点实际出接口及本地源地址。
@@ -1134,6 +1227,8 @@ spec:
                               minLength: 1
                               maxLength: 45
                               x-kubernetes-validations:
+                                - rule: "!isIP(self) || (ip(self).family() == 4 && ip(self).isGlobalUnicast())"
+                                  message: BGP routerID 必须为 IPv4 单播地址
                                 - rule: isIP(self)
                                   message: 请输入有效的 IP 地址
                               description: BGP 路由器标识，节点必须解析到唯一 IPv4 地址。
@@ -1150,6 +1245,9 @@ spec:
                                     minLength: 1
                                     maxLength: 45
                                     x-kubernetes-validations:
+                                      - rule: >-
+                                          !isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()
+                                        message: 必须使用单播地址
                                       - rule: isIP(self)
                                         message: 请输入有效的 IP 地址
                                     description: BGP 对端地址。
@@ -1182,6 +1280,9 @@ spec:
                                     minLength: 1
                                     maxLength: 45
                                     x-kubernetes-validations:
+                                      - rule: >-
+                                          !isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()
+                                        message: 必须使用单播地址
                                       - rule: isIP(self)
                                         message: 请输入有效的 IP 地址
                                     description: 本地 BGP 会话源地址。
@@ -1312,6 +1413,15 @@ spec:
                                     maxItems: 16
                                     x-kubernetes-list-type: set
                                     description: 对外允许发布的单播前缀，发布前还需验证实际可达性。
+                                x-kubernetes-validations:
+                                  - rule: >-
+                                      !has(self.sourceAddress) || (self.sourceAddress.contains(':') ==
+                                      self.address.contains(':') && !(ip(self.sourceAddress) == ip(self.address)))
+                                    message: BGP 源地址和对端必须同族且不同
+                                  - rule: >-
+                                      !has(self.keepaliveSeconds) || self.keepaliveSeconds < (has(self.holdSeconds) ?
+                                      self.holdSeconds : 180)
+                                    message: keepaliveSeconds 必须小于 holdSeconds（默认 180 秒）
                               minItems: 1
                               maxItems: 8
                               x-kubernetes-list-type: atomic
@@ -1322,6 +1432,11 @@ spec:
                         x-kubernetes-list-map-keys:
                           - node
                         description: 按节点名唯一的原生上联、自治系统号和单播邻居。
+                    x-kubernetes-validations:
+                      - rule: >-
+                          !has(self.secondaryLinkPool) || (has(self.linkPool) && self.linkPool.contains(':') !=
+                          self.secondaryLinkPool.contains(':'))
+                        message: secondaryLinkPool 和 linkPool 必须分属 IPv4 和 IPv6
                   minItems: 1
                   maxItems: 8
                   x-kubernetes-list-type: map
@@ -1427,6 +1542,8 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                       minItems: 1
@@ -1440,6 +1557,8 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                       minItems: 1
@@ -1452,6 +1571,7 @@ spec:
                         type: string
                         minLength: 1
                         maxLength: 64
+                        pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                       minItems: 1
                       maxItems: 64
                       x-kubernetes-list-type: set
@@ -1462,12 +1582,21 @@ spec:
                         type: string
                         minLength: 1
                         maxLength: 64
+                        pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                       minItems: 1
                       maxItems: 64
                       x-kubernetes-list-type: set
                       description: 获准导出的 EVPN Route Target。
                   description: 可选的外部 EVPN Type 5 边界。使用独立具名 VRF 和 L3VNI。
               x-kubernetes-validations:
+                - rule: >-
+                    !has(self.boundary) || (has(self.transports) && self.transports.exists(t, t.name ==
+                    self.boundary.transportRef))
+                  message: boundary.transportRef 必须引用本网络的传输配置
+                - rule: >-
+                    !has(self.boundary) || !has(self.transports) || self.transports.all(t, !has(t.transit) ||
+                    t.transit.vni != self.boundary.vni)
+                  message: 边界 VNI 与中转 VNI 不得重复
                 - rule: '!has(self.transports) || has(self.fabricRef)'
                   message: VXLAN 传输需要 fabricRef
                 - rule: '!has(self.boundary) || has(self.transports)'
@@ -1737,11 +1866,23 @@ spec:
                   type: string
                   minLength: 1
                   maxLength: 91
+                  x-kubernetes-validations:
+                    - rule: >-
+                        isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                        (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                        self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                      message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                   description: L2 服务路由器的节点地址池，使用单地址、CIDR 或首尾地址范围。从 Pod 地址池扣除。
                 secondaryServiceRange:
                   type: string
                   minLength: 1
                   maxLength: 91
+                  x-kubernetes-validations:
+                    - rule: >-
+                        isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                        (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                        self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                      message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                   description: 双栈 L2 服务路由器的另一地址族地址池。
                 allowedEtherTypes:
                   type: array
@@ -1776,6 +1917,7 @@ spec:
                     type: string
                     minLength: 1
                     maxLength: 64
+                    pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                   minItems: 1
                   maxItems: 64
                   x-kubernetes-list-type: set
@@ -1786,6 +1928,7 @@ spec:
                     type: string
                     minLength: 1
                     maxLength: 64
+                    pattern: ^([0-9]+([.][0-9]+|([.][0-9]+){3})?|[0-9a-fA-F]+:[0-9a-fA-F:]*:[0-9a-fA-F]+):[0-9]+$
                   minItems: 1
                   maxItems: 64
                   x-kubernetes-list-type: set
@@ -1834,6 +1977,13 @@ spec:
                     minLength: 1
                     maxLength: 49
                     x-kubernetes-validations:
+                      - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                        message: CIDR 必须使用网络地址，主机位须为零
+                      - rule: >-
+                          !isCIDR(self) || (cidr(self).ip().isGlobalUnicast() || cidr(self).ip().isLinkLocalUnicast())
+                        message: Pod 子网须使用单播网段
+                      - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 127 : 30)"
+                        message: 前缀长度不得超过 IPv4 /30 或 IPv6 /127
                       - rule: isCIDR(self)
                         message: 请输入有效的 CIDR
                   minItems: 1
@@ -1865,6 +2015,12 @@ spec:
                         minLength: 1
                         maxLength: 96
                         pattern: ^[0-9A-Fa-f:./-]+$
+                        x-kubernetes-validations:
+                          - rule: >-
+                              isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                              (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                              self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                            message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                         description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                       minItems: 1
                       maxItems: 512
@@ -1877,6 +2033,12 @@ spec:
                         minLength: 1
                         maxLength: 96
                         pattern: ^[0-9A-Fa-f:./-]+$
+                        x-kubernetes-validations:
+                          - rule: >-
+                              isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                              (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                              self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                            message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                         description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                       minItems: 1
                       maxItems: 512
@@ -1889,6 +2051,12 @@ spec:
                         minLength: 1
                         maxLength: 96
                         pattern: ^[0-9A-Fa-f:./-]+$
+                        x-kubernetes-validations:
+                          - rule: >-
+                              isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                              (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                              self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                            message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                         description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                       minItems: 1
                       maxItems: 512
@@ -1927,12 +2095,22 @@ spec:
                           minLength: 1
                           maxLength: 96
                           pattern: ^[0-9A-Fa-f:./-]+$
+                          x-kubernetes-validations:
+                            - rule: >-
+                                isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                                (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                                self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                              message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
+                            - rule: "!self.contains(':')"
+                              message: DHCPv4 服务地址池必须使用 IPv4
                           description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                         server:
                           type: string
                           minLength: 1
                           maxLength: 45
                           x-kubernetes-validations:
+                            - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                              message: 必须使用单播地址
                             - rule: isIP(self)
                               message: 请输入有效的 IP 地址
                           description: 外部 DHCPv4 服务器 IPv4 地址。
@@ -1981,14 +2159,32 @@ spec:
                       minLength: 1
                       maxLength: 96
                       pattern: ^[0-9A-Fa-f:./-]+$
+                      x-kubernetes-validations:
+                        - rule: >-
+                            isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                            (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                            self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                          message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                       description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                     secondaryRange:
                       type: string
                       minLength: 1
                       maxLength: 96
                       pattern: ^[0-9A-Fa-f:./-]+$
+                      x-kubernetes-validations:
+                        - rule: >-
+                            isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                            (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                            self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                          message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                       description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                   x-kubernetes-validations:
+                    - rule: "!self.enabled || has(self.range)"
+                      message: 启用主机接入时必须提供 range
+                    - rule: >-
+                        !has(self.secondaryRange) || (has(self.range) && self.range.contains(':') !=
+                        self.secondaryRange.contains(':'))
+                      message: secondaryRange 和 range 必须分属 IPv4 和 IPv6
                     - rule: self.enabled || (!has(self.range) && !has(self.secondaryRange))
                       message: 关闭主机接入时省略地址段
                   description: L2 可选主机接入口，使用同路由域内的 OVS internal port。
@@ -2010,6 +2206,8 @@ spec:
                       minLength: 1
                       maxLength: 45
                       x-kubernetes-validations:
+                        - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                          message: 必须使用单播地址
                         - rule: isIP(self)
                           message: 请输入有效的 IP 地址
                       description: 单个 IP 地址，须与配置的地址族对应。
@@ -2018,10 +2216,16 @@ spec:
                       minLength: 1
                       maxLength: 45
                       x-kubernetes-validations:
+                        - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                          message: 必须使用单播地址
                         - rule: isIP(self)
                           message: 请输入有效的 IP 地址
                       description: 另一地址族的外部网关地址。
                   x-kubernetes-validations:
+                    - rule: >-
+                        !has(self.secondaryAddress) || (has(self.address) && self.address.contains(':') !=
+                        self.secondaryAddress.contains(':'))
+                      message: secondaryAddress 和 address 必须分属 IPv4 和 IPv6
                     - rule: (self.mode == 'External') == has(self.address) && (!has(self.secondaryAddress) || has(self.address))
                       message: 仅外部网关指定地址
                   description: L2 接口的默认路由来源，使用外部地址时须验证链路可达。
@@ -2134,6 +2338,12 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
+                          - rule: >-
+                              !isCIDR(self) || cidr('224.0.0.0/4').containsCIDR(self) ||
+                              cidr('ff00::/8').containsCIDR(self)
+                            message: 组播前缀必须位于 IPv4 或 IPv6 组播地址空间
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                       minItems: 1
@@ -2162,6 +2372,10 @@ spec:
                       minLength: 1
                       maxLength: 45
                       x-kubernetes-validations:
+                        - rule: "!self.contains(':')"
+                          message: IGMP 查询器必须使用 IPv4 地址
+                        - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                          message: 必须使用单播地址
                         - rule: isIP(self)
                           message: 请输入有效的 IP 地址
                       description: 组播查询报文使用的源 IP。
@@ -2181,10 +2395,83 @@ spec:
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       description: 本网络中带有组播专用 transit 的 transports 条目名，VNI 与单播中转互斥。
                   x-kubernetes-validations:
+                    - rule: >-
+                        has(self.querierAddress) == has(self.querierMAC) && (!has(self.querierAddress) || self.mode ==
+                        'Snooping')
+                      message: 仅 Snooping 模式可同时指定 querierAddress 与 querierMAC
                     - rule: (self.mode == 'Transit') == has(self.transitRef)
                       message: 仅 Transit 模式须指定 transitRef
                   description: 本子网的组播模式与允许的转发范围，L2 默认 Flood，L3 默认 Disabled。
               x-kubernetes-validations:
+                - rule: >-
+                    !has(self.ipam) || !has(self.ipam.ranges) || (has(self.cidrs) && self.ipam.ranges.all(r,
+                    self.cidrs.exists(c, isCIDR(r) ? cidr(c).containsCIDR(r) : r.split('-', 2).all(a, isIP(a) &&
+                    cidr(c).containsIP(a)))))
+                  message: ipam.ranges 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.ipam) || !has(self.ipam.reserved) || (has(self.cidrs) && self.ipam.reserved.all(r,
+                    self.cidrs.exists(c, isCIDR(r) ? cidr(c).containsCIDR(r) : r.split('-', 2).all(a, isIP(a) &&
+                    cidr(c).containsIP(a)))))
+                  message: ipam.reserved 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.ipam) || !has(self.ipam.excluded) || (has(self.cidrs) && self.ipam.excluded.all(r,
+                    self.cidrs.exists(c, isCIDR(r) ? cidr(c).containsCIDR(r) : r.split('-', 2).all(a, isIP(a) &&
+                    cidr(c).containsIP(a)))))
+                  message: ipam.excluded 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.serviceRange) || (has(self.cidrs) && self.cidrs.exists(c, isCIDR(self.serviceRange) ?
+                    cidr(c).containsCIDR(self.serviceRange) : self.serviceRange.split('-', 2).all(a, isIP(a) &&
+                    cidr(c).containsIP(a))))
+                  message: serviceRange 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.secondaryServiceRange) || (has(self.cidrs) && self.cidrs.exists(c,
+                    isCIDR(self.secondaryServiceRange) ? cidr(c).containsCIDR(self.secondaryServiceRange) :
+                    self.secondaryServiceRange.split('-', 2).all(a, isIP(a) && cidr(c).containsIP(a))))
+                  message: secondaryServiceRange 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.hostAccess) || !has(self.hostAccess.range) || (has(self.cidrs) && self.cidrs.exists(c,
+                    isCIDR(self.hostAccess.range) ? cidr(c).containsCIDR(self.hostAccess.range) :
+                    self.hostAccess.range.split('-', 2).all(a, isIP(a) && cidr(c).containsIP(a))))
+                  message: hostAccess.range 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.hostAccess) || !has(self.hostAccess.secondaryRange) || (has(self.cidrs) &&
+                    self.cidrs.exists(c, isCIDR(self.hostAccess.secondaryRange) ?
+                    cidr(c).containsCIDR(self.hostAccess.secondaryRange) : self.hostAccess.secondaryRange.split('-',
+                    2).all(a, isIP(a) && cidr(c).containsIP(a))))
+                  message: hostAccess.secondaryRange 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.dhcp) || !has(self.dhcp.ipv4) || !has(self.dhcp.ipv4.serverAddressRange) ||
+                    (has(self.cidrs) && self.cidrs.exists(c, isCIDR(self.dhcp.ipv4.serverAddressRange) ?
+                    cidr(c).containsCIDR(self.dhcp.ipv4.serverAddressRange) :
+                    self.dhcp.ipv4.serverAddressRange.split('-', 2).all(a, isIP(a) && cidr(c).containsIP(a))))
+                  message: dhcp.ipv4.serverAddressRange 地址范围必须位于子网内
+                - rule: >-
+                    !has(self.secondaryServiceRange) || (has(self.serviceRange) && self.serviceRange.contains(':') !=
+                    self.secondaryServiceRange.contains(':'))
+                  message: secondaryServiceRange 和 serviceRange 必须分属 IPv4 和 IPv6
+                - rule: >-
+                    !has(self.serviceRange) || (has(self.cidrs) && (has(self.secondaryServiceRange) ==
+                    (size(self.cidrs) == 2)))
+                  message: Service 地址池须覆盖子网的每个地址族
+                - rule: >-
+                    !has(self.gateway) || !has(self.gateway.address) || (has(self.cidrs) && self.cidrs.exists(c,
+                    cidr(c).containsIP(self.gateway.address) && !(cidr(c).ip() == ip(self.gateway.address))))
+                  message: 外部网关 address 必须位于子网内，且不能是网络地址
+                - rule: >-
+                    !has(self.gateway) || !has(self.gateway.secondaryAddress) || (has(self.cidrs) &&
+                    self.cidrs.exists(c, cidr(c).containsIP(self.gateway.secondaryAddress) && !(cidr(c).ip() ==
+                    ip(self.gateway.secondaryAddress))))
+                  message: 外部网关 secondaryAddress 必须位于子网内，且不能是网络地址
+                - rule: >-
+                    self.type != 'L2' || !has(self.dhcp) || !has(self.dhcp.ipv4) || self.dhcp.ipv4.mode != 'OVNNative'
+                    || has(self.dhcp.ipv4.serverAddressRange) || (has(self.gateway) && ((has(self.gateway.address) &&
+                    !self.gateway.address.contains(':')) || (has(self.gateway.secondaryAddress) &&
+                    !self.gateway.secondaryAddress.contains(':'))))
+                  message: L2 原生 DHCPv4 需要 IPv4 外部网关或 serverAddressRange
+                - rule: >-
+                    !has(self.multicast) || !has(self.multicast.querierAddress) || (has(self.cidrs) &&
+                    self.cidrs.exists(c, cidr(c).containsIP(self.multicast.querierAddress)))
+                  message: IGMP 查询器必须位于子网内
                 - rule: self.networkRef == oldSelf.networkRef
                   message: 父网络 不可变，迁移时创建新对象
                 - rule: self.type == oldSelf.type
@@ -2563,12 +2850,24 @@ spec:
                       minLength: 1
                       maxLength: 96
                       pattern: ^[0-9A-Fa-f:./-]+$
+                      x-kubernetes-validations:
+                        - rule: >-
+                            isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                            (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                            self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                          message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                       description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                     secondaryPool:
                       type: string
                       minLength: 1
                       maxLength: 96
                       pattern: ^[0-9A-Fa-f:./-]+$
+                      x-kubernetes-validations:
+                        - rule: >-
+                            isIP(self) || (isCIDR(self) && cidr(self).ip() == cidr(self).masked().ip()) ||
+                            (size(self.split('-')) == 2 && isIP(self.split('-')[0]) && isIP(self.split('-')[1]) &&
+                            self.split('-')[0].contains(':') == self.split('-')[1].contains(':'))
+                          message: 地址池须为单个 IP、网络前缀或两个同族 IP 组成的闭区间
                       description: 单个 IP、CIDR 或起止 IP 用短横线连接的闭区间。准入核验地址族、边界和交叠。
                     ownership:
                       type: string
@@ -2734,6 +3033,8 @@ spec:
                                         minLength: 1
                                         maxLength: 49
                                         x-kubernetes-validations:
+                                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                            message: CIDR 必须使用网络地址，主机位须为零
                                           - rule: isCIDR(self)
                                             message: 请输入有效的 CIDR
                                       minItems: 1
@@ -2747,6 +3048,8 @@ spec:
                                         minLength: 1
                                         maxLength: 49
                                         x-kubernetes-validations:
+                                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                            message: CIDR 必须使用网络地址，主机位须为零
                                           - rule: isCIDR(self)
                                             message: 请输入有效的 CIDR
                                       minItems: 1
@@ -2795,6 +3098,8 @@ spec:
                                           minLength: 1
                                           maxLength: 49
                                           x-kubernetes-validations:
+                                            - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                              message: CIDR 必须使用网络地址，主机位须为零
                                             - rule: isCIDR(self)
                                               message: 请输入有效的 CIDR
                                           description: 精确匹配 FIB 实际命中的路由前缀。
@@ -2803,6 +3108,10 @@ spec:
                                           minLength: 1
                                           maxLength: 45
                                           x-kubernetes-validations:
+                                            - rule: >-
+                                                !isIP(self) || ip(self).isGlobalUnicast() ||
+                                                ip(self).isLinkLocalUnicast()
+                                              message: 必须使用单播地址
                                             - rule: isIP(self)
                                               message: 请输入有效的 IP 地址
                                           description: 匹配或使用的实际路由下一跳地址。
@@ -2812,6 +3121,11 @@ spec:
                                           maxLength: 32
                                           description: 实际 FIB 路由来源协议名或编号字符串。
                                       minProperties: 1
+                                      x-kubernetes-validations:
+                                        - rule: >-
+                                            !has(self.prefix) || !has(self.nextHop) || self.prefix.contains(':') ==
+                                            self.nextHop.contains(':')
+                                          message: 匹配路由的前缀和下一跳必须同族
                                       description: 匹配真实 FIB 结果，字段必须同时满足。
                                   x-kubernetes-validations:
                                     - rule: '!has(self.destinationPorts) || (has(self.protocol) && (self.protocol == ''TCP'' ||
@@ -2838,6 +3152,9 @@ spec:
                                       minLength: 1
                                       maxLength: 45
                                       x-kubernetes-validations:
+                                        - rule: >-
+                                            !isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()
+                                          message: 必须使用单播地址
                                         - rule: isIP(self)
                                           message: 请输入有效的 IP 地址
                                       description: 单个 IP 地址，须与配置的地址族对应。
@@ -2852,6 +3169,8 @@ spec:
                                       minLength: 1
                                       maxLength: 49
                                       x-kubernetes-validations:
+                                        - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                          message: CIDR 必须使用网络地址，主机位须为零
                                         - rule: isCIDR(self)
                                           message: 请输入有效的 CIDR
                                       description: 在本节点已授权的可用接口地址中按此网段筛选。
@@ -2891,6 +3210,10 @@ spec:
                                         minLength: 1
                                         maxLength: 45
                                         x-kubernetes-validations:
+                                          - rule: >-
+                                              !isIP(self) || ip(self).isGlobalUnicast() ||
+                                              ip(self).isLinkLocalUnicast()
+                                            message: 必须使用单播地址
                                           - rule: isIP(self)
                                             message: 请输入有效的 IP 地址
                                         description: 单个 IP 地址，须与配置的地址族对应。
@@ -2905,6 +3228,8 @@ spec:
                                         minLength: 1
                                         maxLength: 49
                                         x-kubernetes-validations:
+                                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                            message: CIDR 必须使用网络地址，主机位须为零
                                           - rule: isCIDR(self)
                                             message: 请输入有效的 CIDR
                                         description: 在本节点已授权的可用接口地址中按此网段筛选。
@@ -2972,6 +3297,8 @@ spec:
                       minLength: 1
                       maxLength: 45
                       x-kubernetes-validations:
+                        - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                          message: 必须使用单播地址
                         - rule: isIP(self)
                           message: 请输入有效的 IP 地址
                       description: 匹配或使用的实际路由下一跳地址。
@@ -2980,6 +3307,10 @@ spec:
                       minLength: 1
                       maxLength: 49
                       x-kubernetes-validations:
+                        - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                          message: CIDR 必须使用网络地址，主机位须为零
+                        - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                          message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                         - rule: isCIDR(self)
                           message: 请输入有效的 CIDR
                       description: 本链路的主前缀，双栈时配合 secondaryCIDR。
@@ -2988,6 +3319,10 @@ spec:
                       minLength: 1
                       maxLength: 49
                       x-kubernetes-validations:
+                        - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                          message: CIDR 必须使用网络地址，主机位须为零
+                        - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                          message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                         - rule: isCIDR(self)
                           message: 请输入有效的 CIDR
                       description: 与主前缀配对的另一地址族前缀。
@@ -2996,9 +3331,27 @@ spec:
                       minLength: 1
                       maxLength: 45
                       x-kubernetes-validations:
+                        - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                          message: 必须使用单播地址
                         - rule: isIP(self)
                           message: 请输入有效的 IP 地址
                       description: 另一地址族的下一跳。
+                  x-kubernetes-validations:
+                    - rule: >-
+                        !has(self.secondaryCIDR) || (has(self.cidr) && self.cidr.contains(':') !=
+                        self.secondaryCIDR.contains(':'))
+                      message: secondaryCIDR 和 cidr 必须分属 IPv4 和 IPv6
+                    - rule: "has(self.secondaryCIDR) == has(self.secondaryNextHop)"
+                      message: secondaryCIDR 与 secondaryNextHop 必须同时指定
+                    - rule: >-
+                        !has(self.nextHop) || (has(self.cidr) && cidr(self.cidr).containsIP(self.nextHop) &&
+                        !(cidr(self.cidr).ip() == ip(self.nextHop)))
+                      message: nextHop 必须位于 cidr 内，且不能是网络地址
+                    - rule: >-
+                        !has(self.secondaryNextHop) || (has(self.secondaryCIDR) &&
+                        cidr(self.secondaryCIDR).containsIP(self.secondaryNextHop) && !(cidr(self.secondaryCIDR).ip()
+                        == ip(self.secondaryNextHop)))
+                      message: secondaryNextHop 必须位于 secondaryCIDR 内，且不能是网络地址
                   description: OVN 出口的物理网络、外侧前缀、下一跳与可选 VLAN。
                 nativeTransit:
                   type: object
@@ -3024,6 +3377,10 @@ spec:
                       minLength: 1
                       maxLength: 49
                       x-kubernetes-validations:
+                        - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                          message: CIDR 必须使用网络地址，主机位须为零
+                        - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                          message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                         - rule: isCIDR(self)
                           message: 请输入有效的 CIDR
                       description: 本链路的主前缀，双栈时配合 secondaryCIDR。
@@ -3032,11 +3389,32 @@ spec:
                       minLength: 1
                       maxLength: 49
                       x-kubernetes-validations:
+                        - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                          message: CIDR 必须使用网络地址，主机位须为零
+                        - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 126 : 30)"
+                          message: 前缀长度不得超过 IPv4 /30 或 IPv6 /126
                         - rule: isCIDR(self)
                           message: 请输入有效的 CIDR
                       description: 与主前缀配对的另一地址族前缀。
+                  x-kubernetes-validations:
+                    - rule: >-
+                        !has(self.secondaryCIDR) || (has(self.cidr) && self.cidr.contains(':') !=
+                        self.secondaryCIDR.contains(':'))
+                      message: secondaryCIDR 和 cidr 必须分属 IPv4 和 IPv6
                   description: 集中式 Route 出口的独立物理中转链路。
               x-kubernetes-validations:
+                - rule: >-
+                    !has(self.snat.pool) || (has(self.uplink) && has(self.uplink.cidr) && self.snat.pool.contains(':')
+                    == self.uplink.cidr.contains(':'))
+                  message: SNAT pool 必须与上联网段 cidr 同族
+                - rule: >-
+                    !has(self.snat.secondaryPool) || (has(self.uplink) && has(self.uplink.secondaryCIDR) &&
+                    self.snat.secondaryPool.contains(':') == self.uplink.secondaryCIDR.contains(':'))
+                  message: SNAT secondaryPool 必须与上联网段 secondaryCIDR 同族
+                - rule: >-
+                    !self.snat.enabled || !has(self.uplink) || !has(self.uplink.secondaryCIDR) ||
+                    self.uplink.secondaryCIDR.contains(':') || has(self.snat.secondaryPool)
+                  message: 启用 SNAT 时 IPv4 上联必须配置地址池
                 - rule: self.networkRef == oldSelf.networkRef
                   message: 父网络 不可变，迁移时创建新对象
                 - rule: (self.mode == 'Centralized') == has(self.gatewaySelector)
@@ -3285,6 +3663,11 @@ spec:
                       maxLength: 253
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       description: 用于唯一标识本项或引用目标对象的名称。
+                  x-kubernetes-validations:
+                    - rule: >-
+                        (self.apiVersion == 'apps/v1' && self.kind in ['Deployment', 'ReplicaSet', 'StatefulSet',
+                        'DaemonSet']) || (self.apiVersion == 'batch/v1' && self.kind in ['Job', 'CronJob'])
+                      message: 工作负载 kind 与 apiVersion 不匹配或不受支持
                   description: 按 API 版本、类型与名称查找工作负载并核验控制器 UID。
                 attachments:
                   type: array
@@ -3298,6 +3681,9 @@ spec:
                         minLength: 1
                         maxLength: 15
                         pattern: ^[A-Za-z0-9_][A-Za-z0-9_.-]*$
+                        x-kubernetes-validations:
+                          - rule: "self != 'lo'"
+                            message: Pod 接口不能使用回环接口名 lo
                         description: Pod 网络命名空间内的接口名，最多 15 个 ASCII 字节。
                       primary:
                         type: boolean
@@ -3357,6 +3743,8 @@ spec:
                               minLength: 1
                               maxLength: 45
                               x-kubernetes-validations:
+                                - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                                  message: 必须使用单播地址
                                 - rule: isIP(self)
                                   message: 请输入有效的 IP 地址
                               description: 单个 IP 地址，须与配置的地址族对应。
@@ -3377,6 +3765,10 @@ spec:
                         maxItems: 32
                         x-kubernetes-list-type: atomic
                         x-kubernetes-validations:
+                          - rule: >-
+                              self.all(r, !has(r.address) || self.filter(s, has(s.address) && ip(s.address) ==
+                              ip(r.address)).size() == 1)
+                            message: 同一接口的静态 IP 不得重复
                           - rule: '!self.exists(r,r.family == ''IPv4'') || self.filter(r,r.family == ''IPv4'' && r.primary).size()
                               == 1'
                             message: IPv4 请求须恰有一个主地址
@@ -3393,6 +3785,10 @@ spec:
                   x-kubernetes-list-map-keys:
                     - interfaceName
                   x-kubernetes-validations:
+                    - rule: >-
+                        self.map(a, has(a.addressRequests) ? a.addressRequests.map(r, has(r.count) ? r.count :
+                        1).sum() : 1).sum() <= 32
+                      message: 所有接口合计最多请求 32 个设备
                     - rule: self.filter(a,a.primary).size() == 1
                       message: 必须且只能有一个主接口
                   description: 按接口名去重的整组附件，恰好一个主接口，共用一份 Claim。
@@ -3596,6 +3992,11 @@ spec:
                           maxLength: 253
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           description: 用于唯一标识本项或引用目标对象的名称。
+                      x-kubernetes-validations:
+                        - rule: >-
+                            (self.apiVersion == 'apps/v1' && self.kind in ['Deployment', 'ReplicaSet', 'StatefulSet',
+                            'DaemonSet']) || (self.apiVersion == 'batch/v1' && self.kind in ['Job', 'CronJob'])
+                          message: 工作负载 kind 与 apiVersion 不匹配或不受支持
                       description: 按 API 版本、类型与名称查找工作负载并核验控制器 UID。
                     podSelector:
                       type: object
@@ -3808,6 +4209,13 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
+                          - rule: >-
+                              !isCIDR(self) || (!cidr(self).ip().isLinkLocalUnicast() &&
+                              !cidr('224.0.0.0/4').containsIP(cidr(self).ip()) &&
+                              !cidr('ff00::/8').containsIP(cidr(self).ip()))
+                            message: 不能修改组播或链路本地路由
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                         description: Pod 主路由表内的规范化目的前缀，可指定默认路由。
@@ -3823,11 +4231,18 @@ spec:
                         maximum: 4294967295
                         description: Pod 路由度量值，替换时省略表示沿用原值。
                     x-kubernetes-validations:
+                      - rule: >-
+                          self.via == 'SubnetGateway' || !isIP(self.via) || ip(self.via).isGlobalUnicast() ||
+                          ip(self.via).isLinkLocalUnicast()
+                        message: 下一跳必须使用单播地址或 SubnetGateway
                       - rule: self.via == 'SubnetGateway' || (isIP(self.via) && self.via.contains(':') == self.dst.contains(':'))
                         message: 下一跳需为 SubnetGateway 或同族 IP
                   minItems: 1
                   maxItems: 128
                   x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - rule: "self.all(r, self.filter(s, cidr(s.dst) == cidr(r.dst)).size() == 1)"
+                      message: 同一策略中的目的网段必须唯一
                   description: Pod 网络命名空间内新增或替换的路由。
               description: CNI ADD 在 Pod 内按优先级合并路由。集群级授权。
             status:
@@ -4028,6 +4443,11 @@ spec:
                           maxLength: 253
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           description: 用于唯一标识本项或引用目标对象的名称。
+                      x-kubernetes-validations:
+                        - rule: >-
+                            (self.apiVersion == 'apps/v1' && self.kind in ['Deployment', 'ReplicaSet', 'StatefulSet',
+                            'DaemonSet']) || (self.apiVersion == 'batch/v1' && self.kind in ['Job', 'CronJob'])
+                          message: 工作负载 kind 与 apiVersion 不匹配或不受支持
                       description: 按 API 版本、类型与名称查找工作负载并核验控制器 UID。
                     podSelector:
                       type: object
@@ -4181,6 +4601,13 @@ spec:
                         minLength: 1
                         maxLength: 49
                         x-kubernetes-validations:
+                          - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                            message: CIDR 必须使用网络地址，主机位须为零
+                          - rule: >-
+                              !isCIDR(self) || (!cidr(self).ip().isLinkLocalUnicast() &&
+                              !cidr('224.0.0.0/4').containsIP(cidr(self).ip()) &&
+                              !cidr('ff00::/8').containsIP(cidr(self).ip()))
+                            message: 不能修改组播或链路本地路由
                           - rule: isCIDR(self)
                             message: 请输入有效的 CIDR
                         description: Pod 主路由表内的规范化目的前缀，可指定默认路由。
@@ -4196,11 +4623,18 @@ spec:
                         maximum: 4294967295
                         description: Pod 路由度量值，替换时省略表示沿用原值。
                     x-kubernetes-validations:
+                      - rule: >-
+                          self.via == 'SubnetGateway' || !isIP(self.via) || ip(self.via).isGlobalUnicast() ||
+                          ip(self.via).isLinkLocalUnicast()
+                        message: 下一跳必须使用单播地址或 SubnetGateway
                       - rule: self.via == 'SubnetGateway' || (isIP(self.via) && self.via.contains(':') == self.dst.contains(':'))
                         message: 下一跳需为 SubnetGateway 或同族 IP
                   minItems: 1
                   maxItems: 128
                   x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - rule: "self.all(r, self.filter(s, cidr(s.dst) == cidr(r.dst)).size() == 1)"
+                      message: 同一策略中的目的网段必须唯一
                   description: Pod 网络命名空间内新增或替换的路由。
               description: CNI ADD 在 Pod 内按优先级合并路由。限定本命名空间。
             status:
@@ -4407,6 +4841,15 @@ spec:
                   maxLength: 128
                   description: 相关资源的不可复用身份。
               x-kubernetes-validations:
+                - rule: "self.domain != 'Main' || self.key == 'cluster/main'"
+                  message: Main 路由表的占用键必须为 cluster/main
+                - rule: >-
+                    self.domain != 'Table' || (self.key.matches('^[1-9][0-9]{0,9}$') && int(self.key) <= 4294967295 &&
+                    !(int(self.key) in [253, 254, 255]))
+                  message: Table 必须使用有效且非保留的路由表编号
+                - rule: >-
+                    self.domain != 'PrimaryIP' || (has(self.networkUID) && isIP(self.key) && ip.isCanonical(self.key))
+                  message: PrimaryIP 必须提供 networkUID 并以规范 IP 作为占用键
                 - rule: self == oldSelf
                   message: 该记录不可变，按代次回收后重建
                 - rule: self.domain != 'NetworkRange' || has(self.networkUID)
@@ -4677,6 +5120,10 @@ spec:
                     minLength: 1
                     maxLength: 49
                     x-kubernetes-validations:
+                      - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                        message: CIDR 必须使用网络地址，主机位须为零
+                      - rule: "!isCIDR(self) || cidr(self).prefixLength() <= (self.contains(':') ? 125 : 29)"
+                        message: 前缀长度不得超过 IPv4 /29 或 IPv6 /125
                       - rule: isCIDR(self)
                         message: 请输入有效的 CIDR
                   minItems: 1
@@ -4989,11 +5436,16 @@ spec:
                           minLength: 1
                           maxLength: 45
                           x-kubernetes-validations:
+                            - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                              message: 必须使用单播地址
                             - rule: isIP(self)
                               message: 请输入有效的 IP 地址
                         minItems: 1
                         maxItems: 2
                         x-kubernetes-list-type: atomic
+                        x-kubernetes-validations:
+                          - rule: "size(self) == 1 || self[0].contains(':') != self[1].contains(':')"
+                            message: 每个地址族最多记录一个地址
                         description: 节点上分配给主机接入口的地址。
                       serviceAddresses:
                         type: array
@@ -5002,11 +5454,16 @@ spec:
                           minLength: 1
                           maxLength: 45
                           x-kubernetes-validations:
+                            - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                              message: 必须使用单播地址
                             - rule: isIP(self)
                               message: 请输入有效的 IP 地址
                         minItems: 1
                         maxItems: 2
                         x-kubernetes-list-type: atomic
+                        x-kubernetes-validations:
+                          - rule: "size(self) == 1 || self[0].contains(':') != self[1].contains(':')"
+                            message: 每个地址族最多记录一个地址
                         description: 本地 Service 逻辑路由器接口地址。
                       dhcpAddresses:
                         type: array
@@ -5015,11 +5472,16 @@ spec:
                           minLength: 1
                           maxLength: 45
                           x-kubernetes-validations:
+                            - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                              message: 必须使用单播地址
                             - rule: isIP(self)
                               message: 请输入有效的 IP 地址
                         minItems: 1
                         maxItems: 2
                         x-kubernetes-list-type: atomic
+                        x-kubernetes-validations:
+                          - rule: "size(self) == 1 || self[0].contains(':') != self[1].contains(':')"
+                            message: 每个地址族最多记录一个地址
                         description: 本机 DHCP 服务标识地址，预先从系统池占用。
                   minItems: 0
                   maxItems: 512
@@ -5057,6 +5519,8 @@ spec:
                             minLength: 1
                             maxLength: 45
                             x-kubernetes-validations:
+                              - rule: "!isIP(self) || (ip.isCanonical(self) && ip(self).isGlobalUnicast())"
+                                message: 源地址必须为规范格式的全局单播地址
                               - rule: isIP(self)
                                 message: 请输入有效的 IP 地址
                             description: 单个 IP 地址，须与配置的地址族对应。
@@ -5065,6 +5529,8 @@ spec:
                             minLength: 1
                             maxLength: 49
                             x-kubernetes-validations:
+                              - rule: "!isCIDR(self) || cidr(self) == cidr(self).masked()"
+                                message: CIDR 必须使用网络地址，主机位须为零
                               - rule: isCIDR(self)
                                 message: 请输入有效的 CIDR
                             description: 在本节点已授权的可用接口地址中按此网段筛选。
@@ -5077,6 +5543,13 @@ spec:
                               - IPv6
                             description: 地址族标识。
                         x-kubernetes-validations:
+                          - rule: >-
+                              !has(self.family) || ((!has(self.address) || self.address.contains(':') == (self.family
+                              == 'IPv6')) && (!has(self.addressCIDR) || self.addressCIDR.contains(':') == (self.family
+                              == 'IPv6')))
+                            message: 源地址或筛选网段与 family 必须同族
+                          - rule: "has(self.address)"
+                            message: 节点状态必须记录解析后的传输地址
                           - rule: '!has(self.address) || !has(self.addressCIDR)'
                             message: 指定地址与筛选网段互斥
                         description: 选择该节点实际出接口及本地源地址。
@@ -5093,11 +5566,16 @@ spec:
                           minLength: 1
                           maxLength: 45
                           x-kubernetes-validations:
+                            - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                              message: 必须使用单播地址
                             - rule: isIP(self)
                               message: 请输入有效的 IP 地址
                         minItems: 1
                         maxItems: 2
                         x-kubernetes-list-type: atomic
+                        x-kubernetes-validations:
+                          - rule: "size(self) == 1 || self[0].contains(':') != self[1].contains(':')"
+                            message: 每个地址族最多记录一个地址
                         description: 本机逻辑路由口的中转地址。
                   minItems: 0
                   maxItems: 64
@@ -5506,6 +5984,9 @@ spec:
                   minLength: 1
                   maxLength: 15
                   pattern: ^[A-Za-z0-9_][A-Za-z0-9_.-]*$
+                  x-kubernetes-validations:
+                    - rule: "self != 'lo'"
+                      message: Pod 接口不能使用回环接口名 lo
                   description: Pod 网络命名空间内的接口名，最多 15 个 ASCII 字节。
                 primary:
                   type: boolean
@@ -5552,6 +6033,8 @@ spec:
                         minLength: 1
                         maxLength: 45
                         x-kubernetes-validations:
+                          - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                            message: 必须使用单播地址
                           - rule: isIP(self)
                             message: 请输入有效的 IP 地址
                         description: 单个 IP 地址，须与配置的地址族对应。
@@ -5572,6 +6055,12 @@ spec:
                   maxItems: 32
                   x-kubernetes-list-type: atomic
                   x-kubernetes-validations:
+                    - rule: >-
+                        self.all(r, !has(r.address) || self.filter(s, has(s.address) && ip(s.address) ==
+                        ip(r.address)).size() == 1)
+                      message: 同一接口的静态 IP 不得重复
+                    - rule: "self.map(r, has(r.count) ? r.count : 1).sum() <= 32"
+                      message: 每个附件最多请求 32 个地址
                     - rule: '!self.exists(r,r.family == ''IPv4'') || self.filter(r,r.family == ''IPv4'' && r.primary).size() ==
                         1'
                       message: IPv4 请求须恰有一个主地址
@@ -5614,6 +6103,8 @@ spec:
                     - uid
                   description: 冻结的网络选择来源及其版本。
               x-kubernetes-validations:
+                - rule: "self.addressMode != 'Managed' || has(self.addressRequests)"
+                  message: Managed 附件必须包含已解析的地址请求
                 - rule: self == oldSelf
                   message: 该记录不可变，按代次回收后重建
                 - rule: self.addressMode != 'MACOnly' || (!self.primary && !has(self.addressRequests))
@@ -6070,6 +6561,8 @@ spec:
                   minLength: 1
                   maxLength: 45
                   x-kubernetes-validations:
+                    - rule: "!isIP(self) || ip(self).isGlobalUnicast() || ip(self).isLinkLocalUnicast()"
+                      message: 必须使用单播地址
                     - rule: isIP(self)
                       message: 请输入有效的 IP 地址
                   description: 单个 IP 地址，须与配置的地址族对应。

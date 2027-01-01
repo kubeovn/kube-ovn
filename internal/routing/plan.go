@@ -191,10 +191,8 @@ func (d Domain) validate(backend string) error {
 		if _, err := bgp.ParseRouteDistinguisher(v.RD); err != nil {
 			return err
 		}
-		for _, rt := range slices.Concat(v.imports(), v.exports()) {
-			if _, err := bgp.ParseRouteTarget(rt); err != nil {
-				return err
-			}
+		if err := ValidateRouteTargets(v.imports(), v.exports()); err != nil {
+			return err
 		}
 		for _, m := range v.MACs {
 			mac, _ := net.ParseMAC(m.Address)
@@ -224,6 +222,31 @@ func (d Domain) validate(backend string) error {
 	return nil
 }
 
+// ValidateRouteTargets checks explicit policy targets and synthesized VNI targets.
+func ValidateRouteTargets(imports, exports []string) error {
+	for _, targets := range [][]string{imports, exports} {
+		for _, rt := range targets {
+			if _, err := bgp.ParseRouteTarget(rt); err != nil {
+				return fmt.Errorf("invalid route target %q: %w", rt, err)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidatePrefixFilters also runs at admission for per-node overrides.
+func ValidatePrefixFilters(imports, exports []string) error {
+	for _, prefixes := range [][]string{imports, exports} {
+		for _, s := range prefixes {
+			prefix, err := netip.ParsePrefix(s)
+			if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
+				return fmt.Errorf("invalid prefix filter %q", s)
+			}
+		}
+	}
+	return nil
+}
+
 func (p Peer) validate(backend string, d Domain) error {
 	if len(p.Families) == 0 || len(p.Families) > 2 {
 		return fmt.Errorf("invalid address families")
@@ -236,16 +259,11 @@ func (p Peer) validate(backend string, d Domain) error {
 	if p.HoldSeconds < 3 || p.HoldSeconds > 65535 || p.KeepaliveSeconds >= p.HoldSeconds || p.EBGPMultiHop > 255 || (p.EBGPMultiHop > 1 && p.RemoteASN == d.ASN) {
 		return fmt.Errorf("invalid BGP timers or multihop TTL")
 	}
-	for _, s := range slices.Concat(p.ImportPrefixes, p.ExportPrefixes) {
-		prefix, err := netip.ParsePrefix(s)
-		if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
-			return fmt.Errorf("invalid prefix filter %q", s)
-		}
+	if err := ValidatePrefixFilters(p.ImportPrefixes, p.ExportPrefixes); err != nil {
+		return err
 	}
-	for _, rt := range slices.Concat(p.ImportRTs, p.ExportRTs) {
-		if _, err := bgp.ParseRouteTarget(rt); err != nil {
-			return err
-		}
+	if err := ValidateRouteTargets(p.ImportRTs, p.ExportRTs); err != nil {
+		return err
 	}
 	if r := p.AuthSecretRef; r != nil && (r.Name == "" || r.Namespace == "" || r.Key == "") {
 		return fmt.Errorf("incomplete authentication reference")

@@ -60,6 +60,7 @@ kubectl create namespace research
 kubectl create namespace fabric-system
 kubectl create -f charts/fabric/crds/network.yaml
 kubectl wait --for=condition=Established crd --all --timeout=30s
+FABRIC_TEST_KUBECONFIG="$KUBECONFIG" "$1/control.test" -test.v -test.run '^TestCRDValidations$' -test.timeout=90s
 kubectl create -f charts/fabric/templates/deviceclass.yaml
 chart=(helm template fabric charts/fabric --namespace fabric-system --kube-version 1.37.0 --set bgp.backend=gobgp)
 "${chart[@]}" -s templates/rbac.yaml | kubectl create -f -
