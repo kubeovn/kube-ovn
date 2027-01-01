@@ -322,8 +322,14 @@ func trafficMatch(m *api.FlowMatch, seg model.Segment, p path) (flow, bool, erro
 	case protocolSCTP:
 		match.protocol = unix.IPPROTO_SCTP
 	case protocolICMP:
+		if p.prefix.Addr().Is6() {
+			return flow{}, false, nil
+		}
 		match.protocol = unix.IPPROTO_ICMP
 	case protocolICMPv6, nftICMPv6:
+		if p.prefix.Addr().Is4() {
+			return flow{}, false, nil
+		}
 		match.protocol = unix.IPPROTO_ICMPV6
 	case "":
 	default:

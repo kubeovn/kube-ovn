@@ -102,11 +102,15 @@ type Pool struct {
 }
 
 func New(spec api.SubnetSpec) (Pool, error) {
+	var ipv6 netip.Prefix
 	p := Pool{blockBits: map[int]int{}, layer3: spec.Type == api.SubnetTypeL3}
 	for _, value := range spec.CIDRs {
 		prefix, err := netip.ParsePrefix(value)
 		if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
 			return p, fmt.Errorf("invalid subnet prefix %q", value)
+		}
+		if prefix.Addr().Is6() {
+			ipv6 = prefix
 		}
 		bits := prefix.Bits()
 		if lengths := spec.NodePrefixLength; p.layer3 && lengths != nil {
@@ -138,7 +142,25 @@ func New(spec api.SubnetSpec) (Pool, error) {
 	}
 	system := []string{spec.ServiceRange, spec.SecondaryServiceRange}
 	if g := spec.Gateway; g != nil {
-		system = append(system, g.Address, g.SecondaryAddress)
+		for _, raw := range []string{g.Address, g.SecondaryAddress} {
+			if raw == "" {
+				continue
+			}
+			ip, err := netip.ParseAddr(raw)
+			if err != nil || ip.Zone() != "" || ip.Is4In6() {
+				return p, fmt.Errorf("invalid external gateway %q", raw)
+			}
+			if ip.Is6() && ip.IsLinkLocalUnicast() {
+				if !ipv6.IsValid() {
+					return p, fmt.Errorf("IPv6 gateway %s requires an IPv6 subnet", ip)
+				}
+				// Only reserve a link-local gateway if it is in the Pod pool.
+				if !ipv6.Contains(ip) {
+					continue
+				}
+			}
+			system = append(system, raw)
+		}
 	}
 	if h := spec.HostAccess; h != nil && h.Enabled {
 		if h.Range == "" && h.SecondaryRange == "" {

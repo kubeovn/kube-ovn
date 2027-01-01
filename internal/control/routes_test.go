@@ -122,7 +122,10 @@ func TestPodRouteTargetMismatch(t *testing.T) {
 }
 
 func TestLinkLocalGateway(t *testing.T) {
-	addrs := []netip.Prefix{netip.MustParsePrefix("fe80::2/64")}
+	addrs := []netip.Prefix{netip.MustParsePrefix("fd00::2/64")}
+	if reachableGateway(netip.MustParseAddr("fe80::1"), []netip.Prefix{netip.MustParsePrefix("10.0.0.3/24")}) {
+		t.Fatal("IPv6 link-local next hop on an IPv4-only interface")
+	}
 	if !reachableGateway(netip.MustParseAddr("fe80::1"), addrs) || reachableGateway(netip.MustParseAddr("fe80::1%eth0"), addrs) {
 		t.Fatal("expected only the unzoned on-link gateway")
 	}

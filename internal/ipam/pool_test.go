@@ -61,3 +61,23 @@ func TestPoolInfrastructureExclusions(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkLocalExternalGateway(t *testing.T) {
+	spec := api.SubnetSpec{
+		Type: "L2", CIDRs: []string{"fd00::/64"},
+		Gateway: &api.SubnetSpecGateway{Mode: "External", Address: "fe80::1"},
+	}
+	pool, err := New(spec)
+	if err != nil || len(pool.System) != 0 {
+		t.Fatalf("unexpected gateway reservation: %v %v", pool, err)
+	}
+	spec.CIDRs = []string{"fe80::/64"}
+	pool, err = New(spec)
+	if err != nil || pool.Allowed(netip.MustParseAddr("fe80::1"), false) {
+		t.Fatalf("gateway available for allocation: %v %v", pool, err)
+	}
+	spec.CIDRs = []string{"10.0.0.0/24"}
+	if _, err := New(spec); err == nil {
+		t.Fatal("accepted IPv6 gateway on an IPv4-only network")
+	}
+}

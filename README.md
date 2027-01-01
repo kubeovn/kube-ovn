@@ -84,7 +84,7 @@ ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
   plane and datapath workloads. The test disables the ServiceAccount admission
   plugin.
 - `make test-nft` checks dual-stack nftables transactions, rollback, cleanup,
-  and bidirectional IPv4 SNAT traffic in a separate network namespace. The Linux
+  and bidirectional IPv4 and IPv6 SNAT traffic in a separate network namespace. The Linux
   kernel must support inet NAT, conntrack zones, FIB lookups, route next hops,
   and veth pairs.
 - `make test-evpn` installs and withdraws unicast and flood entries on a real
@@ -108,6 +108,8 @@ commands.
 ```bash
 make image
 make test-e2e
+IP_FAMILY=dual make test-e2e
+IP_FAMILY=ipv6 make test-e2e
 ```
 
 The test creates a temporary Kubernetes 1.37 cluster with two workers, disables
@@ -115,7 +117,9 @@ kind's default CNI and kube-proxy, and installs the chart with GoBGP. It checks
 admission, DRA placement, multi-interface IPAM and routes, cross-node HTTP,
 ClusterIP access, NetworkPolicy enforcement, and lease release and reuse.
 It uses a private kubeconfig and deletes the cluster on exit. The Fabric CI
-workflow runs the same test with the image built from the commit.
+workflow runs all three modes with the image built from the commit. The IPv6
+cluster uses IPv6 for the API, BGP sessions, VTEPs and workloads. Dual-stack
+uses IPv4 VTEPs and checks both address families on L2, L3 and ClusterIP paths.
 
 ## Deployment
 
@@ -342,6 +346,44 @@ the `Main` network. A NetworkBinding can select Pods by `podSelector` or
 on the target Subnet. For secondary L2 interfaces in `MACOnly` mode, specify the
 allowed non-IP EtherTypes.
 
+### IPv6 and dual-stack
+
+Set one prefix per family in `Subnet.spec.cidrs`. Automatic requests allocate
+one primary address per configured family. For a static pair, set the Pod
+annotation `kubeovn.io/ip: "10.60.0.9,fd60::9"`. A single address requests
+only its own family. Use `NetworkBinding.spec.attachments[].addressRequests`
+to combine static and automatic addresses or request additional IPs.
+
+For example, use these fields on the L3 application subnet in
+[network.yaml](examples/network.yaml).
+
+```yaml
+spec:
+  networkRef: cluster
+  type: L3
+  cidrs:
+    - 10.40.0.0/16
+    - fd40::/56
+  nodePrefixLength:
+    ipv4: 24
+    ipv6: 64
+  transportRef: primary
+```
+
+Set `transit.cidr: 172.30.10.0/24` and `transit.secondaryCIDR: fd30:10::/64`
+on the corresponding Network transport. An IPv6-only setup uses the IPv6
+prefix in `transit.cidr`, one IPv6 subnet CIDR and only `nodePrefixLength.ipv6`.
+Each routed subnet needs a matching transit or native link prefix for each
+family. Centralized native egress also needs those families in `nativeTransit`.
+
+Select the outer VXLAN family independently with `source.family`. With an IPv6
+VTEP, give each node a unique IPv4-format BGP `routerID` through the fabric
+profile overrides. An IPv6 peer defaults to the selected IPv6 source or the
+sole global unicast IPv6 address on the selected interface. Set
+`peers[].sourceAddress` explicitly to choose another local address.
+For dual-stack Services, configure both Kubernetes Service CIDRs and use
+`ipFamilyPolicy: RequireDualStack`.
+
 ### L3 forwarding
 
 The first two usable addresses in each L3 block go to the logical router and the
@@ -368,7 +410,16 @@ The allocator removes gateway, host port, DHCP, and Service addresses from the
 Pod pool.
 
 To use an external gateway, set `gateway.mode: External` and supply the gateway
-address. Bridging requires a dedicated physical interface without a global IP
+address. Supply `secondaryAddress` for a second gateway. An IPv6 gateway or
+Pod route next hop can be a link-local address such as `fe80::1`. Omit the
+zone suffix since the CNI selects the outgoing interface. Set
+`hostAccess.secondaryRange` to reach the host in both families.
+
+For L2 `Snooping`, set `multicast.querierMAC` to enable MLD queries on IPv6.
+The querier derives a link-local address from that MAC. Set `querierAddress`
+for IPv4 IGMP queries as well.
+
+Bridging requires a dedicated physical interface without a global IP
 address. The first eligible bridge node in lexicographic order by node name
 becomes active.
 

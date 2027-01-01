@@ -8,16 +8,19 @@ service_policy=SingleStack
 case "$stack" in
     ipv4)
         families=(4)
+        lan_ips=10.60.0.9
         pod_subnet=10.40.0.0/16
         service_subnet=10.96.0.0/16
         ;;
     ipv6)
         families=(6)
+        lan_ips=fd60::9
         pod_subnet=fd40::/56
         service_subnet=fd96::/112
         ;;
     dual)
         families=(4 6)
+        lan_ips=10.60.0.9,fd60::9
         pod_subnet=10.40.0.0/16,fd40::/56
         service_subnet=10.96.0.0/16,fd96::/112
         service_policy=RequireDualStack
@@ -40,7 +43,7 @@ app=(kubectl -n research)
 
 dump_network() {
     local pod cmd
-    for pod in server client; do
+    for pod in server client lan-server; do
         "${app[@]}" exec "$pod" -- ip addr
         "${app[@]}" exec "$pod" -- ip route
         "${app[@]}" exec "$pod" -- ip -6 route
@@ -328,4 +331,33 @@ check_lan
 for url in "${services[@]}"; do
     eventually fetch "$url"
 done
+echo "Extend the L2 subnet to the second worker and reach static addresses over EVPN"
+kubectl label node "$cluster-worker2" kubeovn.io/lan=enabled
+"${app[@]}" create -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lan-server
+  annotations:
+    kubeovn.io/subnet: shared
+    kubeovn.io/ip: "$lan_ips"
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: $cluster-worker2
+  containers:
+    - name: http
+      image: $busybox
+      command:
+        - sh
+        - -ec
+        - echo fabric-server > /tmp/index.html && exec httpd -f -p 8080 -h /tmp
+EOF
+"${app[@]}" wait pod/lan-server --for=condition=Ready --timeout=150s
+"${app[@]}" get pod lan-server -o json | jq -e --arg ips "$lan_ips" --arg node "$cluster-worker2" '
+    .spec.nodeName == $node and ([.status.podIPs[].ip] | sort) == ($ips | split(",") | sort)'
+for family in "${families[@]}"; do
+    url=$(jq -n --arg ips "$lan_ips" '$ips | split(",")' | http_urls "$family" 8080)
+    eventually fetch "$url"
+done
+
 echo "Fabric multi-node E2E passed ($stack)"

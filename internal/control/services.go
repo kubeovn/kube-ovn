@@ -80,7 +80,7 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 			continue
 		}
 		for _, dst := range cidrs {
-			if !slices.ContainsFunc(seg.Prefixes, func(p netip.Prefix) bool { return p.Addr().BitLen() == dst.Addr().BitLen() }) {
+			if !seg.HasFamily(dst.Addr()) {
 				continue
 			}
 			if slices.ContainsFunc(seg.Prefixes, dst.Overlaps) {
@@ -102,6 +102,9 @@ func (t *topology) servicePaths(ctx context.Context, plan *model.Snapshot) error
 				p, err := netip.ParsePrefix(raw)
 				if err != nil {
 					return err
+				}
+				if !seg.HasFamily(p.Addr()) {
+					continue
 				}
 				if seg.Spec.Type == api.SubnetTypeL2 {
 					seg.ServiceRoutes = append(seg.ServiceRoutes, p)
@@ -137,7 +140,7 @@ func (t *topology) l2Destinations(ctx context.Context, plan *model.Snapshot) err
 						continue
 					}
 					for _, addr := range t.sources[string(s.UID)] {
-						if addr.NodeUID == plan.Host.UID {
+						if addr.NodeUID == plan.Host.UID || !seg.HasFamily(addr.IP) {
 							continue
 						}
 						_, hops, err := t.transit(ctx, id, addr.NodeUID, tr.Transit)

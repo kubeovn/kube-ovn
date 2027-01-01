@@ -107,8 +107,14 @@ func TestMatchRouteAndTraffic(t *testing.T) {
 			t.Errorf("accepted %+v", bad)
 		}
 	}
+	if _, ok, err := trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, seg, p); err != nil || ok {
+		t.Fatalf("ICMPv6 matched IPv4 route: %v", err)
+	}
 	seg.EgressSources = []model.EgressSource{{IP: netip.MustParseAddr("fd00::4")}}
 	p.prefix = netip.MustParsePrefix("::/0")
+	if _, ok, err := trafficMatch(&api.FlowMatch{Protocol: "ICMP"}, seg, p); err != nil || ok {
+		t.Fatalf("ICMP matched IPv6 route: %v", err)
+	}
 	match, ok, err = trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, seg, p)
 	if err != nil || !ok || match.protocol != unix.IPPROTO_ICMPV6 || !slices.Equal(match.sources, []netip.Addr{netip.MustParseAddr("fd00::4")}) {
 		t.Fatal(match, ok, err)

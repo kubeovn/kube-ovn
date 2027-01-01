@@ -2228,7 +2228,7 @@ spec:
                       message: secondaryAddress and address must use different address families
                     - rule: (self.mode == 'External') == has(self.address) && (!has(self.secondaryAddress) || has(self.address))
                       message: Only external gateways accept explicit addresses
-                  description: Source of the L2 default route. An external gateway requires on-link reachability checks.
+                  description: Source of the L2 default route. IPv6 link-local next hops are scoped to the attachment interface.
                 bridge:
                   type: object
                   required:
@@ -2378,7 +2378,7 @@ spec:
                           message: A unicast address is required
                         - rule: isIP(self)
                           message: Enter a valid IP address
-                      description: Source IP address for multicast queries.
+                      description: IPv4 source for IGMP queries. Omit for MLD-only operation.
                     querierMAC:
                       type: string
                       minLength: 1
@@ -2387,7 +2387,7 @@ spec:
                       x-kubernetes-validations:
                         - rule: self != '00:00:00:00:00:00'
                           message: The all-zero MAC address is prohibited
-                      description: Source MAC address for multicast queries.
+                      description: Source MAC for local queries. IPv6 uses the corresponding modified EUI-64 link-local address.
                     transitRef:
                       type: string
                       minLength: 1
@@ -2396,9 +2396,9 @@ spec:
                       description: Name of a transport in this network with dedicated multicast transit. Its VNI must differ from the unicast transit VNI.
                   x-kubernetes-validations:
                     - rule: >-
-                        has(self.querierAddress) == has(self.querierMAC) && (!has(self.querierAddress) || self.mode ==
+                        (!has(self.querierAddress) || has(self.querierMAC)) && (!has(self.querierMAC) || self.mode ==
                         'Snooping')
-                      message: Specify querierAddress and querierMAC together in Snooping mode only
+                      message: Specify querierMAC for local queries in Snooping mode only
                     - rule: (self.mode == 'Transit') == has(self.transitRef)
                       message: Specify transitRef if and only if the mode is Transit
                   description: Multicast mode and forwarding scope for this subnet. Defaults to Flood for L2 and Disabled for L3.
@@ -2454,14 +2454,17 @@ spec:
                     (size(self.cidrs) == 2)))
                   message: Service address pools must cover every address family in the subnet
                 - rule: >-
-                    !has(self.gateway) || !has(self.gateway.address) || (has(self.cidrs) && self.cidrs.exists(c,
-                    cidr(c).containsIP(self.gateway.address) && !(cidr(c).ip() == ip(self.gateway.address))))
-                  message: The external gateway address must be within the subnet and differ from the network address
+                    !has(self.gateway) || !has(self.gateway.address) || (has(self.cidrs) &&
+                    self.cidrs.exists(c, (cidr(c).containsIP(self.gateway.address) &&
+                    !(cidr(c).ip() == ip(self.gateway.address))) || (c.contains(':') &&
+                    cidr('fe80::/10').containsIP(self.gateway.address) && !cidr(c).containsIP(self.gateway.address))))
+                  message: The external gateway address must be a usable subnet address or an IPv6 link-local next hop on an IPv6 subnet
                 - rule: >-
                     !has(self.gateway) || !has(self.gateway.secondaryAddress) || (has(self.cidrs) &&
-                    self.cidrs.exists(c, cidr(c).containsIP(self.gateway.secondaryAddress) && !(cidr(c).ip() ==
-                    ip(self.gateway.secondaryAddress))))
-                  message: The external gateway secondaryAddress must be within the subnet and differ from the network address
+                    self.cidrs.exists(c, (cidr(c).containsIP(self.gateway.secondaryAddress) &&
+                    !(cidr(c).ip() == ip(self.gateway.secondaryAddress))) || (c.contains(':') &&
+                    cidr('fe80::/10').containsIP(self.gateway.secondaryAddress) && !cidr(c).containsIP(self.gateway.secondaryAddress))))
+                  message: The external gateway secondaryAddress must be a usable subnet address or an IPv6 link-local next hop on an IPv6 subnet
                 - rule: >-
                     self.type != 'L2' || !has(self.dhcp) || !has(self.dhcp.ipv4) || self.dhcp.ipv4.mode != 'OVNNative'
                     || has(self.dhcp.ipv4.serverAddressRange) || (has(self.gateway) && ((has(self.gateway.address) &&
@@ -2472,6 +2475,10 @@ spec:
                     !has(self.multicast) || !has(self.multicast.querierAddress) || (has(self.cidrs) &&
                     self.cidrs.exists(c, cidr(c).containsIP(self.multicast.querierAddress)))
                   message: The IGMP querier address must be within the subnet
+                - rule: >-
+                    !has(self.multicast) || !has(self.multicast.querierMAC) || has(self.multicast.querierAddress) ||
+                    (has(self.cidrs) && self.cidrs.exists(c, c.contains(':')))
+                  message: A querier on an IPv4-only subnet requires querierAddress
                 - rule: self.networkRef == oldSelf.networkRef
                   message: The parent network is immutable. Create a new object to migrate
                 - rule: self.type == oldSelf.type

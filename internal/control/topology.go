@@ -353,9 +353,18 @@ func source(tr api.Transport, h model.Host) (api.Source, error) {
 			return src, err
 		}
 	}
+	var exact netip.Addr
+	if src.Address != "" {
+		var err error
+		exact, err = netip.ParseAddr(src.Address)
+		if err != nil {
+			return src, err
+		}
+	}
 	var found []netip.Addr
 	for _, ip := range h.Addresses[src.Interface] {
-		if !ip.IsGlobalUnicast() || filter.IsValid() && !filter.Contains(ip) || src.Family != "" && src.Family != model.Family(ip) || src.Address != "" && ip.String() != src.Address {
+		if !ip.IsGlobalUnicast() || ip.Is4In6() || ip.Zone() != "" || filter.IsValid() && !filter.Contains(ip) ||
+			src.Family != "" && src.Family != model.Family(ip) || exact.IsValid() && ip != exact {
 			continue
 		}
 		found = append(found, ip)

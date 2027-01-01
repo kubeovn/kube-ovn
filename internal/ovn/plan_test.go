@@ -171,7 +171,7 @@ func TestLocalRelayRequiresMutualConsent(t *testing.T) {
 		t.Fatal(matches, err)
 	}
 	topo, err := switches(plan)
-	if err != nil || topo.Routers["lr"].Options["mcast_relay"] != "true" || topo.Switches["ls-db"].Config["mcast_ip6_src"] != "fd00::1" {
+	if err != nil || topo.Routers["lr"].Options["mcast_relay"] != "true" || topo.Switches["ls-db"].Config["mcast_ip6_src"] != "fe80::ff:fe00:1" {
 		t.Fatal(topo, err)
 	}
 	to.Spec.Multicast.GroupCIDRs = []string{"10.0.0.0/8"}
@@ -264,5 +264,30 @@ func TestWorkloadPortSecurity(t *testing.T) {
 	}
 	if err := c.DeletePort(ctx, p.Name, "absent"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMLDQuerier(t *testing.T) {
+	seg := routedSegment()
+	seg.Spec.Type = api.SubnetTypeL2
+	seg.Spec.Multicast = &api.SubnetSpecMulticast{Mode: api.MulticastModeSnooping, QuerierMAC: "00:11:22:33:44:55", QuerierAddress: "10.0.0.20"}
+	check := func(wantIPv4 string) {
+		t.Helper()
+		topo, err := switches(model.Snapshot{Segments: []model.Segment{seg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := topo.Switches[seg.Switch].Config
+		if cfg[mcastIPv6Source] != "fe80::211:22ff:fe33:4455" || cfg[mcastIPv4Source] != wantIPv4 || cfg[mcastQuerier] != optionEnabled {
+			t.Fatal(cfg)
+		}
+	}
+	check("10.0.0.20")
+	seg.Spec.Multicast.QuerierAddress = ""
+	seg.Prefixes = seg.Prefixes[1:]
+	check("")
+	seg.Spec.Multicast.QuerierMAC = "ff:ff:ff:ff:ff:ff"
+	if _, err := switches(model.Snapshot{Segments: []model.Segment{seg}}); err == nil {
+		t.Fatal("accepted multicast querier MAC")
 	}
 }

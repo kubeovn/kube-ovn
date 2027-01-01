@@ -37,6 +37,10 @@ func reachableGateway(via netip.Addr, addresses []netip.Prefix) bool {
 		if via == addr.Addr() {
 			return false
 		}
+		if via.Is6() && via.IsLinkLocalUnicast() && addr.Addr().Is6() {
+			reachable = true
+			continue
+		}
 		if !addr.Contains(via) {
 			continue
 		}

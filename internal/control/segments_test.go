@@ -43,6 +43,12 @@ func TestVTEPSelection(t *testing.T) {
 	if got.Address != "2001:db8::10" {
 		t.Fatalf("selected source: %+v", got)
 	}
+	tr.Source.Address = "2001:0DB8:0:0::10"
+	got, err = source(tr, host)
+	requireSuccess(t, err)
+	if got.Address != "2001:db8::10" {
+		t.Fatalf("did not canonicalize IPv6 address: %s", got.Address)
+	}
 	for _, s := range []api.Source{
 		{Interface: "missing"},
 		{Interface: "wan", Family: "IPv4"},
@@ -288,6 +294,7 @@ func TestOverlayPlanConflicts(t *testing.T) {
 		{"fabric", "missing fabric", func(top *topology) { delete(top.profiles, "dc") }},
 		{"uplink", "no permitted VTEP", func(top *topology) { top.profiles["dc"] = api.FabricProfileSpec{AllowedInterfaces: []string{"other"}} }},
 		{"transit", "missing transit", func(top *topology) { top.networks[0].Spec.Transports[0].Transit = nil }},
+		{"missing IPv6", "IPv6 transit CIDR", func(top *topology) { top.networks[0].Spec.Transports[0].Transit.SecondaryCIDR = "" }},
 		{"exhaustion", "transit exhausted", func(top *topology) { top.networks[0].Spec.Transports[0].Transit.CIDR = "172.31.0.0/30" }},
 		{"duplicate VNI", "owned by", func(top *topology) { top.networks[0].Spec.Transports[0].Transit.VNI = 8101 }},
 		{"policy", "missing egress policy", func(top *topology) { delete(top.egress, "wan") }},
@@ -419,5 +426,29 @@ func TestServiceGatewayConstraints(t *testing.T) {
 	}}}
 	if err := top.servicePaths(ctx, &plan); err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("overlapping ServiceCIDR: %v", err)
+	}
+}
+
+func TestIPv6OnlyOnDualStackTransport(t *testing.T) {
+	top, host := overlayTopology(t)
+	top.subnets = slices.DeleteFunc(top.subnets, func(s api.Subnet) bool { return s.Name == "lan" })
+	spec := &top.subnets[0].Spec
+	spec.CIDRs = []string{"fd02::/48"}
+	spec.NodePrefixLength.IPv4 = 0
+	top.networks[0].Spec.Transports[0].Transit.SecondaryCIDR = "fd03::/126"
+	plan, err := top.plan(t.Context(), host, "gobgp")
+	requireSuccess(t, err)
+	app := segmentNamed(t, plan, "app")
+	var hops []string
+	for _, route := range app.Routes {
+		if !netip.MustParsePrefix(route.Dst).Addr().Is6() {
+			t.Fatalf("IPv4 route leaked into IPv6 subnet: %+v", route)
+		}
+		if route.Dst == model.IPv6DefaultRoute {
+			hops = append(hops, route.Via)
+		}
+	}
+	if !slices.Equal(hops, []string{"fd03::2", "fd03::3"}) {
+		t.Fatalf("IPv6 ECMP next hops: %v", hops)
 	}
 }

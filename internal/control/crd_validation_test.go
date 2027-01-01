@@ -112,7 +112,10 @@ func TestCRDValidations(t *testing.T) {
 		check(t, sub, "Service address pools must cover every address family in the subnet")
 		sub.Spec.ServiceRange = ""
 		sub.Spec.Gateway.SecondaryAddress = "10.5.0.1"
-		check(t, sub, "The external gateway secondaryAddress must be within the subnet and differ from the network address")
+		check(t, sub, "The external gateway secondaryAddress must be a usable subnet address or an IPv6 link-local next hop on an IPv6 subnet")
+		sub.Spec.Gateway.Address = "10.4.0.1"
+		sub.Spec.Gateway.SecondaryAddress = "fe80::1"
+		check(t, sub, "")
 		sub.Spec.Gateway = nil
 		check(t, sub, "Native DHCPv4 on L2 requires an external IPv4 gateway or serverAddressRange")
 		sub.Spec.DHCP.IPv4.ServerAddressRange = "fd00::3"
@@ -128,11 +131,23 @@ func TestCRDValidations(t *testing.T) {
 		sub.Spec.Multicast.QuerierMAC = "02:00:00:00:00:01"
 		sub.Spec.Multicast.GroupCIDRs = []string{"239.0.0.0/8", "ff02::/16"}
 		check(t, sub, "")
+		sub.Spec.Multicast.QuerierAddress = ""
+		check(t, sub, "")
 		sub.Spec.Multicast.GroupCIDRs = []string{"192.0.2.0/24"}
 		check(t, sub, "Multicast prefixes must fall within the IPv4 or IPv6 multicast address space")
 		sub.Spec.Multicast = nil
 		sub.Spec.CIDRs[0] = "10.4.0.1/24"
 		check(t, sub, "CIDR must use the network address with all host bits set to zero")
+		sub.Spec = api.SubnetSpec{
+			Type: "L2", NetworkRef: "tenant", TransportRef: "vx", VNI: 10,
+			CIDRs: []string{"10.4.0.0/24"}, Gateway: &api.SubnetSpecGateway{Mode: "External", Address: "fe80::1"},
+		}
+		check(t, sub, "The external gateway address must be a usable subnet address or an IPv6 link-local next hop on an IPv6 subnet")
+		sub.Spec.Gateway = nil
+		sub.Spec.Multicast = &api.SubnetSpecMulticast{Mode: "Snooping", QuerierMAC: "02:00:00:00:00:01"}
+		check(t, sub, "A querier on an IPv4-only subnet requires querierAddress")
+		sub.Spec.CIDRs = []string{"fd00::/64"}
+		check(t, sub, "")
 		sub.Spec = api.SubnetSpec{Type: "L2", AddressMode: "MACOnly", NetworkRef: "tenant", TransportRef: "vx", VNI: 10, AllowedEtherTypes: []string{"0x88b5"}}
 		check(t, sub, "")
 	})

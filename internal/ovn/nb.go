@@ -84,10 +84,10 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 			switch m.Mode {
 			case api.MulticastModeSnooping:
 				sw.Config[mcastSnoop] = optionEnabled
-				if m.QuerierAddress != "" {
-					sw.Config[mcastQuerier] = optionEnabled
-					sw.Config[mcastIPv4Source] = m.QuerierAddress
-					sw.Config[mcastEthernetSource] = m.QuerierMAC
+				if m.QuerierMAC != "" {
+					if err := configureQuerier(sw, seg, m.QuerierMAC, m.QuerierAddress); err != nil {
+						return nil, err
+					}
 				}
 			case api.MulticastModeDisabled:
 				sw.ACL(nb.ACLDirectionFromLport, multicastDisabledPriority, multicastData, nb.ACLActionDrop, 0, false)

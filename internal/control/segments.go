@@ -289,13 +289,22 @@ func (t *topology) transit(ctx context.Context, key, uid string, tr *api.Transit
 		}
 		r := ipam.RangeOf(p)
 		ip, err := r.At(index + 1)
-		if err != nil || ip == r.Last {
+		if err != nil || ip.Is4() && ip == r.Last {
 			return nil, nil, fmt.Errorf("transit exhausted for %s", cidr)
 		}
 		prefixes = append(prefixes, p)
 		ips = append(ips, ip)
 	}
 	return prefixes, ips, nil
+}
+
+func transitSupports(tr *api.Transit, ip netip.Addr) bool {
+	for _, raw := range []string{tr.CIDR, tr.SecondaryCIDR} {
+		if prefix, err := netip.ParsePrefix(raw); err == nil && prefix.Addr().BitLen() == ip.BitLen() {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Network, h model.Host, links map[string]model.Segment) error {
@@ -308,6 +317,17 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 	native := seg.Spec.L3Mode == api.L3ModeRoute
 	if !native && tr == nil {
 		return fmt.Errorf("unknown L3 transport %s", seg.Spec.TransportRef)
+	}
+	for _, prefix := range seg.Prefixes {
+		if ref := nativeRef(seg.Spec); ref != "" && !links[ref].HasFamily(prefix.Addr()) {
+			return fmt.Errorf("route profile %s lacks a %s link pool for subnet %s", ref, model.Family(prefix.Addr()), seg.Name)
+		}
+		if !native && !transitSupports(tr, prefix.Addr()) {
+			return fmt.Errorf("transport %s lacks a %s transit CIDR for subnet %s", seg.Spec.TransportRef, model.Family(prefix.Addr()), seg.Name)
+		}
+		if e := seg.Egress; native && e != nil && e.Mode == api.EgressModeCentralized && !transitSupports(nativePool(e), prefix.Addr()) {
+			return fmt.Errorf("nativeTransit lacks a %s CIDR for subnet %s", model.Family(prefix.Addr()), seg.Name)
+		}
 	}
 	table := seg.Switch
 	add := func(dst string, ip netip.Addr, out string, ecmp bool) {
@@ -325,7 +345,7 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 			if err != nil {
 				return err
 			}
-			if !slices.ContainsFunc(seg.Prefixes, func(local netip.Prefix) bool { return local.Addr().BitLen() == p.Addr().BitLen() }) {
+			if !seg.HasFamily(p.Addr()) {
 				continue
 			}
 			bits := s.Spec.NodePrefixLength.IPv4
@@ -362,7 +382,7 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 			}
 			for _, p := range ps {
 				family := model.Family(p.Addr())
-				if !slices.ContainsFunc(seg.Prefixes, func(local netip.Prefix) bool { return model.Family(local.Addr()) == family }) {
+				if !seg.HasFamily(p.Addr()) {
 					continue
 				}
 				if ref := nativeRef(seg.Spec); ref != "" && ref == nativeRef(s.Spec) {
@@ -395,7 +415,9 @@ func (t *topology) routes(ctx context.Context, seg *model.Segment, n *api.Networ
 				return err
 			}
 			for _, ip := range ips {
-				add(netip.PrefixFrom(ip, 0).Masked().String(), ip, transitPortPrefix+id, e.ECMP)
+				if seg.HasFamily(ip) {
+					add(netip.PrefixFrom(ip, 0).Masked().String(), ip, transitPortPrefix+id, e.ECMP)
+				}
 			}
 			count++
 			if !e.ECMP {

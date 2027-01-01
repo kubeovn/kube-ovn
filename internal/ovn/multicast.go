@@ -2,6 +2,7 @@ package ovn
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 )
 
 const (
@@ -27,6 +29,30 @@ const (
 )
 
 const multicastData = db.OVNIPv4 + ".mcast || " + db.OVNIPv6 + ".mcast"
+
+// MLD queries use the link-local address of the querier, including
+// when the Pod prefix is a ULA or a globally routed IPv6 network.
+func configureQuerier(sw *db.Switch, seg model.Segment, sourceMAC, ipv4 string) error {
+	mac, err := net.ParseMAC(sourceMAC)
+	if err != nil || !routing.ValidUnicastMAC(mac) {
+		return fmt.Errorf("invalid querier MAC %q", sourceMAC)
+	}
+	sw.Config[mcastQuerier] = optionEnabled
+	sw.Config[mcastEthernetSource] = mac.String()
+	if ipv4 != "" {
+		sw.Config[mcastIPv4Source] = ipv4
+	}
+	if seg.HasFamily(netip.IPv6Unspecified()) {
+		// Modified EUI-64, matching the logical router's interface ID.
+		const localBit = 0x02
+		ip := netip.AddrFrom16([16]byte{
+			0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+			mac[0] ^ localBit, mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5],
+		})
+		sw.Config[mcastIPv6Source] = ip.String()
+	}
+	return nil
+}
 
 func localRelay(seg model.Segment) bool {
 	m := seg.Spec.Multicast
@@ -102,14 +128,12 @@ func multicast(t *db.Topology, plan model.Snapshot, seg model.Segment) error {
 	r.Ports[lrp].Options[mcastFlood] = optionEnabled
 	sw.Ports[lsp].Options[mcastFlood] = optionEnabled
 	sw.Ports[lsp].Options[mcastFloodReports] = optionEnabled
-	for _, ip := range seg.Gateways {
-		field := mcastIPv4Source
-		if ip.Is6() {
-			field = mcastIPv6Source
-		}
-		sw.Config[mcastQuerier] = optionEnabled
-		sw.Config[mcastEthernetSource] = seg.GatewayMAC
-		sw.Config[field] = ip.String()
+	var ipv4 string
+	if gw := seg.Gateway(api.FamilyIPv4); gw.IsValid() {
+		ipv4 = gw.String()
+	}
+	if err := configureQuerier(sw, seg, seg.GatewayMAC, ipv4); err != nil {
+		return err
 	}
 	allowed, err := relayMatches(plan, seg)
 	if err != nil {

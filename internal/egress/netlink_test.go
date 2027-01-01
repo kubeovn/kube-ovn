@@ -108,17 +108,32 @@ func TestNetlinkSNAT(t *testing.T) {
 	must(err)
 	defer gatewayNS.Close()
 	must(os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o600))
-	configure := func(name, cidr string) netlink.Link {
+	must(os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1"), 0o600))
+	configure := func(name string, cidrs ...string) netlink.Link {
 		t.Helper()
 		link, err := netlink.LinkByName(name)
 		must(err)
-		addr, err := netlink.ParseAddr(cidr)
-		must(err)
-		must(netlink.AddrAdd(link, addr))
+		for _, cidr := range cidrs {
+			addr, err := netlink.ParseAddr(cidr)
+			must(err)
+			if addr.IP.To4() == nil {
+				addr.Flags = unix.IFA_F_NODAD
+			}
+			must(netlink.AddrAdd(link, addr))
+		}
 		must(netlink.LinkSetUp(link))
 		return link
 	}
-	endpoint := func(name, local, remote, gw, listen string) *net.UDPConn {
+	listen := func(network, raw string) *net.UDPConn {
+		t.Helper()
+		addr, err := net.ResolveUDPAddr(network, raw)
+		must(err)
+		socket, err := net.ListenUDP(network, addr)
+		must(err)
+		t.Cleanup(func() { _ = socket.Close() })
+		return socket
+	}
+	endpoint := func(name string, local, remote []string, ipv4, ipv6 string) (*net.UDPConn, *net.UDPConn) {
 		t.Helper()
 		peer := name + "-peer"
 		ns, err := netns.New()
@@ -126,30 +141,37 @@ func TestNetlinkSNAT(t *testing.T) {
 		defer ns.Close()
 		must(netns.Set(gatewayNS))
 		must(netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}, PeerName: peer, PeerNamespace: netlink.NsFd(ns)}))
-		configure(name, local)
+		configure(name, local...)
 		must(netns.Set(ns))
-		link := configure(peer, remote)
-		if gw != "" {
-			must(netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Gw: net.ParseIP(gw).To4()}))
+		link := configure(peer, remote...)
+		if name == "eg-c" {
+			for _, cidr := range local {
+				gw := netip.MustParsePrefix(cidr).Addr()
+				must(netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Gw: gw.AsSlice()}))
+			}
 		} else {
-			configure("lo", "198.18.1.10/32")
+			configure("lo", "198.18.1.10/32", "2001:db8:18:1::10/128")
 		}
-		addr, err := net.ResolveUDPAddr("udp4", listen)
-		must(err)
-		socket, err := net.ListenUDP("udp4", addr)
-		must(err)
-		t.Cleanup(func() { _ = socket.Close() })
+		v4 := listen("udp4", ipv4)
+		v6 := listen("udp6", ipv6)
 		must(netns.Set(gatewayNS))
-		return socket
+		return v4, v6
 	}
-	pod := endpoint("eg-c", "10.40.2.1/24", "10.40.2.10/24", "10.40.2.1", "10.40.2.10:0")
-	wan := endpoint("wan-c", "203.0.113.31/24", "203.0.113.1/24", "", "198.18.1.10:8443")
-	_, dst, err := net.ParseCIDR("198.18.0.0/16")
-	must(err)
-	must(netlink.RouteAdd(&netlink.Route{Dst: dst, Gw: net.ParseIP("203.0.113.1").To4()}))
+	pod, pod6 := endpoint("eg-c", []string{"10.40.2.1/24", "fd40:2::1/64"},
+		[]string{"10.40.2.10/24", "fd40:2::10/64"}, "10.40.2.10:0", "[fd40:2::10]:0")
+	wan, wan6 := endpoint("wan-c", []string{"203.0.113.31/24", "2001:db8:31::31/64"},
+		[]string{"203.0.113.1/24", "2001:db8:31::1/64"}, "198.18.1.10:8443", "[2001:db8:18:1::10]:8443")
+	for prefix, next := range map[string]string{"198.18.0.0/16": "203.0.113.1", "2001:db8:18::/48": "2001:db8:31::1"} {
+		_, dst, err := net.ParseCIDR(prefix)
+		must(err)
+		must(netlink.RouteAdd(&netlink.Route{Dst: dst, Gw: netip.MustParseAddr(next).AsSlice()}))
+	}
 	s := testGateway()
 	seg := &s.Segments[0]
-	seg.EgressSources = append(seg.EgressSources, model.EgressSource{IP: netip.MustParseAddr("10.40.2.11")})
+	seg.Spec.CIDRs = append(seg.Spec.CIDRs, "fd40::/16")
+	for _, ip := range []string{"10.40.2.11", "fd40:2::10", "fd40:2::11"} {
+		seg.EgressSources = append(seg.EgressSources, model.EgressSource{IP: netip.MustParseAddr(ip)})
+	}
 	seg.Egress.SNAT.Backend = api.SNATBackendHost
 	seg.Egress.SNAT.NodePolicies = []api.NodePolicy{{Name: "local", Rules: []api.SNATRule{{
 		Match: &api.FlowMatch{
@@ -158,6 +180,13 @@ func TestNetlinkSNAT(t *testing.T) {
 			OutputInterface:  "wan-c", Route: &api.FlowMatchRoute{NextHop: "203.0.113.1"},
 		},
 		Action: "SNAT", Source: &api.SNATSource{Type: "Fixed", Address: "203.0.113.31"},
+	}, {
+		Match: &api.FlowMatch{
+			Protocol: "UDP", DestinationPorts: []int64{443, 8443},
+			DestinationCIDRs: []string{"2001:db8:18:1::/64", "2001:db8:18:3::/64"},
+			OutputInterface:  "wan-c", Route: &api.FlowMatchRoute{NextHop: "2001:db8:31::1"},
+		},
+		Action: "SNAT", Source: &api.SNATSource{Type: "Fixed", Address: "2001:db8:31::31"},
 	}}}}
 	must(Apply(t.Context(), s))
 	exchange := func(from, to *net.UDPConn, dst net.Addr) net.Addr {
@@ -173,11 +202,16 @@ func TestNetlinkSNAT(t *testing.T) {
 		}
 		return peer
 	}
-	translated := exchange(pod, wan, wan.LocalAddr())
-	if translated.(*net.UDPAddr).IP.String() != "203.0.113.31" {
-		t.Fatalf("wrong SNAT source %s", translated)
+	check := func(client, server *net.UDPConn, want string) {
+		t.Helper()
+		translated := exchange(client, server, server.LocalAddr())
+		if translated.(*net.UDPAddr).IP.String() != want {
+			t.Fatalf("wrong SNAT source %s, want %s", translated, want)
+		}
+		if reply := exchange(server, client, translated); reply.String() != server.LocalAddr().String() {
+			t.Fatalf("unexpected reply %s", reply)
+		}
 	}
-	if reply := exchange(wan, pod, translated); reply.String() != wan.LocalAddr().String() {
-		t.Fatalf("unexpected reply %s", reply)
-	}
+	check(pod, wan, "203.0.113.31")
+	check(pod6, wan6, "2001:db8:31::31")
 }

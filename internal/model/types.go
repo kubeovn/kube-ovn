@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
@@ -138,6 +139,10 @@ type Segment struct {
 	Fabric                         string
 	Routes                         []Route
 	Egress                         *api.EgressPolicySpec
+}
+
+func (s Segment) HasFamily(ip netip.Addr) bool {
+	return slices.ContainsFunc(s.Prefixes, func(p netip.Prefix) bool { return p.Addr().BitLen() == ip.BitLen() })
 }
 
 func (s Segment) Gateway(family string) netip.Addr {

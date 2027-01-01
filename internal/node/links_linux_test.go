@@ -120,6 +120,7 @@ func TestSandboxLinks(t *testing.T) {
 		return
 	}
 	snapshot, pod, req := linkFixture()
+	pod.Ports[1].Routes[1].Via = "fe80::1"
 	host, _ := linkIdentity(pod.Ports[1], req)
 	space, err := ns.TempNetNS()
 	if err != nil {
@@ -157,7 +158,7 @@ func TestSandboxLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Interfaces) != 4 || len(result.IPs) != 3 || len(result.Routes) != 3 || result.Interfaces[1].Name != req.IfName || result.Interfaces[3].Name != "net1" || *result.IPs[2].Interface != 1 || result.IPs[1].Gateway.String() != "fd00::1" || result.Routes[2].Priority != 8 {
+	if len(result.Interfaces) != 4 || len(result.IPs) != 3 || len(result.Routes) != 3 || result.Interfaces[1].Name != req.IfName || result.Interfaces[3].Name != "net1" || *result.IPs[2].Interface != 1 || result.IPs[0].Gateway.String() != "10.10.0.1" || result.IPs[1].Gateway.String() != "fe80::1" || result.Routes[2].Priority != 8 {
 		t.Fatalf("unexpected CNI result: %+v", result)
 	}
 	if err := check(ctx, ovs, snapshot, pod, req, sandbox); err != nil {

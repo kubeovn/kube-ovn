@@ -122,7 +122,8 @@ func (e endpoint) appendResult(res *current.Result, host netlink.Link, sandbox s
 	for _, addr := range e.addresses {
 		ip := &current.IPConfig{Interface: &index, Address: *addr.IPNet}
 		for _, r := range e.routes {
-			if ones, _ := r.Dst.Mask.Size(); ones == 0 && addr.Contains(r.GW) {
+			linkLocal := addr.IP.To4() == nil && r.GW.To4() == nil && r.GW.IsLinkLocalUnicast()
+			if ones, _ := r.Dst.Mask.Size(); ones == 0 && (addr.Contains(r.GW) || linkLocal) {
 				ip.Gateway = r.GW
 				break
 			}
