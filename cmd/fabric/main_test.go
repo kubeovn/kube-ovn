@@ -24,6 +24,10 @@ func TestInvalidFlags(t *testing.T) {
 		{"other", "unknown component"},
 
 		{"agent extra", "unexpected positional"},
+		{"agent --client-qps=50", "client-qps and client-burst"},
+		{"agent --client-burst=50", "client-qps and client-burst"},
+		{"admission --client-qps=-1", "client-qps and client-burst"},
+		{"controller --client-burst=0", "client-qps and client-burst"},
 		{"controller --window=0", "invalid port range"},
 		{"agent --rib-sync-seconds=-1", "invalid port range"},
 		{"agent --aux-port-min=51 --aux-port-max=50", "invalid port range"},

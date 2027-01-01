@@ -1,6 +1,29 @@
 # Replace documentation addresses and use the image built from this checkout before deployment.
 image: kubeovn/fabric:v2alpha1
+# Leave the policy unset to use Kubernetes image tag and digest defaults.
+imagePullPolicy: null
+# List of local Secret references, each with a name field.
+imagePullSecrets: null
+# Applied to chart resources and Pods. Pod-specific values take precedence.
+commonLabels: null
+commonAnnotations: null
+serviceAccounts:
+  create: true
+rbac:
+  create: true
+deviceClass:
+  create: true
+security:
+  # The control group also owns projected certificates and tokens.
+  controlUID: 65532
+  controlGID: 65532
+  # The agent and datapath share socket access through this group.
+  datapathUID: 65531
+  datapathGID: 65531
 api:
+  caConfigMap: kube-root-ca.crt
+  caKey: ca.crt
+  tokenExpirationSeconds: 3600
   address: 192.0.2.240
   port: 6443
 controller:
@@ -13,6 +36,45 @@ controller:
   healthPort: 18081
   tlsSecret: fabric-controller-tls
   caConfigMap: fabric-control-ca
+  caKey: ca.crt
+  # Empty listens on all interfaces. Use an unbracketed IP to bind locally.
+  listenAddress: ""
+  tlsCertKey: tls.crt
+  tlsPrivateKey: tls.key
+  clientQPS: 100
+  clientBurst: 200
+  serviceAccountAnnotations: null
+  podLabels: null
+  podAnnotations: null
+  priorityClassName: null
+  runtimeClassName: null
+  dnsPolicy: Default
+  dnsConfig: null
+  hostAliases: null
+  enableServiceLinks: true
+  terminationGracePeriodSeconds: 75
+  minReadySeconds: 0
+  revisionHistoryLimit: 10
+  extraVolumes: null
+  # A custom selector replaces the runtime label. Linux is always required.
+  nodeSelector: null
+  # Inherit the shared list when unset. An empty list clears it.
+  tolerations: null
+  schedulerName: null
+  affinity: null
+  topologySpreadConstraints: null
+  progressDeadlineSeconds: 600
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  pdb:
+    enabled: true
+    minAvailable: 1
+    # Takes precedence over minAvailable when set.
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: null
 admission:
   replicas: 2
   address: 192.0.2.242
@@ -23,10 +85,113 @@ admission:
   register: false
   caPEM: ""
   timeoutSeconds: 5
+  webhookAnnotations: null
+  failurePolicy: Fail
+  matchPolicy: Equivalent
+  reinvocationPolicy: IfNeeded
+  # Empty listens on all interfaces. Use an unbracketed IP to bind locally.
+  listenAddress: ""
+  tlsCertKey: tls.crt
+  tlsPrivateKey: tls.key
+  clientQPS: 100
+  clientBurst: 200
+  serviceAccountAnnotations: null
+  podLabels: null
+  podAnnotations: null
+  priorityClassName: null
+  runtimeClassName: null
+  dnsPolicy: Default
+  dnsConfig: null
+  hostAliases: null
+  enableServiceLinks: true
+  terminationGracePeriodSeconds: 75
+  minReadySeconds: 0
+  revisionHistoryLimit: 10
+  extraVolumes: null
+  # A custom selector replaces the runtime label. Linux is always required.
+  nodeSelector: null
+  # Inherit the shared list when unset. An empty list clears it.
+  tolerations: null
+  schedulerName: null
+  affinity: null
+  topologySpreadConstraints: null
+  progressDeadlineSeconds: 600
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  pdb:
+    enabled: true
+    minAvailable: 1
+    # Takes precedence over minAvailable when set.
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: null
+# Common scheduling defaults. Each control Deployment can override these.
+controlNodeSelector:
+  kubeovn.io/runtime: control
+workerNodeSelector:
+  kubeovn.io/runtime: worker
+tolerations:
+  - key: node.kubernetes.io/not-ready
+    operator: Exists
+    effect: NoSchedule
+  - key: node.kubernetes.io/network-unavailable
+    operator: Exists
+    effect: NoSchedule
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
 node:
   agentHealthPort: 18082
   installerHealthPort: 18083
   datapathHealthPort: 18084
+  identityTokenExpirationSeconds: 3600
+  # Set both to enable a specific agent API rate limit.
+  clientQPS: null
+  clientBurst: null
+  serviceAccountAnnotations: null
+  # Placement applies to both worker DaemonSets.
+  # A custom selector replaces the runtime label. Linux is always required.
+  nodeSelector: null
+  # Inherit the shared list when unset. An empty list clears it.
+  tolerations: null
+  schedulerName: null
+  affinity: null
+  topologySpreadConstraints: null
+  podLabels: null
+  podAnnotations: null
+  priorityClassName: null
+  runtimeClassName: null
+  dnsPolicy: Default
+  dnsConfig: null
+  hostAliases: null
+  enableServiceLinks: true
+  terminationGracePeriodSeconds: 75
+  minReadySeconds: 0
+  revisionHistoryLimit: 10
+  extraVolumes: null
+  updateStrategy:
+    type: OnDelete
+    rollingUpdate:
+      maxUnavailable: 1
+datapath:
+  podLabels: null
+  podAnnotations: null
+  priorityClassName: null
+  runtimeClassName: null
+  dnsPolicy: Default
+  dnsConfig: null
+  hostAliases: null
+  enableServiceLinks: true
+  terminationGracePeriodSeconds: 75
+  minReadySeconds: 0
+  revisionHistoryLimit: 10
+  extraVolumes: null
+  updateStrategy:
+    type: OnDelete
+    rollingUpdate:
+      maxUnavailable: 1
 bgp:
   # Exactly one of frr-k8s and gobgp.
   backend: frr-k8s
@@ -49,6 +214,49 @@ paths:
   conflist: 10-fabric.conflist
   run: /run/kubeovn
   data: /var/lib/kubeovn
+  # Optional independent host directories. Defaults are data/state and data/db.
+  state: null
+  database: null
+  dbTemplates: /usr/share/fabric/templates
+
+# Timing defaults for HTTP(S) probes. OVSDB uses a shorter polling period.
+probes:
+  databasePeriodSeconds: 2
+  startup:
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 60
+  liveness:
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+    successThreshold: 1
+
+# Optional per-container overrides keyed by the container names in resources.
+# image and imagePullPolicy override the global defaults. extraEnv,
+# extraEnvFrom and extraVolumeMounts use Kubernetes container field syntax.
+# extraArgs is a list of options for the OVS and OVN daemons.
+# Example:
+# containers:
+#   agent:
+#     extraEnv:
+#       - name: GOMAXPROCS
+#         value: "4"
+#     probes:
+#       startup:
+#         failureThreshold: 90
+#   ovn-controller:
+#     extraArgs:
+#       - --verbose=console:info
+containers: null
+
 # Per-container budgets.
 resources:
   controller:

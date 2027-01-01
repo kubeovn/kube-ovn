@@ -39,6 +39,9 @@
   {{- fail "at least one replica per control Deployment is required" -}}
 {{- end -}}
 {{- range $name, $path := .Values.paths -}}
+  {{- if and (has $name (list "state" "database")) (eq $path nil) -}}
+    {{- continue -}}
+  {{- end -}}
   {{- if eq $name "conflist" -}}
     {{- if not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9_.-]*[.]conflist$" $path) -}}
       {{- fail "conflist must be a plain .conflist filename" -}}
@@ -47,7 +50,65 @@
     {{- fail "host paths must be absolute and normalized" -}}
   {{- end -}}
 {{- end -}}
-{{- range $name := list "controller" "admission" "agent" "installer" "prepare-datapath" "init-switch" "datapath" "ovsdb-ovs" "ovsdb-nb" "ovsdb-sb" "ovs-vswitchd" "ovn-northd" "ovn-controller" -}}
+{{- $state := default (printf "%s/state" .Values.paths.data) .Values.paths.state -}}
+{{- $db := default (printf "%s/db" .Values.paths.data) .Values.paths.database -}}
+{{- if eq $state $db -}}
+  {{- fail "state and database directories must be distinct" -}}
+{{- end -}}
+{{- if ne (eq .Values.node.clientQPS nil) (eq .Values.node.clientBurst nil) -}}
+  {{- fail "set node.clientQPS and node.clientBurst together" -}}
+{{- end -}}
+{{- range $role := list "controller" "admission" "node" "datapath" -}}
+  {{- $cfg := index $.Values $role -}}
+  {{- if and (eq $cfg.dnsPolicy "None") (empty $cfg.dnsConfig) -}}
+    {{- fail (printf "%s.dnsConfig is required for dnsPolicy None" $role) -}}
+  {{- end -}}
+  {{- if $cfg.strategy -}}
+    {{- if le (int $cfg.progressDeadlineSeconds) (int $cfg.minReadySeconds) -}}
+      {{- fail (printf "%s.progressDeadlineSeconds must exceed minReadySeconds" $role) -}}
+    {{- end -}}
+    {{- if and $cfg.pdb.enabled (eq $cfg.pdb.minAvailable nil) (eq $cfg.pdb.maxUnavailable nil) -}}
+      {{- fail (printf "%s.pdb requires minAvailable or maxUnavailable" $role) -}}
+    {{- end -}}
+    {{- $rolling := $cfg.strategy.rollingUpdate -}}
+    {{- if and (eq $cfg.strategy.type "RollingUpdate") (has (toString $rolling.maxSurge) (list "0" "0%")) (has (toString $rolling.maxUnavailable) (list "0" "0%")) -}}
+      {{- fail (printf "%s.strategy requires nonzero maxSurge or maxUnavailable" $role) -}}
+    {{- end -}}
+  {{- else if eq $cfg.updateStrategy.type "RollingUpdate" -}}
+    {{- if has (toString $cfg.updateStrategy.rollingUpdate.maxUnavailable) (list "0" "0%" "<nil>") -}}
+      {{- fail (printf "%s.updateStrategy requires positive maxUnavailable" $role) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $daemons := list "ovsdb-ovs" "ovsdb-nb" "ovsdb-sb" "ovs-vswitchd" "ovn-northd" "ovn-controller" -}}
+{{- $containers := concat $daemons (list "controller" "admission" "agent" "installer" "prepare-datapath" "init-switch" "datapath") -}}
+{{- range $name, $cfg := .Values.containers -}}
+  {{- if not (has $name $containers) -}}
+    {{- fail (printf "unknown container %s" $name) -}}
+  {{- end -}}
+  {{- if and $cfg.extraArgs (not (has $name $daemons)) -}}
+    {{- fail (printf "containers.%s.extraArgs is only supported for OVS and OVN daemons" $name) -}}
+  {{- end -}}
+  {{- range $arg := $cfg.extraArgs -}}
+    {{- if regexMatch "^--(unixctl|remote|ovnnb-db|ovnsb-db|detach|monitor|user)(=|$)" $arg -}}
+      {{- fail (printf "containers.%s.extraArgs conflicts with a managed daemon option" $name) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $env := list "KUBERNETES_SERVICE_HOST" "KUBERNETES_SERVICE_PORT" "NODE_NAME" "OVS_RUNDIR" "OVN_RUNDIR" -}}
+  {{- range $entry := $cfg.extraEnv -}}
+    {{- if has $entry.name $env -}}
+      {{- fail (printf "containers.%s.extraEnv contains a duplicate or managed variable %s" $name $entry.name) -}}
+    {{- end -}}
+    {{- $env = append $env $entry.name -}}
+  {{- end -}}
+  {{- if and $cfg.probes (has $name (list "prepare-datapath" "init-switch")) -}}
+    {{- fail (printf "one-shot init container %s has no probes" $name) -}}
+  {{- end -}}
+  {{- if and $cfg.probes $cfg.probes.readiness (not (has $name (list "controller" "admission" "agent" "installer" "ovn-controller"))) -}}
+    {{- fail (printf "container %s has no readiness probe" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name := $containers -}}
   {{- $resources := index ($.Values.resources | default dict) $name | default dict -}}
   {{- range $resource := list "cpu" "memory" -}}
     {{- $limit := index ($resources.limits | default dict) $resource -}}

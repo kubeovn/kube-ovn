@@ -110,6 +110,49 @@ the order in which the runtime loads CNI configurations. See
 Resource Allocation (DRA) and use a DRA-capable scheduler. The admission service
 and controller connect directly to the API server over `hostNetwork`.
 
+### Chart configuration
+
+Use a values file to customize the release. The
+[override example](test/chart-values.yaml) exercises all four workloads in the
+API server integration test. Replace its test addresses, registry, and node
+labels before using it in a cluster.
+
+- `controller` and `admission` configure their respective Deployments.
+  `node` configures the agent and installer DaemonSet. `datapath` configures
+  the OVS and OVN DaemonSet.
+- `controlNodeSelector` and `workerNodeSelector` define the default node
+  pools. A workload's `nodeSelector` replaces its pool selector. All Pods
+  require Linux. Set `node.nodeSelector`, `node.tolerations`, `node.affinity`,
+  `node.schedulerName`, and `node.topologySpreadConstraints` once for both
+  worker DaemonSets. Control replicas always use hostname anti-affinity in
+  addition to custom affinity rules.
+- Each workload accepts Pod labels and annotations, DNS settings, priority and
+  runtime classes, extra volumes, and rollout settings. `pdb.maxUnavailable`
+  takes precedence over `pdb.minAvailable`. The worker DaemonSets support
+  `OnDelete` and `RollingUpdate` with a configurable `maxUnavailable`.
+- `image`, `imagePullPolicy`, and `imagePullSecrets` apply to all containers.
+  Override the image and pull policy by container name under `containers`.
+  Use `extraEnv`, `extraEnvFrom`, and `extraVolumeMounts` there to extend a
+  container. OVS and OVN daemons also accept `extraArgs`.
+- `probes` defines shared timings. `probes.databasePeriodSeconds` sets the
+  OVSDB polling interval. `containers.<name>.probes` overrides individual
+  fields for an existing `startup`, `liveness`, or `readiness` probe.
+- `listenAddress` and `listenPort` control local HTTPS listeners independently
+  of the advertised `address` and `port`. Use an unbracketed IPv6 address.
+  Set `clientQPS` and `clientBurst` together to tune API access per component.
+- `serviceAccounts.create`, `rbac.create`, and `deviceClass.create` let an
+  operator manage these resources externally. Precreate the same identities
+  and bindings shown by the default chart. The agent authenticates as
+  `fabric-node` and requests tokens for the `fabric-controller` audience.
+
+Preview your settings before installation.
+
+```bash
+helm lint charts/fabric --kube-version 1.37.0 -f site.yaml
+helm template fabric charts/fabric -n fabric-system --kube-version 1.37.0 \
+  -f site.yaml
+```
+
 ### Container identities and resources
 
 All containers set `privileged: false` and `allowPrivilegeEscalation: false`,
@@ -117,9 +160,10 @@ use a read-only root filesystem and the `RuntimeDefault` seccomp profile, and
 drop all capabilities before adding the ones listed below. The image defaults to
 UID and GID 65532. Set `resources.<container>.requests` and
 `resources.<container>.limits` by container name. Helm requires positive CPU and
-memory limits.
+memory limits. Configure non-root UIDs and GIDs under `security`. The
+agent and datapath share `security.datapathGID` for socket access.
 
-| Container | UID | Capabilities |
+| Container | Default UID | Capabilities |
 | --- | ---: | --- |
 | `controller`, `admission` | 65532 | `NET_BIND_SERVICE` for low ports |
 | `ovsdb-ovs`, `ovsdb-nb`, `ovsdb-sb` | 65531 | None |
@@ -258,7 +302,7 @@ Run the final Helm upgrade to register the webhook once the API server can reach
 the admission endpoint. Keep both admission flags on subsequent upgrades.
 Complete bootstrap before creating regular workloads. The installer writes
 `fabric-cni` and `10-fabric.conflist` once the node agent is ready. Both
-DaemonSets use the `OnDelete` update strategy.
+DaemonSets default to the `OnDelete` update strategy.
 
 ## Networking, scheduling, and routing
 

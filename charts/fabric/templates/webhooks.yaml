@@ -7,19 +7,20 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: {{ if eq $verb "mutate" }}MutatingWebhookConfiguration{{ else }}ValidatingWebhookConfiguration{{ end }}
 metadata:
   name: fabric-{{ $verb }}
+  {{- include "fabric.metadata" (dict "root" $ "annotations" $.Values.admission.webhookAnnotations) | nindent 2 }}
 webhooks:
   - name: {{ $verb }}.fabric.kubeovn.io
     admissionReviewVersions:
       - v1
     sideEffects: None
-    failurePolicy: Fail
+    failurePolicy: {{ $.Values.admission.failurePolicy }}
     timeoutSeconds: {{ $.Values.admission.timeoutSeconds }}
-    matchPolicy: Equivalent
+    matchPolicy: {{ $.Values.admission.matchPolicy }}
     clientConfig:
       url: https://{{ $addr }}/{{ $verb }}
       caBundle: {{ $ca }}
     {{- if eq $verb "mutate" }}
-    reinvocationPolicy: IfNeeded
+    reinvocationPolicy: {{ $.Values.admission.reinvocationPolicy }}
     {{- end }}
     matchConditions:
       - name: skip-trusted-bootstrap-pods

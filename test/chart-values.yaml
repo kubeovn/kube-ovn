@@ -1,0 +1,91 @@
+commonLabels:
+  environment: staging
+commonAnnotations:
+  owner: network
+imagePullPolicy: IfNotPresent
+imagePullSecrets:
+  - name: registry
+api:
+  caConfigMap: trusted-api
+  caKey: root.pem
+  tokenExpirationSeconds: 1800
+security:
+  controlUID: 20001
+  controlGID: 20002
+  datapathUID: 20003
+  datapathGID: 20004
+controller:
+  listenAddress: "2001:db8::1"
+  listenPort: 443
+  clientQPS: 120
+  clientBurst: 250
+  tlsCertKey: certificate.pem
+  tlsPrivateKey: key.pem
+  caKey: node-ca.pem
+  podAnnotations:
+    owner: control
+  nodeSelector:
+    pool: management
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 1
+          podAffinityTerm:
+            topologyKey: topology.kubernetes.io/zone
+  strategy:
+    type: Recreate
+  pdb:
+    maxUnavailable: 25%
+admission:
+  listenAddress: "::1"
+  listenPort: 9443
+  pdb:
+    enabled: false
+node:
+  nodeSelector:
+    pool: network
+  clientQPS: 30
+  clientBurst: 50
+  identityTokenExpirationSeconds: 900
+  podLabels:
+    tier: worker
+  enableServiceLinks: false
+  extraVolumes:
+    - name: sample
+      configMap:
+        name: sample
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 20%
+datapath:
+  terminationGracePeriodSeconds: 120
+paths:
+  state: /srv/fabric/state
+  database: /srv/fabric/ovsdb
+probes:
+  startup:
+    timeoutSeconds: 4
+containers:
+  agent:
+    image: registry.example.net/custom/agent:test
+    imagePullPolicy: Always
+    extraEnvFrom:
+      - configMapRef:
+          name: sample
+    extraEnv:
+      - name: GOMAXPROCS
+        value: "4"
+    extraVolumeMounts:
+      - name: sample
+        mountPath: /etc/sample
+        readOnly: true
+    probes:
+      startup:
+        failureThreshold: 90
+  ovsdb-nb:
+    extraArgs:
+      - --verbose=console:info
+    probes:
+      liveness:
+        periodSeconds: 7

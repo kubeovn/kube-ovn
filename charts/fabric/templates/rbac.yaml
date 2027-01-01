@@ -1,27 +1,21 @@
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: fabric-controller
-  namespace: {{ .Release.Namespace }}
-automountServiceAccountToken: false
+{{- if .Values.serviceAccounts.create }}
+{{- range $role := list "controller" "admission" "node" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: fabric-admission
-  namespace: {{ .Release.Namespace }}
+  name: fabric-{{ $role }}
+  namespace: {{ $.Release.Namespace }}
+  {{- include "fabric.metadata" (dict "root" $ "annotations" (index $.Values $role).serviceAccountAnnotations) | nindent 2 }}
 automountServiceAccountToken: false
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: fabric-node
-  namespace: {{ .Release.Namespace }}
-automountServiceAccountToken: false
+{{- end }}
+{{- end }}
+{{- if .Values.rbac.create }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-admission
 rules:
   - apiGroups:
@@ -70,6 +64,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-admission
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -83,6 +78,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-controller
 rules:
   - apiGroups:
@@ -274,6 +270,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -288,6 +285,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-frr
   namespace: {{ .Values.bgp.frrNamespace }}
 rules:
@@ -317,6 +315,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-frr
   namespace: {{ .Values.bgp.frrNamespace }}
 roleRef:
@@ -332,6 +331,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-leader
   namespace: {{ .Release.Namespace }}
 rules:
@@ -347,6 +347,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-leader
   namespace: {{ .Release.Namespace }}
 roleRef:
@@ -361,6 +362,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-node
 rules:
   - apiGroups:
@@ -373,6 +375,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: fabric-node
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -382,3 +385,4 @@ subjects:
   - kind: ServiceAccount
     name: fabric-node
     namespace: {{ .Release.Namespace }}
+{{- end }}

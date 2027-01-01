@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -74,9 +75,9 @@ const (
 	defaultAuxMin              = 20000
 	defaultAuxMax              = 20999
 
-	clientQPS    = 100
-	clientBurst  = 200
-	probeTimeout = 2 * time.Second
+	defaultClientQPS   = 100
+	defaultClientBurst = 200
+	probeTimeout       = 2 * time.Second
 )
 
 func main() {
@@ -107,15 +108,20 @@ func run(ctx context.Context, args []string) error {
 	f.BoolVar(&controller.CNP, "cluster-network-policy", false, "enable ClusterNetworkPolicy")
 	f.IntVar(&controller.Window, "window", defaultWindow, "initial address window per family")
 
+	qps, burst := defaultClientQPS, defaultClientBurst
 	healthPort := defaultHealthPort
 	switch role {
 	case roleAgent:
+		// Inherit controller-runtime limits unless the operator sets both flags.
+		qps, burst = 0, 0
 		healthPort = defaultAgentHealthPort
 	case roleInstaller:
 		healthPort = defaultInstallerHealthPort
 	case roleDatapath:
 		healthPort = defaultDatapathHealthPort
 	}
+	f.IntVar(&qps, "client-qps", qps, "Kubernetes API requests per second")
+	f.IntVar(&burst, "client-burst", burst, "Kubernetes API request burst")
 	health := f.Int("health-port", healthPort, "loopback health port")
 	bgp := f.Int("bgp-listen-port", routing.DefaultBGPPort, "GoBGP TCP port")
 	active := f.Bool("bgp-active-only", false, "initiate BGP connections only")
@@ -148,6 +154,21 @@ func run(ctx context.Context, args []string) error {
 	if ovs.AuxMin > ovs.AuxMax || *interval < 1 || controller.Window < 1 {
 		return errors.New("invalid port range, sync interval or window")
 	}
+	var config *rest.Config
+	if role == roleAgent || role == roleController || role == roleAdmission {
+		inherit := role == roleAgent && qps == 0 && burst == 0
+		if !inherit && (qps < 1 || burst < 1) {
+			return errors.New("client-qps and client-burst must both be positive")
+		}
+		var err error
+		config, err = ctrl.GetConfig()
+		if err != nil {
+			return err
+		}
+		if !inherit {
+			config.QPS, config.Burst = float32(qps), burst
+		}
+	}
 	dp.Run = filepath.Join(cfg.Run, datapath.RunSubdir)
 	switch role {
 	case rolePrepareDatapath:
@@ -177,23 +198,19 @@ func run(ctx context.Context, args []string) error {
 				return err
 			}
 		}
-		config, err := ctrl.GetConfig()
-		if err != nil {
-			return err
-		}
 		k, err := kubernetes.NewForConfig(config)
 		if err != nil {
 			return err
 		}
 		return serveHealth(ctx, *health, nodeHealth(role, cfg.Run), func(ctx context.Context) error { return cfg.Start(ctx, k) })
 	case roleController, roleAdmission:
-		return serve(ctx, role, &controller, *health)
+		return serve(ctx, role, &controller, config, *health)
 	default:
 		return fmt.Errorf("unknown component %q", role)
 	}
 }
 
-func serve(ctx context.Context, role string, c *control.Controller, health int) error {
+func serve(ctx context.Context, role string, c *control.Controller, config *rest.Config, health int) error {
 	s := runtime.NewScheme()
 	if err := scheme.AddToScheme(s); err != nil {
 		return err
@@ -204,11 +221,7 @@ func serve(ctx context.Context, role string, c *control.Controller, health int) 
 	if err := frrv1beta1.AddToScheme(s); err != nil {
 		return err
 	}
-	config, err := ctrl.GetConfig()
-	if err != nil {
-		return err
-	}
-	config.QPS, config.Burst = clientQPS, clientBurst
+	var err error
 	c.Client, err = client.New(config, client.Options{Scheme: s})
 	if err != nil {
 		return err

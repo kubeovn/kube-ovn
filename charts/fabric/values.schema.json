@@ -1,0 +1,282 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "definitions": {
+    "positive": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+    "nonnegative": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "name": { "type": "string", "minLength": 1 },
+    "strings": { "type": ["object", "null"], "additionalProperties": { "type": "string" } },
+    "objects": { "type": ["array", "null"], "items": { "type": "object" } },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "tokenTTL": { "type": "integer", "minimum": 600 },
+    "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never", null] },
+    "switch": {
+      "type": "object",
+      "required": ["create"],
+      "properties": { "create": { "type": "boolean" } }
+    },
+    "count": {
+      "oneOf": [
+        { "$ref": "#/definitions/nonnegative" },
+        { "type": "string", "pattern": "^(100|[1-9]?[0-9])%$" }
+      ]
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "periodSeconds": { "$ref": "#/definitions/positive" },
+        "timeoutSeconds": { "$ref": "#/definitions/positive" },
+        "initialDelaySeconds": { "$ref": "#/definitions/nonnegative" },
+        "failureThreshold": { "$ref": "#/definitions/positive" },
+        "successThreshold": { "$ref": "#/definitions/positive" }
+      }
+    },
+    "healthTiming": {
+      "allOf": [
+        { "$ref": "#/definitions/timing" },
+        { "properties": { "successThreshold": { "const": 1 } } }
+      ]
+    },
+    "probes": {
+      "type": "object",
+      "properties": {
+        "startup": { "$ref": "#/definitions/healthTiming" },
+        "liveness": { "$ref": "#/definitions/healthTiming" },
+        "readiness": { "$ref": "#/definitions/timing" }
+      }
+    },
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": { "$ref": "#/definitions/name" },
+        "imagePullPolicy": { "$ref": "#/definitions/pullPolicy" },
+        "extraArgs": { "type": "array", "items": { "type": "string", "pattern": "^-" } },
+        "extraEnvFrom": { "$ref": "#/definitions/objects" },
+        "extraEnv": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "$ref": "#/definitions/name" },
+              "value": { "type": "string" }
+            }
+          }
+        },
+        "extraVolumeMounts": { "$ref": "#/definitions/objects" },
+        "probes": { "$ref": "#/definitions/probes" }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "required": ["dnsPolicy", "enableServiceLinks", "terminationGracePeriodSeconds", "revisionHistoryLimit", "minReadySeconds"],
+      "properties": {
+        "podLabels": { "$ref": "#/definitions/strings" },
+        "podAnnotations": { "$ref": "#/definitions/strings" },
+        "serviceAccountAnnotations": { "$ref": "#/definitions/strings" },
+        "priorityClassName": { "type": ["string", "null"] },
+        "runtimeClassName": { "type": ["string", "null"] },
+        "dnsPolicy": { "enum": ["Default", "ClusterFirst", "ClusterFirstWithHostNet", "None"] },
+        "dnsConfig": { "type": ["object", "null"] },
+        "hostAliases": { "$ref": "#/definitions/objects" },
+        "enableServiceLinks": { "type": "boolean" },
+        "terminationGracePeriodSeconds": { "$ref": "#/definitions/nonnegative" },
+        "minReadySeconds": { "$ref": "#/definitions/nonnegative" },
+        "revisionHistoryLimit": { "$ref": "#/definitions/nonnegative" },
+        "extraVolumes": { "$ref": "#/definitions/objects" }
+      }
+    },
+    "placement": {
+      "properties": {
+        "nodeSelector": { "$ref": "#/definitions/strings" },
+        "tolerations": { "$ref": "#/definitions/objects" },
+        "schedulerName": { "type": ["string", "null"] },
+        "affinity": { "type": ["object", "null"] },
+        "topologySpreadConstraints": { "$ref": "#/definitions/objects" }
+      }
+    },
+    "control": {
+      "allOf": [
+        { "$ref": "#/definitions/workload" },
+        { "$ref": "#/definitions/placement" }
+      ],
+      "required": ["replicas", "port", "address", "tlsSecret", "tlsCertKey", "tlsPrivateKey", "clientQPS", "clientBurst", "progressDeadlineSeconds", "strategy", "pdb"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/positive" },
+        "address": { "$ref": "#/definitions/name" },
+        "port": { "$ref": "#/definitions/port" },
+        "listenPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+        "listenAddress": {
+          "anyOf": [
+            { "const": "" },
+            { "type": "string", "format": "ipv4" },
+            { "type": "string", "format": "ipv6" }
+          ]
+        },
+        "tlsSecret": { "$ref": "#/definitions/name" },
+        "tlsCertKey": { "$ref": "#/definitions/name" },
+        "tlsPrivateKey": { "$ref": "#/definitions/name" },
+        "clientQPS": { "$ref": "#/definitions/positive" },
+        "clientBurst": { "$ref": "#/definitions/positive" },
+        "progressDeadlineSeconds": { "$ref": "#/definitions/positive" },
+        "strategy": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["RollingUpdate", "Recreate"] },
+            "rollingUpdate": {
+              "type": "object",
+              "properties": {
+                "maxSurge": { "$ref": "#/definitions/count" },
+                "maxUnavailable": { "$ref": "#/definitions/count" }
+              }
+            }
+          }
+        },
+        "pdb": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "minAvailable": { "$ref": "#/definitions/count" },
+            "maxUnavailable": { "oneOf": [{ "$ref": "#/definitions/count" }, { "type": "null" }] },
+            "unhealthyPodEvictionPolicy": { "enum": ["IfHealthyBudget", "AlwaysAllow", null] }
+          }
+        }
+      }
+    },
+    "worker": {
+      "allOf": [{ "$ref": "#/definitions/workload" }],
+      "required": ["updateStrategy"],
+      "properties": {
+        "updateStrategy": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["OnDelete", "RollingUpdate"] },
+            "rollingUpdate": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "maxUnavailable": { "$ref": "#/definitions/count" } }
+            }
+          }
+        }
+      }
+    }
+  },
+  "required": ["image", "api", "controller", "admission", "node", "datapath", "security", "paths", "probes", "serviceAccounts", "rbac", "deviceClass", "bgp", "vxlan", "clusterNetworkPolicy"],
+  "properties": {
+    "image": { "$ref": "#/definitions/name" },
+    "imagePullPolicy": { "$ref": "#/definitions/pullPolicy" },
+    "imagePullSecrets": {
+      "type": ["array", "null"],
+      "items": { "type": "object", "required": ["name"], "properties": { "name": { "$ref": "#/definitions/name" } } }
+    },
+    "commonLabels": { "$ref": "#/definitions/strings" },
+    "commonAnnotations": { "$ref": "#/definitions/strings" },
+    "serviceAccounts": { "$ref": "#/definitions/switch" },
+    "rbac": { "$ref": "#/definitions/switch" },
+    "deviceClass": { "$ref": "#/definitions/switch" },
+    "security": {
+      "type": "object",
+      "required": ["controlUID", "controlGID", "datapathUID", "datapathGID"],
+      "additionalProperties": { "$ref": "#/definitions/positive" }
+    },
+    "api": {
+      "type": "object",
+      "required": ["address", "port", "caConfigMap", "caKey", "tokenExpirationSeconds"],
+      "properties": {
+        "address": { "$ref": "#/definitions/name" },
+        "port": { "$ref": "#/definitions/port" },
+        "caConfigMap": { "$ref": "#/definitions/name" },
+        "caKey": { "$ref": "#/definitions/name" },
+        "tokenExpirationSeconds": { "$ref": "#/definitions/tokenTTL" }
+      }
+    },
+    "controlNodeSelector": { "$ref": "#/definitions/strings" },
+    "workerNodeSelector": { "$ref": "#/definitions/strings" },
+    "tolerations": { "$ref": "#/definitions/objects" },
+    "controller": {
+      "allOf": [{ "$ref": "#/definitions/control" }],
+      "required": ["healthPort", "caConfigMap", "caKey", "window"],
+      "properties": {
+        "healthPort": { "$ref": "#/definitions/port" },
+        "caConfigMap": { "$ref": "#/definitions/name" },
+        "caKey": { "$ref": "#/definitions/name" },
+        "window": { "$ref": "#/definitions/positive" }
+      }
+    },
+    "admission": {
+      "allOf": [{ "$ref": "#/definitions/control" }],
+      "required": ["register", "timeoutSeconds", "failurePolicy", "matchPolicy", "reinvocationPolicy"],
+      "properties": {
+        "register": { "type": "boolean" },
+        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 30 },
+        "webhookAnnotations": { "$ref": "#/definitions/strings" },
+        "failurePolicy": { "enum": ["Fail", "Ignore"] },
+        "matchPolicy": { "enum": ["Exact", "Equivalent"] },
+        "reinvocationPolicy": { "enum": ["Never", "IfNeeded"] }
+      }
+    },
+    "node": {
+      "allOf": [{ "$ref": "#/definitions/worker" }, { "$ref": "#/definitions/placement" }],
+      "required": ["identityTokenExpirationSeconds", "agentHealthPort", "installerHealthPort", "datapathHealthPort"],
+      "properties": {
+        "identityTokenExpirationSeconds": { "$ref": "#/definitions/tokenTTL" },
+        "clientQPS": { "type": ["integer", "null"], "minimum": 1, "maximum": 2147483647 },
+        "clientBurst": { "type": ["integer", "null"], "minimum": 1, "maximum": 2147483647 },
+        "agentHealthPort": { "$ref": "#/definitions/port" },
+        "installerHealthPort": { "$ref": "#/definitions/port" },
+        "datapathHealthPort": { "$ref": "#/definitions/port" }
+      }
+    },
+    "datapath": { "$ref": "#/definitions/worker" },
+    "paths": {
+      "type": "object",
+      "required": ["run", "kubelet", "cniBin", "cniConf", "data", "dbTemplates", "conflist"]
+    },
+    "probes": {
+      "allOf": [{ "$ref": "#/definitions/probes" }],
+      "required": ["startup", "liveness", "readiness", "databasePeriodSeconds"],
+      "properties": { "databasePeriodSeconds": { "$ref": "#/definitions/positive" } }
+    },
+    "containers": {
+      "type": ["object", "null"],
+      "additionalProperties": { "$ref": "#/definitions/container" }
+    },
+    "bgp": {
+      "type": "object",
+      "required": ["backend", "peerPort"],
+      "properties": {
+        "backend": { "enum": ["frr-k8s", "gobgp"] },
+        "peerPort": { "$ref": "#/definitions/port" },
+        "frrNamespace": { "type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" },
+        "gobgp": {
+          "type": "object",
+          "required": ["listenPort", "activeOnly", "ribSyncSeconds"],
+          "properties": {
+            "listenPort": { "$ref": "#/definitions/port" },
+            "activeOnly": { "type": "boolean" },
+            "ribSyncSeconds": { "$ref": "#/definitions/positive" },
+            "authSecrets": {
+              "type": ["array", "null"],
+              "uniqueItems": true,
+              "items": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" }
+            }
+          }
+        }
+      }
+    },
+    "vxlan": {
+      "type": "object",
+      "required": ["auxiliaryPortMin", "auxiliaryPortMax"],
+      "properties": {
+        "auxiliaryPortMin": { "$ref": "#/definitions/port" },
+        "auxiliaryPortMax": { "$ref": "#/definitions/port" }
+      }
+    },
+    "clusterNetworkPolicy": { "type": "boolean" }
+  }
+}

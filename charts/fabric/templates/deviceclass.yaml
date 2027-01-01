@@ -1,8 +1,11 @@
+{{- if .Values.deviceClass.create }}
 apiVersion: resource.k8s.io/v1
 kind: DeviceClass
 metadata:
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
   name: pod-net.kubeovn.io
 spec:
   selectors:
     - cel:
         expression: 'device.driver == "net.kubeovn.io"'
+{{- end }}

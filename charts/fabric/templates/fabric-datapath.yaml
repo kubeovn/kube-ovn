@@ -1,40 +1,23 @@
 {{- $run := printf "%s/ovs" .Values.paths.run -}}
-{{- $db := printf "%s/db" .Values.paths.data -}}
+{{- $db := default (printf "%s/db" .Values.paths.data) .Values.paths.database -}}
 {{- $health := .Values.node.datapathHealthPort -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: fabric-datapath
   namespace: {{ .Release.Namespace }}
+  {{- include "fabric.metadata" (dict "root" .) | nindent 2 }}
 spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: fabric-datapath
+  {{- include "fabric.daemonStrategy" .Values.datapath | nindent 2 }}
   template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: fabric-datapath
-    spec:
-      hostNetwork: true
-      dnsPolicy: Default
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 75
-      nodeSelector:
-        kubernetes.io/os: linux
-        kubeovn.io/runtime: worker
-      tolerations:
-        - key: node.kubernetes.io/not-ready
-          operator: Exists
-          effect: NoSchedule
-        - key: node.kubernetes.io/network-unavailable
-          operator: Exists
-          effect: NoSchedule
-        - key: node-role.kubernetes.io/control-plane
-          operator: Exists
-          effect: NoSchedule
+    {{- include "fabric.podTemplate" (dict "root" . "role" "datapath") | nindent 4 }}
       initContainers:
+        {{- $prepareDatapath := dict "root" $ "name" "prepare-datapath" }}
         - name: prepare-datapath
-          image: {{ .Values.image | quote }}
+          {{- include "fabric.container" $prepareDatapath | nindent 10 }}
           command:
             - /fabric
           args:
@@ -42,78 +25,78 @@ spec:
             - --run={{ .Values.paths.run }}
             - --db={{ $db }}
           securityContext:
-            {{- include "fabric.datapathSecurity" "prepare-datapath" | nindent 12 }}
-          resources:
-            {{- toYaml (index .Values.resources "prepare-datapath") | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $prepareDatapath | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $prepareDatapath }}
             - name: run
               mountPath: {{ $run | quote }}
             - name: db
               mountPath: {{ $db | quote }}
         # Native sidecars keep the databases and switch alive through OVN shutdown.
+        {{- $datapath := dict "root" $ "name" "datapath" }}
         - name: datapath
           restartPolicy: Always
-          image: {{ .Values.image | quote }}
+          {{- include "fabric.container" $datapath | nindent 10 }}
           command:
             - /fabric
           args:
             - datapath
+            - --db-templates={{ .Values.paths.dbTemplates }}
             - --run={{ .Values.paths.run }}
             - --db={{ $db }}
             - --health-port={{ $health }}
           securityContext:
-            {{- include "fabric.datapathSecurity" "datapath" | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $datapath | nindent 12 }}
 {{- if lt (int $health) 1024 }}
               add:
                 - NET_BIND_SERVICE
 {{- end }}
-          resources:
-            {{- toYaml .Values.resources.datapath | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $datapath }}
             - name: run
               mountPath: {{ $run | quote }}
               readOnly: true
             - name: db
               mountPath: {{ $db | quote }}
-          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz") | nindent 10 }}
+          {{- include "fabric.probes" (merge (dict "port" $health "path" "/healthz") $datapath) | trim | nindent 10 }}
 {{- range $base := list "ovs" "nb" "sb" }}
+        {{- $database := dict "root" $ "name" (printf "ovsdb-%s" $base) }}
         - name: ovsdb-{{ $base }}
           restartPolicy: Always
-          image: {{ $.Values.image | quote }}
+          {{- include "fabric.container" $database | nindent 10 }}
           {{- include "fabric.socketDaemon" "ovsdb-server" | nindent 10 }}
+            {{- include "fabric.daemonArgs" $database }}
             - --unixctl={{ $run }}/{{ $base }}.ctl
             - --remote=punix:{{ $run }}/{{ $base }}.sock
             - {{ $db }}/{{ $base }}.db
           securityContext:
-            {{- include "fabric.datapathSecurity" "ovsdb-server" | nindent 12 }}
-          resources:
-            {{- toYaml (index $.Values.resources (printf "ovsdb-%s" $base)) | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $database | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $database }}
             - name: run
               mountPath: {{ $run | quote }}
             - name: db
               mountPath: {{ $db | quote }}
-          {{- include "fabric.daemonProbes" (dict "port" $health "path" (printf "/healthz/%s" $base) "period" 2) | nindent 10 }}
+          {{- include "fabric.probes" (merge (dict "port" $health "path" (printf "/healthz/%s" $base)) $database) | trim | nindent 10 }}
 {{- end }}
+        {{- $vswitchd := dict "root" $ "name" "ovs-vswitchd" }}
         - name: ovs-vswitchd
           restartPolicy: Always
-          image: {{ .Values.image | quote }}
+          {{- include "fabric.container" $vswitchd | nindent 10 }}
           {{- include "fabric.socketDaemon" "ovs-vswitchd" | nindent 10 }}
+            {{- include "fabric.daemonArgs" $vswitchd }}
             - --unixctl={{ $run }}/vswitchd.ctl
             - unix:{{ $run }}/ovs.sock
-          env:
-            - name: OVS_RUNDIR
-              value: {{ $run | quote }}
           securityContext:
-            {{- include "fabric.datapathSecurity" "ovs-vswitchd" | nindent 12 }}
-          resources:
-            {{- toYaml (index .Values.resources "ovs-vswitchd") | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $vswitchd | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $vswitchd }}
             - name: run
               mountPath: {{ $run | quote }}
-          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz/vswitchd") | nindent 10 }}
+          {{- include "fabric.probes" (merge (dict "port" $health "path" "/healthz/vswitchd") $vswitchd) | trim | nindent 10 }}
+        {{- $initSwitch := dict "root" $ "name" "init-switch" }}
         - name: init-switch
-          image: {{ .Values.image | quote }}
+          {{- include "fabric.container" $initSwitch | nindent 10 }}
           command:
             - /fabric
           args:
@@ -121,56 +104,47 @@ spec:
             - --run={{ .Values.paths.run }}
             - --db={{ $db }}
           securityContext:
-            {{- include "fabric.datapathSecurity" "init-switch" | nindent 12 }}
-          resources:
-            {{- toYaml (index .Values.resources "init-switch") | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $initSwitch | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $initSwitch }}
             - name: run
               mountPath: {{ $run | quote }}
             - name: db
               mountPath: {{ $db | quote }}
       containers:
+        {{- $northd := dict "root" $ "name" "ovn-northd" }}
         - name: ovn-northd
-          image: {{ .Values.image | quote }}
+          {{- include "fabric.container" $northd | nindent 10 }}
           command:
             - /usr/bin/ovn-northd
           args:
+            {{- include "fabric.daemonArgs" $northd }}
             - --unixctl={{ $run }}/northd.ctl
             - --ovnnb-db=unix:{{ $run }}/nb.sock
             - --ovnsb-db=unix:{{ $run }}/sb.sock
-          env:
-            - name: OVN_RUNDIR
-              value: {{ $run | quote }}
           securityContext:
-            {{- include "fabric.datapathSecurity" "ovn-northd" | nindent 12 }}
-          resources:
-            {{- toYaml (index .Values.resources "ovn-northd") | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $northd | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $northd }}
             - name: run
               mountPath: {{ $run | quote }}
-          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz/northd") | nindent 10 }}
+          {{- include "fabric.probes" (merge (dict "port" $health "path" "/healthz/northd") $northd) | trim | nindent 10 }}
+        {{- $ovnController := dict "root" $ "name" "ovn-controller" }}
         - name: ovn-controller
-          image: {{ .Values.image | quote }}
+          {{- include "fabric.container" $ovnController | nindent 10 }}
           command:
             - /usr/bin/ovn-controller
           args:
+            {{- include "fabric.daemonArgs" $ovnController }}
             - --unixctl={{ $run }}/controller.ctl
             - unix:{{ $run }}/ovs.sock
-          env:
-            - name: OVN_RUNDIR
-              value: {{ $run | quote }}
-            - name: OVS_RUNDIR
-              value: {{ $run | quote }}
           securityContext:
-            {{- include "fabric.datapathSecurity" "ovn-controller" | nindent 12 }}
-          resources:
-            {{- toYaml (index .Values.resources "ovn-controller") | nindent 12 }}
+            {{- include "fabric.datapathSecurity" $ovnController | nindent 12 }}
           volumeMounts:
+            {{- include "fabric.extraMounts" $ovnController }}
             - name: run
               mountPath: {{ $run | quote }}
-          {{- include "fabric.daemonProbes" (dict "port" $health "path" "/healthz/controller") | nindent 10 }}
-          readinessProbe:
-            {{- include "fabric.httpProbe" (dict "port" $health "path" "/readyz") | nindent 12 }}
+          {{- include "fabric.probes" (merge (dict "port" $health "path" "/healthz/controller" "readyPath" "/readyz") $ovnController) | trim | nindent 10 }}
       volumes:
         - name: run
           hostPath:
@@ -180,5 +154,6 @@ spec:
           hostPath:
             path: {{ $db | quote }}
             type: DirectoryOrCreate
-  updateStrategy:
-    type: OnDelete
+        {{- with .Values.datapath.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

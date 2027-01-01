@@ -3,18 +3,18 @@
 {{- end -}}
 
 {{- define "fabric.datapathSecurity" -}}
-{{- $network := eq . "ovs-vswitchd" -}}
+{{- $network := eq .name "ovs-vswitchd" -}}
 privileged: false
 allowPrivilegeEscalation: false
 readOnlyRootFilesystem: true
 seccompProfile:
   type: RuntimeDefault
-runAsGroup: 65531
-{{- if or $network (eq . "prepare-datapath") }}
+runAsGroup: {{ .root.Values.security.datapathGID }}
+{{- if or $network (eq .name "prepare-datapath") }}
 runAsUser: 0
 {{- else }}
 runAsNonRoot: true
-runAsUser: 65531
+runAsUser: {{ .root.Values.security.datapathUID }}
 {{- end }}
 capabilities:
   drop:
@@ -24,24 +24,6 @@ capabilities:
     - NET_ADMIN
     - NET_RAW
 {{- end }}
-{{- end -}}
-
-{{- define "fabric.httpProbe" -}}
-httpGet:
-  host: 127.0.0.1
-  port: {{ .port }}
-  path: {{ .path }}
-  scheme: {{ .scheme | default "HTTP" }}
-periodSeconds: {{ .period | default 5 }}
-timeoutSeconds: 3
-{{- end -}}
-
-{{- define "fabric.daemonProbes" -}}
-startupProbe:
-  {{- include "fabric.httpProbe" . | nindent 2 }}
-  failureThreshold: 60
-livenessProbe:
-  {{- include "fabric.httpProbe" . | nindent 2 }}
 {{- end -}}
 
 {{/* The runtime umask can remove group write from the Unix sockets.
