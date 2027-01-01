@@ -1,0 +1,256 @@
+// Package routing reconciles a node's authorized BGP routes and sessions.
+package routing
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+
+	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
+)
+
+// Plan is a full snapshot. Only locally owned, ready routes belong here.
+type Plan struct {
+	Domains []Domain `json:"domains,omitempty"`
+}
+
+type Domain struct {
+	VRF      string   `json:"vrf,omitempty"`
+	Table    uint32   `json:"table"`
+	ASN      uint32   `json:"asn"`
+	RouterID string   `json:"routerID"`
+	Peers    []Peer   `json:"peers"`
+	VNIs     []VNI    `json:"vnis,omitempty"`
+	Prefixes []Prefix `json:"prefixes,omitempty"`
+}
+
+type Peer struct {
+	Address          string     `json:"address"`
+	SourceAddress    string     `json:"sourceAddress,omitempty"`
+	RemoteASN        uint32     `json:"remoteASN"`
+	RemotePort       uint16     `json:"remotePort,omitempty"`
+	Families         []string   `json:"families"`
+	ImportPrefixes   []string   `json:"importPrefixes,omitempty"`
+	ExportPrefixes   []string   `json:"exportPrefixes,omitempty"`
+	ImportRTs        []string   `json:"importRTs,omitempty"`
+	ExportRTs        []string   `json:"exportRTs,omitempty"`
+	HoldSeconds      uint32     `json:"holdSeconds,omitempty"`
+	KeepaliveSeconds uint32     `json:"keepaliveSeconds,omitempty"`
+	EBGPMultiHop     uint32     `json:"ebgpMultiHop,omitempty"`
+	BFDProfile       string     `json:"bfdProfile,omitempty"`
+	AuthSecretRef    *SecretRef `json:"authSecretRef,omitempty"`
+	Password         string     `json:"-"`
+}
+
+type SecretRef struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Key       string `json:"key"`
+}
+
+type VNI struct {
+	ID     uint32 `json:"id"`
+	RD     string `json:"rd"`
+	RT     string `json:"rt"`
+	VTEP   string `json:"vtep"`
+	VXLAN  string `json:"vxlan"`
+	Bridge string `json:"bridge"`
+	Port   uint16 `json:"port,omitempty"`
+	MACs   []MAC  `json:"macs,omitempty"`
+}
+
+type MAC struct {
+	Address  string   `json:"address"`
+	IPs      []string `json:"ips,omitempty"`
+	Sequence uint32   `json:"sequence,omitempty"`
+}
+
+type Prefix struct {
+	CIDR    string `json:"cidr"`
+	NextHop string `json:"nextHop"`
+}
+
+func (p Peer) defaults(routerID string) Peer {
+	if p.RemotePort == 0 {
+		p.RemotePort = 179
+	}
+	if p.SourceAddress == "" {
+		p.SourceAddress = routerID
+	}
+	if p.HoldSeconds == 0 {
+		p.HoldSeconds = 180
+	}
+	if p.KeepaliveSeconds == 0 {
+		p.KeepaliveSeconds = p.HoldSeconds / 3
+	}
+	return p
+}
+
+func (v VNI) port() int {
+	if v.Port == 0 {
+		return 4789
+	}
+	return int(v.Port)
+}
+
+func validAddr(ip netip.Addr) bool {
+	return ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() && !ip.IsUnspecified() && !ip.IsMulticast()
+}
+
+func validMAC(mac net.HardwareAddr) bool {
+	return len(mac) == 6 && mac[0]&1 == 0 && mac.String() != "00:00:00:00:00:00"
+}
+
+func permitRT(allowed []string, target string) bool {
+	return len(allowed) == 0 || slices.Contains(allowed, target)
+}
+
+func permitPrefix(allowed []string, prefix netip.Prefix) bool {
+	for _, s := range allowed {
+		pool, err := netip.ParsePrefix(s)
+		if err == nil && pool.Bits() <= prefix.Bits() && pool.Contains(prefix.Addr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func Validate(plan Plan, backend string) error {
+	if backend != "gobgp" && backend != "frr-k8s" {
+		return fmt.Errorf("unsupported BGP backend %q", backend)
+	}
+	if backend == "frr-k8s" && len(plan.Domains) > 50 {
+		return fmt.Errorf("FRR-K8s supports at most 50 routers")
+	}
+	vrfs := map[string]bool{}
+	tables := map[uint32]bool{}
+	for _, d := range plan.Domains {
+		id, _ := netip.ParseAddr(d.RouterID)
+		if d.ASN == 0 || !id.Is4() || !validAddr(id) || len(d.Peers) == 0 {
+			return fmt.Errorf("VRF %q requires an ASN, IPv4 router ID and peers", d.VRF)
+		}
+		if vrfs[d.VRF] || tables[d.Table] || len(d.VRF) > 15 || (d.VRF == "" && d.Table != 254) ||
+			(d.VRF != "" && (d.Table == 0 || (d.Table >= 253 && d.Table <= 255))) {
+			return fmt.Errorf("duplicate or invalid VRF %q table %d", d.VRF, d.Table)
+		}
+		vrfs[d.VRF], tables[d.Table] = true, true
+		if err := d.validate(backend); err != nil {
+			return fmt.Errorf("VRF %q: %w", d.VRF, err)
+		}
+	}
+	return nil
+}
+
+func (d Domain) validate(backend string) error {
+	seen := map[netip.Addr]bool{}
+	var evpn, unicast bool
+	for _, peer := range d.Peers {
+		p := peer.defaults(d.RouterID)
+		addr, _ := netip.ParseAddr(p.Address)
+		src, _ := netip.ParseAddr(p.SourceAddress)
+		if !validAddr(addr) || !validAddr(src) || addr.BitLen() != src.BitLen() || addr == src || seen[addr] || p.RemoteASN == 0 {
+			return fmt.Errorf("duplicate or invalid peer %s from %s", p.Address, p.SourceAddress)
+		}
+		seen[addr] = true
+		if err := p.validate(backend, d); err != nil {
+			return fmt.Errorf("peer %s: %w", p.Address, err)
+		}
+		evpn = evpn || slices.Contains(p.Families, "evpn")
+		unicast = unicast || slices.Contains(p.Families, "unicast")
+	}
+	if (evpn && d.VRF != "") || (len(d.VNIs) > 0 && !evpn) || (len(d.Prefixes) > 0 && !unicast) {
+		return fmt.Errorf("incompatible route families or EVPN outside the main domain")
+	}
+	if backend == "frr-k8s" && len(d.VNIs) > 10 {
+		return fmt.Errorf("FRR-K8s supports at most 10 L2 VNIs")
+	}
+	ids := map[uint32]bool{}
+	rds := map[string]bool{}
+	for _, v := range d.VNIs {
+		ip, _ := netip.ParseAddr(v.VTEP)
+		if v.ID == 0 || v.ID > 0xffffff || ids[v.ID] || rds[v.RD] || !validAddr(ip) || v.VXLAN == "" || v.Bridge == "" || v.Bridge == v.VXLAN {
+			return fmt.Errorf("duplicate or invalid VNI %d (RD %q)", v.ID, v.RD)
+		}
+		ids[v.ID], rds[v.RD] = true, true
+		if _, err := bgp.ParseRouteDistinguisher(v.RD); err != nil {
+			return err
+		}
+		if _, err := bgp.ParseRouteTarget(v.RT); err != nil {
+			return err
+		}
+		for _, m := range v.MACs {
+			mac, _ := net.ParseMAC(m.Address)
+			if !validMAC(mac) {
+				return fmt.Errorf("invalid MAC %q", m.Address)
+			}
+			for _, s := range m.IPs {
+				addr, _ := netip.ParseAddr(s)
+				if !validAddr(addr) {
+					return fmt.Errorf("invalid advertised IP %q", s)
+				}
+			}
+		}
+	}
+	prefixes := map[netip.Prefix]string{}
+	for _, p := range d.Prefixes {
+		prefix, err := netip.ParsePrefix(p.CIDR)
+		hop, _ := netip.ParseAddr(p.NextHop)
+		if err != nil || prefix != prefix.Masked() || !validAddr(hop) || prefix.Addr().BitLen() != hop.BitLen() {
+			return fmt.Errorf("invalid route %s via %s", p.CIDR, p.NextHop)
+		}
+		if prev, ok := prefixes[prefix]; ok && prev != p.NextHop {
+			return fmt.Errorf("conflicting routes for %s", p.CIDR)
+		}
+		prefixes[prefix] = p.NextHop
+	}
+	return nil
+}
+
+func (p Peer) validate(backend string, d Domain) error {
+	if len(p.Families) == 0 || len(p.Families) > 2 {
+		return fmt.Errorf("invalid address families")
+	}
+	for i, f := range p.Families {
+		if (f != "evpn" && f != "unicast") || slices.Contains(p.Families[:i], f) {
+			return fmt.Errorf("invalid address family %q", f)
+		}
+	}
+	if p.HoldSeconds < 3 || p.HoldSeconds > 65535 || p.KeepaliveSeconds >= p.HoldSeconds || p.EBGPMultiHop > 255 || (p.EBGPMultiHop > 1 && p.RemoteASN == d.ASN) {
+		return fmt.Errorf("invalid BGP timers or multihop TTL")
+	}
+	for _, s := range slices.Concat(p.ImportPrefixes, p.ExportPrefixes) {
+		prefix, err := netip.ParsePrefix(s)
+		if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
+			return fmt.Errorf("invalid prefix filter %q", s)
+		}
+	}
+	for _, rt := range slices.Concat(p.ImportRTs, p.ExportRTs) {
+		if _, err := bgp.ParseRouteTarget(rt); err != nil {
+			return err
+		}
+	}
+	if r := p.AuthSecretRef; r != nil && (r.Name == "" || r.Namespace == "" || r.Key == "") {
+		return fmt.Errorf("incomplete authentication reference")
+	}
+	if backend == "gobgp" {
+		if p.BFDProfile != "" {
+			return fmt.Errorf("GoBGP has no BFD profile provider")
+		}
+		return nil
+	}
+	if p.RemotePort > 16384 {
+		return fmt.Errorf("FRR-K8s remote port %d exceeds 16384", p.RemotePort)
+	}
+	if p.Password != "" {
+		return fmt.Errorf("FRR-K8s requires a Secret reference")
+	}
+	if slices.Contains(p.Families, "evpn") {
+		for _, v := range d.VNIs {
+			if !permitRT(p.ImportRTs, v.RT) || !permitRT(p.ExportRTs, v.RT) {
+				return fmt.Errorf("FRR-K8s cannot isolate per-peer RTs for VNI %d", v.ID)
+			}
+		}
+	}
+	return nil
+}

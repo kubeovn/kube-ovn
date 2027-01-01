@@ -1,0 +1,202 @@
+package admission
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	admissionv1 "k8s.io/api/admission/v1"
+	auth "k8s.io/api/authorization/v1"
+	core "k8s.io/api/core/v1"
+	dra "k8s.io/api/resource/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	wh "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+)
+
+type Handler struct {
+	Reader              client.Reader
+	Writer              client.Writer
+	Mutate              bool
+	Controller, Backend string
+}
+
+func (h Handler) Handle(ctx context.Context, r wh.Request) wh.Response {
+	if r.Kind.Kind != "Pod" {
+		if err := h.validate(ctx, r); err != nil {
+			return wh.Denied(err.Error())
+		}
+		return wh.Allowed("")
+	}
+	var pod core.Pod
+	if err := json.Unmarshal(r.Object.Raw, &pod); err != nil {
+		return wh.Errored(http.StatusBadRequest, err)
+	}
+	if pod.Spec.HostNetwork {
+		return wh.Allowed("")
+	}
+	if r.Operation == admissionv1.Update {
+		var old core.Pod
+		if err := json.Unmarshal(r.OldObject.Raw, &old); err != nil {
+			return wh.Denied(err.Error())
+		}
+		if old.Annotations[model.IntentKey] != pod.Annotations[model.IntentKey] || !reflect.DeepEqual(old.Spec.ResourceClaims, pod.Spec.ResourceClaims) {
+			return wh.Denied("immutable network intent")
+		}
+		if HasGate(&old) && !HasGate(&pod) && r.UserInfo.Username != h.Controller {
+			return wh.Denied("only the controller can release this gate")
+		}
+		return wh.Allowed("")
+	}
+	if pod.Spec.NodeName != "" {
+		return wh.Denied("direct node assignment bypasses network allocation")
+	}
+	pod.Namespace = r.Namespace
+	nics, err := Resolve(ctx, h.Reader, &pod)
+	if err != nil {
+		return wh.Denied(err.Error())
+	}
+	for _, a := range nics {
+		if a.MAC != "" || slices.ContainsFunc(a.AddressRequests, func(q api.AddressRequest) bool { return q.Mode == "Static" }) {
+			if err := h.authorize(ctx, r, a.SubnetRef); err != nil {
+				return wh.Denied(err.Error())
+			}
+		}
+	}
+	if data, ok := pod.Annotations[model.IntentKey]; ok {
+		var old model.Intent
+		if json.Unmarshal([]byte(data), &old) != nil || !reflect.DeepEqual(old.Interfaces, nics) || !HasGate(&pod) || !strings.HasPrefix(old.ClaimName, "net-") || !references(&pod, old.ClaimName) {
+			return wh.Denied("invalid frozen network intent")
+		}
+		return wh.Allowed("")
+	}
+	if !h.Mutate {
+		return wh.Denied("missing network admission")
+	}
+	if HasGate(&pod) || slices.ContainsFunc(pod.Spec.ResourceClaims, func(c core.PodResourceClaim) bool { return c.Name == model.Claim }) {
+		return wh.Denied("reserved gate or claim name")
+	}
+	intent := model.Intent{ClaimName: "net-" + model.ID(r.UID), Interfaces: nics}
+	data, err := json.Marshal(intent)
+	if err != nil {
+		return wh.Denied(err.Error())
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[model.IntentKey] = string(data)
+	pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, core.PodSchedulingGate{Name: model.Gate})
+	pod.Spec.ResourceClaims = append(pod.Spec.ResourceClaims, core.PodResourceClaim{Name: model.Claim, ResourceClaimName: &intent.ClaimName})
+	for i := range pod.Spec.Containers {
+		res := &pod.Spec.Containers[i].Resources
+		res.Claims = append(res.Claims, core.ResourceClaim{Name: model.Claim})
+	}
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		return wh.Denied(err.Error())
+	}
+	return wh.PatchResponseFromRaw(r.Object.Raw, raw)
+}
+func references(p *core.Pod, name string) bool {
+	found := false
+	for _, c := range p.Spec.ResourceClaims {
+		if c.Name == model.Claim {
+			found = c.ResourceClaimName != nil && *c.ResourceClaimName == name
+		} else if c.ResourceClaimName != nil && strings.HasPrefix(*c.ResourceClaimName, "net-") {
+			return false
+		}
+	}
+	return found
+}
+func HasGate(p *core.Pod) bool {
+	return slices.ContainsFunc(p.Spec.SchedulingGates, func(g core.PodSchedulingGate) bool { return g.Name == model.Gate })
+}
+func (h Handler) authorize(ctx context.Context, r wh.Request, sub string) error {
+	check := &auth.SubjectAccessReview{Spec: auth.SubjectAccessReviewSpec{User: r.UserInfo.Username, Groups: r.UserInfo.Groups, UID: r.UserInfo.UID,
+		ResourceAttributes: &auth.ResourceAttributes{Verb: "use", Group: "kubeovn.io", Resource: "subnets", Name: sub}}}
+	if err := h.Writer.Create(ctx, check); err != nil {
+		return err
+	}
+	if !check.Status.Allowed {
+		return fmt.Errorf("static address requires use on subnet %s", sub)
+	}
+	return nil
+}
+func (h Handler) validate(ctx context.Context, r wh.Request) error {
+	switch r.Kind.Kind {
+	case "DeviceClass":
+		var obj dra.DeviceClass
+		if err := json.Unmarshal(r.Object.Raw, &obj); err != nil {
+			return err
+		}
+		if obj.Name == model.Class && r.Operation == admissionv1.Update {
+			return errors.New("network DeviceClass is immutable")
+		}
+	case "ResourceClaim", "ResourceClaimTemplate":
+		if r.UserInfo.Username == h.Controller {
+			return nil
+		}
+		var claim dra.ResourceClaim
+		var template dra.ResourceClaimTemplate
+		if r.Kind.Kind == "ResourceClaim" {
+			if err := json.Unmarshal(r.Object.Raw, &claim); err != nil {
+				return err
+			}
+		} else {
+			if err := json.Unmarshal(r.Object.Raw, &template); err != nil {
+				return err
+			}
+			claim.Spec = template.Spec.Spec
+		}
+		for _, q := range claim.Spec.Devices.Requests {
+			if q.Exactly != nil && q.Exactly.DeviceClassName == model.Class {
+				return errors.New("private network claim requires controller identity")
+			}
+			for _, x := range q.FirstAvailable {
+				if x.DeviceClassName == model.Class {
+					return errors.New("private network claim requires controller identity")
+				}
+			}
+		}
+	case "Subnet":
+		var s api.Subnet
+		if err := json.Unmarshal(r.Object.Raw, &s); err != nil {
+			return err
+		}
+		_, err := ipam.New(s.Spec)
+		return err
+	case "FabricProfile", "Network":
+		var obj struct {
+			Spec struct {
+				Peers         []api.Peer
+				Overrides     []api.FabricProfileSpecOverride
+				RouteProfiles []api.RouteProfile
+			}
+		}
+		if err := json.Unmarshal(r.Object.Raw, &obj); err != nil {
+			return err
+		}
+		peers := obj.Spec.Peers
+		for _, o := range obj.Spec.Overrides {
+			peers = append(peers, o.Peers...)
+		}
+		for _, p := range obj.Spec.RouteProfiles {
+			for _, node := range p.Nodes {
+				peers = append(peers, node.Peers...)
+			}
+		}
+		for _, p := range peers {
+			if h.Backend == "frr-k8s" && p.RemotePort > 16384 {
+				return errors.New("FRR-K8s neighbor port exceeds 16384")
+			}
+		}
+	}
+	return nil
+}
