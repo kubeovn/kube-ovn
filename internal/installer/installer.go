@@ -26,13 +26,21 @@ func (c Config) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := c.installWhenReady(ctx, binary); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (c Config) installWhenReady(ctx context.Context, binary []byte) error {
 	marker := filepath.Join(c.Run, "installed")
-	if err = os.Remove(marker); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	socket := filepath.Join(c.Run, "cni.sock")
 	for {
-		if _, err = wire.Call(socket, wire.Request{Command: "STATUS"}); err == nil {
+		if _, err := wire.Call(socket, wire.Request{Command: "STATUS"}); err == nil {
 			break
 		}
 		select {
@@ -41,14 +49,10 @@ func (c Config) Start(ctx context.Context) error {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	if err = c.install(binary); err != nil {
+	if err := c.install(binary); err != nil {
 		return err
 	}
-	if err = state.Write(marker, []byte(c.Name), 0o600); err != nil {
-		return err
-	}
-	<-ctx.Done()
-	return nil
+	return state.Write(marker, []byte(c.Name), 0o600)
 }
 
 func (c Config) install(binary []byte) error {

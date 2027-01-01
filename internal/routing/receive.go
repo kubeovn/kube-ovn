@@ -175,18 +175,24 @@ func (r *rib) bind(v VNI, ad *bgp.EVPNMacIPAdvertisementRoute, hop netip.Addr, s
 	b := r.bindings[key]
 	if b == nil || seq > b.sequence {
 		b = &macBinding{vni: v, remote: hop, sequence: seq, ips: map[netip.Addr]bool{}}
-		for _, local := range v.MACs {
-			mac, _ := net.ParseMAC(local.Address)
-			if bytes.Equal(mac, ad.MacAddress) || slices.Contains(local.IPs, ad.IPAddress.String()) {
-				b.conflict = true
-			}
-		}
 		r.bindings[key] = b
 	}
 	if b.remote != hop && (seq == b.sequence || sticky) {
 		b.conflict = true
 	}
-	if seq == b.sequence && validAddr(ad.IPAddress) {
+	if seq != b.sequence || b.conflict {
+		return
+	}
+	// Each address on a MAC arrives in a separate EVPN type 2 route.
+	ip := ad.IPAddress.String()
+	for _, local := range v.MACs {
+		mac, _ := net.ParseMAC(local.Address)
+		if bytes.Equal(mac, ad.MacAddress) || slices.Contains(local.IPs, ip) {
+			b.conflict = true
+			return
+		}
+	}
+	if validAddr(ad.IPAddress) {
 		b.ips[ad.IPAddress] = true
 	}
 }
