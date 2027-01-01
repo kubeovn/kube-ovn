@@ -134,5 +134,11 @@ jobs:
           chmod +x kind
           echo "$PWD" >> "$GITHUB_PATH"
           sudo modprobe -a openvswitch vxlan
-      - name: Test Fabric on Kubernetes 1.37 with two workers
-        run: make test-e2e
+      - name: Dual-stack Kubernetes 1.37 with IPv4 VTEPs
+        run: IP_FAMILY=dual make test-e2e
+      - name: IPv6 Kubernetes 1.37 with IPv6 VTEPs
+        if: ${{ !cancelled() }}
+        run: IP_FAMILY=ipv6 make test-e2e
+      - name: IPv4 Kubernetes 1.37 with IPv4 VTEPs
+        if: ${{ !cancelled() }}
+        run: IP_FAMILY=ipv4 make test-e2e

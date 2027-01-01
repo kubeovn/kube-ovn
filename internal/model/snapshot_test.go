@@ -146,8 +146,38 @@ func TestNativeDualStack(t *testing.T) {
 	}
 	for _, ips := range [][]netip.Addr{nil, {netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")}} {
 		s.Host.Addresses["uplink"] = ips
-		if _, err := s.BGP(179, nil); err == nil || !strings.Contains(err.Error(), "one IPv6 next hop") {
+		if _, err := s.BGP(179, nil); err == nil || !strings.Contains(err.Error(), "one IPv6 address") {
 			t.Fatalf("ambiguous next hop: %v", err)
 		}
+	}
+}
+
+func TestIPv6PeerSource(t *testing.T) {
+	const local = "2001:db8::1"
+	for _, backend := range []string{"gobgp", "frr-k8s"} {
+		profile := api.FabricProfileSpec{LocalASN: 65000, RouterID: "192.0.2.1", Peers: []api.Peer{
+			{Address: "2001:db8::2", RemoteASN: 65000, Families: []string{"evpn"}},
+		}}
+		s := Snapshot{
+			Backend: backend, Profiles: map[string]api.FabricProfileSpec{"fabric": profile},
+			Segments: []Segment{{Fabric: "fabric", VNI: 42, Source: api.Source{Address: local, Interface: "wan"}}},
+		}
+		check := func(want string) {
+			t.Helper()
+			plan, err := s.BGP(179, nil)
+			if err != nil || plan.Domains[0].Peers[0].SourceAddress != want || plan.Domains[0].RouterID != profile.RouterID {
+				t.Fatalf("%s: %v, %v", backend, plan, err)
+			}
+		}
+		check(local)
+		s.Segments[0].Source.Address = "192.0.2.1"
+		s.Host.Addresses = map[string][]netip.Addr{"wan": {netip.MustParseAddr(local)}}
+		check(local)
+		s.Host.Addresses["wan"] = append(s.Host.Addresses["wan"], netip.MustParseAddr("2001:db8::3"))
+		if _, err := s.BGP(179, nil); err == nil {
+			t.Fatal("accepted ambiguous IPv6 source")
+		}
+		profile.Peers[0].SourceAddress = "2001:db8::3"
+		check("2001:db8::3")
 	}
 }

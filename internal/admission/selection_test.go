@@ -269,3 +269,30 @@ func TestDeviceClassAndTemplateAdmission(t *testing.T) {
 		t.Fatalf("controller denied: %+v", reply)
 	}
 }
+
+func TestStaticDualStackAnnotation(t *testing.T) {
+	ns := &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "lab", Annotations: map[string]string{
+		model.IPAnnotation: "fd00:0::8, 10.0.0.8",
+	}}}
+	reader := selectionClient(t, ns)
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name}}
+	got, err := Resolve(t.Context(), reader, pod)
+	if err != nil || len(got) != 1 {
+		t.Fatal(got, err)
+	}
+	requests := got[0].AddressRequests
+	if len(requests) != 2 || requests[0].Address != "fd00::8" || requests[1].Address != "10.0.0.8" {
+		t.Fatalf("unexpected address order %v", requests)
+	}
+	for _, req := range requests {
+		if !req.Primary || req.Mode != api.AddressRequestStatic {
+			t.Fatalf("expected a static primary per family, got %v", req)
+		}
+	}
+	for _, invalid := range []string{"10.0.0.8,", "fd00::8,fd00::9", "10.0.0.8,fd01::8", "::ffff:10.0.0.8,fd00::9"} {
+		pod.Annotations = map[string]string{model.IPAnnotation: invalid}
+		if _, err := Resolve(t.Context(), reader, pod); err == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+}

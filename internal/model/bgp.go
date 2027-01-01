@@ -16,7 +16,8 @@ import (
 func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 	var plan routing.Plan
 	for _, seg := range s.Segments {
-		var vrf, id, source string
+		var vrf, id string
+		var source api.Source
 		var peers []api.Peer
 		var asn, admin int64
 		table := unix.RT_TABLE_MAIN
@@ -25,7 +26,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			asn = f.LocalASN
 			peers = f.Peers
 			id = f.RouterID
-			source = seg.Source.Address
+			source = seg.Source
 			for _, o := range f.Overrides {
 				if o.NodeName != s.Host.Name {
 					continue
@@ -40,7 +41,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		} else if n, ok := s.Native[seg.UID]; ok {
 			vrf = seg.VRF
 			table = seg.Table
-			source = n.Source.Address
+			source = n.Source
 			id = n.RouterID
 			peers = n.Peers
 			asn = n.LocalASN
@@ -49,7 +50,10 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		}
 		index := slices.IndexFunc(plan.Domains, func(d routing.Domain) bool { return d.VRF == vrf })
 		if index < 0 {
-			plan.Domains = append(plan.Domains, routing.Domain{VRF: vrf, Table: uint32(table), ASN: uint32(asn), RouterID: cmp.Or(id, source)})
+			if addr, _ := netip.ParseAddr(source.Address); addr.Is6() && id == "" {
+				return plan, fmt.Errorf("configure an IPv4 routerID on node %s for IPv6 source %s", s.Host.Name, addr)
+			}
+			plan.Domains = append(plan.Domains, routing.Domain{VRF: vrf, Table: uint32(table), ASN: uint32(asn), RouterID: cmp.Or(id, source.Address)})
 			index = len(plan.Domains) - 1
 		}
 		d := &plan.Domains[index]
@@ -60,11 +64,24 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			if !Match(p.NodeSelector, s.Host.Labels) {
 				continue
 			}
-			local := d.RouterID
-			if seg.VNI == 0 {
-				local = source
+			local := p.SourceAddress
+			if local == "" {
+				// A router ID can identify a speaker on an IPv6-only network,
+				// but cannot be used to open an IPv6 TCP connection.
+				remote, err := netip.ParseAddr(p.Address)
+				if err != nil {
+					return plan, err
+				}
+				local = d.RouterID
+				if seg.VNI == 0 || remote.Is6() {
+					addr, err := s.Host.sourceFor(source, remote)
+					if err != nil {
+						return plan, err
+					}
+					local = addr.String()
+				}
 			}
-			peer := routing.Peer{Address: p.Address, SourceAddress: cmp.Or(p.SourceAddress, local), RemoteASN: uint32(p.RemoteASN), RemotePort: uint16(cmp.Or(p.RemotePort, int64(defaultPort))), Families: p.Families, HoldSeconds: uint32(p.HoldSeconds), KeepaliveSeconds: uint32(p.KeepaliveSeconds), EBGPMultiHop: uint32(p.EbgpMultiHop), BFDProfile: p.BfdProfile, ImportRTs: p.ImportRTs, ExportRTs: p.ExportRTs, ImportPrefixes: p.ImportPrefixes, ExportPrefixes: p.ExportPrefixes}
+			peer := routing.Peer{Address: p.Address, SourceAddress: local, RemoteASN: uint32(p.RemoteASN), RemotePort: uint16(cmp.Or(p.RemotePort, int64(defaultPort))), Families: p.Families, HoldSeconds: uint32(p.HoldSeconds), KeepaliveSeconds: uint32(p.KeepaliveSeconds), EBGPMultiHop: uint32(p.EbgpMultiHop), BFDProfile: p.BfdProfile, ImportRTs: p.ImportRTs, ExportRTs: p.ExportRTs, ImportPrefixes: p.ImportPrefixes, ExportPrefixes: p.ExportPrefixes}
 			if len(peer.Families) == 0 {
 				peer.Families = []string{routing.FamilyUnicast}
 			}
@@ -81,22 +98,9 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		}
 		if seg.VNI == 0 {
 			for _, cidr := range seg.Prefixes {
-				hop, err := netip.ParseAddr(source)
+				hop, err := s.Host.sourceFor(source, cidr.Addr())
 				if err != nil {
 					return plan, err
-				}
-				if hop.BitLen() != cidr.Addr().BitLen() {
-					iface := s.Native[seg.UID].Source.Interface
-					var matches []netip.Addr
-					for _, candidate := range s.Host.Addresses[iface] {
-						if candidate.IsGlobalUnicast() && candidate.BitLen() == cidr.Addr().BitLen() {
-							matches = append(matches, candidate)
-						}
-					}
-					if len(matches) != 1 {
-						return plan, fmt.Errorf("need one %s next hop on %s for %s", Family(cidr.Addr()), iface, cidr)
-					}
-					hop = matches[0]
 				}
 				d.Prefixes = append(d.Prefixes, routing.Prefix{CIDR: cidr.String(), NextHop: hop.String()})
 			}
@@ -106,7 +110,7 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 			ImportRTs: seg.Spec.ImportRTs,
 			ExportRTs: seg.Spec.ExportRTs,
 			ID:        uint32(seg.VNI),
-			VTEP:      source,
+			VTEP:      source.Address,
 			Port:      uint16(seg.UDP),
 			VXLAN:     VXLANPrefix + strconv.Itoa(seg.VNI),
 			Bridge:    EVPNBridgePrefix + strconv.Itoa(seg.VNI),
@@ -167,6 +171,25 @@ func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {
 		}
 	}
 	return plan, routing.Validate(plan, s.Backend)
+}
+
+// Use the configured source for its family. On a dual-stack interface
+// the opposite family must have one unambiguous unicast address.
+func (h Host) sourceFor(source api.Source, destination netip.Addr) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(source.Address)
+	if err != nil || ip.BitLen() == destination.BitLen() {
+		return ip, err
+	}
+	var matches []netip.Addr
+	for _, candidate := range h.Addresses[source.Interface] {
+		if candidate.IsGlobalUnicast() && !candidate.Is4In6() && candidate.BitLen() == destination.BitLen() {
+			matches = append(matches, candidate)
+		}
+	}
+	if len(matches) != 1 {
+		return netip.Addr{}, fmt.Errorf("need one %s address on %s for %s", Family(destination), source.Interface, destination)
+	}
+	return matches[0], nil
 }
 
 // IPv4-address RDs have a 16-bit assigned number, but VNIs have 24 bits.

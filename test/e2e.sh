@@ -3,11 +3,37 @@
 set -euo pipefail
 umask 077
 image=${1:?runtime image required}
+stack=${IP_FAMILY:-ipv4}
+service_policy=SingleStack
+case "$stack" in
+    ipv4)
+        families=(4)
+        pod_subnet=10.40.0.0/16
+        service_subnet=10.96.0.0/16
+        ;;
+    ipv6)
+        families=(6)
+        pod_subnet=fd40::/56
+        service_subnet=fd96::/112
+        ;;
+    dual)
+        families=(4 6)
+        pod_subnet=10.40.0.0/16,fd40::/56
+        service_subnet=10.96.0.0/16,fd96::/112
+        service_policy=RequireDualStack
+        ;;
+    *)
+        echo "IP_FAMILY must be ipv4, ipv6 or dual" >&2
+        exit 2
+        ;;
+esac
+echo "Running Fabric multi-node E2E ($stack)"
 node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-busybox=busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+busybox_source=busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
 run=$(mktemp -d)
 cluster="fabric-${run##*.}"
 cluster=${cluster,,}
+busybox="$cluster-busybox:e2e"
 export KUBECONFIG="$run/config"
 fabric=(kubectl -n fabric-system)
 app=(kubectl -n research)
@@ -15,7 +41,9 @@ app=(kubectl -n research)
 dump_network() {
     local pod cmd
     for pod in server client; do
+        "${app[@]}" exec "$pod" -- ip addr
         "${app[@]}" exec "$pod" -- ip route
+        "${app[@]}" exec "$pod" -- ip -6 route
         "${app[@]}" exec "$pod" -- ip neigh
     done
     for pod in $("${fabric[@]}" get pods -l app.kubernetes.io/name=fabric-datapath -o name); do
@@ -54,6 +82,7 @@ cleanup() {
         done
     fi
     kind delete cluster --name "$cluster" || result=1
+    docker image rm "$busybox" >/dev/null 2>&1
     rm -rf -- "$run"
     exit "$result"
 }
@@ -71,7 +100,9 @@ eventually() {
 }
 
 node_ip() {
-    kubectl get node "$1" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'
+    kubectl get node "$1" -o json | jq -er --arg stack "$stack" '
+        .status.addresses[] | select(.type == "InternalIP") | .address |
+        select(contains(":") == ($stack == "ipv6"))'
 }
 
 docker image inspect "$image" >/dev/null
@@ -81,7 +112,9 @@ apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   disableDefaultCNI: true
   kubeProxyMode: none
-  podSubnet: 10.40.0.0/16
+  ipFamily: $stack
+  podSubnet: "$pod_subnet"
+  serviceSubnet: "$service_subnet"
 nodes:
   - role: control-plane
     labels:
@@ -97,7 +130,9 @@ EOF
 # These add-ons would otherwise create unmanaged Pods before webhook registration.
 kubectl -n kube-system scale deployment coredns --replicas=0
 kubectl -n local-path-storage scale deployment local-path-provisioner --replicas=0
-kind load docker-image "$image" --name "$cluster"
+docker pull "$busybox_source"
+docker tag "$busybox_source" "$busybox"
+kind load docker-image "$image" "$busybox" --name "$cluster"
 control=$(node_ip "$cluster-control-plane")
 first=$(node_ip "$cluster-worker")
 second=$(node_ip "$cluster-worker2")
@@ -115,16 +150,12 @@ chart=(fabric charts/fabric -n fabric-system --set-string "image=$image" --set i
 helm install "${chart[@]}"
 
 # Use the workers as each other's EVPN peers on kind's Docker bridge.
-kubectl create --dry-run=client -f examples/network.yaml -o json |
-    jq -s --arg first "$first" --arg second "$second" --arg worker "$cluster-worker2" '
-      {apiVersion: "v1", kind: "List", items: [
-      (.[] | if .kind == "List" then .items[] else . end) |
-      if .kind == "FabricProfile" then
-        .spec.peers[0].address = $second |
-        .spec.overrides = [{nodeName: $worker, peers: [.spec.peers[0] + {address: $first}]}]
-      elif .kind == "Network" then
-        .spec.transports[0].source = {interface: "eth0", family: "IPv4"}
-      else . end]}' | kubectl create -f -
+apply_example() {
+    kubectl create --dry-run=client -f "$1" -o json |
+        jq -s --arg first "$first" --arg second "$second" --arg worker "$cluster-worker2" \
+            --arg stack "$stack" -f test/e2e.jq | kubectl create -f -
+}
+apply_example examples/network.yaml
 
 for component in deployment/fabric-admission deployment/fabric-controller; do
     "${fabric[@]}" rollout status "$component" --timeout=120s
@@ -136,18 +167,24 @@ kubectl wait nodes -l kubeovn.io/runtime=worker --for=condition=Ready --timeout=
 helm upgrade "${chart[@]}" --set admission.register=true --set-file admission.caPEM="$run/admission.crt"
 kubectl create namespace research
 kubectl annotate namespace research kubeovn.io/network=cluster
-kubectl create -f examples/workload.yaml
+apply_example examples/workload.yaml
 
 echo "Admission must reject an excluded L2 address"
 reject_excluded() {
-    local output
+    local output excluded=$1
     if output=$("${app[@]}" run excluded --image="$busybox" --dry-run=server \
-        --annotations=kubeovn.io/subnet=shared --annotations=kubeovn.io/ip=10.60.0.13 2>&1); then
+        --annotations=kubeovn.io/subnet=shared --annotations=kubeovn.io/ip="$excluded" 2>&1); then
         return 1
     fi
-    [[ $output == *"invalid static IP"* && $output == *10.60.0.13* ]]
+    [[ $output == *"invalid static IP"* && $output == *"$excluded"* ]]
 }
-eventually reject_excluded
+for family in "${families[@]}"; do
+    if [[ $family == 4 ]]; then
+        eventually reject_excluded 10.60.0.13
+    else
+        eventually reject_excluded fd60::13
+    fi
+done
 
 echo "Schedule a dual-homed client and a remote HTTP server"
 "${app[@]}" create -f - <<EOF
@@ -168,43 +205,86 @@ spec:
         - -ec
         - echo fabric-server > /tmp/index.html && exec httpd -f -p 8080 -h /tmp
 EOF
-"${app[@]}" expose pod server --port=80 --target-port=8080
+"${app[@]}" create -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: server
+spec:
+  ipFamilyPolicy: $service_policy
+  selector:
+    app: server
+  ports:
+    - port: 80
+      targetPort: 8080
+EOF
+check_pod_ips() {
+    "${app[@]}" get pod "$1" -o json | jq -e --arg node "$2" --arg stack "$stack" '
+      .spec.nodeName == $node and (.spec.resourceClaims | length == 1) and
+      ([.status.podIPs[].ip | if startswith("10.40.") then 4 elif startswith("fd40:") then 6 else 0 end] |
+        sort == (if $stack == "dual" then [4,6] elif $stack == "ipv6" then [6] else [4] end))'
+}
 create_client() {
     "${app[@]}" run client --labels=app=dual-homed --image="$busybox" --restart=Never --command -- sleep 1800
     "${app[@]}" wait pod/client --for=condition=Ready --timeout=150s
-    "${app[@]}" get pod client -o json | jq -e --arg node "$cluster-worker" '
-      .spec.nodeName == $node and (.spec.resourceClaims | length == 1) and
-      (.status.podIP | startswith("10.40."))'
+    check_pod_ips client "$cluster-worker"
 }
 create_client
 "${app[@]}" wait pod/server --for=condition=Ready --timeout=90s
+check_pod_ips server "$cluster-worker2"
 client=("${app[@]}" exec client --)
-"${client[@]}" ip -4 addr show dev net1 | tee "$run/net1"
-grep -q 'inet 10\.60\.0\.8/24 ' "$run/net1"
-test "$(grep -c 'inet 10\.60\.0\.' "$run/net1")" -eq 2
-"${client[@]}" ip route | grep -E '^198\.51\.100\.0/24 via 10\.60\.0\.13 dev net1 .*metric 50'
+check_lan() {
+    local family
+    for family in "${families[@]}"; do
+        "${client[@]}" ip "-$family" addr show dev net1 | tee "$run/net1"
+        if [[ $family == 4 ]]; then
+            grep -q 'inet 10\.60\.0\.8/24 ' "$run/net1"
+            test "$(grep -c 'inet 10\.60\.0\.' "$run/net1")" -eq 2
+            "${client[@]}" ip route | grep -E '^198\.51\.100\.0/24 via 10\.60\.0\.13 dev net1 .*metric 50'
+        else
+            grep -q 'inet6 fd60::8/64 ' "$run/net1"
+            test "$(grep -c 'inet6 fd60:' "$run/net1")" -eq 2
+            "${client[@]}" ip -6 route | grep -E '^2001:db8:51::/64 via fd60::13 dev net1 .*metric 50'
+        fi
+    done
+}
+check_lan
 uid=$("${app[@]}" get pod client -o jsonpath='{.metadata.uid}')
 claim=$("${app[@]}" get pod client -o jsonpath='{.spec.resourceClaims[0].resourceClaimName}')
-"${app[@]}" get resourceclaim "$claim" -o json | jq -e --arg uid "$uid" '
+"${app[@]}" get resourceclaim "$claim" -o json | jq -e --arg uid "$uid" --argjson count "${#families[@]}" '
     any(.status.reservedFor[]; .uid == $uid) and
-    ([.status.devices[].networkData.interfaceName] | sort == ["eth0", "net1", "net1"]) and
+    ([.status.devices[].networkData.interfaceName] | sort == ([range($count) | "eth0", "net1", "net1"] | sort)) and
     all(.status.devices[]; .driver == "net.kubeovn.io" and (.networkData.ips | length == 1))'
 selector="kubeovn.io/pod-uid=$uid"
-kubectl get addressleases -l "$selector" -o json | jq -e '
-    (.items | length == 3) and all(.items[]; .status.phase == "Bound") and
+kubectl get addressleases -l "$selector" -o json | jq -e --arg stack "$stack" --argjson count "${#families[@]}" '
+    (.items | length == 3 * $count) and all(.items[]; .status.phase == "Bound") and
     ([.items[].spec.address | select(startswith("10.60.0.")) | split(".")[-1] | tonumber
-      | select(. >= 8 and . <= 15)] == [8])'
+      | select(. >= 8 and . <= 15)] == (if $stack == "ipv6" then [] else [8] end)) and
+    ([.items[].spec.address | select(test("^fd60::(8|9|[a-f]|1[0-5])$"))] ==
+      (if $stack == "ipv4" then [] else ["fd60::8"] end))'
 kubectl get macleases -l "$selector" -o json |
     jq -e '(.items | length == 2) and all(.items[]; .status.phase == "Bound")'
 
 echo "Verify cross-node HTTP and the OVN Service load balancer"
-server=$("${app[@]}" get pod server -o jsonpath='{.status.podIP}')
-service=$("${app[@]}" get service server -o jsonpath='{.spec.clusterIP}')
-fetch() {
-    "${client[@]}" wget -T 3 -qO- "http://$1/" | grep -x fabric-server
+http_urls() {
+    jq -er --argjson family "$1" --arg port "$2" '
+        .[] | select(contains(":") == ($family == 6)) |
+        if $family == 6 then "http://[\(.)]:\($port)/" else "http://\(.):\($port)/" end'
 }
-eventually fetch "$server:8080"
-eventually fetch "$service"
+servers=()
+services=()
+for family in "${families[@]}"; do
+    url=$("${app[@]}" get pod server -o json | jq '[.status.podIPs[].ip]' | http_urls "$family" 8080)
+    servers+=("$url")
+    url=$("${app[@]}" get service server -o json | jq '.spec.clusterIPs' | http_urls "$family" 80)
+    services+=("$url")
+done
+fetch() {
+    "${client[@]}" wget -T 3 -qO- "$1" | grep -x fabric-server
+}
+for url in "${servers[@]}" "${services[@]}"; do
+    eventually fetch "$url"
+done
 
 echo "Enforce and remove an ingress NetworkPolicy"
 "${app[@]}" create -f - <<EOF
@@ -222,15 +302,19 @@ EOF
 # Require the client to time out while the server is still answering locally.
 denied() {
     local output
-    if output=$("${client[@]}" wget -T 3 -O- "http://$server:8080/" 2>&1); then
+    if output=$("${client[@]}" wget -T 3 -O- "$1" 2>&1); then
         return 1
     fi
     [[ $output == *"wget: download timed out"* ]] || return 1
     "${app[@]}" exec server -- wget -T 3 -qO- http://127.0.0.1:8080/ | grep -x fabric-server
 }
-eventually denied
+for url in "${servers[@]}"; do
+    eventually denied "$url"
+done
 "${app[@]}" delete networkpolicy isolate
-eventually fetch "$server:8080"
+for url in "${servers[@]}"; do
+    eventually fetch "$url"
+done
 
 echo "Release the sandbox and reacquire the reserved address"
 "${app[@]}" delete pod client --grace-period=1 --timeout=90s
@@ -240,6 +324,8 @@ released() {
 eventually released
 "${app[@]}" wait --for=delete "resourceclaim/$claim" --timeout=90s
 create_client
-"${client[@]}" ip -4 addr show dev net1 | grep 'inet 10\.60\.0\.8/24 '
-eventually fetch "$service"
-echo "Fabric multi-node E2E passed"
+check_lan
+for url in "${services[@]}"; do
+    eventually fetch "$url"
+done
+echo "Fabric multi-node E2E passed ($stack)"

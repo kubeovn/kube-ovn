@@ -112,11 +112,15 @@ func Resolve(ctx context.Context, r client.Reader, pod *core.Pod) ([]model.Selec
 	if len(nics) == 0 {
 		a := api.Attachment{NetworkRef: network, SubnetRef: sub, InterfaceName: primaryInterface, Primary: true}
 		if ip != "" {
-			addr, err := netip.ParseAddr(ip)
-			if err != nil {
-				return nil, err
+			for raw := range strings.SplitSeq(ip, ",") {
+				addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+				if err != nil {
+					return nil, err
+				}
+				a.AddressRequests = append(a.AddressRequests, api.AddressRequest{
+					Family: model.Family(addr), Mode: api.AddressRequestStatic, Address: addr.String(), Primary: true,
+				})
 			}
-			a.AddressRequests = []api.AddressRequest{{Family: model.Family(addr), Mode: api.AddressRequestStatic, Address: addr.String(), Primary: true}}
 		}
 		nics = []api.Attachment{a}
 	}
