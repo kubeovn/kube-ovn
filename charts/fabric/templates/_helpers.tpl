@@ -3,7 +3,7 @@
 {{- end -}}
 
 {{- define "fabric.datapathSecurity" -}}
-{{- $network := eq .name "ovs-vswitchd" -}}
+{{- $network := or (eq .name "ovs-vswitchd") (eq .name "ovn-controller") -}}
 privileged: false
 allowPrivilegeEscalation: false
 readOnlyRootFilesystem: true
@@ -22,7 +22,9 @@ capabilities:
 {{- if $network }}
   add:
     - NET_ADMIN
+{{- if eq .name "ovs-vswitchd" }}
     - NET_RAW
+{{- end }}
 {{- end }}
 {{- end -}}
 

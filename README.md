@@ -87,6 +87,9 @@ ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
   and bidirectional IPv4 SNAT traffic in a separate network namespace. The Linux
   kernel must support inet NAT, conntrack zones, FIB lookups, route next hops,
   and veth pairs.
+- `make test-evpn` installs and withdraws unicast and flood entries on a real
+  VXLAN interface in a private network namespace. The kernel must permit FDB
+  deletion in a user namespace.
 - `make test-ovn` requires the OVS and OVN utilities from the image on `PATH`.
   Set `OVS_SCHEMA_DIR` and `OVN_SCHEMA_DIR` to the corresponding schema
   directories. The test runs real daemons with a dummy datapath to check
@@ -185,7 +188,8 @@ agent and datapath share `security.datapathGID` for socket access.
 | --- | ---: | --- |
 | `controller`, `admission` | 65532 | `NET_BIND_SERVICE` for low ports |
 | `ovsdb-ovs`, `ovsdb-nb`, `ovsdb-sb` | 65531 | None |
-| `init-switch`, `ovn-northd`, `ovn-controller` | 65531 | None |
+| `init-switch`, `ovn-northd` | 65531 | None |
+| `ovn-controller` | 0 | `NET_ADMIN` |
 | `datapath` | 65531 | `NET_BIND_SERVICE` for low ports |
 | `prepare-datapath` | 0 | None |
 | `ovs-vswitchd` | 0 | `NET_ADMIN`, `NET_RAW` |
@@ -199,6 +203,7 @@ checks. A shared group grants access to the database and OpenFlow sockets.
 - `prepare-datapath` sets group ownership and permissions on the runtime and
   database directories created by the host, then exits.
 - `ovs-vswitchd` manages the kernel datapath and uses raw sockets.
+- `ovn-controller` synchronizes EVPN neighbors on the local Linux bridges.
 - The agent accesses kubelet plugin directories and node credentials. It uses
   `NET_ADMIN` to manage networking.
 - The installer writes the plugin and configuration atomically to root-owned

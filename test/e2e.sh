@@ -12,6 +12,27 @@ export KUBECONFIG="$run/config"
 fabric=(kubectl -n fabric-system)
 app=(kubectl -n research)
 
+dump_network() {
+    local pod cmd
+    for pod in server client; do
+        "${app[@]}" exec "$pod" -- ip route
+        "${app[@]}" exec "$pod" -- ip neigh
+    done
+    for pod in $("${fabric[@]}" get pods -l app.kubernetes.io/name=fabric-datapath -o name); do
+        local inspect=("${fabric[@]}" exec "$pod" -c ovn-controller --)
+        echo "Datapath on $pod"
+        "${inspect[@]}" ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock show
+        "${inspect[@]}" ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock list Logical_Router_Static_Route
+        "${inspect[@]}" ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock list MAC_Binding
+        for cmd in remote-vtep-list vtep-binding-list vtep-fdb-list vtep-arp-list; do
+            "${inspect[@]}" ovs-appctl -t /run/kubeovn/ovs/controller.ctl "evpn/$cmd"
+        done
+        "${inspect[@]}" ovs-ofctl dump-ports br-int
+        "${inspect[@]}" ovs-appctl -t /run/kubeovn/ovs/vswitchd.ctl dpctl/dump-flows |
+            grep -E '10\.40\.|172\.30\.10\.|tun_id' | head -40
+    done
+}
+
 cleanup() {
     result=$?
     set +e
@@ -27,6 +48,7 @@ cleanup() {
         while read -r pod container; do
             "${fabric[@]}" logs "$pod" -c "$container" --prefix --tail=15
         done
+        dump_network
         for worker in "$cluster-worker" "$cluster-worker2"; do
             docker exec "$worker" journalctl -u kubelet --no-pager -n 12
         done
