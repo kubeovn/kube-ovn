@@ -2,11 +2,13 @@ package egress
 
 import (
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -33,33 +35,37 @@ func TestOVN(t *testing.T) {
 	second.Spec.CIDRs = []string{"10.41.0.0/16"}
 	second.EgressSources = []model.EgressSource{{IP: netip.MustParseAddr("10.41.2.11")}}
 	s.Segments = append(s.Segments, second, model.Segment{Transit: true, NetworkUID: "blue", Switch: "tr-fast"})
-	commands, err := OVN(s)
-	if err != nil {
+	topo := db.NewTopology()
+	if err := OVN(s, topo); err != nil {
 		t.Fatal(err)
 	}
-	if len(Routers(s)) != 1 || len(Switches(s)) != 2 || len(Ports(s)) != 1 {
+	g := names(s, s.Segments[0])
+	gateway, tenant := topo.Routers[g.router], topo.Routers["lr-c"]
+	if len(topo.Routers) != 2 || len(topo.Switches) != 2 || gateway == nil || tenant == nil || len(tenant.Ports) != 1 || gateway.Options["chassis"] != "gateway" {
 		t.Fatal("policy should reuse its gateway")
 	}
-	var lines []string
-	for _, cmd := range commands {
-		lines = append(lines, strings.Join(cmd, " "))
+	outside := topo.Switches[g.outside]
+	uplink := outside.Ports["uplink-"+g.outside]
+	if len(outside.Ports) != 2 || uplink == nil || uplink.Options["network_name"] != "internet" || uplink.VLAN != 330 {
+		t.Fatalf("bad uplink: %+v", outside)
 	}
-	script := strings.Join(lines, "\n")
-	for _, want := range []string{"options:chassis=gateway", "network_name=internet", "tag_request=330", "--route-table=app-c --ecmp", "--route-table=db-c --ecmp", "snat 203.0.113.21 10.40.0.0/16", "snat 203.0.113.21 10.41.0.0/16", "inport == \"rp-tr-fast\""} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("missing %s in %s", want, script)
+	if len(gateway.NAT) != 2 || len(tenant.Routes) != 2 || len(tenant.Policies) != 2 {
+		t.Fatal(gateway, tenant)
+	}
+	for i, seg := range s.Segments[:2] {
+		nat, route, policy := gateway.NAT[i], tenant.Routes[i], tenant.Policies[i]
+		if nat["type"] != "snat" || nat["external_ip"] != "203.0.113.21" || nat["logical_ip"] != seg.Spec.CIDRs[0] || route["route_table"] != seg.Switch || route["output_port"] != g.port || !strings.Contains(policy["match"].(string), `inport == "rp-tr-fast"`) {
+			t.Fatal(nat, route, policy)
 		}
 	}
-	if strings.Count(script, "network_name=internet") != 1 {
-		t.Fatal(script)
-	}
 	s.Segments[0].GatewayIndex = 100
-	if _, err := OVN(s); err == nil {
+	if err := OVN(s, db.NewTopology()); err == nil {
 		t.Error("pool exhaustion")
 	}
 	s.Host.Labels = nil
-	if cmds, err := OVN(s); err != nil || len(cmds) != 0 {
-		t.Fatal("unselected gateway", cmds, err)
+	topo = db.NewTopology()
+	if err := OVN(s, topo); err != nil || len(topo.Routers) != 0 || len(topo.Switches) != 0 {
+		t.Fatal("unselected gateway", topo, err)
 	}
 }
 
@@ -142,7 +148,8 @@ func TestHostRoutes(t *testing.T) {
 	if denyMoreSpecific < 0 || denyMoreSpecific >= strings.Index(script, "snat ip to") {
 		t.Fatal("longest prefix handling", script)
 	}
-	if cmds, err := OVN(s); err != nil || len(cmds) != 0 {
+	topo := db.NewTopology()
+	if err := OVN(s, topo); err != nil || len(topo.Routers) != 0 || len(topo.Switches) != 0 {
 		t.Fatal("duplicate NAT backend")
 	}
 	snat.NodePolicies = slices.Concat(snat.NodePolicies, snat.NodePolicies)
@@ -160,17 +167,22 @@ func TestAPIServerForwarding(t *testing.T) {
 		Prefixes: []netip.Prefix{netip.MustParsePrefix("10.40.2.0/24")},
 	}
 	s := model.Snapshot{APIServer: server, Services: []model.VIP{{Switch: seg.Switch, APIServer: true, Backends: []string{server.String()}}}, Segments: []model.Segment{seg}}
-	cmds, err := OVN(s)
-	if err != nil || len(cmds) != 1 || !strings.Contains(strings.Join(cmds[0], " "), `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443 reroute 10.40.2.2`) {
-		t.Fatal(cmds, err)
+	topo := db.NewTopology()
+	if err := OVN(s, topo); err != nil {
+		t.Fatal(err)
+	}
+	policies := topo.Routers[seg.Router].Policies
+	if len(policies) != 1 || policies[0]["priority"] != 16000 || policies[0]["match"] != `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443` || policies[0]["action"] != "reroute" || !reflect.DeepEqual(policies[0]["nexthops"], db.Set("10.40.2.2")) {
+		t.Fatal(policies)
 	}
 	b, err := compile(s, nil)
 	if err != nil || !b.hasAPI || !strings.Contains(b.String(), `iifname "kh0" ip saddr 10.40.2.0/24 ip daddr 192.0.2.240 tcp dport 17443 masquerade`) {
 		t.Fatal(b, err)
 	}
 	s.Segments[0].VRF = "tenant"
-	if cmds, err = OVN(s); err != nil || len(cmds) != 0 {
-		t.Fatal(cmds, err)
+	topo = db.NewTopology()
+	if err = OVN(s, topo); err != nil || len(topo.Routers) != 0 {
+		t.Fatal(topo, err)
 	}
 	if b, err = compile(s, nil); err != nil || b.hasAPI {
 		t.Fatal(b, err)

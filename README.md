@@ -34,7 +34,7 @@ docker push registry.example.net/network/fabric:v2alpha1
 构建使用 Go 1.27.5，镜像从 OVN 26.09.0 和它引用的 OVS 源码编译。将示例镜像名换成可访问的仓库。默认镜像名只作为 Helm 配置值。另有两组隔离测试。
 
 - `make test-api` 需要 Linux 用户和网络命名空间、etcd、kube-apiserver、kube-scheduler、kubectl、Helm、OpenSSL、curl、jq 和 iproute2。将 Kubernetes 1.37 的二进制放入 PATH。脚本在隔离网络内创建临时 API、RBAC、准入 webhook 与调度器。测试创建两台 Node 对象，调用控制器方法模拟 kubelet 的准备和释放。另启动实际控制器，验证 HTTPS、TokenReview、绑定到节点代理 Pod 的令牌和节点身份校验。该临时 API 允许特权 Pod，关闭了 ServiceAccount 准入插件。
-- `make test-ovn` 需要在 PATH 中提供镜像内的 OVS/OVN 工具，并设置 `OVS_SCHEMA_DIR` 和 `OVN_SCHEMA_DIR` 指向对应 schema 目录。测试使用真实守护进程和 dummy datapath 验证北向事务、端口绑定和回收。节点包的 `TestSandboxLinks` 单独在隔离网络中验证 veth、双栈、多地址和路由，使用模拟的 OVS 命令。
+- `make test-ovn` 需要在 PATH 中提供镜像内的 OVS/OVN 工具，并设置 `OVS_SCHEMA_DIR` 和 `OVN_SCHEMA_DIR` 指向对应 schema 目录。测试使用真实守护进程和 dummy datapath 验证三库初始化、网桥和端口、北向事务回滚、双栈 DHCP 和资源回收。节点包的 `TestSandboxLinks` 使用内存端口实现，在隔离网络中验证 veth、双栈、多地址和路由。
 
 ## 部署
 
@@ -130,4 +130,4 @@ OVN LB 从受管 Pod、附件和 EndpointSlice 计算后端。网络和子网的
 - 单节点 OVN 事务、调度和隔离网络测试可通过上述命令复现。真实 kubelet 与 CRI、物理交换机、多机 VRF、BGP 收敛、VXLAN 转发、nftables NAT 和 ECMP 故障切换仍需在目标集群联调。
 - DHCP 当前提供 OVN 原生选项，地址由 DRA 分配并由 CNI 直接配置。外部 DHCP 租约适配、跨节点三层组播、EVPN Type 5 边界和 GoBGP BFD 尚未实现。组播覆盖 L2 Flood、Snooping 和 L3 LocalRelay。跨节点 L2 与 Route 的混合 Service 需要额外代理。
 - 节点退役后，控制器检查原 Node、Pod 和 ResourceClaim 的 UID，三者均已消失才回收遗留的 IP 和 MAC 租约。缺少 Pod UID 标签且找不到关联地址租约的旧 PrimaryIP 记录会保留，需人工核对。
-- 节点以完整配置确认就绪。无效配置会影响该节点上新的分配。大型拓扑受单次 ovn-nbctl 命令长度限制。
+- 节点以完整配置确认就绪。无效配置会影响该节点上新的分配。节点通过 libovsdb 连接本地 OVS、OVN 北向库和南向库。拓扑变更在单个北向事务内提交，等待本机 chassis 确认配置生效。仅首次创建数据库文件时调用 `ovsdb-tool create`。

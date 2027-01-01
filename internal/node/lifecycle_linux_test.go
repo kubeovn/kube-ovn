@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	dra "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,8 +61,10 @@ func testLifecycle(t *testing.T, dir, netns string) {
 	pod.Namespace, pod.Name, pod.UID, pod.ClaimUID = "ns", "demo", "pod-id", "claim-id"
 	req.Namespace, req.Pod, req.UID, req.Netns = pod.Namespace, pod.Name, pod.UID, netns
 	controller := &testController{plan: plan, pod: pod}
+	ports := &testPorts{hosts: map[string]string{}, failNextBind: "extra"}
 	a := &agent{
-		Config:  Config{Name: plan.Host.Name, Data: dir, Control: "controller", OVS: ovn.Client{Run: dir}},
+		Config:  Config{Name: plan.Host.Name, Data: dir, Control: "controller"},
+		ports:   ports,
 		entries: map[string]entry{}, plan: plan, revision: "v1", applied: time.Now(),
 		tokenPath: filepath.Join(dir, "token"), client: &http.Client{Transport: controller},
 	}
@@ -153,13 +154,9 @@ func testLifecycle(t *testing.T, dir, netns string) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("FAIL_BIND", "1")
 	call("ADD", true)
-	t.Setenv("FAIL_BIND", "")
 	reload()
 	req.ContainerID = "replacement"
-	primary, _ := linkIdentity(pod.Ports[1], req)
-	t.Setenv("PRIMARY_VETH", primary)
 	call("ADD", false)
 	failSignal("Bound")
 	call("ADD", true)
@@ -204,6 +201,9 @@ func testLifecycle(t *testing.T, dir, netns string) {
 		}
 	}
 	reload()
+	if len(ports.hosts) != 0 {
+		t.Fatalf("released ports survived: %v", ports.hosts)
+	}
 	if len(a.entries) != 0 {
 		t.Fatal("released journal entry survived")
 	}

@@ -1,11 +1,12 @@
 package node
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,7 +14,6 @@ import (
 	"github.com/containernetworking/plugins/pkg/ns"
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -61,6 +61,50 @@ func TestLinkPlan(t *testing.T) {
 	}
 }
 
+// An unbound logical port has an empty host. Bind can fail after OVS has
+// already attached the interface, so cleanup must remove both ports.
+type testPorts struct {
+	hosts        map[string]string
+	failNextBind string
+}
+
+func (p *testPorts) PutPort(_ context.Context, port model.Port, seg model.Segment) error {
+	if seg.Switch != port.Switch {
+		return fmt.Errorf("wrong switch %q for %s", seg.Switch, port.Name)
+	}
+	if _, exists := p.hosts[port.Name]; !exists {
+		p.hosts[port.Name] = ""
+	}
+	return nil
+}
+
+func (p *testPorts) Bind(_ context.Context, host, port string) error {
+	if old, exists := p.hosts[port]; !exists || old != "" && old != host {
+		return fmt.Errorf("cannot bind %s to %s", port, host)
+	}
+	p.hosts[port] = host
+	if p.failNextBind == port {
+		p.failNextBind = ""
+		return errors.New("injected bind failure")
+	}
+	return nil
+}
+
+func (p *testPorts) Check(_ context.Context, host, port string) error {
+	if host == "" || p.hosts[port] != host {
+		return fmt.Errorf("unexpected binding for %s: %s", port, host)
+	}
+	return nil
+}
+
+func (p *testPorts) DeletePort(_ context.Context, port, host string) error {
+	if old := p.hosts[port]; old != "" && old != host {
+		return fmt.Errorf("wrong host for %s: %s", port, host)
+	}
+	delete(p.hosts, port)
+	return nil
+}
+
 func TestSandboxLinks(t *testing.T) {
 	if os.Getenv("KOVN_TEST_LINK_CHILD") == "" {
 		cmd := exec.Command("unshare", "-Urn", os.Args[0], "-test.run=^TestSandboxLinks$", "-test.v")
@@ -74,27 +118,8 @@ func TestSandboxLinks(t *testing.T) {
 		}
 		return
 	}
-	dir := t.TempDir()
-	t.Setenv("PATH", dir)
 	snapshot, pod, req := linkFixture()
 	host, _ := linkIdentity(pod.Ports[1], req)
-	t.Setenv("PRIMARY_VETH", host)
-	mock := `#!/bin/sh
-case "$*" in
-  *"wait-until Logical_Switch_Port extra "*) test -z "$FAIL_BIND" || { echo "injected bind failure"; exit 1; } ;;
-  *"get Interface $PRIMARY_VETH "*) echo primary ;;
-  *"get Interface "*) echo extra ;;
-  *"get Logical_Switch_Port "*) echo true ;;
-  *"lsp-del "*) echo "$*" >> "$DELETIONS" ;;
-esac
-`
-	log := filepath.Join(dir, "deleted")
-	t.Setenv("DELETIONS", log)
-	for _, exe := range []string{"ovs-vsctl", "ovn-nbctl"} {
-		if err := os.WriteFile(filepath.Join(dir, exe), []byte(mock), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
 	space, err := ns.TempNetNS()
 	if err != nil {
 		t.Fatal(err)
@@ -105,15 +130,14 @@ esac
 		t.Fatal(err)
 	}
 	defer fd.Close()
-	ctx, ovs := t.Context(), ovn.Client{Run: dir}
-	t.Setenv("FAIL_BIND", "1")
+	ctx := t.Context()
+	ovs := &testPorts{hosts: map[string]string{}, failNextBind: "extra"}
 	_, bindErr := connect(ctx, ovs, snapshot, pod, req, fd)
 	if bindErr == nil || !strings.Contains(bindErr.Error(), "injected bind failure") {
 		t.Fatalf("expected bind failure, got %v", bindErr)
 	}
-	data, err := os.ReadFile(log)
-	if err != nil || !strings.Contains(string(data), "lsp-del extra") || !strings.Contains(string(data), "lsp-del primary") {
-		t.Fatalf("failed to roll back logical ports: %q %v, bind: %v", data, err, bindErr)
+	if len(ovs.hosts) != 0 {
+		t.Fatalf("failed to roll back logical ports: %v", ovs.hosts)
 	}
 	for _, port := range pod.Ports {
 		link, err := ownedVeth(linkIdentity(port, req))
@@ -121,7 +145,6 @@ esac
 			t.Fatalf("leaked veth: %v %v", link, err)
 		}
 	}
-	t.Setenv("FAIL_BIND", "")
 	result, err := connect(ctx, ovs, snapshot, pod, req, fd)
 	if err != nil {
 		t.Fatal(err)
@@ -163,10 +186,13 @@ esac
 			t.Fatal(err)
 		}
 	}
+	if len(ovs.hosts) != 0 {
+		t.Fatalf("logical ports survived DEL: %v", ovs.hosts)
+	}
 	if _, err := h.LinkByName(req.IfName); err == nil {
 		t.Fatal("pod link survived DEL")
 	}
-	t.Run("Lifecycle", func(t *testing.T) { testLifecycle(t, dir, fd.Name()) })
+	t.Run("Lifecycle", func(t *testing.T) { testLifecycle(t, t.TempDir(), fd.Name()) })
 	foreign := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: host}, PeerName: "other"}
 	if err := netlink.LinkAdd(foreign); err != nil {
 		t.Fatal(err)

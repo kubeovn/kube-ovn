@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
@@ -61,33 +62,38 @@ func relayMatches(s model.Snapshot, dst model.Segment) ([]string, error) {
 	return allowed, nil
 }
 
-func (b *batch) multicast(plan model.Snapshot, seg model.Segment) error {
+func multicast(t *db.Topology, plan model.Snapshot, seg model.Segment) error {
+	sw := t.Switches[seg.Switch]
 	if seg.Transit {
-		b.add("acl-add", seg.Switch, "from-lport", "32600", multicastData, "drop")
+		sw.ACL("from-lport", 32600, multicastData, "drop", 0, false)
 		return nil
 	}
 	if seg.Spec.Type != "L3" {
 		return nil
 	}
 	lrp, lsp := "rp-"+seg.Switch, "router-"+seg.Switch
+	r := t.Routers[seg.Router]
 	if !localRelay(seg) {
 		if m := seg.Spec.Multicast; m != nil && m.Mode != "Disabled" {
 			return fmt.Errorf("multicast %s requires an external multicast transport", m.Mode)
 		}
-		b.add("set", "Logical_Router_Port", lrp, "options:mcast_flood=false")
-		b.add("acl-add", seg.Switch, "from-lport", "32600", multicastData, "drop")
+		r.Ports[lrp].Options["mcast_flood"] = "false"
+		sw.ACL("from-lport", 32600, multicastData, "drop", 0, false)
 		return nil
 	}
-	b.add("set", "Logical_Switch", seg.Switch, "other_config:mcast_snoop=true")
-	b.add("set", "Logical_Router", seg.Router, "options:mcast_relay=true")
-	b.add("set", "Logical_Router_Port", lrp, "options:mcast_flood=true")
-	b.add("set", "Logical_Switch_Port", lsp, "options:mcast_flood=true", "options:mcast_flood_reports=true")
+	sw.Config["mcast_snoop"] = "true"
+	r.Options["mcast_relay"] = "true"
+	r.Ports[lrp].Options["mcast_flood"] = "true"
+	sw.Ports[lsp].Options["mcast_flood"] = "true"
+	sw.Ports[lsp].Options["mcast_flood_reports"] = "true"
 	for _, ip := range seg.Gateways {
 		field := "mcast_ip4_src"
 		if ip.Is6() {
 			field = "mcast_ip6_src"
 		}
-		b.add("set", "Logical_Switch", seg.Switch, "other_config:mcast_querier=true", "other_config:mcast_eth_src="+fmt.Sprintf("%q", seg.GatewayMAC), fmt.Sprintf("other_config:%s=%q", field, ip.String()))
+		sw.Config["mcast_querier"] = "true"
+		sw.Config["mcast_eth_src"] = seg.GatewayMAC
+		sw.Config[field] = ip.String()
 	}
 	allowed, err := relayMatches(plan, seg)
 	if err != nil {
@@ -97,6 +103,6 @@ func (b *batch) multicast(plan model.Snapshot, seg model.Segment) error {
 	if len(allowed) > 0 {
 		match += " && !(" + strings.Join(allowed, " || ") + ")"
 	}
-	b.add("acl-add", seg.Switch, "from-lport", "32600", match, "drop")
+	sw.ACL("from-lport", 32600, match, "drop", 0, false)
 	return nil
 }

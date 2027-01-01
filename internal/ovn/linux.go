@@ -9,9 +9,9 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	nl "github.com/vishvananda/netlink"
 )
@@ -114,8 +114,8 @@ func (c Client) host(ctx context.Context, s model.Segment) error {
 	if s.HostName == "" {
 		return nil
 	}
-	_, err := c.ctl(ctx, "ovs", "--may-exist", "add-port", "br-int", s.HostName, "--", "set", "Interface", s.HostName, "type=internal", "external_ids:iface-id=host-"+s.Switch, fmt.Sprint("mtu_request=", s.MTU), "mac="+strconv.Quote(s.HostMAC))
-	if err != nil {
+	port := db.Port{Bridge: "br-int", Name: s.HostName, IfaceID: "host-" + s.Switch, MTU: s.MTU, MAC: s.HostMAC}
+	if err := c.DB.EnsurePort(ctx, port); err != nil {
 		return err
 	}
 	link, err := nl.LinkByName(s.HostName)
@@ -184,7 +184,7 @@ func (c Client) detachUplinks(ctx context.Context, plan, previous model.Snapshot
 		}) {
 			continue
 		}
-		if _, err := c.ctl(ctx, "ovs", "--if-exists", "del-port", "kb"+model.ID(old.UID)[:10], before.Interface); err != nil {
+		if err := c.DB.DeletePort(ctx, "kb"+model.ID(old.UID)[:10], before.Interface, ""); err != nil {
 			return err
 		}
 	}
@@ -204,7 +204,8 @@ func (c Client) linux(ctx context.Context, s model.Snapshot) error {
 		}
 		if seg.BridgeActive || seg.VNI > 0 {
 			br := "kb" + model.ID(seg.UID)[:10]
-			args := []string{"--may-exist", "add-br", br}
+			var uplink string
+			var vlan int64
 			physnet := "anchor-" + seg.Switch
 			if seg.BridgeActive {
 				bind := seg.Spec.Bridge
@@ -220,33 +221,15 @@ func (c Client) linux(ctx context.Context, s model.Snapshot) error {
 					return fmt.Errorf("refusing to bridge addressed uplink %s", bind.Interface)
 				}
 				physnet = bind.Physnet
-				args = append(args, "--", "--may-exist", "add-port", br, bind.Interface)
-				if bind.VLAN > 0 {
-					args = append(args, "--", "set", "Port", bind.Interface, "vlan_mode=trunk", fmt.Sprint("trunks=", bind.VLAN))
-				}
+				uplink, vlan = bind.Interface, bind.VLAN
 			}
-			if _, err := c.ctl(ctx, "ovs", args...); err != nil {
+			if err := c.DB.EnsureBridge(ctx, br, uplink, vlan); err != nil {
 				return err
 			}
 			mappings = append(mappings, physnet+":"+br)
 		}
 	}
-	// Preserve the site's external gateway provider bridges.
-	old, err := c.ctl(ctx, "ovs", "--if-exists", "get", "Open_vSwitch", ".", "external_ids:ovn-bridge-mappings")
-	if err != nil {
-		return err
-	}
-	for _, v := range strings.Split(strings.Trim(old, "\""), ",") {
-		if _, br, ok := strings.Cut(v, ":"); ok && !strings.HasPrefix(br, "kb") {
-			mappings = append(mappings, v)
-		}
-	}
-	args := []string{"set", "Open_vSwitch", "."}
-	for k, v := range map[string][]string{"ovn-evpn-vxlan-ports": ports, "ovn-evpn-local-ip": locals, "ovn-bridge-mappings": mappings} {
-		slices.Sort(v)
-		args = append(args, "external_ids:"+k+"="+strconv.Quote(strings.Join(v, ",")))
-	}
-	if _, err := c.ctl(ctx, "ovs", args...); err != nil {
+	if err := c.DB.ConfigureEVPN(ctx, ports, locals, mappings); err != nil {
 		return err
 	}
 	dynamic := map[int]int{}

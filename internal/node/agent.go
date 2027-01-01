@@ -46,6 +46,7 @@ type entry struct {
 }
 type agent struct {
 	Config
+	ports      portManager
 	client     *http.Client
 	tokenPath  string
 	stop       context.CancelCauseFunc
@@ -109,7 +110,7 @@ func (cfg Config) Start(parent context.Context, client kubernetes.Interface) err
 	defer cancel(nil)
 	group, ctx := errgroup.WithContext(ctx)
 	a := &agent{
-		Config: cfg, stop: cancel, entries: map[string]entry{},
+		Config: cfg, ports: cfg.OVS, stop: cancel, entries: map[string]entry{},
 		tokenPath: "/etc/fabric/identity/token",
 		client: &http.Client{
 			Timeout:       25 * time.Second,

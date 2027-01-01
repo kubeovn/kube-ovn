@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/state"
 )
 
@@ -51,7 +52,7 @@ func (s Supervisor) Start(parent context.Context) error {
 	}
 	exit := make(chan error, 6)
 	socket := func(name string) string { return filepath.Join(s.Run, name+".sock") }
-	db := func(name string) string { return "unix:" + socket(name) }
+	endpoint := func(name string) string { return "unix:" + socket(name) }
 	ctl := func(name string) string { return "--unixctl=" + filepath.Join(s.Run, name+".ctl") }
 	for name, schema := range map[string]string{"ovs": filepath.Join(s.OVSSchemaDir, "vswitch.ovsschema"), "nb": filepath.Join(s.OVNSchemaDir, "ovn-nb.ovsschema"), "sb": filepath.Join(s.OVNSchemaDir, "ovn-sb.ovsschema")} {
 		path := filepath.Join(s.Data, name+".db")
@@ -66,6 +67,8 @@ func (s Supervisor) Start(parent context.Context) error {
 			return err
 		}
 	}
+	databases := db.New(s.Run)
+	defer databases.Close()
 	for {
 		select {
 		case <-ctx.Done():
@@ -74,31 +77,24 @@ func (s Supervisor) Start(parent context.Context) error {
 			return err
 		case <-time.After(200 * time.Millisecond):
 		}
-		ok := true
-		for _, name := range []string{"ovs", "nb", "sb"} {
-			if execTool(ctx, "ovsdb-client", "--timeout=2", "list-dbs", db(name)) != nil {
-				ok = false
-				break
-			}
-		}
-		if ok {
+		probeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+		err := databases.Probe(probeCtx)
+		stop()
+		if err == nil {
 			break
 		}
 	}
-	if err := execTool(ctx, "ovs-vsctl", "--db="+db("ovs"), "--no-wait", "init"); err != nil {
+	if err := databases.Init(ctx); err != nil {
 		return err
 	}
-	if err := execTool(ctx, "ovn-nbctl", "--db="+db("nb"), "init"); err != nil {
-		return err
-	}
-	args := []string{ctl("vswitchd"), db("ovs")}
+	args := []string{ctl("vswitchd"), endpoint("ovs")}
 	if s.Dummy {
 		args = append(args, "--enable-dummy=system")
 	}
 	if err := s.serve(ctx, &wg, exit, "ovs-vswitchd", args...); err != nil {
 		return err
 	}
-	if err := s.serve(ctx, &wg, exit, "ovn-northd", ctl("northd"), "--ovnnb-db="+db("nb"), "--ovnsb-db="+db("sb")); err != nil {
+	if err := s.serve(ctx, &wg, exit, "ovn-northd", ctl("northd"), "--ovnnb-db="+endpoint("nb"), "--ovnsb-db="+endpoint("sb")); err != nil {
 		return err
 	}
 	// Only the authenticated node agent can supply the Kubernetes node UID.
@@ -126,10 +122,10 @@ func (s Supervisor) Start(parent context.Context) error {
 	if err := state.Write(path, []byte(uid), 0o600); err != nil {
 		return err
 	}
-	if err := execTool(ctx, "ovs-vsctl", "--timeout=10", "--db="+db("ovs"), "set", "Open_vSwitch", ".", "external_ids:system-id="+uid, "external_ids:ovn-remote=\""+db("sb")+"\"", "external_ids:ovn-encap-type=geneve", "external_ids:ovn-encap-ip=127.0.0.1", "--", "--may-exist", "add-br", "br-int", "--", "set", "Bridge", "br-int", "fail_mode=secure"); err != nil {
+	if err := databases.InitSwitch(ctx, uid, endpoint("sb")); err != nil {
 		return err
 	}
-	if err := s.serve(ctx, &wg, exit, "ovn-controller", ctl("controller"), db("ovs")); err != nil {
+	if err := s.serve(ctx, &wg, exit, "ovn-controller", ctl("controller"), endpoint("ovs")); err != nil {
 		return err
 	}
 	select {
@@ -141,24 +137,16 @@ func (s Supervisor) Start(parent context.Context) error {
 }
 
 func Probe(ctx context.Context, run string, ready bool) error {
-	for _, name := range []string{"ovs", "nb", "sb"} {
-		if err := execTool(ctx, "ovsdb-client", "--timeout=1", "list-dbs", "unix:"+filepath.Join(run, name+".sock")); err != nil {
-			return err
-		}
-	}
-	if !ready {
-		return nil
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	databases := db.New(run)
+	defer databases.Close()
+	if err := databases.Probe(ctx); err != nil || !ready {
+		return err
 	}
 	id, err := os.ReadFile(filepath.Join(run, "node-id"))
 	if err != nil {
 		return err
 	}
-	chassis, err := exec.CommandContext(ctx, "ovn-sbctl", "--timeout=2", "--db=unix:"+filepath.Join(run, "sb.sock"), "--bare", "--columns=name", "list", "Chassis").Output()
-	if err != nil {
-		return err
-	}
-	if len(id) == 0 || strings.TrimSpace(string(chassis)) != string(id) {
-		return errors.New("local OVN chassis is not registered")
-	}
-	return nil
+	return databases.CheckChassis(ctx, strings.TrimSpace(string(id)))
 }

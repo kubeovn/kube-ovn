@@ -16,13 +16,19 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/cni/pkg/utils"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
+
+type portManager interface {
+	PutPort(context.Context, model.Port, model.Segment) error
+	Bind(ctx context.Context, host, port string) error
+	Check(ctx context.Context, host, port string) error
+	DeletePort(ctx context.Context, port, host string) error
+}
 
 type endpoint struct {
 	port        model.Port
@@ -117,16 +123,16 @@ func (e endpoint) appendResult(res *current.Result, host netlink.Link, sandbox s
 	res.Routes = append(res.Routes, e.routes...)
 }
 
-func connect(ctx context.Context, ovs ovn.Client, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File) (*current.Result, error) {
+func connect(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File) (*current.Result, error) {
 	return wireLinks(ctx, ovs, snapshot, pod, req, fd, true)
 }
 
-func check(ctx context.Context, ovs ovn.Client, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File) error {
+func check(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File) error {
 	_, err := wireLinks(ctx, ovs, snapshot, pod, req, fd, false)
 	return err
 }
 
-func wireLinks(ctx context.Context, ovs ovn.Client, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File, add bool) (result *current.Result, err error) {
+func wireLinks(ctx context.Context, ovs portManager, snapshot model.Snapshot, pod model.Pod, req wire.Request, fd *os.File, add bool) (result *current.Result, err error) {
 	links, err := endpoints(snapshot, pod, req)
 	if err != nil {
 		return nil, err
@@ -309,7 +315,7 @@ func (e endpoint) configure(h *netlink.Handle, target netns.NsHandle, host netli
 	return nil
 }
 
-func disconnect(ctx context.Context, ovs ovn.Client, pod model.Pod, req wire.Request) error {
+func disconnect(ctx context.Context, ovs portManager, pod model.Pod, req wire.Request) error {
 	var errs []error
 	for _, p := range slices.Backward(pod.Ports) {
 		name, alias := linkIdentity(p, req)

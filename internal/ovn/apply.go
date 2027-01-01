@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"strconv"
 	"syscall"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/egress"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	nl "github.com/vishvananda/netlink"
@@ -22,77 +22,33 @@ func routerIPs(s model.Segment) []netip.Addr {
 	return s.Gateways
 }
 
-func transaction(plan, previous model.Snapshot) (batch, error) {
-	b, err := switches(plan)
+func transaction(plan model.Snapshot) (*db.Topology, error) {
+	t, err := switches(plan)
 	if err != nil {
 		return nil, err
 	}
-	gateways, err := egress.OVN(plan)
-	if err != nil {
+	if err = egress.OVN(plan, t); err != nil {
 		return nil, err
 	}
-	var clean batch
-	for _, port := range egress.Ports(previous) {
-		if !slices.Contains(egress.Ports(plan), port) {
-			clean.add("--if-exists", "lrp-del", port)
-		}
-	}
-	for _, name := range egress.Routers(previous) {
-		if slices.Contains(egress.Routers(plan), name) {
-			clean.add("--if-exists", "clear", "Logical_Router", name, "static_routes", "nat", "policies")
-		} else {
-			clean.add("--if-exists", "lsp-del", "peer-out-"+name)
-			clean.add("--if-exists", "lr-del", name)
-		}
-	}
-	for _, name := range egress.Switches(previous) {
-		if slices.Contains(egress.Switches(plan), name) {
-			clean.add("--if-exists", "clear", "Logical_Switch", name, "acls")
-		} else {
-			clean.add("--if-exists", "ls-del", name)
+	return t, nil
+}
+
+func (c Client) commit(ctx context.Context, t *db.Topology, previous model.Snapshot) error {
+	objects := db.PreviousObjects{Switches: egress.Switches(previous), Routers: egress.Routers(previous)}
+	for _, seg := range previous.Segments {
+		objects.Switches = append(objects.Switches, seg.Switch)
+		if len(routerIPs(seg)) > 0 {
+			objects.Routers = append(objects.Routers, seg.Router)
 		}
 	}
 	for _, v := range previous.Services {
-		clean.add("--if-exists", "lb-del", "lb-"+model.ID(v.Switch, v.Address, v.Protocol))
+		objects.Balancers = append(objects.Balancers, lbName(v))
 	}
-	next := map[string]model.Segment{}
-	routers := map[string]bool{}
-	for _, seg := range plan.Segments {
-		next[seg.Switch] = seg
-		if len(routerIPs(seg)) > 0 {
-			routers[seg.Router] = true
-		}
-	}
-	var retired []string
-	for _, old := range previous.Segments {
-		seg, keep := next[old.Switch]
-		if !keep {
-			clean.add("--if-exists", "ls-del", old.Switch)
-		} else if old.HostName != "" && seg.HostName == "" {
-			clean.add("--if-exists", "lsp-del", "host-"+old.Switch)
-		}
-		if len(routerIPs(old)) == 0 {
-			continue
-		}
-		if !keep || old.Router != seg.Router || old.GatewayMAC != seg.GatewayMAC || !slices.Equal(routerIPs(old), routerIPs(seg)) || !slices.Equal(old.Prefixes, seg.Prefixes) {
-			clean.add("--if-exists", "lrp-del", "rp-"+old.Switch)
-			if keep && len(routerIPs(seg)) == 0 {
-				clean.add("--if-exists", "lsp-del", "router-"+old.Switch)
-			}
-		}
-		if !routers[old.Router] {
-			retired = append(retired, old.Router)
-		}
-	}
-	slices.Sort(retired)
-	for _, router := range slices.Compact(retired) {
-		clean.add("--if-exists", "lr-del", router)
-	}
-	return append(append(clean, b...), gateways...), nil
+	return c.DB.Reconcile(ctx, t, objects)
 }
 
 func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot) error {
-	b, err := transaction(plan, previous)
+	b, err := transaction(plan)
 	if err != nil {
 		return err
 	}
@@ -108,7 +64,7 @@ func (c Client) Apply(ctx context.Context, plan, previous model.Snapshot) error 
 	if err = egress.Apply(ctx, plan); err != nil {
 		return err
 	}
-	if err = c.commit(ctx, b); err != nil {
+	if err = c.commit(ctx, b, previous); err != nil {
 		return err
 	}
 	return c.cleanup(ctx, plan, previous)
@@ -128,12 +84,12 @@ func (c Client) cleanup(ctx context.Context, plan, old model.Snapshot) error {
 	}
 	for _, s := range old.Segments {
 		if s.HostName != "" && !used[s.HostName] {
-			if _, err := c.ctl(ctx, "ovs", "--if-exists", "del-port", "br-int", s.HostName); err != nil {
+			if err := c.DB.DeletePort(ctx, "br-int", s.HostName, "host-"+s.Switch); err != nil {
 				return err
 			}
 		}
 		if br := "kb" + model.ID(s.UID)[:10]; (s.BridgeActive || s.VNI > 0) && !used[br] {
-			if _, err := c.ctl(ctx, "ovs", "--if-exists", "del-br", br); err != nil {
+			if err := c.DB.DeleteBridge(ctx, br); err != nil {
 				return err
 			}
 		}

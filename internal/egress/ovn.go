@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
@@ -48,10 +49,6 @@ func Switches(s model.Snapshot) []string {
 
 func Routers(s model.Snapshot) []string {
 	return objects(s, func(g gatewayNames) []string { return []string{g.router} })
-}
-
-func Ports(s model.Snapshot) []string {
-	return objects(s, func(g gatewayNames) []string { return []string{g.port} })
 }
 
 type family struct {
@@ -110,21 +107,13 @@ func uplinkFamily(seg model.Segment, g gatewayNames, cidr, hop, pool string) (fa
 	return f, nil
 }
 
-type commands [][]string
+type gateways struct{ *db.Topology }
 
-func (c *commands) add(args ...string) { *c = append(*c, args) }
-
-func (c *commands) connect(router, sw, port string, addresses []string) {
-	lsp := "peer-" + port
-	c.add("--if-exists", "lrp-del", port)
-	c.add(append([]string{"lrp-add", router, port, model.MAC(port)}, addresses...)...)
-	c.add("--may-exist", "lsp-add", sw, lsp)
-	c.add("lsp-set-type", lsp, "router")
-	c.add("lsp-set-addresses", lsp, "router")
-	c.add("lsp-set-options", lsp, "router-port="+port)
+func (c gateways) connect(router, sw, port string, addresses []string) {
+	c.Connect(router, sw, port, "peer-"+port, model.MAC(port), addresses)
 }
 
-func (c *commands) attach(s model.Snapshot, seg model.Segment, g gatewayNames, families []family) {
+func (c gateways) attach(s model.Snapshot, seg model.Segment, g gatewayNames, families []family) {
 	var tenant, inside, outside []string
 	for _, f := range families {
 		bits := f.next.BitLen() - 2
@@ -132,18 +121,16 @@ func (c *commands) attach(s model.Snapshot, seg model.Segment, g gatewayNames, f
 		inside = append(inside, netip.PrefixFrom(f.gateway, bits).String())
 		outside = append(outside, f.external.String())
 	}
-	c.add("--may-exist", "lr-add", g.router)
-	c.add("set", "Logical_Router", g.router, "options:chassis="+s.Host.UID)
-	c.add("--may-exist", "ls-add", g.inside)
+	c.Router(g.router).Options["chassis"] = s.Host.UID
 	c.connect(seg.Router, g.inside, g.port, tenant)
 	c.connect(g.router, g.inside, "in-"+g.router, inside)
 	c.connect(g.router, g.outside, "out-"+g.router, outside)
 	for _, f := range families {
-		c.add("lr-route-add", g.router, f.defaultRoute, f.next.String(), "out-"+g.router)
+		c.Router(g.router).Route("", f.defaultRoute, f.next.String(), "out-"+g.router)
 	}
 }
 
-func (c *commands) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f family) error {
+func (c gateways) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f family) error {
 	var blocks []string
 	for _, raw := range seg.Spec.CIDRs {
 		p, err := netip.ParsePrefix(raw)
@@ -161,23 +148,19 @@ func (c *commands) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f
 	if len(blocks) == 0 {
 		return nil
 	}
-	args := []string{"--route-table=" + seg.Switch}
-	if seg.Egress.ECMP {
-		args = append(args, "--ecmp")
-	}
-	c.add(append(args, "lr-route-add", seg.Router, f.defaultRoute, f.gateway.String(), g.port)...)
+	c.Router(seg.Router).Route(seg.Switch, f.defaultRoute, f.gateway.String(), g.port)
 	for _, block := range blocks {
-		c.add("lr-route-add", g.router, block, f.tenant.String(), "in-"+g.router)
+		c.Router(g.router).Route("", block, f.tenant.String(), "in-"+g.router)
 		if f.snat.IsValid() {
-			c.add("--match=outport == \"out-"+g.router+"\"", "--priority=100", "lr-nat-add", g.router, "snat", f.snat.String(), block)
+			c.Router(g.router).SNAT(f.snat.String(), block, "out-"+g.router)
 			// A packet aimed directly at an internal prefix did not traverse reverse NAT.
-			c.add("--may-exist", "acl-add", g.outside, "to-lport", "31000", fmt.Sprintf("outport == %q && %s.dst == %s", "peer-out-"+g.router, f.field, block), "drop")
+			c.Switch(g.outside).ACL("to-lport", 31000, fmt.Sprintf("outport == %q && %s.dst == %s", "peer-out-"+g.router, f.field, block), "drop", 0, false)
 		}
 	}
 	return c.forwardTransit(s, seg, f)
 }
 
-func (c *commands) forwardTransit(s model.Snapshot, seg model.Segment, f family) error {
+func (c gateways) forwardTransit(s model.Snapshot, seg model.Segment, f family) error {
 	if seg.Egress.Mode == "Centralized" {
 		var sources []string
 		for _, src := range seg.EgressSources {
@@ -206,17 +189,16 @@ func (c *commands) forwardTransit(s model.Snapshot, seg model.Segment, f family)
 		}
 		for _, tr := range s.Segments {
 			if tr.Transit && tr.HostName == "" && tr.NetworkUID == seg.NetworkUID {
-				c.add("--may-exist", "lr-policy-add", seg.Router, "15000", fmt.Sprintf("inport == %q && %s", "rp-"+tr.Switch, match), "reroute", f.gateway.String())
+				c.Router(seg.Router).Reroute(15000, fmt.Sprintf("inport == %q && %s", "rp-"+tr.Switch, match), f.gateway.String())
 			}
 		}
 	}
 	return nil
 }
 
-// OVN returns commands for the caller's single NB transaction. The caller
-// reconciles stale routers, switches and routes before applying these commands.
-func OVN(s model.Snapshot) ([][]string, error) {
-	var c commands
+// OVN adds the selected gateway paths to the node's northbound transaction.
+func OVN(s model.Snapshot, t *db.Topology) error {
+	c := gateways{t}
 	c.controlPlane(s)
 	used := map[string]bool{}
 	owners := map[string]string{}
@@ -231,41 +213,33 @@ func OVN(s model.Snapshot) ([][]string, error) {
 					f.field = "ip6"
 				}
 				if err := c.forwardTransit(s, seg, f); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			continue
 		}
 		u := seg.Egress.Uplink
 		if u == nil || u.Physnet == "" || u.VLAN < 0 || u.VLAN > 4094 {
-			return nil, fmt.Errorf("invalid uplink on %s", seg.Name)
+			return fmt.Errorf("invalid uplink on %s", seg.Name)
 		}
 		g := names(s, seg)
 		f, err := uplinkFamily(seg, g, u.CIDR, u.NextHop, seg.Egress.SNAT.Pool)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		families := []family{f}
 		if u.SecondaryCIDR != "" {
 			second, err := uplinkFamily(seg, g, u.SecondaryCIDR, u.SecondaryNextHop, seg.Egress.SNAT.SecondaryPool)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if second.field == f.field {
-				return nil, fmt.Errorf("duplicate uplink family on %s", seg.Name)
+				return fmt.Errorf("duplicate uplink family on %s", seg.Name)
 			}
 			families = append(families, second)
 		}
 		if !used[g.outside] {
-			localnet := "uplink-" + g.outside
-			c.add("--may-exist", "ls-add", g.outside)
-			c.add("--may-exist", "lsp-add", g.outside, localnet)
-			c.add("lsp-set-type", localnet, "localnet")
-			c.add("lsp-set-addresses", localnet, "unknown")
-			c.add("lsp-set-options", localnet, "network_name="+u.Physnet)
-			if u.VLAN != 0 {
-				c.add("set", "Logical_Switch_Port", localnet, "tag_request="+strconv.FormatInt(u.VLAN, 10))
-			}
+			c.Switch(g.outside).Localnet("uplink-"+g.outside, u.Physnet, u.VLAN)
 			used[g.outside] = true
 		}
 		if !used[g.router] {
@@ -275,14 +249,14 @@ func OVN(s model.Snapshot) ([][]string, error) {
 		for _, f := range families {
 			for _, key := range []string{seg.Router + "/" + f.tenant.String(), g.outside + "/" + f.external.Addr().String()} {
 				if owner := owners[key]; owner != "" && owner != g.router {
-					return nil, fmt.Errorf("gateway address conflict %s", key)
+					return fmt.Errorf("gateway address conflict %s", key)
 				}
 				owners[key] = g.router
 			}
 			if err := c.routes(s, seg, g, f); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	return c, nil
+	return nil
 }

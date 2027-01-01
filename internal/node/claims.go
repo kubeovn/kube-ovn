@@ -136,7 +136,7 @@ func (a *agent) detach(ctx context.Context, e entry, release bool) error {
 		if err := a.advertise(ctx); err != nil {
 			return err
 		}
-		if err := disconnect(ctx, a.OVS, e.Pod, e.Request); err != nil {
+		if err := disconnect(ctx, a.ports, e.Pod, e.Request); err != nil {
 			return err
 		}
 		detached := e
@@ -227,7 +227,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 		if !e.Bound {
 			return nil, errors.New("sandbox not bound")
 		}
-		return nil, check(ctx, a.OVS, a.plan, e.Pod, r, fd)
+		return nil, check(ctx, a.ports, a.plan, e.Pod, r, fd)
 	}
 	// Refresh policy after Prepare and before exposing the port to the workload.
 	if err := a.sync(ctx); err != nil {
@@ -243,7 +243,7 @@ func (a *agent) handle(ctx context.Context, r wire.Request, fd *os.File) (*curre
 			return nil, err
 		}
 	}
-	result, err := connect(ctx, a.OVS, a.plan, e.Pod, r, fd)
+	result, err := connect(ctx, a.ports, a.plan, e.Pod, r, fd)
 	if err != nil {
 		return nil, err
 	}

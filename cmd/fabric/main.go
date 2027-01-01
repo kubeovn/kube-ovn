@@ -21,6 +21,7 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/admission"
 	"github.com/kubeovn/kube-ovn/v2/internal/control"
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/installer"
 	"github.com/kubeovn/kube-ovn/v2/internal/node"
 	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
@@ -119,6 +120,8 @@ func run(ctx context.Context, args []string) error {
 		cfg.Name = os.Getenv("NODE_NAME")
 		cfg.Backend = controller.Backend
 		cfg.PeerPort = controller.PeerPort
+		ovs.DB = db.New(ovs.Run)
+		defer ovs.DB.Close()
 		cfg.OVS = ovs
 		if cfg.Backend == "gobgp" {
 			cfg.BGP = routing.NewAgent(uint16(*bgp), *active, time.Duration(*interval)*time.Second)

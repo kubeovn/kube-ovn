@@ -25,7 +25,7 @@ func apiClients(s model.Snapshot) []model.Segment {
 
 // The client switch has already translated the VIP. Match the exact
 // destination socket, without adding a default route to the host.
-func (c *commands) controlPlane(s model.Snapshot) {
+func (c gateways) controlPlane(s model.Snapshot) {
 	server := s.APIServer
 	family := "ip4"
 	if server.Addr().Is6() {
@@ -33,7 +33,7 @@ func (c *commands) controlPlane(s model.Snapshot) {
 	}
 	for _, seg := range apiClients(s) {
 		match := fmt.Sprintf("inport == %q && %s.dst == %s && tcp.dst == %d", "rp-"+seg.Switch, family, server.Addr(), server.Port())
-		c.add("--may-exist", "lr-policy-add", seg.Router, "16000", match, "reroute", seg.APIHost(server).String())
+		c.Router(seg.Router).Reroute(16000, match, seg.APIHost(server).String())
 	}
 }
 
