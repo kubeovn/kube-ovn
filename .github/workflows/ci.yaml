@@ -96,7 +96,7 @@ jobs:
       - run: go test -race -count=1 ./...
 
   image:
-    name: Runtime image and multi-node E2E
+    name: Runtime image
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -127,6 +127,48 @@ jobs:
               ovsdb-tool db-version "/usr/share/fabric/templates/$db.db"
             done
           '
+      - name: Export the tested runtime
+        run: docker save "$IMAGE" | gzip -1 > "$RUNNER_TEMP/runtime.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime
+          path: ${{ runner.temp }}/runtime.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  e2e:
+    name: E2E ${{ matrix.suite }} (${{ matrix.stack }})
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: standard
+            stack: ipv4
+          - suite: standard
+            stack: ipv6
+          - suite: standard
+            stack: dual
+    env:
+      IMAGE: fabric:${{ github.sha }}
+      E2E_SUITE: ${{ matrix.suite }}
+      IP_FAMILY: ${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: runtime
+          path: ${{ runner.temp }}
+      - name: Load the tested runtime
+        run: docker load -i "$RUNNER_TEMP/runtime.tar.gz"
       - name: Install kind and load kernel modules
         working-directory: ${{ runner.temp }}
         run: |
@@ -135,11 +177,4 @@ jobs:
           chmod +x kind
           echo "$PWD" >> "$GITHUB_PATH"
           sudo modprobe -a openvswitch vxlan
-      - name: Dual-stack Kubernetes 1.37 with IPv4 VTEPs
-        run: IP_FAMILY=dual make test-e2e
-      - name: IPv6 Kubernetes 1.37 with IPv6 VTEPs
-        if: ${{ !cancelled() }}
-        run: IP_FAMILY=ipv6 make test-e2e
-      - name: IPv4 Kubernetes 1.37 with IPv4 VTEPs
-        if: ${{ !cancelled() }}
-        run: IP_FAMILY=ipv4 make test-e2e
+      - run: make test-e2e

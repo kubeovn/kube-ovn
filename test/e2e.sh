@@ -4,6 +4,11 @@ set -euo pipefail
 umask 077
 image=${1:?runtime image required}
 stack=${IP_FAMILY:-ipv4}
+suite=${E2E_SUITE:-standard}
+case "$suite/$stack" in
+    standard/*) ;;
+    *) echo "Unsupported E2E suite and stack: $suite/$stack" >&2; exit 2 ;;
+esac
 service_policy=SingleStack
 case "$stack" in
     ipv4)
@@ -30,7 +35,7 @@ case "$stack" in
         exit 2
         ;;
 esac
-echo "Running Fabric multi-node E2E ($stack)"
+echo "Running Fabric multi-node E2E ($suite/$stack)"
 node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 busybox_source=busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
 run=$(mktemp -d)
@@ -43,7 +48,7 @@ app=(kubectl -n research)
 
 dump_network() {
     local pod cmd
-    for pod in server client lan-server; do
+    for pod in $("${app[@]}" get pods --field-selector=status.phase=Running -o name); do
         "${app[@]}" exec "$pod" -- ip addr
         "${app[@]}" exec "$pod" -- ip route
         "${app[@]}" exec "$pod" -- ip -6 route
@@ -108,6 +113,11 @@ node_ip() {
         select(contains(":") == ($stack == "ipv6"))'
 }
 
+install_probe() {
+    "${app[@]}" exec -i "$1" -- sh -ec 'cat > /tmp/probe && chmod +x /tmp/probe' < "$run/probe"
+}
+
+CGO_ENABLED=0 go build -trimpath -o "$run/probe" ./test/probe
 docker image inspect "$image" >/dev/null
 kind create cluster --name "$cluster" --image "$node_image" --config=- <<EOF
 kind: Cluster
@@ -150,6 +160,14 @@ done
 chart=(fabric charts/fabric -n fabric-system --set-string "image=$image" --set imagePullPolicy=Never
     --set "api.address=$control,controller.address=$control,admission.address=$control"
     --set "controller.replicas=1,admission.replicas=1,bgp.backend=gobgp")
+if [[ $suite == standard && $stack == dual ]]; then
+    curl -fsSL --retry 4 -o "$run/policy.yaml" \
+        https://raw.githubusercontent.com/kubernetes-sigs/network-policy-api/v0.3.1/config/crd/standard/policy.networking.k8s.io_clusternetworkpolicies.yaml
+    echo "865bc83dbc94c9c46e22c3c27657c8a2833812fdd5aa0f765f990ef39912db60  $run/policy.yaml" | sha256sum -c -
+    kubectl create -f "$run/policy.yaml"
+    kubectl wait crd/clusternetworkpolicies.policy.networking.k8s.io --for=condition=Established --timeout=60s
+    chart+=(--set clusterNetworkPolicy=true)
+fi
 helm install "${chart[@]}"
 
 # Use the workers as each other's EVPN peers on kind's Docker bridge.
@@ -322,9 +340,9 @@ done
 echo "Release the sandbox and reacquire the reserved address"
 "${app[@]}" delete pod client --grace-period=1 --timeout=90s
 released() {
-    kubectl get addressleases,macleases,fabricallocations -l "$selector" -o json | jq -e '.items | length == 0'
+    kubectl get addressleases,macleases,fabricallocations -l "$1" -o json | jq -e '.items | length == 0'
 }
-eventually released
+eventually released "$selector"
 "${app[@]}" wait --for=delete "resourceclaim/$claim" --timeout=90s
 create_client
 check_lan
@@ -379,4 +397,9 @@ check_lan
 for url in "${services[@]}"; do
     eventually fetch "$url"
 done
+if [[ $stack == dual ]]; then
+    # shellcheck source=test/e2e-workloads.sh
+    source test/e2e-workloads.sh
+    workload_cases
+fi
 echo "Fabric multi-node E2E passed ($stack)"

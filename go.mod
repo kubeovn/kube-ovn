@@ -15,6 +15,7 @@ require (
 	github.com/ovn-kubernetes/libovsdb v0.9.1
 	github.com/vishvananda/netlink v1.3.2-0.20261218072138-649861d2f56e
 	github.com/vishvananda/netns v0.0.5
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	k8s.io/api v0.37.4
@@ -105,7 +106,6 @@ require (
 	golang.org/x/arch v0.34.0 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/mod v0.44.0 // indirect
-	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
