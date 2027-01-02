@@ -177,13 +177,21 @@ jobs:
           path: ${{ runner.temp }}
       - name: Load the tested runtime
         run: docker load -i "$RUNNER_TEMP/runtime.tar.gz"
-      - name: Install kind and load kernel modules
+      - name: Install kind
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL --retry 4 -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum -c -
           chmod +x kind
           echo "$PWD" >> "$GITHUB_PATH"
-          # Exercise OVS autoload through the prepare-datapath init container.
-          sudo modprobe -a vxlan vrf 8021q
-      - run: make test-e2e
+      - name: Run E2E without preloading kernel modules
+        run: |
+          show_modules() {
+            if [[ -r /proc/modules ]]; then
+              echo "Network modules $1 E2E"
+              awk '/^(openvswitch|vxlan|vrf|8021q|bridge|dummy|veth|nf_tables|nf_conntrack|nf_nat|nft_[^ ]+) / { print $1 }' /proc/modules | sort
+            fi
+          }
+          show_modules before
+          trap 'show_modules after' EXIT
+          make test-e2e

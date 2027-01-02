@@ -151,8 +151,8 @@ E2E_SUITE=egress make test-e2e
 
 ## Deployment
 
-Choose dedicated workers. The kernel must support OVS, VXLAN, bridges, VRFs,
-conntrack, and nftables NAT. Host egress in a VRF uses nftables `sdifname`
+Choose dedicated workers. The kernel must support the networking features
+listed under Installation. Host egress in a VRF uses nftables `sdifname`
 to identify the original ingress device in the forwarding hook. Enable
 forwarding for each address family in use.
 The agent requires `NS_GET_NSTYPE` to validate Pod network namespace descriptors
@@ -276,11 +276,27 @@ atomically through Netlink.
 
 ### Installation
 
-On nodes that disable module autoloading, preload `openvswitch` during node
-provisioning. For a modular kernel, run `sudo modprobe openvswitch` on the
-node and add `openvswitch` to `/etc/modules-load.d/openvswitch.conf` on
-systemd hosts for subsequent boots. If the module is missing, install the
-matching kernel modules or use a kernel with `CONFIG_OPENVSWITCH=y`.
+Linux can provide these features built in or load modules on demand.
+Only the OVS family check runs in `prepare-datapath`. The agent requests
+devices and nftables rules as it reconciles each worker's configuration.
+
+| Feature | Kernel support | First use |
+| --- | --- | --- |
+| OVS kernel datapath | `openvswitch` with conntrack and NAT support | Generic Netlink lookup in `prepare-datapath` |
+| Pod interfaces | `veth` | CNI ADD |
+| EVPN over VXLAN | `vxlan`, `bridge`, `dummy` | Tunnel and EVPN link creation |
+| VRF routing | `vrf` | First selected network using a VRF |
+| Linux VLAN interfaces | `8021q` | Creating a Linux VLAN device, such as the external peer in the topology test. Fabric configures VLAN trunks directly on OVS ports. |
+| Host rules and SNAT | `nf_tables`, `nf_conntrack`, `nf_nat` and nftables support for inet NAT, zones, marks, FIB, route lookup and masquerading | Netfilter transactions for table cleanup, API access and host egress |
+
+On nodes with restricted module autoloading, have the node provisioner
+load the modules required by the selected features before starting Fabric.
+For example, run `sudo modprobe openvswitch` on the node and add
+`openvswitch` to `/etc/modules-load.d/openvswitch.conf` on systemd hosts
+for subsequent boots. Install modules matching the running kernel. The
+kernel version and distribution determine how nftables expressions are
+packaged. The chart requires neither `CAP_SYS_MODULE` nor a host
+`/lib/modules` mount.
 
 ```bash
 kubectl create namespace fabric-system
