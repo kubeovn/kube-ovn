@@ -87,36 +87,46 @@ func TestMatchRouteAndTraffic(t *testing.T) {
 		}
 	}
 	seg := testGateway().Segments[0]
-	match, ok, err := trafficMatch(m, seg, p)
-	if err != nil || !ok || match.protocol != unix.IPPROTO_SCTP || !slices.Equal(match.ports, []uint16{443, 443}) || !slices.Equal(match.sources, []netip.Addr{netip.MustParseAddr("10.40.2.10")}) || !slices.Equal(match.destinations, []netip.Prefix{netip.MustParsePrefix("198.18.1.0/24")}) {
+	sources, err := trafficSources(m, seg, unix.NFPROTO_IPV4)
+	if err != nil || !slices.Equal(sources, []netip.Addr{netip.MustParseAddr("10.40.2.10")}) {
+		t.Fatal(sources, err)
+	}
+	if _, err := trafficSources(&api.FlowMatch{SourceCIDRs: []string{"bad"}}, seg, unix.NFPROTO_IPV4); err == nil {
+		t.Fatal("invalid source CIDR")
+	}
+	match, ok, err := trafficMatch(m, p)
+	if err != nil || !ok || match.protocol != unix.IPPROTO_SCTP || !slices.Equal(match.ports, []uint16{443, 443}) || !slices.Equal(match.destinations, []netip.Prefix{netip.MustParsePrefix("198.18.1.0/24")}) {
 		t.Fatal(match, ok, err)
 	}
 	m.DestinationCIDRs = []string{"192.0.2.0/24"}
-	if _, ok, err := trafficMatch(m, seg, p); err != nil || ok {
+	if _, ok, err := trafficMatch(m, p); err != nil || ok {
 		t.Fatal(ok, err)
 	}
 	for _, bad := range []api.FlowMatch{
-		{SourceCIDRs: []string{"bad"}},
 		{DestinationCIDRs: []string{"bad"}},
 		{Protocol: "ICMP", DestinationPorts: []int64{53}},
 		{Protocol: "unknown"},
 		{Protocol: "TCP", DestinationPorts: []int64{0}},
 		{Protocol: "UDP", DestinationPorts: []int64{65536}},
 	} {
-		if _, _, err := trafficMatch(&bad, seg, p); err == nil {
+		if _, _, err := trafficMatch(&bad, p); err == nil {
 			t.Errorf("accepted %+v", bad)
 		}
 	}
-	if _, ok, err := trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, seg, p); err != nil || ok {
+	if _, ok, err := trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, p); err != nil || ok {
 		t.Fatalf("ICMPv6 matched IPv4 route: %v", err)
 	}
 	seg.EgressSources = []model.EgressSource{{IP: netip.MustParseAddr("fd00::4")}}
 	p.prefix = netip.MustParsePrefix("::/0")
-	if _, ok, err := trafficMatch(&api.FlowMatch{Protocol: "ICMP"}, seg, p); err != nil || ok {
+	if _, ok, err := trafficMatch(&api.FlowMatch{Protocol: "ICMP"}, p); err != nil || ok {
 		t.Fatalf("ICMP matched IPv6 route: %v", err)
 	}
-	match, ok, err = trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, seg, p)
-	if err != nil || !ok || match.protocol != unix.IPPROTO_ICMPV6 || !slices.Equal(match.sources, []netip.Addr{netip.MustParseAddr("fd00::4")}) {
+	sources, err = trafficSources(nil, seg, unix.NFPROTO_IPV6)
+	if err != nil || !slices.Equal(sources, []netip.Addr{netip.MustParseAddr("fd00::4")}) {
+		t.Fatal(sources, err)
+	}
+	match, ok, err = trafficMatch(&api.FlowMatch{Protocol: "ICMPv6"}, p)
+	if err != nil || !ok || match.protocol != unix.IPPROTO_ICMPV6 {
 		t.Fatal(match, ok, err)
 	}
 }
@@ -127,19 +137,21 @@ func TestReplyZoneIsolation(t *testing.T) {
 	if err != nil || zone < 0x8000 {
 		t.Fatal(zone, err)
 	}
-	addr := netip.MustParseAddr("192.0.2.5")
+	addrs := []netip.Addr{netip.MustParseAddr("192.0.2.5"), netip.MustParseAddr("192.0.2.6")}
 	for range 2 {
-		if err := b.mapReply(zone, "wan", addr); err != nil {
+		if err := b.mapReplies(zone, "wan", addrs); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(b.rules[ingressZoneChain]) != 1 || len(b.rules[localZoneChain]) != 1 {
+	if len(b.rules[ingressZoneChain]) != 1 || len(b.rules[localZoneChain]) != 1 || len(b.sets) != 1 {
 		t.Fatal("duplicate reply rules")
 	}
-	if err := b.mapReply(zone+1, "wan", addr); err == nil {
+	checkRule(t, b, ingressZoneChain, input("wan"), b.addresses(destinationAddress, addrs), setZone(zone))
+	checkRule(t, b, localZoneChain, output("wan"), b.addresses(sourceAddress, addrs), setZone(zone))
+	if err := b.mapReplies(zone+1, "wan", addrs[1:]); err == nil {
 		t.Fatal("shared reply address across zones")
 	}
-	if err := b.mapReply(zone+1, "other", addr); err != nil {
+	if err := b.mapReplies(zone+1, "other", addrs); err != nil {
 		t.Fatal(err)
 	}
 	b.zones[zone] = "red"
@@ -166,9 +178,38 @@ func TestNoSNATGuards(t *testing.T) {
 	}
 }
 
+func TestNoSNATSourceSelection(t *testing.T) {
+	s := testGateway()
+	seg := s.Segments[0]
+	seg.Egress.SNAT.NodePolicies = []api.NodePolicy{{Rules: []api.SNATRule{
+		{Match: &api.FlowMatch{SourceCIDRs: []string{"10.40.2.10/32", "fd00::a/128"}}, Action: api.SNATActionNoSNAT},
+		{Action: api.SNATActionDrop},
+	}}}
+	for _, raw := range []string{"10.40.2.11", "fd00::a", "fd00::b"} {
+		seg.EgressSources = append(seg.EgressSources, model.EgressSource{IP: netip.MustParseAddr(raw)})
+	}
+	d := testDomain()
+	d.routes = append(d.routes, path{iface: "wan-c", prefix: netip.MustParsePrefix("::/0")})
+	b := startBatch()
+	if err := b.segment(s, seg, d); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.marks) != 2 || len(b.sets) != 2 || len(b.rules[localZoneChain]) != 2 {
+		t.Fatal("expected one mark, set and local zone rule per family")
+	}
+	for _, raw := range []string{"10.40.2.10", "fd00::a"} {
+		ip := netip.MustParseAddr(raw)
+		checkRule(t, b, classifyChain, matchAddress(sourceAddress, ip), expressions{ct(expr.CtKeyMARK)})
+		ips := []netip.Addr{ip, ip.Next()}
+		checkRule(t, b, classifyChain, b.addresses(sourceAddress, ips), deny())
+		checkRule(t, b, verifyChain, b.addresses(sourceAddress, ips), accept())
+	}
+}
+
 func TestIntervalSets(t *testing.T) {
 	for _, tc := range []struct{ cidrs, keys []string }{
 		{[]string{"10.0.1.0/24", "10.0.0.0/24", "10.0.0.0/28", "10.0.4.0/24"}, []string{"10.0.0.0", "10.0.2.0", "10.0.4.0", "10.0.5.0"}},
+		{[]string{"128.0.0.0/1", "0.0.0.0/1"}, []string{"0.0.0.0"}},
 		{[]string{"ffff::/16", "2001:db8::/32", "2001:db8::/64"}, []string{"2001:db8::", "2001:db9::", "ffff::"}},
 	} {
 		b := startBatch()
@@ -188,8 +229,9 @@ func TestIntervalSets(t *testing.T) {
 			}
 			for i, e := range set.elements {
 				addr, ok := netip.AddrFromSlice(e.Key)
-				if !ok || addr.String() != tc.keys[i] || e.IntervalEnd != (i%2 == 1) {
-					t.Fatalf("boundary %d: %v %v", i, addr, e.IntervalEnd)
+				open := i == len(tc.keys)-1 && len(tc.keys)%2 == 1
+				if !ok || addr.String() != tc.keys[i] || e.IntervalEnd != (i%2 == 1) || e.IntervalOpen != open {
+					t.Fatalf("boundary %d: %v %+v", i, addr, e)
 				}
 			}
 		}

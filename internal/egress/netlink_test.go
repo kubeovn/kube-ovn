@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,108 @@ func privateNetwork(t *testing.T) {
 }
 
 func TestNetlinkTransaction(t *testing.T) {
+	t.Run("replace", testReplace)
+	t.Run("dual-stack", testDualStack)
+	t.Run("descriptor-limit", testDescriptorLimit)
+}
+
+func testDescriptorLimit(t *testing.T) {
+	privateNetwork(t)
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit.Cur <= unix.FD_SETSIZE+16 {
+		t.Skip("requires spare file descriptors above FD_SETSIZE")
+	}
+	for {
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if f.Fd() >= unix.FD_SETSIZE {
+			break
+		}
+	}
+	count := func() int {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	before := count()
+	for range 4 {
+		err := startBatch().commit(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "pselect limit") {
+			t.Fatalf("expected a pselect limit error, got %v", err)
+		}
+	}
+	if after := count(); after > before {
+		t.Fatalf("socket leak after setup failure: %d descriptors before, %d after", before, after)
+	}
+}
+
+func testReplace(t *testing.T) {
+	privateNetwork(t)
+	conn, err := nftables.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := conn.AddTable(&nftables.Table{Name: table, Family: nftables.TableFamilyIPv4})
+	if err := conn.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// A single IPv6 set spans several netlink messages.
+	ips := make([]netip.Addr, 5000)
+	ip := netip.MustParseAddr("2001:db8::1")
+	for i := range ips {
+		ips[i], ip = ip, ip.Next()
+	}
+	b := startBatch()
+	b.rule(classifyChain, b.addresses(sourceAddress, ips), deny())
+	if err := b.commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	owned := &nftables.Table{Name: table, Family: nftables.TableFamilyINet}
+	sets, err := conn.GetSets(owned)
+	if err != nil || len(sets) != 1 {
+		t.Fatalf("sets: %v %v", sets, err)
+	}
+	elements, err := conn.GetSetElements(sets[0])
+	if err != nil || len(elements) != len(ips) {
+		t.Fatalf("got %d elements, want %d: %v", len(elements), len(ips), err)
+	}
+	invalid := startBatch()
+	invalid.rule(classifyChain, matchFamily(ip), expressions{&expr.Lookup{SourceRegister: register, SetName: "missing"}}, deny())
+	if err := invalid.commit(t.Context()); err == nil {
+		t.Fatal("kernel accepted a missing set")
+	}
+	elements, err = conn.GetSetElements(sets[0])
+	if err != nil || len(elements) != len(ips) {
+		t.Fatalf("lost previous set after rejection: %d elements, %v", len(elements), err)
+	}
+	replacement := startBatch()
+	replacement.rule(restoreChain, deny())
+	if err := replacement.commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if sets, err = conn.GetSets(owned); err != nil || len(sets) != 0 {
+		t.Fatalf("stale sets after replacement: %v %v", sets, err)
+	}
+	for range 2 {
+		if err := Apply(t.Context(), model.Snapshot{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tables, err := conn.ListTables()
+	if err != nil || len(tables) != 1 || tables[0].Name != foreign.Name || tables[0].Family != foreign.Family {
+		t.Fatalf("cleanup: %v %v", tables, err)
+	}
+}
+
+func testDualStack(t *testing.T) {
 	privateNetwork(t)
 	s := testGateway()
 	seg := &s.Segments[0]
@@ -94,8 +197,8 @@ func TestNetlinkTransaction(t *testing.T) {
 	}
 }
 
-// Exercise route, interface, address set, port set and conntrack expressions
-// in the kernel. All three namespaces disappear when the test thread exits.
+// Exercise translated and routed traffic in separate conntrack flows.
+// All three namespaces disappear when the test thread exits.
 func TestNetlinkSNAT(t *testing.T) {
 	privateNetwork(t)
 	must := func(err error) {
@@ -133,6 +236,7 @@ func TestNetlinkSNAT(t *testing.T) {
 		t.Cleanup(func() { _ = socket.Close() })
 		return socket
 	}
+	var routed, routed6 *net.UDPConn
 	endpoint := func(name string, local, remote []string, ipv4, ipv6 string) (*net.UDPConn, *net.UDPConn) {
 		t.Helper()
 		peer := name + "-peer"
@@ -144,13 +248,15 @@ func TestNetlinkSNAT(t *testing.T) {
 		configure(name, local...)
 		must(netns.Set(ns))
 		link := configure(peer, remote...)
-		if name == "eg-c" {
-			for _, cidr := range local {
-				gw := netip.MustParsePrefix(cidr).Addr()
-				must(netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Gw: gw.AsSlice()}))
-			}
-		} else {
+		// The WAN peer also needs a return route to the original pod IP.
+		for _, cidr := range local {
+			gw := netip.MustParsePrefix(cidr).Addr()
+			must(netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Gw: gw.AsSlice()}))
+		}
+		if name == "wan-c" {
 			configure("lo", "198.18.1.10/32", "2001:db8:18:1::10/128")
+			routed = listen("udp4", "198.18.1.10:8444")
+			routed6 = listen("udp6", "[2001:db8:18:1::10]:8444")
 		}
 		v4 := listen("udp4", ipv4)
 		v6 := listen("udp6", ipv6)
@@ -187,6 +293,9 @@ func TestNetlinkSNAT(t *testing.T) {
 			OutputInterface:  "wan-c", Route: &api.FlowMatchRoute{NextHop: "2001:db8:31::1"},
 		},
 		Action: "SNAT", Source: &api.SNATSource{Type: "Fixed", Address: "2001:db8:31::31"},
+	}, {
+		Match:  &api.FlowMatch{Protocol: "UDP", DestinationPorts: []int64{8444}, OutputInterface: "wan-c"},
+		Action: api.SNATActionNoSNAT,
 	}}}}
 	must(Apply(t.Context(), s))
 	exchange := func(from, to *net.UDPConn, dst net.Addr) net.Addr {
@@ -214,4 +323,6 @@ func TestNetlinkSNAT(t *testing.T) {
 	}
 	check(pod, wan, "203.0.113.31")
 	check(pod6, wan6, "2001:db8:31::31")
+	check(pod, routed, "10.40.2.10")
+	check(pod6, routed6, "fd40:2::10")
 }

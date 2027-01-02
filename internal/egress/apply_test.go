@@ -8,6 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/nftables"
+	"github.com/mdlayher/netlink"
+	"github.com/mdlayher/netlink/nltest"
+	"golang.org/x/sys/unix"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
@@ -23,6 +28,37 @@ func checkRule(t *testing.T, b *batch, chain string, parts ...expressions) int {
 	}
 	t.Fatalf("missing expression group in %s: %v", chain, want)
 	return -1
+}
+
+func TestRejectedBatch(t *testing.T) {
+	b := startBatch()
+	b.rule(classifyChain, deny())
+	sends := 0
+	conn, err := nftables.New(nftables.WithTestDial(func(messages []netlink.Message) ([]netlink.Message, error) {
+		if len(messages) == 0 {
+			return nil, nil
+		}
+		sends++
+		const nft = unix.NFNL_SUBSYS_NFTABLES << 8
+		want := []netlink.HeaderType{
+			unix.NFNL_MSG_BATCH_BEGIN, nft | unix.NFT_MSG_NEWTABLE, nft | unix.NFT_MSG_DELTABLE,
+			nft | unix.NFT_MSG_NEWTABLE, nft | unix.NFT_MSG_NEWCHAIN, nft | unix.NFT_MSG_NEWRULE, unix.NFNL_MSG_BATCH_END,
+		}
+		var got []netlink.HeaderType
+		for _, msg := range messages {
+			got = append(got, msg.Header.Type)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("transaction messages %v, want %v", got, want)
+		}
+		return nltest.Error(int(unix.EINVAL), messages[len(messages)-2:])
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.flush(t.Context(), conn); !errors.Is(err, unix.EINVAL) || sends != 1 {
+		t.Fatalf("rejected rule: %v after %d sends", err, sends)
+	}
 }
 
 func TestNftTransaction(t *testing.T) {
@@ -50,5 +86,8 @@ func TestNftTransaction(t *testing.T) {
 	got = nil
 	if err := apply(canceled, s, commit); !errors.Is(err, context.Canceled) || got != nil {
 		t.Fatalf("cancelled transaction: %v", err)
+	}
+	if err := startBatch().commit(canceled); err != context.Canceled {
+		t.Fatalf("expected a single cancellation error before opening the socket, got %v", err)
 	}
 }

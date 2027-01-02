@@ -12,7 +12,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 const (
@@ -118,12 +117,28 @@ type lookupSet struct {
 	elements []nftables.SetElement
 }
 
-// Named sets can be reused by all routes matching the same source list.
-// Assign transaction-local IDs instead of using a process-wide allocator.
-func (b *batch) lookup(kind nftables.SetDatatype, interval bool, values []nftables.SetElement) *expr.Lookup {
-	key := model.ID(kind.Name, interval, values)
+type setKey struct {
+	kind     nftables.SetDatatype
+	interval bool
+	keys     string
+}
+
+// All keys in a set have the same width. Use the sorted wire bytes directly
+// so shared sets only need to build their netlink elements once.
+func (b *batch) lookup(kind nftables.SetDatatype, interval bool, keys []byte) *expr.Lookup {
+	key := setKey{kind, interval, string(keys)}
 	item, ok := b.sets[key]
 	if !ok {
+		width := int(kind.Bytes)
+		values := make([]nftables.SetElement, len(keys)/width)
+		for i := range values {
+			values[i].Key = keys[:width:width]
+			keys = keys[width:]
+			if interval {
+				values[i].IntervalEnd = i%2 == 1
+				values[i].IntervalOpen = i%2 == 0 && len(keys) == 0
+			}
+		}
 		id := uint32(len(b.sets) + 1)
 		item = lookupSet{&nftables.Set{ID: id, Name: "match_" + strconv.Itoa(int(id)), KeyType: kind, Interval: interval}, values}
 		b.sets[key] = item
@@ -138,17 +153,18 @@ func addrType(ip netip.Addr) nftables.SetDatatype {
 	return nftables.TypeIP6Addr
 }
 
-func (b *batch) sources(ips []netip.Addr) expressions {
+// trafficSources and resolve return sorted, unique addresses of one family.
+func (b *batch) addresses(field addressField, ips []netip.Addr) expressions {
 	if len(ips) == 1 {
-		return matchAddress(sourceAddress, ips[0])
-	}
-	slices.SortFunc(ips, netip.Addr.Compare)
-	var elements []nftables.SetElement
-	for _, ip := range slices.Compact(ips) {
-		elements = append(elements, nftables.SetElement{Key: ip.AsSlice()})
+		return matchAddress(field, ips[0])
 	}
 	ip := ips[0]
-	return append(matchFamily(ip), payload(sourceAddress, ip), b.lookup(addrType(ip), false, elements))
+	kind := addrType(ip)
+	keys := make([]byte, 0, len(ips)*int(kind.Bytes))
+	for _, addr := range ips {
+		keys = append(keys, addr.AsSlice()...)
+	}
+	return append(matchFamily(ip), payload(field, ip), b.lookup(kind, false, keys))
 }
 
 // Interval sets use an exclusive upper bound. Merge overlapping and adjacent
@@ -157,12 +173,14 @@ func (b *batch) prefixes(field addressField, prefixes []netip.Prefix) expression
 	if len(prefixes) == 1 {
 		return matchPrefix(field, prefixes[0])
 	}
-	var ranges []ipam.Range
-	for _, p := range prefixes {
-		ranges = append(ranges, ipam.RangeOf(p))
+	ranges := make([]ipam.Range, len(prefixes))
+	for i, p := range prefixes {
+		ranges[i] = ipam.RangeOf(p)
 	}
 	slices.SortFunc(ranges, func(a, c ipam.Range) int { return a.First.Compare(c.First) })
-	var elements []nftables.SetElement
+	ip := prefixes[0].Addr()
+	kind := addrType(ip)
+	keys := make([]byte, 0, len(ranges)*2*int(kind.Bytes))
 	for len(ranges) > 0 {
 		r := ranges[0]
 		ranges = ranges[1:]
@@ -172,13 +190,12 @@ func (b *batch) prefixes(field addressField, prefixes []netip.Prefix) expression
 			}
 			ranges = ranges[1:]
 		}
-		elements = append(elements, nftables.SetElement{Key: r.First.AsSlice()})
+		keys = append(keys, r.First.AsSlice()...)
 		if end := r.Last.Next(); end.IsValid() {
-			elements = append(elements, nftables.SetElement{Key: end.AsSlice(), IntervalEnd: true})
+			keys = append(keys, end.AsSlice()...)
 		}
 	}
-	ip := prefixes[0].Addr()
-	return append(matchFamily(ip), payload(field, ip), b.lookup(addrType(ip), true, elements))
+	return append(matchFamily(ip), payload(field, ip), b.lookup(kind, true, keys))
 }
 
 func (b *batch) transport(proto byte, ports []uint16) expressions {
@@ -191,12 +208,13 @@ func (b *batch) transport(proto byte, ports []uint16) expressions {
 	}
 	match = append(match, &expr.Payload{Base: expr.PayloadBaseTransportHeader, Offset: destinationPortOffset, Len: 2, DestRegister: register})
 	slices.Sort(ports)
-	var elements []nftables.SetElement
-	for _, port := range slices.Compact(ports) {
-		elements = append(elements, nftables.SetElement{Key: binary.BigEndian.AppendUint16(nil, port)})
+	ports = slices.Compact(ports)
+	keys := make([]byte, 0, len(ports)*2)
+	for _, port := range ports {
+		keys = binary.BigEndian.AppendUint16(keys, port)
 	}
-	if len(elements) == 1 {
-		return append(match, equal(elements[0].Key))
+	if len(ports) == 1 {
+		return append(match, equal(keys))
 	}
-	return append(match, b.lookup(nftables.TypeInetService, false, elements))
+	return append(match, b.lookup(nftables.TypeInetService, false, keys))
 }

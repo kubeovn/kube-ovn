@@ -237,7 +237,7 @@ func (d domain) resolve(source api.SNATSource, p path) (translation, error) {
 	}
 	slices.SortFunc(choices, netip.Addr.Compare)
 	if source.Type == api.SNATSourceMasquerade {
-		return translation{api.SNATSourceMasquerade, choices}, nil
+		return translation{api.SNATSourceMasquerade, slices.Compact(choices)}, nil
 	}
 	if len(choices) > 1 && source.Selection != api.SNATSelectionLowestIP {
 		return translation{}, fmt.Errorf("ambiguous %s address on %s", source.Type, iface)
@@ -270,38 +270,42 @@ func (d domain) translation(r api.SNATRule, p path) (translation, error) {
 }
 
 type flow struct {
-	sources      []netip.Addr
 	destinations []netip.Prefix
 	protocol     byte
 	ports        []uint16
 }
 
-func trafficMatch(m *api.FlowMatch, seg model.Segment, p path) (flow, bool, error) {
+func trafficSources(m *api.FlowMatch, seg model.Segment, family byte) ([]netip.Addr, error) {
 	if m == nil {
 		m = &api.FlowMatch{}
 	}
-	var match flow
 	var sourcePrefixes []netip.Prefix
 	for _, raw := range m.SourceCIDRs {
 		prefix, err := netip.ParsePrefix(raw)
 		if err != nil {
-			return flow{}, false, err
+			return nil, err
 		}
 		sourcePrefixes = append(sourcePrefixes, prefix)
 	}
 
+	var sources []netip.Addr
 	for _, source := range seg.EgressSources {
-		if source.IP.BitLen() != p.prefix.Addr().BitLen() || !model.Match(m.SourceNodeSelector, source.Labels) {
+		if !source.IP.IsValid() || nfproto(source.IP) != family || !model.Match(m.SourceNodeSelector, source.Labels) {
 			continue
 		}
 		if len(sourcePrefixes) == 0 || slices.ContainsFunc(sourcePrefixes, func(prefix netip.Prefix) bool { return prefix.Contains(source.IP) }) {
-			match.sources = append(match.sources, source.IP)
+			sources = append(sources, source.IP)
 		}
 	}
-	if len(match.sources) == 0 {
-		return flow{}, false, nil
-	}
+	slices.SortFunc(sources, netip.Addr.Compare)
+	return slices.Compact(sources), nil
+}
 
+func trafficMatch(m *api.FlowMatch, p path) (flow, bool, error) {
+	var match flow
+	if m == nil {
+		return match, true, nil
+	}
 	for _, raw := range m.DestinationCIDRs {
 		prefix, err := netip.ParsePrefix(raw)
 		if err != nil {

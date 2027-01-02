@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -23,8 +24,10 @@ const (
 	translatePriority = 90
 	verifyPriority    = 110
 	netlinkTimeout    = 5 * time.Second
-	socketBuffer      = 4 << 20
-	setChunkSize      = 1024
+	minSocketBuffer   = 4 << 20
+	ruleBudget        = 2 << 10
+	setBudget         = 256
+	elementBudget     = 64
 	ingressZoneChain  = "ingress_zone"
 	localZoneChain    = "local_zone"
 	restoreChain      = "restore"
@@ -50,7 +53,7 @@ type markKey struct {
 
 type batch struct {
 	rules    map[string][]expressions
-	sets     map[string]lookupSet
+	sets     map[setKey]lookupSet
 	zones    map[int]string
 	external map[replyKey]int
 	marks    map[markKey]string
@@ -58,7 +61,13 @@ type batch struct {
 }
 
 func startBatch() *batch {
-	return &batch{rules: map[string][]expressions{}, sets: map[string]lookupSet{}, zones: map[int]string{}, external: map[replyKey]int{}, marks: map[markKey]string{}}
+	return &batch{
+		rules:    map[string][]expressions{},
+		sets:     map[setKey]lookupSet{},
+		zones:    map[int]string{},
+		external: map[replyKey]int{},
+		marks:    map[markKey]string{},
+	}
 }
 
 func (b *batch) rule(chain string, parts ...expressions) {
@@ -75,57 +84,105 @@ func (b *batch) zone(network string) (int, error) {
 	return zone, nil
 }
 
-func (b *batch) mapReply(zone int, iface string, ip netip.Addr) error {
-	key := replyKey{iface, ip}
-	if prev, found := b.external[key]; found {
-		if prev != zone {
-			return fmt.Errorf("address %s on %s shared by CT zones %d and %d", ip, iface, zone, prev)
+func (b *batch) mapReplies(zone int, iface string, ips []netip.Addr) error {
+	added := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		key := replyKey{iface, ip}
+		if prev, found := b.external[key]; found {
+			if prev != zone {
+				return fmt.Errorf("address %s on %s shared by CT zones %d and %d", ip, iface, zone, prev)
+			}
+			continue
 		}
+		b.external[key] = zone
+		added = append(added, ip)
+	}
+	if len(added) == 0 {
 		return nil
 	}
-	b.external[key] = zone
-	b.rule(ingressZoneChain, input(iface), matchAddress(destinationAddress, ip), setZone(zone))
+	b.rule(ingressZoneChain, input(iface), b.addresses(destinationAddress, added), setZone(zone))
 	// Keep host-initiated connections using the same address symmetric.
-	b.rule(localZoneChain, output(iface), matchAddress(sourceAddress, ip), setZone(zone))
+	b.rule(localZoneChain, output(iface), b.addresses(sourceAddress, added), setZone(zone))
 	return nil
 }
 
-func (b *batch) emit(seg model.Segment, zone int, p path, match expressions, t translation) error {
+type sourceKey struct {
+	match  *api.FlowMatch
+	family byte
+}
+
+type sourceGroup struct {
+	ips       []netip.Addr
+	criteria  expressions
+	noSNATIDs map[string]string
+}
+
+// Source selection depends on the segment, policy and family, never the route.
+type sourceCache map[sourceKey]*sourceGroup
+
+func (cache sourceCache) group(seg model.Segment, m *api.FlowMatch, family byte) (*sourceGroup, error) {
+	if m != nil && len(m.SourceCIDRs) == 0 && m.SourceNodeSelector == nil {
+		m = nil
+	}
+	key := sourceKey{m, family}
+	if src := cache[key]; src != nil {
+		return src, nil
+	}
+	ips, err := trafficSources(m, seg, family)
+	if err != nil {
+		return nil, err
+	}
+	src := &sourceGroup{ips: ips}
+	if m == nil {
+		src.noSNATIDs = map[string]string{}
+	}
+	cache[key] = src
+	return src, nil
+}
+
+func (b *batch) emit(seg model.Segment, zone int, p path, match expressions, t translation, sources sourceCache) error {
 	if t.action == api.SNATActionDrop {
 		b.rule(classifyChain, match, deny())
 		return nil
 	}
-	verified := slices.Clone(t.ips)
+	verified := t.ips
+	family := nfproto(p.prefix.Addr())
+	var ids map[string]string
 	if t.action == api.SNATActionNoSNAT {
-		for _, src := range seg.EgressSources {
-			if src.IP.BitLen() == p.prefix.Addr().BitLen() {
-				verified = append(verified, src.IP)
-			}
+		src, err := sources.group(seg, nil, family)
+		if err != nil {
+			return err
 		}
+		verified = src.ips
+		ids = src.noSNATIDs
 	}
 	if len(verified) == 0 {
 		return errors.New("empty egress source set")
 	}
-	for _, ip := range verified {
-		if err := b.mapReply(zone, p.iface, ip); err != nil {
-			return err
+	id := ids[p.iface]
+	if id == "" {
+		id = model.ID(seg.UID, p.iface, family, t.action, verified)
+		if ids != nil {
+			ids[p.iface] = id
 		}
 	}
 	// Preserve the low bits of the connection mark for other users.
-	slices.SortFunc(verified, netip.Addr.Compare)
-	id := model.ID(seg.UID, p.iface, nfproto(p.prefix.Addr()), t.action, verified)
 	hash, _ := strconv.ParseUint(id[:hashDigits], 16, 16)
 	mark := uint32(hash) << 16
 	if mark == 0 {
 		mark = translationMask
 	}
 	key := markKey{zone, mark}
-	if old, found := b.marks[key]; found && old != id {
+	old, found := b.marks[key]
+	if found && old != id {
 		return fmt.Errorf("connection mark collision in zone %d: %#x", zone, mark)
 	}
 	b.rule(classifyChain, match, expressions{ct(expr.CtKeyMARK), bitwise(^translationMask, mark), storeCT(expr.CtKeyMARK)}, accept())
-	if _, exists := b.marks[key]; exists {
+	if found {
 		return nil
+	}
+	if err := b.mapReplies(zone, p.iface, verified); err != nil {
+		return err
 	}
 	b.marks[key] = id
 	tagged := expressions{ct(expr.CtKeyZONE), equal(zoneBytes(zone)), ct(expr.CtKeyMARK), bitwise(translationMask, 0), equal(native32(mark))}
@@ -143,7 +200,7 @@ func (b *batch) emit(seg model.Segment, zone int, p path, match expressions, t t
 	case api.SNATActionNoSNAT:
 		guard = equal(native32(0))
 	}
-	b.rule(verifyChain, original, expressions{ct(expr.CtKeySTATUS), bitwise(ctSourceNAT, 0), guard}, b.sources(verified), accept())
+	b.rule(verifyChain, original, expressions{ct(expr.CtKeySTATUS), bitwise(ctSourceNAT, 0), guard}, b.addresses(sourceAddress, verified), accept())
 	b.rule(verifyChain, tagged, direction(ctOriginal), deny())
 	return nil
 }
@@ -194,6 +251,7 @@ func (b *batch) segment(s model.Snapshot, seg model.Segment, d domain) error {
 		}
 		rules = np.Rules
 	}
+	sources := sourceCache{}
 	slices.SortFunc(d.routes, comparePath)
 	for len(d.routes) > 0 {
 		prefix := d.routes[0].prefix
@@ -215,7 +273,14 @@ func (b *batch) segment(s model.Snapshot, seg model.Segment, d domain) error {
 				if !matchesRoute(r.Match, p) {
 					continue
 				}
-				match, ok, err := trafficMatch(r.Match, seg, p)
+				src, err := sources.group(seg, r.Match, nfproto(prefix.Addr()))
+				if err != nil {
+					return err
+				}
+				if len(src.ips) == 0 {
+					continue
+				}
+				match, ok, err := trafficMatch(r.Match, p)
 				if err != nil {
 					return err
 				}
@@ -227,12 +292,15 @@ func (b *batch) segment(s model.Snapshot, seg model.Segment, d domain) error {
 					b.errors = append(b.errors, fmt.Errorf("%s rule %d via %s %s: %w", seg.Name, i, p.iface, prefix, err))
 					t.action = api.SNATActionDrop
 				}
-				criteria := slices.Concat(via, b.sources(match.sources))
+				if src.criteria == nil {
+					src.criteria = b.addresses(sourceAddress, src.ips)
+				}
+				criteria := slices.Concat(via, src.criteria)
 				if len(match.destinations) > 0 {
 					criteria = append(criteria, b.prefixes(destinationAddress, match.destinations)...)
 				}
 				criteria = append(criteria, b.transport(match.protocol, match.ports)...)
-				if err := b.emit(seg, zone, p, criteria, t); err != nil {
+				if err := b.emit(seg, zone, p, criteria, t, sources); err != nil {
 					return err
 				}
 			}
@@ -291,31 +359,68 @@ func compile(s model.Snapshot, lookup func(model.Segment, map[string]bool) (doma
 	return b, nil
 }
 
-// Replace only our inet table. Queue the delete, chains, sets and rules on
-// one connection so a rejected update leaves the previous rules intact.
+func (b *batch) configureSocket(c *netlink.Conn) error {
+	// nftables polls for replies with pselect and indexes a fixed-size fd_set.
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var fd uintptr
+	if err := raw.Control(func(n uintptr) { fd = n }); err != nil {
+		return err
+	}
+	if fd >= unix.FD_SETSIZE {
+		return fmt.Errorf("nftables socket fd %d exceeds pselect limit %d", fd, unix.FD_SETSIZE-1)
+	}
+
+	// WithSockOptions disables automatic sizing. Budget for the rule echoes
+	// on receive and the entire transaction, including set elements, on send.
+	var ruleBytes, setBytes int64
+	for _, rules := range b.rules {
+		ruleBytes += int64(len(rules)) * ruleBudget
+	}
+	for _, item := range b.sets {
+		setBytes += setBudget + int64(len(item.elements))*elementBudget
+	}
+	// Linux doubles SO_SNDBUF and SO_RCVBUF and stores the result in an int.
+	bufferSize := func(bytes int64) int {
+		return int(min(math.MaxInt32/2, max(minSocketBuffer, bytes)))
+	}
+	if err := c.SetWriteBuffer(bufferSize(ruleBytes + setBytes)); err != nil {
+		return err
+	}
+	return c.SetReadBuffer(bufferSize(ruleBytes))
+}
+
 func (b *batch) commit(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, netlinkTimeout)
 	defer cancel()
+	var stop func() bool
 	conn, err := nftables.New(nftables.WithSockOptions(func(c *netlink.Conn) error {
-		if err := ctx.Err(); err != nil {
+		if err := errors.Join(b.configureSocket(c), ctx.Err()); err != nil {
+			_ = c.Close()
 			return err
 		}
-		deadline, _ := ctx.Deadline()
-		if err := c.SetDeadline(deadline); err != nil {
-			return err
-		}
-		if err := c.SetWriteBuffer(socketBuffer); err != nil {
-			return err
-		}
-		if err := c.SetReadBuffer(socketBuffer); err != nil {
-			return err
-		}
-		context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now()) })
+		// An expired read deadline leaves queued replies readable, causing
+		// nftables to retry Receive indefinitely. Close interrupts the poll too.
+		stop = context.AfterFunc(ctx, func() { _ = c.Close() })
 		return nil
 	}))
 	if err != nil {
 		return err
 	}
+	err = b.flush(ctx, conn)
+	// Only socket errors need the cancellation cause. Staging failures
+	// already include it and never register the close callback.
+	if stop != nil && !stop() && err != nil {
+		return errors.Join(err, ctx.Err())
+	}
+	return err
+}
+
+// Replace only our inet table. Queue the delete, chains, sets and rules on
+// one connection so a rejected update leaves the previous rules intact.
+func (b *batch) flush(ctx context.Context, conn *nftables.Conn) error {
 	owned := conn.AddTable(&nftables.Table{Name: table, Family: nftables.TableFamilyINet})
 	conn.DelTable(owned)
 	if len(b.rules) > 0 {
@@ -323,13 +428,8 @@ func (b *batch) commit(ctx context.Context) error {
 		for _, item := range b.sets {
 			set := *item.set
 			set.Table = owned
-			if err := conn.AddSet(&set, nil); err != nil {
+			if err := conn.AddSet(&set, item.elements); err != nil {
 				return err
-			}
-			for elements := range slices.Chunk(item.elements, setChunkSize) {
-				if err := conn.SetAddElements(&set, elements); err != nil {
-					return err
-				}
 			}
 		}
 		for _, chain := range []*nftables.Chain{

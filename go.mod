@@ -7,7 +7,7 @@ require (
 	github.com/containernetworking/plugins v1.10.0
 	github.com/evanphx/json-patch/v5 v5.9.11
 	github.com/go-logr/logr v1.4.4
-	github.com/google/nftables v0.3.0
+	github.com/google/nftables v0.3.1-0.20261118114458-97a5c85e1ae2
 	github.com/google/uuid v1.6.0
 	github.com/mdlayher/netlink v1.11.2
 	github.com/metallb/frr-k8s v0.0.27
