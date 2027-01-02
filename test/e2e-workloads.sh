@@ -448,6 +448,12 @@ peer_leases() {
             [.items[].metadata.uid] | sort'
 }
 
+check_detached() {
+    expect_rejection "sandbox not bound" peer_cni CHECK
+    docker exec "$worker" nsenter --net="$netns" ip -j link |
+        jq -e 'all(.[]; .ifname != "eth0" and .ifname != "wire")'
+}
+
 sandbox_cases() {
     local worker="$cluster-worker" sandbox netns config gc leases pid
     echo "Recover bound devices across controller and agent restarts"
@@ -482,8 +488,11 @@ sandbox_cases() {
           $config + {"cni.dev/valid-attachments": [.items[] | select(.id != $sandbox) |
               {containerID: .id, ifname: "eth0"}]}')
     peer_cni GC "$gc"
-    expect_rejection "sandbox not bound" peer_cni CHECK
+    check_detached
+    eventually add_peer
+    peer_cni CHECK
     peer_cni DEL
+    check_detached
     peer_cni DEL
     eventually add_peer
     peer_cni CHECK

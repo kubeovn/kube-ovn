@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
@@ -36,8 +37,23 @@ func (c gateways) controlPlane(s model.Snapshot) {
 		family = db.OVNIPv6
 	}
 	for _, seg := range apiClients(s) {
-		match := fmt.Sprintf("inport == %q && %s.dst == %s && tcp.dst == %d", model.RouterPortPrefix+seg.Switch, family, server.Addr(), server.Port())
-		c.Router(seg.Router).Reroute(apiRoutePriority, match, seg.APIHost(server).String())
+		router := c.Router(seg.Router)
+		port := model.RouterPortPrefix + seg.Switch
+		host := seg.APIHost(server).String()
+		match := fmt.Sprintf("inport == %q && %s.dst == %s", port, family, server.Addr())
+		if seg.Egress != nil {
+			router.Reroute(apiRoutePriority, fmt.Sprintf("%s && tcp.dst == %d", match, server.Port()), host)
+			continue
+		}
+		// OVN performs IP routing before router policies. Without a default
+		// route the packet must first match a route in the client's table.
+		prefix := netip.PrefixFrom(server.Addr(), server.Addr().BitLen())
+		router.Route(seg.Switch, prefix.String(), host, port)
+		router.Policies = append(router.Policies, nb.LogicalRouterPolicy{
+			Priority: apiRoutePriority,
+			Match:    fmt.Sprintf("%s && !(tcp && tcp.dst == %d)", match, server.Port()),
+			Action:   nb.LogicalRouterPolicyActionDrop,
+		})
 	}
 }
 

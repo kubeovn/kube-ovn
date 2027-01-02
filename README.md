@@ -111,25 +111,41 @@ ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock show
 
 ### Multi-node E2E tests
 
-Run on a Linux Docker host with the Open vSwitch and VXLAN kernel modules,
-kind v0.33.0, kubectl, Helm, OpenSSL, and jq. Use the same image tag for both
-commands.
+Use a Linux Docker host with Open vSwitch, VXLAN, VRF, VLAN and nftables
+support. Install Go, kind v0.33.0, kubectl, Helm, OpenSSL, curl and jq.
+Each invocation builds a static test probe, creates a Kubernetes 1.37 cluster
+with a private kubeconfig and deletes the cluster on exit. Fabric CI builds
+one runtime image per commit and runs these seven jobs independently.
 
 ```bash
 make image
 make test-e2e
-IP_FAMILY=dual make test-e2e
 IP_FAMILY=ipv6 make test-e2e
+IP_FAMILY=dual make test-e2e
+E2E_SUITE=topology IP_FAMILY=dual make test-e2e
+E2E_SUITE=routing make test-e2e
+E2E_SUITE=frr make test-e2e
+E2E_SUITE=egress make test-e2e
 ```
 
-The test creates a temporary Kubernetes 1.37 cluster with two workers, disables
-kind's default CNI and kube-proxy, and installs the chart with GoBGP. It checks
-admission, DRA placement, multi-interface IPAM and routes, cross-node HTTP,
-ClusterIP access, NetworkPolicy enforcement, and lease release and reuse.
-It uses a private kubeconfig and deletes the cluster on exit. The Fabric CI
-workflow runs all three modes with the image built from the commit. The IPv6
-cluster uses IPv6 for the API, BGP sessions, VTEPs and workloads. Dual-stack
-uses IPv4 VTEPs and checks both address families on L2, L3 and ClusterIP paths.
+- The standard IPv4, IPv6 and dual-stack jobs check admission, DRA placement,
+  reserved and excluded IPs, multiple interfaces and addresses, Pod routes,
+  EVPN, Service traffic, NetworkPolicy and lease reuse. The IPv6 cluster
+  uses IPv6 for the API, VTEPs, BGP sessions and workloads.
+- The dual-stack job also installs the ClusterNetworkPolicy v1beta1 CRD. It
+  tests namespace and workload selection, competing claims, MAC-only Ethernet
+  frames, Service scope, endpoint changes, ACL precedence, controller and agent
+  restarts, and CNI CHECK, ADD, GC and DEL against a running sandbox.
+- The topology job tests local and remote L3 routing, L2 and L3 host ports,
+  DHCPv4 leases and DHCPv6 advertisements, multicast, an external VLAN gateway,
+  VRF isolation, per-node VTEP selection and dual-stack tenant SNAT.
+- The routing and FRR jobs exercise unicast BGP, VXLAN interoperability,
+  prefix withdrawal and recovery. The former runs embedded GoBGP. The latter
+  installs the FRR-K8s chart from the pinned Go module and enables kube-proxy
+  for its bootstrap. All other jobs use OVN alone for Services.
+- The egress job uses three workers and isolated external endpoints. It checks
+  the source address seen by the peer for Host and OVN SNAT, rule selection,
+  untranslated traffic, drops, ECMP routes and individual gateway withdrawal.
 
 ## Deployment
 

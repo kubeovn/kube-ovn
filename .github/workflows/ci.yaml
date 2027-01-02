@@ -151,6 +151,14 @@ jobs:
             stack: ipv6
           - suite: standard
             stack: dual
+          - suite: topology
+            stack: dual
+          - suite: routing
+            stack: ipv4
+          - suite: frr
+            stack: ipv4
+          - suite: egress
+            stack: ipv4
     env:
       IMAGE: fabric:${{ github.sha }}
       E2E_SUITE: ${{ matrix.suite }}
@@ -176,5 +184,5 @@ jobs:
           echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum -c -
           chmod +x kind
           echo "$PWD" >> "$GITHUB_PATH"
-          sudo modprobe -a openvswitch vxlan
+          sudo modprobe -a openvswitch vxlan vrf 8021q
       - run: make test-e2e

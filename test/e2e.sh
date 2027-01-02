@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Run with make test-e2e after building the runtime image.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 image=${1:?runtime image required}
 stack=${IP_FAMILY:-ipv4}
 suite=${E2E_SUITE:-standard}
 case "$suite/$stack" in
-    standard/*) ;;
+    standard/*|topology/dual|egress/ipv4|routing/ipv4|frr/ipv4) ;;
     *) echo "Unsupported E2E suite and stack: $suite/$stack" >&2; exit 2 ;;
 esac
 service_policy=SingleStack
@@ -59,6 +59,7 @@ dump_network() {
         echo "Datapath on $pod"
         "${inspect[@]}" ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock show
         "${inspect[@]}" ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock list Logical_Router_Static_Route
+        "${inspect[@]}" ovn-nbctl --db=unix:/run/kubeovn/ovs/nb.sock list Logical_Router_Policy
         "${inspect[@]}" ovn-sbctl --db=unix:/run/kubeovn/ovs/sb.sock list MAC_Binding
         for cmd in remote-vtep-list vtep-binding-list vtep-fdb-list vtep-arp-list; do
             "${inspect[@]}" ovs-appctl -t /run/kubeovn/ovs/controller.ctl "evpn/$cmd"
@@ -71,10 +72,12 @@ dump_network() {
 
 cleanup() {
     result=$?
+    trap - ERR
     set +e
     if (( result != 0 )) && [[ -s $KUBECONFIG ]]; then
         kubectl get nodes,pods -A -o wide
         kubectl get nodenetworkstates,resourceslices,resourceclaims,podattachments,addressleases,macleases -A
+        kubectl get nodenetworkstates -o yaml
         kubectl get events -A --sort-by=.metadata.creationTimestamp | tail -65
         "${fabric[@]}" get pods -o json | jq -r '
           .items[] | .metadata.name as $pod |
@@ -85,7 +88,15 @@ cleanup() {
             "${fabric[@]}" logs "$pod" -c "$container" --prefix --tail=15
         done
         dump_network
-        for worker in "$cluster-worker" "$cluster-worker2"; do
+        if [[ $suite == frr ]]; then
+            kubectl -n frr-k8s-system get frrconfigurations,frrnodestates,bgpsessionstates -o yaml
+        fi
+        for worker in $(kubectl get nodes -l kubeovn.io/runtime=worker -o jsonpath='{.items[*].metadata.name}'); do
+            docker exec "$worker" ip -4 route
+            docker exec "$worker" ip -6 route
+            if [[ $suite == egress ]]; then
+                docker exec "$worker" nft list table inet kubeovn_egress
+            fi
             docker exec "$worker" journalctl -u kubelet --no-pager -n 12
         done
     fi
@@ -95,6 +106,7 @@ cleanup() {
     exit "$result"
 }
 trap cleanup EXIT
+trap 'echo "E2E failure at ${BASH_SOURCE[0]}:$LINENO" >&2' ERR
 
 eventually() {
     local deadline=$((SECONDS + 90))
@@ -118,13 +130,25 @@ install_probe() {
 }
 
 CGO_ENABLED=0 go build -trimpath -o "$run/probe" ./test/probe
+proxy=none
+backend=gobgp
+if [[ $suite == frr ]]; then
+    proxy=iptables
+    backend="frr-k8s"
+fi
+extra_worker=
+if [[ $suite == egress ]]; then
+    extra_worker='  - role: worker
+    labels:
+      kubeovn.io/runtime: worker'
+fi
 docker image inspect "$image" >/dev/null
 kind create cluster --name "$cluster" --image "$node_image" --config=- <<EOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   disableDefaultCNI: true
-  kubeProxyMode: none
+  kubeProxyMode: $proxy
   ipFamily: $stack
   podSubnet: "$pod_subnet"
   serviceSubnet: "$service_subnet"
@@ -139,6 +163,7 @@ nodes:
   - role: worker
     labels:
       kubeovn.io/runtime: worker
+$extra_worker
 EOF
 # These add-ons would otherwise create unmanaged Pods before webhook registration.
 kubectl -n kube-system scale deployment coredns --replicas=0
@@ -146,6 +171,12 @@ kubectl -n local-path-storage scale deployment local-path-provisioner --replicas
 docker pull "$busybox_source"
 docker tag "$busybox_source" "$busybox"
 kind load docker-image "$image" "$busybox" --name "$cluster"
+for worker in $(kubectl get nodes -l kubeovn.io/runtime=worker -o jsonpath='{.items[*].metadata.name}'); do
+    docker exec "$worker" sysctl -w net.ipv4.ip_forward=1
+    if [[ $stack != ipv4 ]]; then
+        docker exec "$worker" sysctl -w net.ipv6.conf.all.forwarding=1
+    fi
+done
 control=$(node_ip "$cluster-control-plane")
 first=$(node_ip "$cluster-worker")
 second=$(node_ip "$cluster-worker2")
@@ -159,7 +190,29 @@ done
 "${fabric[@]}" create configmap fabric-control-ca --from-file=ca.crt="$run/controller.crt"
 chart=(fabric charts/fabric -n fabric-system --set-string "image=$image" --set imagePullPolicy=Never
     --set "api.address=$control,controller.address=$control,admission.address=$control"
-    --set "controller.replicas=1,admission.replicas=1,bgp.backend=gobgp")
+    --set "controller.replicas=1,admission.replicas=1,bgp.backend=$backend")
+http_urls() {
+    jq -er --argjson family "$1" --arg port "$2" '
+        .[] | select(contains(":") == ($family == 6)) |
+        if $family == 6 then "http://[\(.)]:\($port)/" else "http://\(.):\($port)/" end'
+}
+# shellcheck source=test/e2e-helpers.sh
+source test/e2e-helpers.sh
+case "$suite" in
+    routing|frr)
+        # shellcheck source=test/e2e-routing.sh
+        source test/e2e-routing.sh
+        routing_setup
+        ;;
+    egress)
+        # shellcheck source=test/e2e-egress.sh
+        source test/e2e-egress.sh
+        ;;
+    topology)
+        # shellcheck source=test/e2e-topology.sh
+        source test/e2e-topology.sh
+        ;;
+esac
 if [[ $suite == standard && $stack == dual ]]; then
     curl -fsSL --retry 4 -o "$run/policy.yaml" \
         https://raw.githubusercontent.com/kubernetes-sigs/network-policy-api/v0.3.1/config/crd/standard/policy.networking.k8s.io_clusternetworkpolicies.yaml
@@ -176,7 +229,11 @@ apply_example() {
         jq -s --arg first "$first" --arg second "$second" --arg worker "$cluster-worker2" \
             --arg stack "$stack" -f test/e2e.jq | kubectl create -f -
 }
-apply_example examples/network.yaml
+case "$suite" in
+    routing|frr) routing_network ;;
+    egress) egress_network ;;
+    *) apply_example examples/network.yaml ;;
+esac
 
 for component in deployment/fabric-admission deployment/fabric-controller; do
     "${fabric[@]}" rollout status "$component" --timeout=120s
@@ -187,7 +244,16 @@ done
 kubectl wait nodes -l kubeovn.io/runtime=worker --for=condition=Ready --timeout=60s
 helm upgrade "${chart[@]}" --set admission.register=true --set-file admission.caPEM="$run/admission.crt"
 kubectl create namespace research
-kubectl annotate namespace research kubeovn.io/network=cluster
+case "$suite" in
+    routing|frr) routing_cases ;;
+    egress) egress_cases ;;
+    topology) topology_cases ;;
+    standard) kubectl annotate namespace research kubeovn.io/network=cluster ;;
+esac
+if [[ $suite != standard ]]; then
+    echo "Fabric multi-node E2E passed ($suite/$stack)"
+    exit 0
+fi
 apply_example examples/workload.yaml
 
 echo "Admission must reject an excluded L2 address"
@@ -287,11 +353,6 @@ kubectl get macleases -l "$selector" -o json |
     jq -e '(.items | length == 2) and all(.items[]; .status.phase == "Bound")'
 
 echo "Verify cross-node HTTP and the OVN Service load balancer"
-http_urls() {
-    jq -er --argjson family "$1" --arg port "$2" '
-        .[] | select(contains(":") == ($family == 6)) |
-        if $family == 6 then "http://[\(.)]:\($port)/" else "http://\(.):\($port)/" end'
-}
 servers=()
 services=()
 for family in "${families[@]}"; do

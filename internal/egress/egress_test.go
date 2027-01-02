@@ -175,6 +175,19 @@ func TestAPIServerForwarding(t *testing.T) {
 	if err := OVN(s, topo); err != nil {
 		t.Fatal(err)
 	}
+	router := topo.Routers[seg.Router]
+	if len(router.Routes) != 1 || router.Routes[0].RouteTable != seg.Switch || router.Routes[0].IPPrefix != "192.0.2.240/32" || router.Routes[0].Nexthop != "10.40.2.2" {
+		t.Fatal(router.Routes)
+	}
+	if len(router.Policies) != 1 || router.Policies[0].Action != "drop" || router.Policies[0].Match != `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && !(tcp && tcp.dst == 17443)` {
+		t.Fatal(router.Policies)
+	}
+	s.Segments[0].Egress = &api.EgressPolicySpec{}
+	topo = db.NewTopology()
+	if err := OVN(s, topo); err != nil {
+		t.Fatal(err)
+	}
+	s.Segments[0].Egress = nil
 	policies := topo.Routers[seg.Router].Policies
 	if len(policies) != 1 || policies[0].Priority != 16000 || policies[0].Match != `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && tcp.dst == 17443` || policies[0].Action != "reroute" || !slices.Equal(policies[0].Nexthops, []string{"10.40.2.2"}) {
 		t.Fatal(policies)
