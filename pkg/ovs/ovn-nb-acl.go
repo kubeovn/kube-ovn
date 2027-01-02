@@ -48,11 +48,12 @@ func NewACLError(errType ACLErrorType, msg string) *ACLError {
 }
 
 func setACLName(acl *ovnnb.ACL, name string) {
-	name = limitedACLName(name)
+	name = LimitedACLName(name)
 	acl.Name = new(name)
 }
 
-func limitedACLName(name string) string {
+// LimitedACLName truncates a name to the length limit of the ACL name column.
+func LimitedACLName(name string) string {
 	if len(name) > 63 {
 		// ACL name length limit is 63
 		return name[:60] + "..."

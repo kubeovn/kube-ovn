@@ -196,6 +196,10 @@ func TestGeneratedSecurityGroupValidation(t *testing.T) {
 		{name: "TCP rejects zero port", resource: "security-groups", object: `{"spec":{"ingressRules":[{"ipVersion":"ipv4","remoteType":"address","priority":1,"protocol":"tcp","portRangeMin":0,"portRangeMax":80}]}}`, wantError: "portRange"},
 		{name: "TCP rejects zero source port", resource: "security-groups", object: `{"spec":{"ingressRules":[{"ipVersion":"ipv4","remoteType":"address","priority":1,"protocol":"tcp","localAddress":"192.0.2.10","portRangeMin":80,"portRangeMax":80,"sourcePortRangeMin":0,"sourcePortRangeMax":80}]}}`, wantError: "sourcePortRange"},
 		{name: "priority out of range", resource: "security-groups", object: `{"spec":{"egressRules":[{"ipVersion":"ipv4","remoteType":"address","priority":16385}]}}`, wantError: "priority"},
+		{name: "log denied traffic", resource: "security-groups", object: `{"spec":{"logDenied":true}}`},
+		{name: "log denied traffic with a rate", resource: "security-groups", object: `{"spec":{"logDenied":true,"logDeniedRate":4294967295}}`},
+		{name: "negative log rate", resource: "security-groups", object: `{"spec":{"logDenied":true,"logDeniedRate":-1}}`, wantError: "logDeniedRate"},
+		{name: "log rate out of range", resource: "security-groups", object: `{"spec":{"logDenied":true,"logDeniedRate":4294967296}}`, wantError: "logDeniedRate"},
 	})
 }
 

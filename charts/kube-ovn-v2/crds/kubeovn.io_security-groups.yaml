@@ -210,6 +210,16 @@ spec:
                       self.sourcePortRangeMax)'
                 maxItems: 65535
                 type: array
+              logDenied:
+                description: Log the traffic of the group's ports that no security
+                  group rule allows
+                type: boolean
+              logDeniedRate:
+                description: Maximum number of denied packets logged per second on
+                  each node, 0 for no limit
+                maximum: 4294967295
+                minimum: 0
+                type: integer
               tier:
                 description: ACL tier to which the rules are added
                 maximum: 1

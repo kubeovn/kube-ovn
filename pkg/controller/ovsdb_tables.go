@@ -2371,6 +2371,12 @@ func (c *Controller) setPortGroupPorts(name string, portNames []string) error {
 			expected[lsp.UUID] = struct{}{}
 		}
 	}
+	return c.mutateRow(pg, "pg-ports-update", portGroupPortsMutations(pg, expected)...)
+}
+
+// portGroupPortsMutations returns the mutations that make the ports of a port
+// group the expected set of LSP UUIDs, or nothing if they already are.
+func portGroupPortsMutations(pg *ovnnb.PortGroup, expected set.Set[string]) []model.Mutation {
 	actual := make(set.Set[string], len(pg.Ports))
 	for _, uuid := range pg.Ports {
 		actual[uuid] = struct{}{}
@@ -2403,7 +2409,7 @@ func (c *Controller) setPortGroupPorts(name string, portNames []string) error {
 			Field: &pg.Ports, Value: toDelete, Mutator: ovsdb.MutateOperationDelete,
 		})
 	}
-	return c.mutateRow(pg, "pg-ports-update", mutations...)
+	return mutations
 }
 
 func (c *Controller) updateLogicalSwitchPortWith(name string, legacy func() error, update func(*ovnnb.LogicalSwitchPort) ([]any, error)) error {
