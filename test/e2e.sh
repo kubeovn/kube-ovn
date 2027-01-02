@@ -70,53 +70,11 @@ dump_network() {
     done
 }
 
-trace_forwarding() {
-    local worker pid
-    local filter='net 10.42.0.0/16 and (tcp port 8080 or icmp)'
-    if [[ $suite == topology ]]; then
-        filter='(net 10.45.0.0/16 or net fd45::/56 or host 192.0.2.1 or host 2001:db8:2::1) and tcp port 8080'
-        docker exec "$cluster-worker" ip -4 route show table 10020
-        docker exec "$cluster-worker" ip -6 route show table 10020
-        docker exec "$cluster-worker" nft list table inet kubeovn_egress
-        docker exec -i "$cluster-worker" nft -f - <<'EOF'
-table inet e2e {
-    chain trace {
-        type filter hook prerouting priority -311;
-        ip saddr { 10.45.0.0/16, 192.0.2.1 } meta nftrace set 1
-        ip6 saddr { fd45::/56, 2001:db8:2::1 } meta nftrace set 1
-    }
-}
-EOF
-        timeout 10 docker exec "$cluster-worker" nft monitor trace &
-    fi
-    local -a captures=()
-    command -v tcpdump >/dev/null || return
-    for worker in "$cluster-worker" "$cluster-worker2"; do
-        pid=$(docker inspect -f '{{.State.Pid}}' "$worker") || return
-        sudo -n timeout 9 nsenter -t "$pid" -n tcpdump -nn -l -i any -c 50 \
-            "$filter" | sed "s/^/$worker /" &
-        captures+=("$!")
-    done
-    sleep 1
-    if [[ $suite == topology ]]; then
-        check_source private 192.0.2.1 192.0.2.2
-        check_source private '[2001:db8:2::1]' 2001:db8:2::2
-    else
-        reach native-a native-b 4
-    fi
-    for pid in "${captures[@]}"; do
-        wait "$pid"
-    done
-}
-
 cleanup() {
     result=$?
     trap - ERR
     set +e
     if (( result != 0 )) && [[ -s $KUBECONFIG ]]; then
-        if [[ $suite == routing || $suite == frr || $suite == topology ]]; then
-            trace_forwarding
-        fi
         kubectl get nodes,pods -A -o wide
         kubectl get nodenetworkstates,resourceslices,resourceclaims,podattachments,addressleases,macleases -A
         kubectl get nodenetworkstates -o yaml
@@ -136,7 +94,11 @@ cleanup() {
         for worker in $(kubectl get nodes -l kubeovn.io/runtime=worker -o jsonpath='{.items[*].metadata.name}'); do
             docker exec "$worker" ip -4 route
             docker exec "$worker" ip -6 route
-            if [[ $suite == egress ]]; then
+            if [[ $suite == topology ]]; then
+                docker exec "$worker" ip -4 route show table 10020
+                docker exec "$worker" ip -6 route show table 10020
+            fi
+            if [[ $suite == egress || $suite == topology ]]; then
                 docker exec "$worker" nft list table inet kubeovn_egress
             fi
             docker exec "$worker" journalctl -u kubelet --no-pager -n 12

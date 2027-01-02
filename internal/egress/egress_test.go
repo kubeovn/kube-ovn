@@ -221,6 +221,28 @@ func TestHostRoutes(t *testing.T) {
 	checkRule(t, b, classifyChain, input("eg-c"), deny())
 }
 
+func TestVRFForwardingInterfaces(t *testing.T) {
+	s := testGateway()
+	seg := &s.Segments[0]
+	seg.VRF = "blue"
+	seg.Table = 10010
+	seg.Prefixes = []netip.Prefix{netip.MustParsePrefix("10.40.2.0/24")}
+	seg.NativeSources = []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")}
+	s.Native = map[string]api.RouteNode{seg.UID: {Source: api.Source{Interface: "uplink"}}}
+	seg.Egress.SNAT = api.EgressPolicySpecSNAT{Backend: "Host"}
+	b, err := compile(s, func(model.Segment, map[string]bool) (domain, error) { return testDomain(), nil })
+	if err != nil || len(b.errors) != 0 {
+		t.Fatal(err, b)
+	}
+	checkRule(t, b, ingressZoneChain, input("eg-c"))
+	checkRule(t, b, restoreChain, direction(ctReply), input("wan-c"))
+	checkRule(t, b, classifyChain, input("blue"), meta(metaSDIFName, []byte("eg-c\x00")), expressions{ct(expr.CtKeyZONE)})
+	checkRule(t, b, classifyChain, direction(ctReply), input("blue"), meta(metaSDIFName, []byte("wan-c\x00")), output("eg-c"))
+	checkRule(t, b, classifyChain, input("blue"), meta(metaSDIFName, []byte("uplink\x00")), output("eg-c"))
+	checkRule(t, b, classifyChain, meta(metaSDIFName, []byte("eg-c\x00")), deny())
+	checkRule(t, b, classifyChain, input("eg-c"), deny())
+}
+
 func TestAPIServerForwarding(t *testing.T) {
 	server := netip.MustParseAddrPort("192.0.2.240:17443")
 	seg := model.Segment{

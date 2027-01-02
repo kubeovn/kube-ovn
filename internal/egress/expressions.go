@@ -23,7 +23,8 @@ const (
 	destinationPortOffset = 2
 	ctOriginal            = 0
 	ctReply               = 1
-	ctSourceNAT           = 1 << 4 // IPS_SRC_NAT
+	ctSourceNAT           = 1 << 4           // IPS_SRC_NAT
+	metaSDIFName          = expr.MetaKey(34) // NFT_META_SDIFNAME in linux/netfilter/nf_tables.h
 )
 
 // Each expression group consumes register 1 before the next group reuses it.
@@ -46,6 +47,16 @@ func meta(key expr.MetaKey, data []byte) expressions {
 }
 func input(name string) expressions  { return meta(expr.MetaKeyIIFNAME, append([]byte(name), 0)) }
 func output(name string) expressions { return meta(expr.MetaKeyOIFNAME, append([]byte(name), 0)) }
+
+// At FORWARD, iifname identifies the VRF master. sdifname identifies the
+// ingress device seen on the first pass through PREROUTING.
+func forwardInput(vrf, name string) expressions {
+	if vrf == "" {
+		return input(name)
+	}
+	return slices.Concat(input(vrf), meta(metaSDIFName, append([]byte(name), 0)))
+}
+
 func nfproto(ip netip.Addr) byte {
 	if ip.Is4() {
 		return unix.NFPROTO_IPV4

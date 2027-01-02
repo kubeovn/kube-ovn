@@ -76,6 +76,7 @@ func TestNftTransaction(t *testing.T) {
 		t.Fatalf("invalid VRF: %v", err)
 	}
 	checkRule(t, got, classifyChain, input("eg-c"), deny())
+	checkRule(t, got, classifyChain, meta(metaSDIFName, []byte("eg-c\x00")), deny())
 	checkRule(t, got, classifyChain, output("eg-c"), deny())
 	rejected := errors.New("rejected")
 	if err := apply(ctx, model.Snapshot{}, func(*batch, context.Context) error { return rejected }); !errors.Is(err, rejected) {

@@ -187,9 +187,9 @@ func (b *batch) emit(seg model.Segment, zone int, p path, match expressions, t t
 	b.marks[key] = id
 	tagged := expressions{ct(expr.CtKeyZONE), equal(zoneBytes(zone)), ct(expr.CtKeyMARK), bitwise(translationMask, 0), equal(native32(mark))}
 	original := slices.Concat(tagged, direction(ctOriginal), output(p.iface), matchFamily(p.prefix.Addr()))
-	reply := slices.Concat(tagged, direction(ctReply), input(p.iface))
-	b.rule(restoreChain, reply, expressions{&expr.Meta{Key: expr.MetaKeyMARK, Register: register}, bitwise(^replyMark, replyMark), &expr.Meta{Key: expr.MetaKeyMARK, Register: register, SourceRegister: true}})
-	b.rule(classifyChain, reply, output(seg.HostName), states(expr.CtStateBitESTABLISHED|expr.CtStateBitRELATED), accept())
+	reply := slices.Concat(tagged, direction(ctReply))
+	b.rule(restoreChain, reply, input(p.iface), expressions{&expr.Meta{Key: expr.MetaKeyMARK, Register: register}, bitwise(^replyMark, replyMark), &expr.Meta{Key: expr.MetaKeyMARK, Register: register, SourceRegister: true}})
+	b.rule(classifyChain, reply, forwardInput(seg.VRF, p.iface), output(seg.HostName), states(expr.CtStateBitESTABLISHED|expr.CtStateBitRELATED), accept())
 	guard := different(native32(0))
 	switch t.action {
 	case api.SNATSourceMasquerade:
@@ -213,8 +213,8 @@ func (b *batch) segment(s model.Snapshot, seg model.Segment, d domain) error {
 	if err != nil {
 		return err
 	}
-	entry := input(seg.HostName)
-	b.rule(ingressZoneChain, entry, expressions{&expr.Fib{Register: register, FlagDADDR: true, ResultADDRTYPE: true}, different(native32(unix.RTN_LOCAL))}, setZone(zone))
+	b.rule(ingressZoneChain, input(seg.HostName), expressions{&expr.Fib{Register: register, FlagDADDR: true, ResultADDRTYPE: true}, different(native32(unix.RTN_LOCAL))}, setZone(zone))
+	entry := forwardInput(seg.VRF, seg.HostName)
 	b.rule(classifyChain, entry, states(expr.CtStateBitINVALID|expr.CtStateBitUNTRACKED), deny())
 	b.rule(classifyChain, entry, expressions{ct(expr.CtKeyZONE), different(zoneBytes(zone))}, deny())
 	// Traffic sent to the host itself is handled by INPUT. For forwarded
@@ -246,7 +246,7 @@ func (b *batch) segment(s model.Snapshot, seg model.Segment, d domain) error {
 		np, err := selectPolicy(s.Host, seg.Egress.SNAT.NodePolicies)
 		if err != nil {
 			b.errors = append(b.errors, fmt.Errorf("%s: %w", seg.Name, err))
-			b.rule(classifyChain, entry, deny())
+			b.blockIngress(seg)
 			return nil
 		}
 		rules = np.Rules
@@ -307,8 +307,16 @@ func (b *batch) segment(s model.Snapshot, seg model.Segment, d domain) error {
 		}
 		b.rule(classifyChain, base, deny())
 	}
-	b.rule(classifyChain, entry, deny())
+	b.blockIngress(seg)
 	return nil
+}
+
+func (b *batch) blockIngress(seg model.Segment) {
+	// Deny unmatched traffic even if the host port changes VRF membership.
+	if seg.VRF != "" {
+		b.rule(classifyChain, meta(metaSDIFName, append([]byte(seg.HostName), 0)), deny())
+	}
+	b.rule(classifyChain, input(seg.HostName), deny())
 }
 
 func hostGateway(s model.Snapshot, seg model.Segment) bool {
@@ -351,7 +359,7 @@ func compile(s model.Snapshot, lookup func(model.Segment, map[string]bool) (doma
 				if len(sources) == 0 {
 					continue
 				}
-				b.rule(classifyChain, input(node.Source.Interface), output(seg.HostName), b.prefixes(sourceAddress, sources), matchPrefix(destinationAddress, local), accept())
+				b.rule(classifyChain, forwardInput(seg.VRF, node.Source.Interface), output(seg.HostName), b.prefixes(sourceAddress, sources), matchPrefix(destinationAddress, local), accept())
 			}
 		}
 		b.rule(classifyChain, output(seg.HostName), deny())
@@ -474,7 +482,7 @@ func apply(ctx context.Context, s model.Snapshot, commit func(*batch, context.Co
 		b = startBatch()
 		for _, seg := range s.Segments {
 			if hostGateway(s, seg) && seg.HostName != "" {
-				b.rule(classifyChain, input(seg.HostName), deny())
+				b.blockIngress(seg)
 				b.rule(classifyChain, output(seg.HostName), deny())
 			}
 		}

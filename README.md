@@ -134,13 +134,15 @@ E2E_SUITE=egress make test-e2e
   uses IPv6 for the API, VTEPs, BGP sessions and workloads.
 - The dual-stack job also installs the ClusterNetworkPolicy v1beta1 CRD. It
   tests namespace and workload selection, competing claims, MAC-only Ethernet
-  frames, Service scope, endpoint changes, ACL precedence, controller and agent
-  restarts, and CNI CHECK, ADD, GC and DEL against a running sandbox.
+  frames, Service scope, endpoint changes, named ports, ACL precedence,
+  API port isolation, controller and agent restarts, and CNI version handling,
+  STATUS, CHECK, ADD, GC and DEL against a running sandbox.
 - The topology job tests local and remote L3 routing, L2 and L3 host ports,
   DHCPv4 leases and DHCPv6 advertisements, multicast, an external VLAN gateway,
-  VRF isolation, per-node VTEP selection and dual-stack tenant SNAT.
+  VRF isolation, per-node VTEP selection, dual-stack tenant SNAT and cleanup.
 - The routing and FRR jobs exercise unicast BGP, VXLAN interoperability,
-  prefix withdrawal and recovery. The former runs embedded GoBGP. The latter
+  workload ingress policy, prefix withdrawal and recovery. The GoBGP job uses
+  authenticated native sessions and verifies periodic RIB repair. The FRR job
   installs the FRR-K8s chart from the pinned Go module and enables kube-proxy
   for its bootstrap. All other jobs use OVN alone for Services.
 - The egress job uses three workers and isolated external endpoints. It checks
@@ -150,7 +152,9 @@ E2E_SUITE=egress make test-e2e
 ## Deployment
 
 Choose dedicated workers. The kernel must support OVS, VXLAN, bridges, VRFs,
-conntrack, and nftables NAT. Enable forwarding for each address family in use.
+conntrack, and nftables NAT. Host egress in a VRF uses nftables `sdifname`
+to identify the original ingress device in the forwarding hook. Enable
+forwarding for each address family in use.
 The agent requires `NS_GET_NSTYPE` to validate Pod network namespace descriptors
 from the CNI plugin. Allow `hostNetwork`, `hostPath`, and the Linux capabilities
 listed below. The datapath requires exclusive use of local OVS and `br-int` on
