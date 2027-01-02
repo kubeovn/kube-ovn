@@ -56,6 +56,7 @@ const (
 	portGroupKey                  = "pg"
 	networkPolicyKey              = "np"
 	sgKey                         = "sg"
+	sgDenyKey                     = "sg_deny"
 	sgsKey                        = "security_groups"
 	u2oKey                        = "u2o"
 	adminNetworkPolicyKey         = "anp"

@@ -57,6 +57,17 @@ func GetSgPortGroupName(sgName string) string {
 	return strings.ReplaceAll("ovn.sg."+sgName, "-", ".")
 }
 
+// GetSgDenyPortGroupName returns the name of the port group that drops and
+// logs the traffic that no rule allows, for the ports of a security group
+// that logs denied traffic. Security group names cannot contain '_', so the
+// name never collides with the port group of another security group.
+func GetSgDenyPortGroupName(sgName string) string {
+	if sgName == "" {
+		return ""
+	}
+	return GetSgPortGroupName(sgName) + "_deny"
+}
+
 func GetSgV4AssociatedName(sgName string) string {
 	return strings.ReplaceAll(fmt.Sprintf("ovn.sg.%s.associated.v4", sgName), "-", ".")
 }

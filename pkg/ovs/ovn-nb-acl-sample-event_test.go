@@ -189,7 +189,7 @@ func TestValidateNetworkPolicyACLIdentityAcceptsTruncatedOVNName(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, eligible)
 	require.NoError(t, validateNetworkPolicyACLIdentity(candidate))
-	require.Equal(t, limitedACLName(aclName), *acl.Name)
+	require.Equal(t, LimitedACLName(aclName), *acl.Name)
 }
 
 func TestValidateNetworkPolicyACLIdentityAcceptsNumericPolicyName(t *testing.T) {

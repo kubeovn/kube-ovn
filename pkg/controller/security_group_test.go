@@ -626,7 +626,11 @@ func TestUpdateDenyAllSgPortsIncludesExternalPortsWithExternalVpc(t *testing.T) 
 				"/" + map[bool]string{false: "legacy", true: "provider"}[provider]
 			t.Run(name, func(t *testing.T) {
 				nb := newInMemoryOVNNbClient(t)
-				c := &Controller{OVNNbClient: nb, config: &Configuration{EnableExternalVpc: externalVpc}}
+				c := &Controller{
+					OVNNbClient: nb,
+					config:      &Configuration{EnableExternalVpc: externalVpc},
+					sgsLister:   kubeovnlister.NewSecurityGroupLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
+				}
 				if provider {
 					c.OVNNbTables = nb
 				}

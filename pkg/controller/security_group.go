@@ -23,13 +23,19 @@ import (
 	kubeovnv1 "github.com/kubeovn/kube-ovn/pkg/apis/kubeovn/v1"
 	"github.com/kubeovn/kube-ovn/pkg/ovs"
 	"github.com/kubeovn/kube-ovn/pkg/ovsdb/ovnnb"
+	"github.com/kubeovn/kube-ovn/pkg/ovsdb/table"
 	"github.com/kubeovn/kube-ovn/pkg/util"
 )
 
 func (c *Controller) enqueueAddSg(obj any) {
-	key := cache.MetaObjectToName(obj.(*kubeovnv1.SecurityGroup)).String()
+	sg := obj.(*kubeovnv1.SecurityGroup)
+	key := cache.MetaObjectToName(sg).String()
 	klog.V(3).Infof("enqueue add securityGroup %s", key)
 	c.addOrUpdateSgQueue.Add(key)
+	if sg.Spec.LogDenied {
+		// move the ports of the group to its deny port group
+		c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
+	}
 }
 
 func (c *Controller) enqueueUpdateSg(oldObj, newObj any) {
@@ -39,6 +45,10 @@ func (c *Controller) enqueueUpdateSg(oldObj, newObj any) {
 		key := cache.MetaObjectToName(newSg).String()
 		klog.V(3).Infof("enqueue update securityGroup %s", key)
 		c.addOrUpdateSgQueue.Add(key)
+		if oldSg.Spec.LogDenied != newSg.Spec.LogDenied || oldSg.Spec.LogDeniedRate != newSg.Spec.LogDeniedRate {
+			// update the deny port group of the group and move its ports
+			c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
+		}
 	}
 }
 
@@ -62,6 +72,10 @@ func (c *Controller) enqueueDeleteSg(obj any) {
 	key := cache.MetaObjectToName(sg).String()
 	klog.V(3).Infof("enqueue delete securityGroup %s", key)
 	c.delSgQueue.Add(key)
+	if sg.Spec.LogDenied {
+		// move the ports of the group back to kubeovn_deny_all and remove its deny port group
+		c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
+	}
 }
 
 func (c *Controller) initDefaultDenyAllSecurityGroup() error {
@@ -116,7 +130,10 @@ func (c *Controller) syncSecurityGroup() error {
 	return nil
 }
 
-// updateDenyAllSgPorts set lsp to deny which security_groups is not empty
+// updateDenyAllSgPorts puts every port whose security_groups is not empty in a
+// deny port group, whose ACLs drop the traffic that no security group rule
+// allows: the deny port group of the first of its security groups that logs
+// denied traffic, or kubeovn_deny_all.
 func (c *Controller) updateDenyAllSgPorts() error {
 	// list all lsp which security_groups is not empty.
 	// With external VPC support enabled, ports that kube-ovn did not create (no vendor=kube-ovn,
@@ -130,18 +147,274 @@ func (c *Controller) updateDenyAllSgPorts() error {
 		return err
 	}
 
-	addPorts := make([]string, 0, len(lsps))
-	for _, lsp := range lsps {
-		addPorts = append(addPorts, lsp.Name)
+	if c.OVNNbTables == nil {
+		// logging denied traffic requires the table provider
+		addPorts := make([]string, 0, len(lsps))
+		for _, lsp := range lsps {
+			addPorts = append(addPorts, lsp.Name)
+		}
+		pgName := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
+		klog.V(6).Infof("setting ports of port group %s to %v", pgName, addPorts)
+		if err = c.setPortGroupPorts(pgName, addPorts); err != nil {
+			klog.Error(err)
+			return err
+		}
+		return nil
 	}
-	pgName := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
 
-	klog.V(6).Infof("setting ports of port group %s to %v", pgName, addPorts)
-	if err = c.setPortGroupPorts(pgName, addPorts); err != nil {
-		klog.Error(err)
+	sgs, err := c.sgsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list security groups: %v", err)
 		return err
 	}
+	logGroups := make(set.Set[string], len(sgs))
+	// The ports of a security group whose deny port group fails to sync are
+	// denied as if the group did not log, until a retry succeeds.
+	synced := make(set.Set[string], len(sgs))
+	var syncErrs []error
+	for _, sg := range sgs {
+		if !sg.Spec.LogDenied {
+			continue
+		}
+		logGroups.Insert(sg.Name)
+		if err := c.syncSgDenyPortGroup(sg); err != nil {
+			klog.Errorf("failed to sync deny port group of security group %s: %v", sg.Name, err)
+			syncErrs = append(syncErrs, err)
+			continue
+		}
+		synced.Insert(sg.Name)
+	}
 
+	members := sgDenyPortGroupMembers(lsps, synced)
+	// Empty the deny port groups that failed to sync or are stale, as their
+	// ACLs would keep logging the traffic of the ports they still have.
+	denyPgs, err := c.listPortGroups(map[string]string{sgDenyKey: ""})
+	if err != nil {
+		klog.Errorf("failed to list security group deny port groups: %v", err)
+		return err
+	}
+	for _, pg := range denyPgs {
+		if _, ok := members[pg.Name]; !ok {
+			members[pg.Name] = nil
+		}
+	}
+	if err = c.setSgDenyPortGroupsPorts(members); err != nil {
+		klog.Errorf("failed to set ports of security group deny port groups: %v", err)
+		return err
+	}
+	if err = c.deleteStaleSgDenyPortGroups(logGroups); err != nil {
+		klog.Errorf("failed to delete stale security group deny port groups: %v", err)
+		return err
+	}
+	return errors.Join(syncErrs...)
+}
+
+// sgDenyPortGroupMembers maps each deny port group to the UUIDs of its ports:
+// a port goes to the deny port group of the first of its security groups in
+// logGroups, or to kubeovn_deny_all.
+func sgDenyPortGroupMembers(lsps []ovnnb.LogicalSwitchPort, logGroups set.Set[string]) map[string]set.Set[string] {
+	denyAllPgName := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
+	members := make(map[string]set.Set[string], len(logGroups)+1)
+	members[denyAllPgName] = make(set.Set[string], len(lsps))
+	for sgName := range logGroups {
+		members[ovs.GetSgDenyPortGroupName(sgName)] = make(set.Set[string])
+	}
+	for _, lsp := range lsps {
+		pgName := denyAllPgName
+		for sgName := range strings.SplitSeq(lsp.ExternalIDs[sgsKey], "/") {
+			if logGroups.Contains(sgName) {
+				pgName = ovs.GetSgDenyPortGroupName(sgName)
+				break
+			}
+		}
+		members[pgName].Insert(lsp.UUID)
+	}
+	return members
+}
+
+// setSgDenyPortGroupsPorts sets the ports of the deny port groups in a single
+// transaction, so that a port moving from one deny port group to another is
+// never left without the drop ACLs.
+func (c *Controller) setSgDenyPortGroupsPorts(members map[string]set.Set[string]) error {
+	var operations []ovsdb.Operation
+	for _, pgName := range slices.Sorted(maps.Keys(members)) {
+		pg, err := c.getPortGroup(pgName, false)
+		if err != nil {
+			return err
+		}
+		mutations := portGroupPortsMutations(pg, members[pgName])
+		if len(mutations) == 0 {
+			continue
+		}
+		klog.V(6).Infof("setting %d ports of port group %s", len(members[pgName]), pgName)
+		ops, err := c.OVNNbTables.Table(&ovnnb.PortGroup{}).MutateOps(pg, mutations...)
+		if err != nil {
+			return err
+		}
+		operations = append(operations, ops...)
+	}
+	return c.transactOps(&ovnnb.PortGroup{}, "sg-deny-pgs-ports-update", operations...)
+}
+
+// syncSgDenyPortGroup creates or updates the deny port group of a security
+// group that logs denied traffic. Its ACLs are those of kubeovn_deny_all, and
+// log the packets they drop with the name of the security group, rate limited
+// by a meter if the security group sets a rate.
+func (c *Controller) syncSgDenyPortGroup(sg *kubeovnv1.SecurityGroup) error {
+	// Create the port group first: deleteStaleSgDenyPortGroups finds the
+	// meters to remove through their port groups.
+	pgName := ovs.GetSgDenyPortGroupName(sg.Name)
+	if err := c.createPortGroup(pgName, map[string]string{
+		"type":    "security_group_deny",
+		sgDenyKey: sg.Name,
+	}); err != nil {
+		return fmt.Errorf("create port group %s: %w", pgName, err)
+	}
+
+	meterName := sgDenyMeterName(pgName)
+	aclMeter := ""
+	if sg.Spec.LogDeniedRate > 0 {
+		if err := c.ensureSgDenyMeter(meterName, sg.Spec.LogDeniedRate); err != nil {
+			return fmt.Errorf("sync meter %s: %w", meterName, err)
+		}
+		aclMeter = meterName
+	}
+	if err := c.syncSgDenyACLs(pgName, securityGroupDenyACLs(pgName, sgDenyLogOptions(sg.Name, aclMeter))); err != nil {
+		return fmt.Errorf("sync ACLs of port group %s: %w", pgName, err)
+	}
+
+	if aclMeter == "" {
+		// the ACLs do not use the meter anymore
+		if err := c.deleteMeter(meterName); err != nil {
+			return fmt.Errorf("delete meter %s: %w", meterName, err)
+		}
+	}
+	return nil
+}
+
+// sgDenyMeterBurst is the burst size in packets of the meters of the deny port
+// groups, the same as that of the NetworkPolicy log meters.
+const sgDenyMeterBurst = 1
+
+func sgDenyMeterName(pgName string) string {
+	return pgName + "_meter"
+}
+
+// sgDenyLogOptions makes an ACL log the packets it drops with the name of a
+// security group, rate limited by a meter unless meterName is empty.
+func sgDenyLogOptions(sgName, meterName string) func(*ovnnb.ACL) {
+	return func(acl *ovnnb.ACL) {
+		acl.Log = true
+		acl.Name = new(ovs.LimitedACLName(sgName))
+		acl.Severity = new(ovnnb.ACLSeverityWarning)
+		if meterName != "" {
+			acl.Meter = new(meterName)
+		}
+	}
+}
+
+// ensureSgDenyMeter makes a meter pass rate packets per second. It writes
+// nothing if the meter is up to date, as the deny port groups sync often.
+func (c *Controller) ensureSgDenyMeter(name string, rate int) error {
+	meter := &ovnnb.Meter{Name: name}
+	err := table.Get(context.Background(), c.OVNNbTables, meter, meter)
+	if err != nil && !errors.Is(err, table.ErrNotFound) {
+		return err
+	}
+	if err == nil && meter.Unit == ovnnb.MeterUnitPktps && len(meter.Bands) == 1 {
+		band := &ovnnb.MeterBand{UUID: meter.Bands[0]}
+		err = table.Get(context.Background(), c.OVNNbTables, band, band)
+		if err != nil && !errors.Is(err, table.ErrNotFound) {
+			return err
+		}
+		if err == nil && band.Rate == rate && band.BurstSize == sgDenyMeterBurst {
+			return nil
+		}
+	}
+	return c.OVNNbClient.CreateOrUpdateMeter(name, ovnnb.MeterUnitPktps, rate, sgDenyMeterBurst)
+}
+
+// syncSgDenyACLs makes the ACLs of a deny port group the desired ones in a
+// single transaction, so that the ports of the group always have drop ACLs.
+func (c *Controller) syncSgDenyACLs(pgName string, desired []*ovnnb.ACL) error {
+	pg, err := c.getPortGroup(pgName, false)
+	if err != nil {
+		return err
+	}
+	rows, err := c.listParentACLs(pg.ACLs, pgName, "", nil)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]*ovnnb.ACL, len(rows))
+	var stale []*ovnnb.ACL
+	for i := range rows {
+		key := aclIdentity(&rows[i])
+		if existing[key] != nil {
+			stale = append(stale, &rows[i])
+			continue
+		}
+		existing[key] = &rows[i]
+	}
+
+	aclTable := c.OVNNbTables.Table(&ovnnb.ACL{})
+	var operations []ovsdb.Operation
+	var missing []*ovnnb.ACL
+	for _, acl := range desired {
+		key := aclIdentity(acl)
+		old := existing[key]
+		delete(existing, key)
+		if old == nil {
+			missing = append(missing, acl)
+			continue
+		}
+		if old.Action == acl.Action && old.Log == acl.Log && equalOptionalString(old.Name, acl.Name) &&
+			equalOptionalString(old.Severity, acl.Severity) && equalOptionalString(old.Meter, acl.Meter) {
+			continue
+		}
+		updated := &ovnnb.ACL{UUID: old.UUID, Action: acl.Action, Log: acl.Log, Name: acl.Name, Severity: acl.Severity, Meter: acl.Meter}
+		ops, err := aclTable.UpdateOps(old, updated, &updated.Action, &updated.Log, &updated.Name, &updated.Severity, &updated.Meter)
+		if err != nil {
+			return err
+		}
+		operations = append(operations, ops...)
+	}
+	createOps, err := c.createPortGroupACLTable(pg, missing...)
+	if err != nil {
+		return err
+	}
+	operations = append(operations, createOps...)
+	// remove the ACLs that are not desired, such as ones added by hand
+	stale = append(stale, slices.Collect(maps.Values(existing))...)
+	deleteOps, err := c.mutateUUIDField(&ovnnb.PortGroup{}, pg, &pg.ACLs, aclUUIDs(stale), ovsdb.MutateOperationDelete)
+	if err != nil {
+		return err
+	}
+	operations = append(operations, deleteOps...)
+	return c.transactOps(&ovnnb.ACL{}, "sg-deny-acls-sync", operations...)
+}
+
+// deleteStaleSgDenyPortGroups removes the deny port groups, and their meters,
+// of the security groups that do not log denied traffic anymore. Their ports
+// have been moved to other deny port groups before.
+func (c *Controller) deleteStaleSgDenyPortGroups(logGroups set.Set[string]) error {
+	pgs, err := c.listPortGroups(map[string]string{sgDenyKey: ""})
+	if err != nil {
+		return err
+	}
+	for _, pg := range pgs {
+		sgName := pg.ExternalIDs[sgDenyKey]
+		if logGroups.Contains(sgName) {
+			continue
+		}
+		klog.Infof("delete port group %s of security group %s, which does not log denied traffic", pg.Name, sgName)
+		if err = c.deletePortGroups(pg.Name); err != nil {
+			return fmt.Errorf("delete port group %s: %w", pg.Name, err)
+		}
+		meterName := sgDenyMeterName(pg.Name)
+		if err = c.deleteMeter(meterName); err != nil {
+			return fmt.Errorf("delete meter %s: %w", meterName, err)
+		}
+	}
 	return nil
 }
 
@@ -378,15 +651,22 @@ func (c *Controller) createSgDenyAllACL(sgName string) error {
 		return c.OVNNbClient.CreateSgDenyAllACL(sgName)
 	}
 	pgName := ovs.GetSgPortGroupName(sgName)
+	return c.createMissingSecurityGroupACLs(pgName, securityGroupDenyACLs(pgName)...)
+}
+
+// securityGroupDenyACLs returns the ACLs that drop the IP traffic of the ports
+// of a port group in every security group tier, so that a packet is dropped
+// unless a rule of its tier allows it or passes it to the next tier.
+func securityGroupDenyACLs(pgName string, configure ...func(*ovnnb.ACL)) []*ovnnb.ACL {
 	acls := make([]*ovnnb.ACL, 0, 2*(util.SecurityGroupAPITierMaximum-util.SecurityGroupAPITierMinimum+1))
 	for tier := util.SecurityGroupAPITierMinimum; tier <= util.SecurityGroupAPITierMaximum; tier++ {
 		ovnTier := util.ConvertSGTierToOvnTier(tier)
 		acls = append(acls,
-			securityGroupACL(pgName, ovnnb.ACLDirectionToLport, util.SecurityGroupDropPriority, "outport == @"+pgName+" && ip", ovnnb.ACLActionDrop, ovnTier),
-			securityGroupACL(pgName, ovnnb.ACLDirectionFromLport, util.SecurityGroupDropPriority, "inport == @"+pgName+" && ip", ovnnb.ACLActionDrop, ovnTier),
+			genericACL(pgName, ovnnb.ACLDirectionToLport, util.SecurityGroupDropPriority, "outport == @"+pgName+" && ip", ovnnb.ACLActionDrop, ovnTier, nil, configure...),
+			genericACL(pgName, ovnnb.ACLDirectionFromLport, util.SecurityGroupDropPriority, "inport == @"+pgName+" && ip", ovnnb.ACLActionDrop, ovnTier, nil, configure...),
 		)
 	}
-	return c.createMissingSecurityGroupACLs(pgName, acls...)
+	return acls
 }
 
 func (c *Controller) syncSgBaseACLs(sgName string, repairMissing bool) error {

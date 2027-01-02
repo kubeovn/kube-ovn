@@ -84,6 +84,12 @@ type SecurityGroupSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=1
 	Tier int `json:"tier,omitempty"`
+	// Log the traffic of the group's ports that no security group rule allows
+	LogDenied bool `json:"logDenied,omitempty"`
+	// Maximum number of denied packets logged per second on each node, 0 for no limit
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=4294967295
+	LogDeniedRate int `json:"logDeniedRate,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="!has(self.protocol) || !(self.protocol in ['tcp', 'udp']) || (has(self.portRangeMin) && has(self.portRangeMax) && self.portRangeMin > 0 && self.portRangeMin <= self.portRangeMax)",message="TCP and UDP rules require an ordered portRangeMin and portRangeMax"
