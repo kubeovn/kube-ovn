@@ -1002,11 +1002,39 @@ func TestAppendGwByCidr(t *testing.T) {
 			err:  "",
 		},
 		{
+			name: "dual with v6 gateway",
+			gw:   "fd00:10:16::1",
+			cidr: "10.16.0.0/16,fd00:10:16::/112",
+			want: "10.16.0.1,fd00:10:16::1",
+			err:  "",
+		},
+		{
+			name: "dual with v6 cidr first",
+			gw:   "10.16.0.1",
+			cidr: "fd00:10:16::/112,10.16.0.0/16",
+			want: "10.16.0.1,fd00:10:16::1",
+			err:  "",
+		},
+		{
+			name: "dual with repeated gateway",
+			gw:   "10.16.0.1,fd00:10:16::a,fd00:10:16::a",
+			cidr: "10.16.0.0/16,fd00:10:16::/112",
+			want: "10.16.0.1,fd00:10:16::a",
+			err:  "",
+		},
+		{
 			name: "err",
 			gw:   "ffff:ffff:ffff:ffff:ffff::1",
 			cidr: "10.16.112/24",
 			want: "",
 			err:  "10.16.112/24 is not a valid cidr",
+		},
+		{
+			name: "invalid gateway",
+			gw:   "10.16.0.300",
+			cidr: "10.16.0.0/16,fd00:10:16::/112",
+			want: "",
+			err:  "10.16.0.300 is not a valid gateway",
 		},
 	}
 	for _, c := range tests {
