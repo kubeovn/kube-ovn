@@ -168,8 +168,8 @@ func (c *Controller) updateDenyAllSgPorts() error {
 		return err
 	}
 	logGroups := make(set.Set[string], len(sgs))
-	// The ports of a security group whose deny port group fails to sync stay
-	// denied through kubeovn_deny_all, without logging, until a retry succeeds.
+	// The ports of a security group whose deny port group fails to sync are
+	// denied as if the group did not log, until a retry succeeds.
 	synced := make(set.Set[string], len(sgs))
 	var syncErrs []error
 	for _, sg := range sgs {
@@ -185,7 +185,20 @@ func (c *Controller) updateDenyAllSgPorts() error {
 		synced.Insert(sg.Name)
 	}
 
-	if err = c.setSgDenyPortGroupsPorts(sgDenyPortGroupMembers(lsps, synced)); err != nil {
+	members := sgDenyPortGroupMembers(lsps, synced)
+	// Empty the deny port groups that failed to sync or are stale, as their
+	// ACLs would keep logging the traffic of the ports they still have.
+	denyPgs, err := c.listPortGroups(map[string]string{sgDenyKey: ""})
+	if err != nil {
+		klog.Errorf("failed to list security group deny port groups: %v", err)
+		return err
+	}
+	for _, pg := range denyPgs {
+		if _, ok := members[pg.Name]; !ok {
+			members[pg.Name] = nil
+		}
+	}
+	if err = c.setSgDenyPortGroupsPorts(members); err != nil {
 		klog.Errorf("failed to set ports of security group deny port groups: %v", err)
 		return err
 	}

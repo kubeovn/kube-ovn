@@ -371,25 +371,31 @@ func TestUpdateDenyAllSgPortsStopsLoggingDeniedTraffic(t *testing.T) {
 	}
 }
 
-// failingPortGroupBackend fails the transactions that create a port group.
-type failingPortGroupBackend struct {
+// failingBackend fails the transactions with an operation that fail matches.
+type failingBackend struct {
 	*table.Client
-	pgName string
+	fail func(ovsdb.Operation) bool
 }
 
-func (b *failingPortGroupBackend) Transact(ctx context.Context, operations ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
-	for _, op := range operations {
-		if op.Table == ovnnb.PortGroupTable && op.Op == ovsdb.OperationInsert && op.Row["name"] == b.pgName {
-			return nil, errors.New("injected port group creation failure")
-		}
+func (b *failingBackend) Transact(ctx context.Context, operations ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	if slices.ContainsFunc(operations, b.fail) {
+		return nil, errors.New("injected transaction failure")
 	}
 	return b.TransactResults(ctx, operations...)
+}
+
+// failTransactions makes the transactions with an operation that fail matches
+// fail.
+func (e *sgLogDeniedEnv) failTransactions(fail func(ovsdb.Operation) bool) {
+	e.c.OVNNbTables = table.NewDatabase(&failingBackend{Client: e.nb.Client, fail: fail}, time.Second, table.RetryPolicy{})
 }
 
 func TestUpdateDenyAllSgPortsFailsClosed(t *testing.T) {
 	e := newSgLogDeniedEnv(t)
 	brokenPg := ovs.GetSgDenyPortGroupName("broken")
-	e.c.OVNNbTables = table.NewDatabase(&failingPortGroupBackend{Client: e.nb.Client, pgName: brokenPg}, time.Second, table.RetryPolicy{})
+	e.failTransactions(func(op ovsdb.Operation) bool {
+		return op.Table == ovnnb.PortGroupTable && op.Op == ovsdb.OperationInsert && op.Row["name"] == brokenPg
+	})
 	e.addPort("audit-port", "10.0.0.2", "audit")
 	e.addPort("broken-port", "10.0.0.3", "broken")
 	e.addPort("broken-audit-port", "10.0.0.4", "broken/audit")
@@ -399,10 +405,43 @@ func TestUpdateDenyAllSgPortsFailsClosed(t *testing.T) {
 	// The ports of a security group whose deny port group cannot be created
 	// stay denied by kubeovn_deny_all, and the other groups are not held up.
 	err := e.c.updateDenyAllSgPorts()
-	require.ErrorContains(t, err, "injected port group creation failure")
+	require.ErrorContains(t, err, "injected transaction failure")
 	require.ElementsMatch(t, []string{"broken-port"}, e.portGroupMembers(ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)))
 	require.ElementsMatch(t, []string{"audit-port", "broken-audit-port"}, e.portGroupMembers(ovs.GetSgDenyPortGroupName("audit")))
 	e.requireDenyLogACLs("audit", "")
 	// No meter is left behind without a port group to find it through.
 	e.requireMeter(sgDenyMeterName(brokenPg), 0)
+}
+
+func TestUpdateDenyAllSgPortsEmptiesFailedDenyPortGroup(t *testing.T) {
+	e := newSgLogDeniedEnv(t)
+	denyAll := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
+	auditPg := ovs.GetSgDenyPortGroupName("audit")
+	tenantPg := ovs.GetSgDenyPortGroupName("tenant")
+	e.addPort("audit-port", "10.0.0.2", "audit")
+	e.addPort("audit-tenant-port", "10.0.0.3", "audit/tenant")
+	e.setSg("audit", true, 0)
+	e.setSg("tenant", true, 0)
+	require.NoError(t, e.c.updateDenyAllSgPorts())
+	require.ElementsMatch(t, []string{"audit-port", "audit-tenant-port"}, e.portGroupMembers(auditPg))
+
+	// The ACLs of the deny port group still log without the new rate limit, so
+	// its ports must leave it until they are updated.
+	e.setSg("audit", true, 10)
+	e.failTransactions(func(op ovsdb.Operation) bool {
+		return op.Table == ovnnb.ACLTable && op.Op == ovsdb.OperationUpdate
+	})
+	require.ErrorContains(t, e.c.updateDenyAllSgPorts(), "injected transaction failure")
+	e.requireDenyLogACLs("audit", "")
+	require.Empty(t, e.portGroupMembers(auditPg))
+	require.ElementsMatch(t, []string{"audit-port"}, e.portGroupMembers(denyAll))
+	require.ElementsMatch(t, []string{"audit-tenant-port"}, e.portGroupMembers(tenantPg))
+
+	// The ports return once a retry succeeds.
+	e.c.OVNNbTables = e.nb
+	require.NoError(t, e.c.updateDenyAllSgPorts())
+	e.requireDenyLogACLs("audit", sgDenyMeterName(auditPg))
+	require.ElementsMatch(t, []string{"audit-port", "audit-tenant-port"}, e.portGroupMembers(auditPg))
+	require.Empty(t, e.portGroupMembers(denyAll))
+	require.Empty(t, e.portGroupMembers(tenantPg))
 }
