@@ -244,6 +244,24 @@ EOF
         isolated private local-app "$family"
         isolated local-app private "$family"
     done
+
+    echo "Retire the tenant and reclaim both VRFs, node blocks and reservations"
+    "${app[@]}" delete pod private private-remote --grace-period=1 --timeout=90s
+    kubectl delete subnet private --timeout=90s
+    kubectl delete network tenant --timeout=90s
+    eventually tenant_removed "$network_uid"
+    eventually reach local-app remote-app 4
+    eventually reach local-app remote-app 6
+}
+
+tenant_removed() {
+    local worker
+    for worker in "$cluster-worker" "$cluster-worker2"; do
+        docker exec "$worker" ip -j -d link show type vrf |
+            jq -e 'all(.[]; .linkinfo.info_data.table != 10020)' || return 1
+    done
+    kubectl get nodenetworkstates,nodesubnetblocks,fabricallocations -o json |
+        jq -e --arg network "$1" 'all(.items[]; .spec.networkUID != $network and .spec.ownerUID != $network)'
 }
 
 vrf_egress() {

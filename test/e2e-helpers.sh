@@ -66,8 +66,11 @@ external_peer() {
     docker exec "$node" ip link set "$nic" up
     docker exec "$node" ip -n "$ns" link set lo up
     docker exec "$node" ip -n "$ns" link set uplink up
-    docker cp "$run/probe" "$node:/tmp/probe-$ns"
-    docker exec -d "$node" ip netns exec "$ns" "/tmp/probe-$ns" source
+    docker cp "$run/probe" "$node:/usr/local/bin/probe-$ns"
+    docker exec "$node" ip netns exec "$ns" "/usr/local/bin/probe-$ns" source &
+    local pid=$!
+    eventually docker exec "$node" ip netns exec "$ns" bash -c 'true >/dev/tcp/127.0.0.1/8080'
+    kill -0 "$pid"
 }
 
 check_source() {

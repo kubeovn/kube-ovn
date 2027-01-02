@@ -66,7 +66,24 @@ dump_network() {
         done
         "${inspect[@]}" ovs-ofctl dump-ports br-int
         "${inspect[@]}" ovs-appctl -t /run/kubeovn/ovs/vswitchd.ctl dpctl/dump-flows |
-            grep -E '10\.40\.|172\.30\.10\.|tun_id' | head -40
+            grep -E '10\.4[02]\.|172\.3[01]\.|tun_id' | head -40
+    done
+}
+
+trace_native() {
+    local worker pid
+    local -a captures=()
+    command -v tcpdump >/dev/null || return
+    for worker in "$cluster-worker" "$cluster-worker2"; do
+        pid=$(docker inspect -f '{{.State.Pid}}' "$worker") || return
+        sudo -n timeout 9 nsenter -t "$pid" -n tcpdump -nn -l -i any -c 50 \
+            'net 10.42.0.0/16 and (tcp port 8080 or icmp)' | sed "s/^/$worker /" &
+        captures+=("$!")
+    done
+    sleep 1
+    reach native-a native-b 4
+    for pid in "${captures[@]}"; do
+        wait "$pid"
     done
 }
 
@@ -75,6 +92,9 @@ cleanup() {
     trap - ERR
     set +e
     if (( result != 0 )) && [[ -s $KUBECONFIG ]]; then
+        if [[ $suite == routing || $suite == frr ]]; then
+            trace_native
+        fi
         kubectl get nodes,pods -A -o wide
         kubectl get nodenetworkstates,resourceslices,resourceclaims,podattachments,addressleases,macleases -A
         kubectl get nodenetworkstates -o yaml
@@ -287,6 +307,9 @@ spec:
   containers:
     - name: http
       image: $busybox
+      ports:
+        - name: web
+          containerPort: 8080
       command:
         - sh
         - -ec

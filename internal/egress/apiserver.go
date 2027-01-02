@@ -41,8 +41,9 @@ func (c gateways) controlPlane(s model.Snapshot) {
 		port := model.RouterPortPrefix + seg.Switch
 		host := seg.APIHost(server).String()
 		match := fmt.Sprintf("inport == %q && %s.dst == %s", port, family, server.Addr())
+		socket := fmt.Sprintf("%s && tcp.dst == %d", match, server.Port())
 		if seg.Egress != nil {
-			router.Reroute(apiRoutePriority, fmt.Sprintf("%s && tcp.dst == %d", match, server.Port()), host)
+			router.Reroute(apiRoutePriority, socket, host)
 			continue
 		}
 		// OVN performs IP routing before router policies. Without a default
@@ -51,7 +52,11 @@ func (c gateways) controlPlane(s model.Snapshot) {
 		router.Route(seg.Switch, prefix.String(), host, port)
 		router.Policies = append(router.Policies, nb.LogicalRouterPolicy{
 			Priority: apiRoutePriority,
-			Match:    fmt.Sprintf("%s && !(tcp && tcp.dst == %d)", match, server.Port()),
+			Match:    socket,
+			Action:   nb.LogicalRouterPolicyActionAllow,
+		}, nb.LogicalRouterPolicy{
+			Priority: apiRoutePriority - 1,
+			Match:    match,
 			Action:   nb.LogicalRouterPolicyActionDrop,
 		})
 	}

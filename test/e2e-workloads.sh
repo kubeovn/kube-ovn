@@ -285,6 +285,14 @@ check_ethernet() {
     "${app[@]}" exec peer -- /tmp/probe ethernet "$remote_mac"
     wait "$sender"
     eventually "${app[@]}" exec peer -- /tmp/probe api
+    echo "Limit the API server route to its designated TCP port"
+    local peer_ip
+    peer_ip=$(pod_ip peer 4)
+    # Make the reply path viable even without the API-specific SNAT.
+    docker exec "$cluster-control-plane" ip route add "$peer_ip/32" via "$first"
+    docker exec "$cluster-worker" bash -c "true >/dev/tcp/$control/19444"
+    expect_rejection "download timed out" "${app[@]}" exec peer -- wget -T 3 -O- "http://$control:19444/"
+    docker exec "$cluster-control-plane" ip route del "$peer_ip/32" via "$first"
 }
 
 service_response() {
@@ -362,6 +370,21 @@ spec:
   policyTypes:
     - Egress
 EOF
+    check_policy_traffic denied
+    echo "Resolve named egress ports against the destination Pod"
+    "${app[@]}" patch networkpolicy outbound --type=merge --patch-file=/dev/stdin <<EOF
+spec:
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: server
+      ports:
+        - protocol: TCP
+          port: web
+EOF
+    check_policy_traffic fetch
+    "${app[@]}" patch networkpolicy outbound --type=merge -p '{"spec":{"egress":null}}'
     check_policy_traffic denied
     kubectl create -f - <<EOF
 apiVersion: policy.networking.k8s.io/v1beta1
@@ -470,6 +493,8 @@ sandbox_cases() {
         --field-selector="spec.nodeName=$worker" --timeout=120s
     eventually node_agents_ready
     peer_cni STATUS
+    peer_cni CHECK "$(jq '.cniVersion = "1.0.0"' <<<"$config")"
+    expect_rejection "incompatible CNI versions" peer_cni CHECK "$(jq '.cniVersion = "0.4.0"' <<<"$config")"
     peer_cni CHECK
     eventually "${app[@]}" exec peer -- /tmp/probe api
 

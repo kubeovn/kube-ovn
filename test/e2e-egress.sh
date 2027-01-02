@@ -18,7 +18,7 @@ egress_network() {
 }
 
 wan() {
-    local node=$1 index=$2 i
+    local node=$1 index=$2
     local host=(docker exec "$node" ip)
     local peer=(docker exec "$node" ip -n internet)
     docker exec "$node" sysctl -w net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0
@@ -28,9 +28,7 @@ wan() {
     "${host[@]}" addr add "203.0.113.2$index/24" dev wan
     "${peer[@]}" addr add 203.0.113.1/24 dev uplink
     "${peer[@]}" route add 10.40.0.0/16 via "203.0.113.$index"
-    for i in 1 2 3 4 5 6; do
-        "${peer[@]}" addr add "198.18.0.$i/32" dev lo
-    done
+    "${peer[@]}" route add local 198.18.0.0/24 dev lo
     "${host[@]}" route add 198.18.0.0/16 via 203.0.113.1 dev wan src "203.0.113.1$index"
 }
 
@@ -145,12 +143,20 @@ ecmp_paths() {
 }
 
 via_gateways() {
-    local i src
-    # Vary the destination as well as source ports across fresh connections.
-    for i in 1 2 3 4 5 6; do
-        src=$("${app[@]}" exec source -- wget -T 3 -qO- "http://198.18.0.$i:8080/") || return 1
-        [[ $src == 203.0.113.31 || $src == 203.0.113.32 ]] || return 1
-    done
+    # Sample fresh five-tuples in one pod exec while both defaults are active.
+    "${app[@]}" exec source -- sh -ec '
+        first=0 second=0
+        for i in $(seq 1 32); do
+            src=$(wget -T 3 -qO- "http://198.18.0.$i:8080/")
+            case "$src" in
+                203.0.113.31) first=1 ;;
+                203.0.113.32) second=1 ;;
+                *) echo "Unexpected gateway source $src" >&2; exit 1 ;;
+            esac
+        done
+        echo "Observed gateway sources 203.0.113.31=$first 203.0.113.32=$second"
+        [ "$first" = 1 ] && [ "$second" = 1 ]
+    '
 }
 
 central_egress() {

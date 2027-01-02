@@ -160,40 +160,89 @@ func (c gateways) routes(s model.Snapshot, seg model.Segment, g gatewayNames, f 
 			c.Switch(g.outside).ACL(nb.ACLDirectionToLport, uplinkGuardPriority, fmt.Sprintf("outport == %q && %s.dst == %s", peerPrefix+outsidePortPrefix+g.router, f.field, block), nb.ACLActionDrop, 0, false)
 		}
 	}
-	return c.forwardTransit(s, seg, f)
+	return c.forwardTransit(s, seg, f, g.port)
 }
 
-func (c gateways) forwardTransit(s model.Snapshot, seg model.Segment, f family) error {
-	if seg.Egress.Mode == api.EgressModeCentralized {
-		var sources []string
-		for _, src := range seg.EgressSources {
-			if src.IP.Is4() == f.next.Is4() {
-				sources = append(sources, src.IP.String())
+// Transit ports use the main table. OVN drops a route miss before it evaluates
+// router policies, so give each family a default that only a reroute can use.
+func transitDefault(s model.Snapshot, r *db.Router, seg model.Segment, f family, port string) error {
+	defaultRoute := netip.PrefixFrom(f.gateway, 0).Masked().String()
+	if slices.ContainsFunc(r.Routes, func(route nb.LogicalRouterStaticRoute) bool {
+		return route.RouteTable == "" && route.IPPrefix == defaultRoute
+	}) {
+		return nil
+	}
+
+	// The gateway port also carries connected traffic and local workloads
+	// with their own routing tables. Neither uses this default.
+	link := netip.PrefixFrom(f.gateway, f.gateway.BitLen()-insideHostBits)
+	if seg.Egress.SNAT.Backend == api.SNATBackendHost {
+		var err error
+		link, err = seg.Prefix(f.gateway)
+		if err != nil {
+			return err
+		}
+	}
+	var inputs []string
+	for _, other := range s.Segments {
+		if other.NetworkUID != seg.NetworkUID {
+			continue
+		}
+		switch {
+		case other.Transit:
+			inputs = append(inputs, strconv.Quote(model.RouterPortPrefix+other.Switch))
+		case gateway(s, other) && other.Egress.SNAT.Backend != api.SNATBackendHost && other.Egress.Uplink != nil:
+			inputs = append(inputs, strconv.Quote(names(s, other).port))
+		}
+	}
+	slices.Sort(inputs)
+	match := fmt.Sprintf("inport == {%s} && outport == %q && %s.dst != %s",
+		strings.Join(slices.Compact(inputs), ", "), port, f.field, link.Masked())
+	r.Route("", defaultRoute, f.gateway.String(), port)
+	r.Policies = append(r.Policies, nb.LogicalRouterPolicy{
+		Priority: egressRoutePriority - 1,
+		Match:    match,
+		Action:   nb.LogicalRouterPolicyActionDrop,
+	})
+	return nil
+}
+
+func (c gateways) forwardTransit(s model.Snapshot, seg model.Segment, f family, port string) error {
+	if seg.Egress.Mode != api.EgressModeCentralized {
+		return nil
+	}
+	var sources []string
+	for _, src := range seg.EgressSources {
+		if src.IP.Is4() == f.next.Is4() {
+			sources = append(sources, src.IP.String())
+		}
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	slices.Sort(sources)
+	match := fmt.Sprintf("%s.src == {%s}", f.field, strings.Join(sources, ", "))
+	for _, other := range s.Segments {
+		if other.NetworkUID != seg.NetworkUID {
+			continue
+		}
+		for _, raw := range other.Spec.CIDRs {
+			prefix, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return err
+			}
+			if prefix.Addr().Is4() == f.next.Is4() {
+				match += " && " + f.field + ".dst != " + prefix.Masked().String()
 			}
 		}
-		if len(sources) == 0 {
-			return nil
-		}
-		slices.Sort(sources)
-		match := fmt.Sprintf("%s.src == {%s}", f.field, strings.Join(sources, ", "))
-		for _, other := range s.Segments {
-			if other.NetworkUID != seg.NetworkUID {
-				continue
+	}
+	for _, tr := range s.Segments {
+		if tr.Transit && tr.HostName == "" && tr.NetworkUID == seg.NetworkUID {
+			r := c.Router(seg.Router)
+			if err := transitDefault(s, r, seg, f, port); err != nil {
+				return err
 			}
-			for _, raw := range other.Spec.CIDRs {
-				prefix, err := netip.ParsePrefix(raw)
-				if err != nil {
-					return err
-				}
-				if prefix.Addr().Is4() == f.next.Is4() {
-					match += " && " + f.field + ".dst != " + prefix.Masked().String()
-				}
-			}
-		}
-		for _, tr := range s.Segments {
-			if tr.Transit && tr.HostName == "" && tr.NetworkUID == seg.NetworkUID {
-				c.Router(seg.Router).Reroute(egressRoutePriority, fmt.Sprintf("inport == %q && %s", model.RouterPortPrefix+tr.Switch, match), f.gateway.String())
-			}
+			r.Reroute(egressRoutePriority, fmt.Sprintf("inport == %q && %s", model.RouterPortPrefix+tr.Switch, match), f.gateway.String())
 		}
 	}
 	return nil
@@ -215,7 +264,7 @@ func OVN(s model.Snapshot, t *db.Topology) error {
 				if host.Is6() {
 					f.field = db.OVNIPv6
 				}
-				if err := c.forwardTransit(s, seg, f); err != nil {
+				if err := c.forwardTransit(s, seg, f, model.RouterPortPrefix+seg.Switch); err != nil {
 					return err
 				}
 			}

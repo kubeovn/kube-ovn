@@ -51,11 +51,21 @@ func TestOVN(t *testing.T) {
 	if len(outside.Ports) != 2 || uplink == nil || uplink.Options["network_name"] != "internet" || uplink.TagRequest == nil || *uplink.TagRequest != 330 {
 		t.Fatalf("bad uplink: %+v", outside)
 	}
-	if len(gateway.NAT) != 2 || len(tenant.Routes) != 2 || len(tenant.Policies) != 2 {
+	if len(gateway.NAT) != 2 || len(tenant.Routes) != 3 || len(tenant.Policies) != 3 {
 		t.Fatal(gateway, tenant)
 	}
+	fallback, guard := tenant.Routes[1], tenant.Policies[0]
+	if fallback.RouteTable != "" || fallback.IPPrefix != model.IPv4DefaultRoute || fallback.Nexthop != tenant.Routes[0].Nexthop ||
+		fallback.OutputPort == nil || *fallback.OutputPort != g.port {
+		t.Fatal(fallback)
+	}
+	link := netip.PrefixFrom(netip.MustParseAddr(fallback.Nexthop), 30).Masked()
+	wantGuard := `inport == {"` + g.port + `", "rp-tr-fast"} && outport == "` + g.port + `" && ip4.dst != ` + link.String()
+	if guard.Action != "drop" || guard.Priority >= egressRoutePriority || guard.Match != wantGuard {
+		t.Fatal(guard)
+	}
 	for i, seg := range s.Segments[:2] {
-		nat, route, policy := gateway.NAT[i], tenant.Routes[i], tenant.Policies[i]
+		nat, route, policy := gateway.NAT[i], tenant.Routes[2*i], tenant.Policies[i+1]
 		if nat.Type != "snat" || nat.ExternalIP != "203.0.113.21" || nat.LogicalIP != seg.Spec.CIDRs[0] || route.RouteTable != seg.Switch || route.OutputPort == nil || *route.OutputPort != g.port || !strings.Contains(policy.Match, `inport == "rp-tr-fast"`) {
 			t.Fatal(nat, route, policy)
 		}
@@ -68,6 +78,54 @@ func TestOVN(t *testing.T) {
 	topo = db.NewTopology()
 	if err := OVN(s, topo); err != nil || len(topo.Routers) != 0 || len(topo.Switches) != 0 {
 		t.Fatal("unselected gateway", topo, err)
+	}
+}
+
+func TestCentralizedHostTransit(t *testing.T) {
+	s := testGateway()
+	seg := &s.Segments[0]
+	seg.Egress.SNAT.Backend = api.SNATBackendHost
+	seg.Hosts = []netip.Addr{netip.MustParseAddr("10.40.3.2"), netip.MustParseAddr("fd40:3::2")}
+	seg.Prefixes = []netip.Prefix{netip.MustParsePrefix("10.40.3.0/24"), netip.MustParsePrefix("fd40:3::/64")}
+	seg.Spec.CIDRs = append(seg.Spec.CIDRs, "fd40::/16")
+	seg.EgressSources = append(seg.EgressSources, model.EgressSource{IP: netip.MustParseAddr("fd40:2::10")})
+	s.Segments = append(s.Segments,
+		model.Segment{Transit: true, NetworkUID: "blue", Switch: "tr-fast"},
+		model.Segment{Transit: true, NetworkUID: "blue", Switch: "native", HostName: "kr1"},
+		model.Segment{Transit: true, NetworkUID: "red", Switch: "tr-other"},
+	)
+	topo := db.NewTopology()
+	router := topo.Router(seg.Router)
+	router.Route("", "10.40.2.0/24", "172.30.10.2", "rp-tr-fast")
+	if err := OVN(s, topo); err != nil {
+		t.Fatal(err)
+	}
+	if len(router.Routes) != 3 || len(router.Policies) != 4 || router.Routes[0].IPPrefix != "10.40.2.0/24" {
+		t.Fatal(router)
+	}
+	for i, want := range []struct{ prefix, guard, match string }{
+		{model.IPv4DefaultRoute, "ip4.dst != 10.40.3.0/24", "ip4.src == {10.40.2.10} && ip4.dst != 10.40.0.0/16"},
+		{model.IPv6DefaultRoute, "ip6.dst != fd40:3::/64", "ip6.src == {fd40:2::10} && ip6.dst != fd40::/16"},
+	} {
+		route := router.Routes[i+1]
+		if route.RouteTable != "" || route.IPPrefix != want.prefix || route.Nexthop != seg.Hosts[i].String() ||
+			route.OutputPort == nil || *route.OutputPort != "rp-app-c" {
+			t.Fatal(route)
+		}
+		guard, reroute := router.Policies[2*i], router.Policies[2*i+1]
+		if guard.Action != "drop" || guard.Priority >= reroute.Priority ||
+			guard.Match != `inport == {"rp-native", "rp-tr-fast"} && outport == "rp-app-c" && `+want.guard {
+			t.Fatal(guard)
+		}
+		if reroute.Action != "reroute" || !slices.Equal(reroute.Nexthops, []string{route.Nexthop}) ||
+			reroute.Match != `inport == "rp-tr-fast" && `+want.match {
+			t.Fatal(reroute)
+		}
+	}
+	s.Segments[0].EgressSources = nil
+	topo = db.NewTopology()
+	if err := OVN(s, topo); err != nil || len(topo.Routers) != 0 {
+		t.Fatal("empty source set opened a route", topo, err)
 	}
 }
 
@@ -179,7 +237,9 @@ func TestAPIServerForwarding(t *testing.T) {
 	if len(router.Routes) != 1 || router.Routes[0].RouteTable != seg.Switch || router.Routes[0].IPPrefix != "192.0.2.240/32" || router.Routes[0].Nexthop != "10.40.2.2" {
 		t.Fatal(router.Routes)
 	}
-	if len(router.Policies) != 1 || router.Policies[0].Action != "drop" || router.Policies[0].Match != `inport == "rp-ls-client" && ip4.dst == 192.0.2.240 && !(tcp && tcp.dst == 17443)` {
+	const endpoint = `inport == "rp-ls-client" && ip4.dst == 192.0.2.240`
+	if len(router.Policies) != 2 || router.Policies[0].Action != "allow" || router.Policies[0].Match != endpoint+" && tcp.dst == 17443" ||
+		router.Policies[1].Action != "drop" || router.Policies[1].Match != endpoint || router.Policies[0].Priority <= router.Policies[1].Priority {
 		t.Fatal(router.Policies)
 	}
 	s.Segments[0].Egress = &api.EgressPolicySpec{}
