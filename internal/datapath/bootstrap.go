@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vishvananda/netlink"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/state"
 )
@@ -19,6 +21,11 @@ const (
 	NodeIDFile     = "node-id"
 	databaseSuffix = ".db"
 	runtimeDirMode = 0o770 | os.ModeSticky
+
+	ovsDatapathFamily = "ovs_datapath"
+	ovsVPortFamily    = "ovs_vport"
+	ovsFlowFamily     = "ovs_flow"
+	ovsPacketFamily   = "ovs_packet"
 
 	nodeIDPollInterval = 250 * time.Millisecond
 	probeTimeout       = 2 * time.Second
@@ -31,6 +38,21 @@ type Config struct {
 // Prepare is the short-lived root init container. The two mounts are
 // dedicated to this datapath. Keep their parent host directories untouched.
 func (s Config) Prepare() error {
+	return s.prepare(netlink.GenlFamilyGet)
+}
+
+func (s Config) prepare(lookup func(string) (*netlink.GenlFamily, error)) error {
+	// A named Generic Netlink lookup asks Linux to autoload openvswitch.
+	// Check the mandatory families before ovs-vswitchd caches its first result.
+	for _, family := range []string{ovsDatapathFamily, ovsVPortFamily, ovsFlowFamily, ovsPacketFamily} {
+		_, err := lookup(family)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("missing Generic Netlink family %s: verify CONFIG_OPENVSWITCH or run 'modprobe openvswitch' on the node: %w", family, err)
+		}
+		if err != nil {
+			return fmt.Errorf("query OVS Generic Netlink family %s: %w", family, err)
+		}
+	}
 	for _, dir := range []string{s.Run, s.Data} {
 		// DirectoryOrCreate gives us root-owned directories. The owner
 		// can assign its own primary group without CAP_CHOWN.

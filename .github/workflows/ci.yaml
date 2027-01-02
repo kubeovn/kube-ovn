@@ -184,5 +184,6 @@ jobs:
           echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum -c -
           chmod +x kind
           echo "$PWD" >> "$GITHUB_PATH"
-          sudo modprobe -a openvswitch vxlan vrf 8021q
+          # Exercise OVS autoload through the prepare-datapath init container.
+          sudo modprobe -a vxlan vrf 8021q
       - run: make test-e2e

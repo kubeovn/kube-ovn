@@ -238,8 +238,11 @@ The chart adds `NET_BIND_SERVICE` only when a container listens on a port below
 1024. This applies to the controller and admission listeners, GoBGP, and health
 checks. A shared group grants access to the database and OpenFlow sockets.
 
-- `prepare-datapath` sets group ownership and permissions on the runtime and
-  database directories created by the host, then exits.
+- `prepare-datapath` queries the required OVS Generic Netlink families before
+  setting group ownership and permissions on the runtime and database directories.
+  Linux can load `openvswitch` on demand during this lookup. Built-in OVS also
+  works. If a lookup fails, the kubelet retries this init container before
+  starting the databases and `ovs-vswitchd`.
 - `ovs-vswitchd` manages the kernel datapath and uses raw sockets.
 - `ovn-controller` synchronizes EVPN neighbors on the local Linux bridges.
 - The agent accesses kubelet plugin directories and node credentials. It uses
@@ -272,6 +275,12 @@ The agent updates host egress rules in the `inet kubeovn_egress` table
 atomically through Netlink.
 
 ### Installation
+
+On nodes that disable module autoloading, preload `openvswitch` during node
+provisioning. For a modular kernel, run `sudo modprobe openvswitch` on the
+node and add `openvswitch` to `/etc/modules-load.d/openvswitch.conf` on
+systemd hosts for subsequent boots. If the module is missing, install the
+matching kernel modules or use a kernel with `CONFIG_OPENVSWITCH=y`.
 
 ```bash
 kubectl create namespace fabric-system

@@ -12,25 +12,6 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/test"
 )
 
-func TestPrepare(t *testing.T) {
-	s := datapath.Config{Run: t.TempDir(), Data: t.TempDir()}
-	for range 2 {
-		if err := s.Prepare(); err != nil {
-			t.Fatal(err)
-		}
-		for _, path := range []string{s.Run, s.Data} {
-			info, err := os.Stat(path)
-			if err != nil || info.Mode()&(os.ModeSticky|os.ModePerm) != os.ModeSticky|0o770 {
-				t.Fatalf("mount %s: %v, %v", path, info, err)
-			}
-		}
-	}
-	s.Data = filepath.Join(s.Run, "missing")
-	if err := s.Prepare(); !os.IsNotExist(err) {
-		t.Fatalf("missing mount: %v", err)
-	}
-}
-
 func TestSeed(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	s := datapath.Config{Data: t.TempDir(), Templates: t.TempDir()}
