@@ -244,6 +244,16 @@ func TestAPIServerForwarding(t *testing.T) {
 	}
 	s.Segments[0].Egress = &api.EgressPolicySpec{}
 	topo = db.NewTopology()
+	topo.Router(seg.Router).Route(seg.Switch, "::/0", "fd00::2", "uplink")
+	topo.Router(seg.Router).Route("other", "0.0.0.0/0", "10.40.3.2", "other")
+	if err := OVN(s, topo); err != nil {
+		t.Fatal(err)
+	}
+	if routes := topo.Routers[seg.Router].Routes; len(routes) != 3 || routes[2].IPPrefix != "192.0.2.240/32" || routes[2].RouteTable != seg.Switch {
+		t.Fatalf("unrelated defaults suppressed API route: %+v", routes)
+	}
+	topo = db.NewTopology()
+	topo.Router(seg.Router).Route(seg.Switch, "0.0.0.0/0", "10.40.2.2", "rp-ls-client")
 	if err := OVN(s, topo); err != nil {
 		t.Fatal(err)
 	}

@@ -52,6 +52,16 @@ spec:
         nodeName: $cluster-worker
         priority: 100
         rules:
+          - action: Drop
+            match:
+              protocol: TCP
+              destinationPorts:
+                - 8081
+          - action: Drop
+            match:
+              sourceNodeSelector:
+                matchLabels:
+                  kubernetes.io/hostname: $cluster-worker2
           - action: SNAT
             match:
               outputInterface: wan
@@ -144,7 +154,7 @@ ecmp_paths() {
 
 via_gateways() {
     # Sample fresh five-tuples in one pod exec while both defaults are active.
-    "${app[@]}" exec source -- sh -ec '
+    "${app[@]}" exec -i source -- sh -se <<'SCRIPT'
         first=0 second=0
         for i in $(seq 1 32); do
             src=$(wget -T 3 -qO- "http://198.18.0.$i:8080/")
@@ -156,7 +166,7 @@ via_gateways() {
         done
         echo "Observed gateway sources 203.0.113.31=$first 203.0.113.32=$second"
         [ "$first" = 1 ] && [ "$second" = 1 ]
-    '
+SCRIPT
 }
 
 central_egress() {

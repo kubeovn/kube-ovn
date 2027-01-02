@@ -24,6 +24,35 @@ func routedSegment() model.Segment {
 	}
 }
 
+func TestNativeIngress(t *testing.T) {
+	seg := routedSegment()
+	seg.NativeSources = []netip.Prefix{
+		netip.MustParsePrefix("10.0.1.0/24"),
+		netip.MustParsePrefix("fd00:1::/64"),
+		netip.MustParsePrefix("10.1.0.0/24"),
+	}
+	topology, err := switches(model.Snapshot{Segments: []model.Segment{seg}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matches []string
+	for _, acl := range topology.Switches[seg.Switch].ACLs {
+		if acl.Priority != nativeIngressPriority {
+			continue
+		}
+		if acl.Direction != nb.ACLDirectionFromLport || acl.Action != nb.ACLActionAllowStateless || len(acl.Options) != 0 {
+			t.Fatalf("unexpected native rule %+v", acl)
+		}
+		matches = append(matches, acl.Match)
+	}
+	if !slices.Equal(matches, []string{
+		`inport == "host-ls-app" && ip4.src == {10.0.1.0/24, 10.1.0.0/24} && ip4.dst == 10.0.0.0/24`,
+		`inport == "host-ls-app" && ip6.src == {fd00:1::/64} && ip6.dst == fd00::/64`,
+	}) {
+		t.Fatal(matches)
+	}
+}
+
 func TestEVPNRedistribution(t *testing.T) {
 	seg := model.Segment{Switch: "lan", VNI: 11001, Spec: api.SubnetSpec{Type: api.SubnetTypeL2}}
 	for backend, want := range map[string]string{routing.BackendGoBGP: "", routing.BackendFRRK8s: "fdb,ip"} {

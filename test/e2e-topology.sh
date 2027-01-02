@@ -171,7 +171,7 @@ isolated() {
 }
 
 tenant_vrf() {
-    local family network_uid
+    local family network_uid subnet_uid
     echo "Limit a VRF to one worker, override its VTEP and isolate it from main"
     kubectl create -f - <<EOF
 apiVersion: kubeovn.io/v2alpha1
@@ -223,6 +223,7 @@ spec:
 EOF
     kubectl label node "$cluster-worker" kubeovn.io/tenant=enabled
     network_uid=$(kubectl get network tenant -o jsonpath='{.metadata.uid}')
+    subnet_uid=$(kubectl get subnet private -o jsonpath='{.metadata.uid}')
     create_pod private private "" tenant
     "${app[@]}" get pod private -o json | jq -e --arg worker "$cluster-worker" '.spec.nodeName == $worker'
     kubectl get nodenetworkstates -o json |
@@ -249,7 +250,7 @@ EOF
     "${app[@]}" delete pod private private-remote --grace-period=1 --timeout=90s
     kubectl delete subnet private --timeout=90s
     kubectl delete network tenant --timeout=90s
-    eventually tenant_removed "$network_uid"
+    eventually tenant_removed "$network_uid" "$subnet_uid"
     eventually reach local-app remote-app 4
     eventually reach local-app remote-app 6
 }
@@ -261,7 +262,9 @@ tenant_removed() {
             jq -e 'all(.[]; .linkinfo.info_data.table != 10020)' || return 1
     done
     kubectl get nodenetworkstates,nodesubnetblocks,fabricallocations -o json |
-        jq -e --arg network "$1" 'all(.items[]; .spec.networkUID != $network and .spec.ownerUID != $network)'
+        jq -e --arg network "$1" --arg subnet "$2" 'all(.items[];
+            .spec.networkUID != $network and .spec.ownerUID != $network and
+            all(.metadata.ownerReferences[]?; .uid != $network and .uid != $subnet))'
 }
 
 vrf_egress() {

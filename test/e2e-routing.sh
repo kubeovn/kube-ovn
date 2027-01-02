@@ -16,6 +16,9 @@ routing_setup() {
     if [[ $suite == routing ]]; then
         peer_port=1179
         route_protocol=197
+        openssl rand -hex 16 | tr -d '\n' |
+            "${fabric[@]}" create secret generic native-peer --from-file=password=/dev/stdin
+        chart+=(--set 'bgp.gobgp.authSecrets[0]=native-peer')
         chart+=(--set "bgp.peerPort=$peer_port,bgp.gobgp.listenPort=$peer_port,bgp.gobgp.ribSyncSeconds=5")
         return
     fi
@@ -40,7 +43,7 @@ routing_network() {
     kubectl create --dry-run=client -f examples/route.yaml -f examples/network.yaml -o json |
         jq -s --arg first "$first" --arg second "$second" --arg worker "$cluster-worker" \
             --arg worker2 "$cluster-worker2" --arg native1 "$native1" --arg native2 "$native2" \
-            --argjson port "$peer_port" -f test/e2e-routing.jq | kubectl create -f -
+            --arg backend "$backend" --argjson port "$peer_port" -f test/e2e-routing.jq | kubectl create -f -
 }
 
 routing_ready() {
@@ -127,6 +130,34 @@ native_unreachable() {
     [[ $output == *"wget:"* && ( $output == *"timed out"* || $output == *"unreachable"* || $output == *"No route to host"* ) ]]
 }
 
+native_policy() {
+    echo "Apply workload ingress policy to traffic arriving via the host port"
+    "${app[@]}" create -f - <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: native-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: native-b
+  policyTypes:
+    - Ingress
+EOF
+    eventually native_unreachable "$1"
+    learned_route "$a" "$right" "$native2"
+    eventually reach native-b native-a 4
+    "${app[@]}" delete networkpolicy native-ingress
+    eventually reach native-a native-b 4
+}
+
+selective_withdrawal() {
+    routing_ready &&
+        learned_route "$a" "$overlay" "$native2" &&
+        learned_route "$b" "$left" "$native1" &&
+        withdrawn_route "$a" "$right"
+}
+
 routing_cases() {
     local a=$cluster-worker b=$cluster-worker2 left right overlay target
     kubectl annotate namespace research kubeovn.io/network=default
@@ -151,6 +182,7 @@ routing_cases() {
     eventually reach native-a overlay-b 4
     eventually reach overlay-a native-b 4
     eventually reach overlay-a overlay-b 4
+    native_policy "$target"
     if [[ $suite == frr ]]; then
         eventually frr_peer "$a" "$native1" "$native2" "$second" "$left"
         eventually frr_peer "$b" "$native2" "$native1" "$first" "$right"
@@ -161,19 +193,16 @@ routing_cases() {
         eventually reach native-a native-b 4
     fi
 
-    echo "Withdraw only the remote native block and keep the other routes live"
+    echo "Check selective withdrawal after the BGP sessions reconverge"
     kubectl patch network default --type=json -p='[
         {"op":"add","path":"/spec/routeProfiles/0/nodes/1/peers/0/exportPrefixes","value":["10.40.0.0/16"]}
     ]'
-    eventually withdrawn_route "$a" "$right"
-    eventually learned_route "$a" "$overlay" "$native2"
-    eventually learned_route "$b" "$left" "$native1"
-    eventually routing_ready
+    eventually selective_withdrawal
     eventually reach native-a overlay-b 4
     eventually reach overlay-a overlay-b 4
     eventually reach overlay-b native-b 4
     eventually native_unreachable "$target"
-    eventually withdrawn_route "$a" "$right"
+    selective_withdrawal
 
     echo "Restore the export and verify the original Pods recover"
     kubectl patch network default --type=json -p='[

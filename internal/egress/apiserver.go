@@ -3,6 +3,7 @@ package egress
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
@@ -32,9 +33,9 @@ func apiClients(s model.Snapshot) []model.Segment {
 // destination socket, without adding a default route to the host.
 func (c gateways) controlPlane(s model.Snapshot) {
 	server := s.APIServer
-	family := db.OVNIPv4
+	family, defaultRoute := db.OVNIPv4, model.IPv4DefaultRoute
 	if server.Addr().Is6() {
-		family = db.OVNIPv6
+		family, defaultRoute = db.OVNIPv6, model.IPv6DefaultRoute
 	}
 	for _, seg := range apiClients(s) {
 		router := c.Router(seg.Router)
@@ -42,7 +43,9 @@ func (c gateways) controlPlane(s model.Snapshot) {
 		host := seg.APIHost(server).String()
 		match := fmt.Sprintf("inport == %q && %s.dst == %s", port, family, server.Addr())
 		socket := fmt.Sprintf("%s && tcp.dst == %d", match, server.Port())
-		if seg.Egress != nil {
+		if slices.ContainsFunc(router.Routes, func(route nb.LogicalRouterStaticRoute) bool {
+			return route.RouteTable == seg.Switch && route.IPPrefix == defaultRoute && route.Nexthop != model.DiscardNextHop
+		}) {
 			router.Reroute(apiRoutePriority, socket, host)
 			continue
 		}

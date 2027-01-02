@@ -251,7 +251,6 @@ func (c gateways) forwardTransit(s model.Snapshot, seg model.Segment, f family, 
 // OVN adds the selected gateway paths to the node's northbound transaction.
 func OVN(s model.Snapshot, t *db.Topology) error {
 	c := gateways{t}
-	c.controlPlane(s)
 	used := map[string]bool{}
 	owners := map[string]string{}
 	for _, seg := range s.Segments {
@@ -310,5 +309,6 @@ func OVN(s model.Snapshot, t *db.Topology) error {
 			}
 		}
 	}
+	c.controlPlane(s)
 	return nil
 }

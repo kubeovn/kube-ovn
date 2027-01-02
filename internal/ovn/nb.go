@@ -38,6 +38,7 @@ const (
 	etherTypeAllowPriority      = 32761
 	etherTypeDropPriority       = 32760
 	controlTrafficPriority      = 32750
+	nativeIngressPriority       = 32740
 	serviceGatewayGuardPriority = 31990
 	l2DestinationGuardPriority  = 31989
 )
@@ -113,6 +114,7 @@ func switches(s model.Snapshot) (*db.Topology, error) {
 				host.PortSecurity = []string{seg.HostMAC}
 			}
 			sw.Ports[db.HostPortPrefix+ls] = host
+			nativeIngress(sw, seg)
 		}
 		switch {
 		case seg.NativeTransit != nil:
@@ -202,6 +204,30 @@ func connectRouter(t *db.Topology, uid string, seg model.Segment) error {
 		r.Ports[lrp].Options[routeTableOption] = seg.Switch
 	}
 	return nil
+}
+
+// Native packets leave through the routing link but enter via the connected
+// host port. Its conntrack zone never saw the SYN. Skip tracking at that
+// ingress only, keeping the destination workload's stateful to-lport ACLs.
+func nativeIngress(sw *db.Switch, seg model.Segment) {
+	for _, local := range seg.Prefixes {
+		var sources []string
+		for _, remote := range seg.NativeSources {
+			if remote.Addr().BitLen() == local.Addr().BitLen() {
+				sources = append(sources, remote.Masked().String())
+			}
+		}
+		if len(sources) == 0 {
+			continue
+		}
+		field := db.OVNIPv4
+		if local.Addr().Is6() {
+			field = db.OVNIPv6
+		}
+		match := fmt.Sprintf("inport == %q && %s.src == {%s} && %s.dst == %s",
+			db.HostPortPrefix+seg.Switch, field, strings.Join(sources, ", "), field, local.Masked())
+		sw.ACL(nb.ACLDirectionFromLport, nativeIngressPriority, match, nb.ACLActionAllowStateless, 0, false)
+	}
 }
 
 func (c Client) PutPort(ctx context.Context, p model.Port, seg model.Segment) error {

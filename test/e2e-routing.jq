@@ -6,7 +6,10 @@ def native_node($node; $id; $source; $peer):
   .peers[0] += {
     address: $peer, sourceAddress: $source, remotePort: $port,
     families: ["unicast"], holdSeconds: 30, keepaliveSeconds: 10, ebgpMultiHop: 2
-  };
+  } |
+  if $backend == "gobgp" then
+    .peers[0].authSecretRef = {namespace: "fabric-system", name: "native-peer", key: "password"}
+  else . end;
 
 def configure:
   .default as $network |
