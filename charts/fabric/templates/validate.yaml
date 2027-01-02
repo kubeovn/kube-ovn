@@ -104,9 +104,6 @@
   {{- if and $cfg.probes (has $name (list "prepare-datapath" "init-switch")) -}}
     {{- fail (printf "one-shot init container %s has no probes" $name) -}}
   {{- end -}}
-  {{- if and $cfg.probes $cfg.probes.readiness (not (has $name (list "controller" "admission" "agent" "installer" "ovn-controller"))) -}}
-    {{- fail (printf "container %s has no readiness probe" $name) -}}
-  {{- end -}}
 {{- end -}}
 {{- range $name := $containers -}}
   {{- $resources := index ($.Values.resources | default dict) $name | default dict -}}

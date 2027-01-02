@@ -170,9 +170,12 @@ labels before using it in a cluster.
   Override the image and pull policy by container name under `containers`.
   Use `extraEnv`, `extraEnvFrom`, and `extraVolumeMounts` there to extend a
   container. OVS and OVN daemons also accept `extraArgs`.
-- `probes` defines shared timings. `probes.databasePeriodSeconds` sets the
-  OVSDB polling interval. `containers.<name>.probes` overrides individual
-  fields for an existing `startup`, `liveness`, or `readiness` probe.
+- Every long-running container has startup, liveness, and readiness probes.
+  By default, one failed readiness check marks the container unready and
+  three consecutive liveness failures trigger a restart. Set shared timings
+  under `probes`, the OVSDB interval under `probes.databasePeriodSeconds`,
+  and individual fields under `containers.<name>.probes.<startup|liveness|readiness>`.
+  The one-shot `prepare-datapath` and `init-switch` containers use exit status.
 - `listenAddress` and `listenPort` control local HTTPS listeners independently
   of the advertised `address` and `port`. Use an unbracketed IPv6 address.
   Set `clientQPS` and `clientBurst` together to tune API access per component.
@@ -233,16 +236,19 @@ three databases are ready, the kubelet starts `ovs-vswitchd`. These daemons and
 
 The `init-switch` container reads the Node UID written by the agent and
 initializes `br-int` before `ovn-northd` and `ovn-controller` start. The
-readiness probe verifies that the sole chassis in SB belongs to this node.
+`ovn-controller` readiness probe checks its unixctl socket, all three databases,
+and whether the sole chassis in SB belongs to this node.
 Database files default to `/var/lib/kubeovn/db` and datapath sockets to
 `/run/kubeovn/ovs`. Only root can access the agent socket at
 `/run/kubeovn/cni.sock`.
 
 The kubelet uses HTTP or HTTPS probes. On workers, `node.agentHealthPort`,
 `node.installerHealthPort`, and `node.datapathHealthPort` default to 18082,
-18083, and 18084 respectively, all on `127.0.0.1`. Node probes check PING and
-STATUS over the CNI Unix socket. Datapath probes query daemons over unixctl
-JSON-RPC. The agent updates host egress rules in the `inet kubeovn_egress` table
+18083, and 18084 respectively, all on `127.0.0.1`. The agent uses CNI socket
+PING for liveness and STATUS for readiness. The installer checks its own HTTP
+listener for liveness and requires both the installation marker and a successful
+STATUS for readiness. Datapath probes query daemons over unixctl JSON-RPC.
+The agent updates host egress rules in the `inet kubeovn_egress` table
 atomically through Netlink.
 
 ### Installation

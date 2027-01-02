@@ -80,6 +80,18 @@ chart=(helm template fabric charts/fabric --namespace fabric-system --kube-versi
       ($dp | container("ovsdb-nb")) as $nb |
       ($dp | container("ovn-controller")) as $ovn |
       (length == 5) and
+      (all(($control, $admission, $worker, $dp) | (.containers[], .initContainers[]?);
+        if .name == "prepare-datapath" or .name == "init-switch" then
+          .startupProbe == null and .livenessProbe == null and .readinessProbe == null
+        else
+          .startupProbe.httpGet != null and .startupProbe.httpGet == .livenessProbe.httpGet and
+          .readinessProbe.httpGet.port == .livenessProbe.httpGet.port and
+          .readinessProbe.failureThreshold == 1 and
+          .readinessProbe.httpGet.path == (
+            if .name == "agent" or .name == "installer" or .name == "controller" or .name == "ovn-controller"
+            then "/readyz" else .livenessProbe.httpGet.path end
+          )
+        end)) and
       (all(.[]; .metadata.labels.environment == "staging")) and
       ([.[] | select(.kind == "PodDisruptionBudget") | .spec.maxUnavailable] == ["25%"]) and
       ($ctrl.spec.strategy.type == "Recreate" and $ctrl.spec.strategy.rollingUpdate == null) and
@@ -110,10 +122,12 @@ chart=(helm template fabric charts/fabric --namespace fabric-system --kube-versi
        $ovn.securityContext.runAsGroup == $nb.securityContext.runAsGroup and
        ($ovn.command[2] | contains("umask 007"))) and
       ($nb.livenessProbe.periodSeconds == 7 and $nb.securityContext.runAsUser == 20003) and
-      (($dp | container("ovsdb-sb")).livenessProbe.periodSeconds == 2)
+      ($nb.readinessProbe | .periodSeconds == 3 and .successThreshold == 2 and .httpGet.path == "/healthz/nb") and
+      ($dp | container("ovsdb-sb") | .livenessProbe.periodSeconds == 2 and .readinessProbe.periodSeconds == 2)
     '
 for invalid in node.clientQPS=10 security.datapathUID=0 controller.strategy.rollingUpdate.maxUnavailable=0 \
     admission.timeoutSeconds=31 node.updateStrategy.type=Recreate containers.agent.probes.liveness.periodSeconds=0 \
+    containers.init-switch.probes.readiness.periodSeconds=2 containers.prepare-datapath.probes.liveness.periodSeconds=2 \
     containers.agent.extraEnv[0].name=NODE_NAME resources.ovn-northd.limits.memory=0; do
     if "${chart[@]}" --set "$invalid" > /dev/null 2>&1; then
         echo "unexpectedly accepted $invalid" >&2

@@ -80,6 +80,13 @@ func TestAgentAndInstallerProbes(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkStatus(t, installer, "/readyz", 200)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus(t, agent, "/healthz", 503)
+	checkStatus(t, agent, "/readyz", 503)
+	checkStatus(t, installer, "/healthz", 200)
+	checkStatus(t, installer, "/readyz", 503)
 }
 
 func TestDatapathProbes(t *testing.T) {

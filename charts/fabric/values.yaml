@@ -236,7 +236,7 @@ probes:
     initialDelaySeconds: 0
     periodSeconds: 5
     timeoutSeconds: 3
-    failureThreshold: 3
+    failureThreshold: 1
     successThreshold: 1
 
 # Optional per-container overrides keyed by the container names in resources.

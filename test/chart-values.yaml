@@ -89,3 +89,6 @@ containers:
     probes:
       liveness:
         periodSeconds: 7
+      readiness:
+        periodSeconds: 3
+        successThreshold: 2

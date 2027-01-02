@@ -63,6 +63,10 @@ func nodeHealth(role, run string) http.Handler {
 	mux := http.NewServeMux()
 	socket := filepath.Join(run, wire.SocketName)
 	mux.HandleFunc("GET "+healthPath, checkHealth(func(ctx context.Context) error {
+		// The installer can wait for the agent to recover without restarting.
+		if role == roleInstaller {
+			return nil
+		}
 		_, err := wire.CallContext(ctx, socket, wire.Request{Command: wire.CommandPing})
 		return err
 	}))
@@ -79,6 +83,7 @@ func nodeHealth(role, run string) http.Handler {
 }
 
 func datapathHealth(run string, databases *db.Databases) http.Handler {
+	const ovnController = "controller"
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+healthPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	for base, name := range map[string]string{db.OVSBase: db.OVS, db.NBBase: db.NB, db.SBBase: db.SB} {
@@ -86,12 +91,16 @@ func datapathHealth(run string, databases *db.Databases) http.Handler {
 			return databases.Probe(ctx, name)
 		}))
 	}
-	for _, name := range []string{"vswitchd", "northd", "controller"} {
+	for _, name := range []string{"vswitchd", "northd", ovnController} {
 		mux.HandleFunc("GET "+healthPath+"/"+name, checkHealth(func(ctx context.Context) error {
 			return datapath.CheckDaemon(ctx, run, name)
 		}))
 	}
 	mux.HandleFunc("GET "+control.ReadyPath, checkHealth(func(ctx context.Context) error {
+		// A chassis row can outlive the controller that registered it.
+		if err := datapath.CheckDaemon(ctx, run, ovnController); err != nil {
+			return err
+		}
 		return datapath.Ready(ctx, databases, run)
 	}))
 	return mux

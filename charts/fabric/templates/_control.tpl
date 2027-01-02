@@ -81,7 +81,7 @@ spec:
           {{- $host := default "" $cfg.listenAddress }}
           {{- if eq $host "0.0.0.0" }}{{ $host = "127.0.0.1" }}{{ end }}
           {{- if eq $host "::" }}{{ $host = "::1" }}{{ end }}
-          {{- include "fabric.probes" (dict "root" $root "name" .role "port" $listenPort "path" "/healthz" "readyPath" "/healthz" "scheme" "HTTPS" "host" $host) | trim | nindent 10 }}
+          {{- include "fabric.probes" (dict "root" $root "name" .role "port" $listenPort "path" "/healthz" "scheme" "HTTPS" "host" $host) | trim | nindent 10 }}
           {{- end }}
       volumes:
         - name: api

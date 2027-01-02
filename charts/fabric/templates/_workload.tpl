@@ -154,19 +154,18 @@ env:
 {{- $v := .root.Values -}}
 {{- $cfg := index (default dict $v.containers) .name | default dict -}}
 {{- $overrides := default dict $cfg.probes -}}
-{{- range $kind := list "startup" "liveness" "readiness" -}}
-{{- if or (ne $kind "readiness") $.readyPath }}
+{{- $readyPath := default .path .readyPath -}}
+{{- range $kind := list "startup" "liveness" "readiness" }}
 {{ $kind }}Probe:
   httpGet:
     host: {{ default "127.0.0.1" $.host | quote }}
     port: {{ $.port }}
-    path: {{ ternary $.readyPath $.path (eq $kind "readiness") }}
+    path: {{ ternary $readyPath $.path (eq $kind "readiness") }}
     scheme: {{ default "HTTP" $.scheme }}
   {{- $timing := deepCopy (index $v.probes $kind) }}
   {{- if hasPrefix "ovsdb-" $.name }}
     {{- $_ := set $timing "periodSeconds" $v.probes.databasePeriodSeconds }}
   {{- end }}
   {{- toYaml (mergeOverwrite $timing (default dict (index $overrides $kind))) | nindent 2 }}
-{{- end }}
 {{- end }}
 {{- end -}}
