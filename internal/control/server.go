@@ -16,11 +16,6 @@ import (
 	"sync"
 	"time"
 
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/policy"
-	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	apps "k8s.io/api/apps/v1"
 	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
@@ -31,6 +26,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/policy"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 )
 
 const (

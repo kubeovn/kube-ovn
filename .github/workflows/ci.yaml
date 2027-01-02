@@ -37,9 +37,10 @@ jobs:
           go mod download
           go mod verify
           go mod tidy -diff
-          go run mvdan.cc/gofumpt@v0.12.0 -l . > "$RUNNER_TEMP/gofumpt.txt"
-          if [[ -s "$RUNNER_TEMP/gofumpt.txt" ]]; then
-            cat "$RUNNER_TEMP/gofumpt.txt"
+          go run github.com/daixiang0/gci@v0.14.0 diff -s standard -s default -s localmodule . < /dev/null > "$RUNNER_TEMP/format.diff"
+          go run mvdan.cc/gofumpt@v0.12.0 -d . >> "$RUNNER_TEMP/format.diff"
+          if [[ -s "$RUNNER_TEMP/format.diff" ]]; then
+            cat "$RUNNER_TEMP/format.diff"
             exit 1
           fi
           shellcheck test/*.sh

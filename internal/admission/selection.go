@@ -9,10 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"golang.org/x/sys/unix"
 	apps "k8s.io/api/apps/v1"
 	batch "k8s.io/api/batch/v1"
@@ -22,6 +18,11 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 )
 
 const (

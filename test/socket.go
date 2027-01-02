@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"golang.org/x/sys/unix"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
 func RequireNamespaceType(t *testing.T, fd int) {

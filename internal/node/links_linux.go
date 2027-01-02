@@ -15,13 +15,14 @@ import (
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/cni/pkg/utils"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/routing"
-	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
 const (

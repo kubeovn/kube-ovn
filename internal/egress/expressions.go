@@ -9,9 +9,10 @@ import (
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"golang.org/x/sys/unix"
 )
 
 const (

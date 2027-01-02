@@ -9,14 +9,15 @@ import (
 	"strconv"
 	"strings"
 
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"golang.org/x/sys/unix"
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/ipam"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 const (

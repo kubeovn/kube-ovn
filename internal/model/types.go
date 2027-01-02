@@ -8,11 +8,12 @@ import (
 	"slices"
 	"time"
 
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 )
 
 const (

@@ -7,13 +7,14 @@ import (
 	"strings"
 	"testing"
 
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 func selector(key, value string) *metav1.LabelSelector {

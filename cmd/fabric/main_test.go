@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/kubeovn/kube-ovn/v2/test"
 )

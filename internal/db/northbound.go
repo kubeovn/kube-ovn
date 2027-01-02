@@ -6,9 +6,10 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/ovn-kubernetes/libovsdb/model"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
-	"github.com/ovn-kubernetes/libovsdb/model"
 )
 
 const (

@@ -8,12 +8,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/db"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	core "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 const (

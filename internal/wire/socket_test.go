@@ -15,9 +15,10 @@ import (
 
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
+	"golang.org/x/sys/unix"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/kubeovn/kube-ovn/v2/test"
-	"golang.org/x/sys/unix"
 )
 
 func TestConcurrentCalls(t *testing.T) {

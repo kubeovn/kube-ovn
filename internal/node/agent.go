@@ -23,6 +23,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/kubernetes"
+	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
@@ -30,9 +34,6 @@ import (
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
 	"github.com/kubeovn/kube-ovn/v2/internal/state"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
-	"golang.org/x/sync/errgroup"
-	"k8s.io/client-go/kubernetes"
-	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
 )
 
 const (

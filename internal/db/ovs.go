@@ -9,9 +9,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
 )
 
 const (

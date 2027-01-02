@@ -13,13 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	"github.com/vishvananda/netns"
 	dra "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
 func claimFixture(t *testing.T) (*agent, *testController, *dra.ResourceClaim) {

@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/sb"
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/sb"
 )
 
 const (

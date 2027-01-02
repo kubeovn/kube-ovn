@@ -8,9 +8,10 @@ import (
 	"slices"
 	"strconv"
 
+	"golang.org/x/sys/unix"
+
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/routing"
-	"golang.org/x/sys/unix"
 )
 
 func (s Snapshot) BGP(defaultPort int, pods []Pod) (routing.Plan, error) {

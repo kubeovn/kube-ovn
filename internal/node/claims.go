@@ -9,13 +9,14 @@ import (
 	"slices"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	dra "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	plugin "k8s.io/dynamic-resource-allocation/kubeletplugin"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
 func (a *agent) HandleError(_ context.Context, err error, message string) {

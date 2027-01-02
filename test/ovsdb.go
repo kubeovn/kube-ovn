@@ -6,15 +6,16 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/kubeovn/kube-ovn/v2/internal/db"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
-	"github.com/kubeovn/kube-ovn/v2/internal/db/sb"
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/database/inmemory"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/ovn-kubernetes/libovsdb/server"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/ovs"
+	"github.com/kubeovn/kube-ovn/v2/internal/db/sb"
 )
 
 // Databases runs the generated schemas in process. Seed the two applied

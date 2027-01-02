@@ -8,11 +8,11 @@ import (
 
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func testGateway() model.Snapshot {

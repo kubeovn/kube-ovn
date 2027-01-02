@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
-	"golang.org/x/sync/errgroup"
 )
 
 // StartDatapath mirrors the order of the fabric-datapath sidecars and init

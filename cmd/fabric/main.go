@@ -14,16 +14,6 @@ import (
 	"strconv"
 	"time"
 
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
-	"github.com/kubeovn/kube-ovn/v2/internal/admission"
-	"github.com/kubeovn/kube-ovn/v2/internal/control"
-	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
-	"github.com/kubeovn/kube-ovn/v2/internal/db"
-	"github.com/kubeovn/kube-ovn/v2/internal/installer"
-	"github.com/kubeovn/kube-ovn/v2/internal/node"
-	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
-	"github.com/kubeovn/kube-ovn/v2/internal/routing"
-	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 	frrv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,6 +27,17 @@ import (
 	metrics "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	wh "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/admission"
+	"github.com/kubeovn/kube-ovn/v2/internal/control"
+	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
+	"github.com/kubeovn/kube-ovn/v2/internal/db"
+	"github.com/kubeovn/kube-ovn/v2/internal/installer"
+	"github.com/kubeovn/kube-ovn/v2/internal/node"
+	"github.com/kubeovn/kube-ovn/v2/internal/ovn"
+	"github.com/kubeovn/kube-ovn/v2/internal/routing"
+	"github.com/kubeovn/kube-ovn/v2/internal/wire"
 )
 
 const (

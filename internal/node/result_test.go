@@ -6,9 +6,10 @@ import (
 	"testing"
 
 	current "github.com/containernetworking/cni/pkg/types/100"
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 func TestMultiInterfaceResult(t *testing.T) {

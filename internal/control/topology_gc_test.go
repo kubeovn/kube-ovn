@@ -4,14 +4,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/model"
-
-	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
+	"github.com/kubeovn/kube-ovn/v2/internal/model"
 )
 
 func topologyClient(t *testing.T, objs ...client.Object) client.Client {

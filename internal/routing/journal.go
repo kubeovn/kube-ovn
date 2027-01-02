@@ -10,8 +10,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/state"
 	"golang.org/x/sys/unix"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/state"
 )
 
 // Keep both values of an in-flight replacement. For example, a VXLAN FDB

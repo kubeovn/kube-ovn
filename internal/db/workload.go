@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
+
+	"github.com/kubeovn/kube-ovn/v2/internal/db/nb"
 )
 
 const (

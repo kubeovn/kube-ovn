@@ -9,12 +9,13 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/kubeovn/kube-ovn/v2/internal/control"
 	"github.com/kubeovn/kube-ovn/v2/internal/datapath"
 	"github.com/kubeovn/kube-ovn/v2/internal/db"
 	"github.com/kubeovn/kube-ovn/v2/internal/installer"
 	"github.com/kubeovn/kube-ovn/v2/internal/wire"
-	"golang.org/x/sync/errgroup"
 )
 
 // Probes are served only on host loopback. A bind failure must prevent the

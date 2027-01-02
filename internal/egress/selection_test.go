@@ -6,10 +6,10 @@ import (
 	"testing"
 
 	"github.com/google/nftables/expr"
+	"golang.org/x/sys/unix"
 
 	api "github.com/kubeovn/kube-ovn/v2/api/v2alpha1"
 	"github.com/kubeovn/kube-ovn/v2/internal/model"
-	"golang.org/x/sys/unix"
 )
 
 func TestSourceFallback(t *testing.T) {
